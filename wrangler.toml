@@ -1,0 +1,27 @@
+# ============================================================
+# Cloudflare Pages 設定
+# ------------------------------------------------------------
+# このファイルには秘匿情報を書かない（PUBLIC リポジトリ）。
+# 実トークンは `wrangler secret put` または .dev.vars で投入する。
+# ============================================================
+
+name = "kiki-mimi-cafe"
+compatibility_date = "2025-12-01"
+pages_build_output_dir = "./public"
+
+[vars]
+# 空文字なら同一オリジンの /api/media 経由で配信する。
+# R2 のカスタムドメインを用意した場合のみ https://media.example.com 等を設定。
+MEDIA_BASE_URL = ""
+# 本番ホスト名。これ以外（*.pages.dev のプレビュー等）はクローズドテスト扱いで
+# noindex（functions/_middleware.ts）＋ robots.txt Disallow になる。
+PRODUCTION_HOST = "kikimimi.lifewarelab.com"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "kikimimi"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "kikimimi-media"

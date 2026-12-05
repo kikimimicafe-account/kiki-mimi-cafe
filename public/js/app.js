@@ -1,0 +1,944 @@
+/* =========================================================
+ * KIKI-MIMI — プレイヤー UI コントローラ（app.js）
+ * ---------------------------------------------------------
+ * 「席に着く」→ 入店演出 → 疑似ライブ字幕 の状態遷移を担当する。
+ * 音響（ドア・ベル・環境音・会話）は audio-engine.js に委譲。
+ * ========================================================= */
+(function () {
+  'use strict';
+
+  const audio = window.cafeAudio;
+  const PREFS_KEY = 'kikimimi.prefs.v1';
+
+  // 入店時に出す「その枠の空気感」1行（sceneNote）の表示時間
+  const SCENE_NOTE_HOLD_MS = 6000;
+
+  // 字幕の履歴保持数と、古い行ほど薄く見せるための不透明度（mock/6_4 相当）
+  const HISTORY_LIMIT = 3;
+  const HISTORY_OPACITY = ['opacity-75', 'opacity-85', 'opacity-95'];
+
+  // 隣のテーブルに同時着席できる最大人数（属性名チップの表示上限）
+  const MAX_ROSTER = 4;
+
+  // 疑似ライブ字幕の進行を確認する間隔（setTimeout 連鎖ではなく時刻比較で進める）
+  const TICK_INTERVAL_MS = 200;
+
+  // 再生中も /api/current を見直す間隔（メンテナンス・休止・枠切り替えの検知）
+  // E2E 検証では window.__KIKI_RECHECK_MS__ で短縮できる
+  const RECHECK_INTERVAL_MS =
+    Number(window.__KIKI_RECHECK_MS__) > 0 ? Number(window.__KIKI_RECHECK_MS__) : 5 * 60 * 1000;
+
+  /** 音を出してよい status（'mock' は /api/current 不通時のフォールバック） */
+  const PLAYABLE_STATUSES = ['live', 'mock'];
+
+  // メンテナンス・休止のときに出す一文（API の message が無い場合の控え）
+  const DEFAULT_OFFLINE_MESSAGE = '* ただいま店内の準備をしております *';
+
+  const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+
+  /** 生成テキストを字幕へ差し込む前に必ず通す（R2 の JSON 由来なので素で入れない） */
+  function escapeHtml(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  // =========================================================
+  // 1. 状態
+  // =========================================================
+  const state = {
+    seated: false,
+    voiceEnabled: true,
+    ambienceEnabled: true,
+    voiceVolume: 80,
+    ambienceVolume: 60,
+    // 音量スライダーの折りたたみ（既定は閉じておき、必要な人だけ開く）
+    volumePanelOpen: false,
+    paused: false,
+    currentIndex: 0,
+    events: [],
+    nextDueAt: 0,
+    remainingMs: 0,
+    tickId: null,
+    refreshId: null,
+    recheckId: null,
+    // メンテナンス・休止で配信を止めている間は true（再開時に true → false）
+    suspended: false,
+    history: [],
+  };
+
+  // =========================================================
+  // 2. フォールバックデータ（/api/current が取得できない時のみ使用）
+  //    speaker は「属性名」で表示する（VOICEVOX の話者名は使わない）
+  //    cast は着席メンバー（API と同じ {id, name} 形式、最大4名）
+  //    credits は VOICEVOX クレジット名の配列（人数の分母にだけ使う）
+  //    sound に audio-engine.js が知っている名前を入れると効果音が鳴る
+  // =========================================================
+  const MOCK_STREAM_PAYLOAD = {
+    status: 'mock',
+    channel: 'cafe-mary',
+    slot: null,
+    audioUrl: null, // 本番では /api/current が audio/{slot}.mp3 の URL を返す
+    ambienceUrl: null,
+    startOffsetSec: 0,
+    isSponsor: false,
+    prLabel: null,
+    // 入店直後に脚注として流す「その枠の空気感」1行（本番は meta.sceneNote 由来）
+    sceneNote: '雨の気配がある夜の窓際で、会社員の男性と落ち着いた女性が静かに話しています',
+    cast: [
+      { id: 'office_man', name: '会社員の男性' },
+      { id: 'calm_woman', name: '落ち着いた女性' },
+      { id: 'plain_woman', name: '素朴な女性' },
+      { id: 'young_man', name: '若い男性' },
+    ],
+    credits: [],
+    events: [
+      { type: 'sfx', sound: 'chair_pull', text: '椅子を引く音', delayMs: 900, sponsor: null },
+      { type: 'dialogue', speakerId: 'calm_woman', speaker: '落ち着いた女性', text: '……この時間になると、やっと通りの車の音も遠くなりますね。', delayMs: 3600, sponsor: null },
+      { type: 'sfx', sound: 'cup_put', text: 'カップをソーサーに置く音', delayMs: 2400, sponsor: null },
+      { type: 'dialogue', speakerId: 'office_man', speaker: '会社員の男性', text: 'ええ。雨が降り出しそうな湿気がある夜ほど、ここの深煎りは香りが立つ気がします。', delayMs: 4200, sponsor: null },
+      { type: 'dialogue', speakerId: 'calm_woman', speaker: '落ち着いた女性', text: 'さっきマスターが淹れていたの、どちらの豆でしょう。すごく甘い香りがしました。', delayMs: 4000, sponsor: 'PR: 琥珀堂珈琲店 提供' },
+      { type: 'dialogue', speakerId: 'office_man', speaker: '会社員の男性', text: 'たしか、裏の棚にあるエチオピアの古いロットだと思いますよ。酸味が丸くて、夜にちょうどいい。', delayMs: 4500, sponsor: 'PR: 琥珀堂珈琲店 提供' },
+      { type: 'sfx', sound: 'phone_vibrate', text: '小さな着信音（バイブレーション）', delayMs: 2200, sponsor: null },
+      { type: 'dialogue', speakerId: 'plain_woman', speaker: '素朴な女性', text: 'あ、ごめんなさい。今の音、私かも。……あー、終電、やっぱり行っちゃったみたい。', delayMs: 4200, sponsor: null },
+      { type: 'dialogue', speakerId: 'young_man', speaker: '若い男性', text: '急ぐ夜でもないだろう。もう一杯だけ、温かいのでも頼んでいけばいい。', delayMs: 4000, sponsor: null },
+      { type: 'sfx', sound: 'page_turn', text: 'ページをめくる音', delayMs: 2600, sponsor: null },
+    ],
+  };
+
+  let currentPayload = MOCK_STREAM_PAYLOAD;
+
+  // =========================================================
+  // 3. DOM 参照
+  // =========================================================
+  const elEntrance = document.getElementById('state-entrance');
+  const elSeated = document.getElementById('state-seated');
+  const btnTakeSeat = document.getElementById('btn-take-seat');
+  const btnLeaveSeat = document.getElementById('btn-leave-seat');
+  // 入店前画面に出す「本日は臨時休業中です」（maintenance / paused のときだけ）
+  const entranceNotice = document.getElementById('entrance-notice');
+
+  const entranceToggleVoice = document.getElementById('entrance-toggle-voice');
+  const entranceToggleAmbience = document.getElementById('entrance-toggle-ambience');
+  const seatedToggleVoice = document.getElementById('seated-toggle-voice');
+  const seatedToggleAmbience = document.getElementById('seated-toggle-ambience');
+
+  const sliderVoice = document.getElementById('slider-voice');
+  const sliderAmbience = document.getElementById('slider-ambience');
+  const valVoice = document.getElementById('val-voice');
+  const valAmbience = document.getElementById('val-ambience');
+
+  // 音量スライダーの折りたたみ（「音量を調整」で開閉）
+  const btnVolumeToggle = document.getElementById('btn-volume-toggle');
+  const volumeToggleLabel = document.getElementById('volume-toggle-label');
+  const volumeToggleIcon = document.getElementById('volume-toggle-icon');
+  const volumeSliders = [sliderVoice, sliderAmbience].filter(Boolean);
+
+  const VOLUME_OPEN_LABEL = '音量を閉じる';
+  const VOLUME_CLOSED_LABEL = '音量を調整';
+
+  const liveClock = document.getElementById('live-clock');
+  const prBanner = document.getElementById('pr-banner');
+  const prBannerText = document.getElementById('pr-banner-text');
+  const subtitleHistory = document.getElementById('subtitle-history');
+  const subtitleCurrent = document.getElementById('subtitle-current');
+
+  const rosterSection = document.getElementById('table-roster-section');
+  const rosterEl = document.getElementById('table-roster');
+  const castCountLabel = document.getElementById('cast-count-label');
+
+  const btnPauseStream = document.getElementById('btn-pause-stream');
+  const pauseIcon = document.getElementById('pause-icon');
+  const pauseLabel = document.getElementById('pause-label');
+
+  const IDLE_SUBTITLE = `
+    <p class="font-body text-body-sm text-outline italic text-center" data-design-text-token="body-sm">
+      * 隣の席の気配に耳を澄ませています *
+    </p>
+  `;
+
+  // =========================================================
+  // 4. 設定の保存（音量・トグルのみ端末内に保持）
+  // =========================================================
+  function loadPrefs() {
+    try {
+      const raw = window.localStorage.getItem(PREFS_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw);
+      if (typeof saved.voiceEnabled === 'boolean') state.voiceEnabled = saved.voiceEnabled;
+      if (typeof saved.ambienceEnabled === 'boolean') state.ambienceEnabled = saved.ambienceEnabled;
+      if (typeof saved.voiceVolume === 'number') state.voiceVolume = clamp(saved.voiceVolume, 0, 100);
+      if (typeof saved.ambienceVolume === 'number') state.ambienceVolume = clamp(saved.ambienceVolume, 0, 100);
+      if (typeof saved.volumePanelOpen === 'boolean') state.volumePanelOpen = saved.volumePanelOpen;
+    } catch (err) {
+      /* プライベートブラウズ等で localStorage が使えなくても動作を継続する */
+    }
+  }
+
+  function savePrefs() {
+    try {
+      window.localStorage.setItem(
+        PREFS_KEY,
+        JSON.stringify({
+          voiceEnabled: state.voiceEnabled,
+          ambienceEnabled: state.ambienceEnabled,
+          voiceVolume: state.voiceVolume,
+          ambienceVolume: state.ambienceVolume,
+          volumePanelOpen: state.volumePanelOpen,
+        })
+      );
+    } catch (err) {
+      /* 保存できなくても再生には影響しない */
+    }
+  }
+
+  // =========================================================
+  // 5. 現在時刻（疑似ライブのベース）
+  // =========================================================
+  function updateClock() {
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    if (liveClock) liveClock.textContent = `${hh}:${mm}`;
+  }
+  updateClock();
+  setInterval(updateClock, 15000);
+
+  // =========================================================
+  // 6. トグル・スライダー
+  // =========================================================
+  function applyToggleVisual(btn, isOn) {
+    if (!btn) return;
+    btn.setAttribute('aria-checked', String(isOn));
+    const thumb = btn.querySelector('span');
+    if (isOn) {
+      btn.classList.remove('bg-surface-container-highest', 'border', 'border-outline-variant/60');
+      btn.classList.add('bg-primary');
+      if (thumb) {
+        thumb.classList.remove('translate-x-0', 'bg-outline');
+        thumb.classList.add('translate-x-5', 'bg-on-primary');
+      }
+    } else {
+      btn.classList.remove('bg-primary');
+      btn.classList.add('bg-surface-container-highest', 'border', 'border-outline-variant/60');
+      if (thumb) {
+        thumb.classList.remove('translate-x-5', 'bg-on-primary');
+        thumb.classList.add('translate-x-0', 'bg-outline');
+      }
+    }
+  }
+
+  function syncAllControls() {
+    applyToggleVisual(entranceToggleVoice, state.voiceEnabled);
+    applyToggleVisual(seatedToggleVoice, state.voiceEnabled);
+    applyToggleVisual(entranceToggleAmbience, state.ambienceEnabled);
+    applyToggleVisual(seatedToggleAmbience, state.ambienceEnabled);
+
+    if (sliderVoice) {
+      sliderVoice.value = String(state.voiceVolume);
+      sliderVoice.disabled = !state.voiceEnabled;
+    }
+    if (sliderAmbience) {
+      sliderAmbience.value = String(state.ambienceVolume);
+      sliderAmbience.disabled = !state.ambienceEnabled;
+    }
+    if (valVoice) valVoice.textContent = String(state.voiceVolume);
+    if (valAmbience) valAmbience.textContent = String(state.ambienceVolume);
+  }
+
+  /**
+   * 音量スライダーの折りたたみを反映する。
+   * 既定は閉じた状態（トグルと現在値だけ表示）で、開閉状態は端末内に保存する。
+   */
+  function setVolumePanelOpen(open, persist) {
+    state.volumePanelOpen = Boolean(open);
+
+    volumeSliders.forEach((slider) => {
+      if (state.volumePanelOpen) slider.classList.remove('hidden');
+      else slider.classList.add('hidden');
+    });
+
+    if (btnVolumeToggle) btnVolumeToggle.setAttribute('aria-expanded', String(state.volumePanelOpen));
+    if (volumeToggleLabel) {
+      volumeToggleLabel.textContent = state.volumePanelOpen ? VOLUME_OPEN_LABEL : VOLUME_CLOSED_LABEL;
+    }
+    if (volumeToggleIcon) {
+      if (state.volumePanelOpen) volumeToggleIcon.classList.add('rotate-180');
+      else volumeToggleIcon.classList.remove('rotate-180');
+    }
+
+    if (persist) savePrefs();
+  }
+
+  function toggleVoice() {
+    state.voiceEnabled = !state.voiceEnabled;
+    audio.setVoiceEnabled(state.voiceEnabled);
+    syncAllControls();
+    savePrefs();
+  }
+
+  function toggleAmbience() {
+    state.ambienceEnabled = !state.ambienceEnabled;
+    audio.setAmbienceEnabled(state.ambienceEnabled);
+    syncAllControls();
+    savePrefs();
+  }
+
+  if (entranceToggleVoice) entranceToggleVoice.addEventListener('click', toggleVoice);
+  if (seatedToggleVoice) seatedToggleVoice.addEventListener('click', toggleVoice);
+  if (entranceToggleAmbience) entranceToggleAmbience.addEventListener('click', toggleAmbience);
+  if (seatedToggleAmbience) seatedToggleAmbience.addEventListener('click', toggleAmbience);
+
+  if (sliderVoice) {
+    sliderVoice.addEventListener('input', (e) => {
+      state.voiceVolume = clamp(Number(e.target.value), 0, 100);
+      if (valVoice) valVoice.textContent = String(state.voiceVolume);
+      audio.setVoiceVolume(state.voiceVolume);
+      savePrefs();
+    });
+  }
+
+  if (sliderAmbience) {
+    sliderAmbience.addEventListener('input', (e) => {
+      state.ambienceVolume = clamp(Number(e.target.value), 0, 100);
+      if (valAmbience) valAmbience.textContent = String(state.ambienceVolume);
+      audio.setAmbienceVolume(state.ambienceVolume);
+      savePrefs();
+    });
+  }
+
+  // 音量スライダーの開閉（閉じている間はトグルと現在値だけを見せる）
+  if (btnVolumeToggle) {
+    btnVolumeToggle.addEventListener('click', () => setVolumePanelOpen(!state.volumePanelOpen, true));
+  }
+
+  // =========================================================
+  // 7. 現在枠の取得（/api/current）
+  //    取得できない場合のみローカルのフォールバックで動作する。
+  //    status: 'pending' は「生成前の枠」なので開店準備中として扱う。
+  // =========================================================
+  const API_ENDPOINT = '/api/current';
+
+  /** /api/current の cast（[{id, name}]）を安全に取り出す（属性名のみ） */
+  function normalizeCast(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((member) => member && typeof member === 'object')
+      .map((member) => ({
+        id: typeof member.id === 'string' ? member.id : '',
+        name: typeof member.name === 'string' ? member.name : '',
+      }))
+      .filter((member) => member.id && member.name)
+      .slice(0, MAX_ROSTER);
+  }
+
+  /** イベント列（type / text / delayMs / speakerId / speaker / sound / sponsor）を検証する */
+  function normalizeEvents(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((event) => event && typeof event === 'object' && (event.type === 'dialogue' || event.type === 'sfx'))
+      .map((event) => ({
+        type: event.type,
+        text: typeof event.text === 'string' ? event.text : '',
+        delayMs: Number.isFinite(Number(event.delayMs)) ? Math.max(0, Number(event.delayMs)) : 0,
+        speakerId: typeof event.speakerId === 'string' ? event.speakerId : '',
+        speaker: typeof event.speaker === 'string' ? event.speaker : '',
+        sound: typeof event.sound === 'string' ? event.sound : '',
+        sponsor: typeof event.sponsor === 'string' && event.sponsor ? event.sponsor : null,
+      }));
+  }
+
+  async function fetchCurrentStream() {
+    try {
+      const res = await fetch(API_ENDPOINT, {
+        cache: 'no-store',
+        headers: { accept: 'application/json' },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const payload = await res.json();
+      if (!payload || typeof payload !== 'object') throw new Error('invalid payload');
+
+      const status = typeof payload.status === 'string' ? payload.status : '';
+      return {
+        status: PLAYABLE_STATUSES.includes(status) || status === 'maintenance' || status === 'paused' ? status : 'pending',
+        channel: payload.channel || 'cafe-mary',
+        slot: payload.slot || null,
+        audioUrl: payload.audioUrl || null,
+        ambienceUrl: payload.ambienceUrl || null,
+        startOffsetSec: Number(payload.startOffsetSec) > 0 ? Number(payload.startOffsetSec) : 0,
+        isSponsor: Boolean(payload.isSponsor),
+        prLabel: payload.prLabel || null,
+        // メンテナンス・休止中に出す一文（通常時は null）
+        message: typeof payload.message === 'string' && payload.message.trim() ? payload.message.trim() : null,
+        // 次に確認するまでの目安（秒）
+        retryAfterSec: Number(payload.retryAfterSec) > 0 ? Math.min(Number(payload.retryAfterSec), 3600) : 60,
+        sceneNote: typeof payload.sceneNote === 'string' ? payload.sceneNote : null,
+        cast: normalizeCast(payload.cast),
+        credits: Array.isArray(payload.credits) ? payload.credits.filter((name) => typeof name === 'string') : [],
+        events: normalizeEvents(payload.events),
+      };
+    } catch (err) {
+      console.warn('[kiki-mimi] /api/current を取得できませんでした。フォールバックで再生します:', err.message);
+      return MOCK_STREAM_PAYLOAD;
+    }
+  }
+
+  // =========================================================
+  // 8. 字幕ステージ
+  // =========================================================
+  const PENDING_SUBTITLE = `
+    <p class="font-body text-body-sm text-outline italic text-center" data-design-text-token="body-sm">
+      * ただいま開店準備中です。まもなく席へご案内します *
+    </p>
+  `;
+
+  /** メンテナンス・休止中に出す一文（世界観を壊さない「お店の都合のお休み」） */
+  function noticeHtml(message) {
+    return `
+    <p class="font-body text-body-sm text-outline italic text-center" data-design-text-token="body-sm">
+      ${escapeHtml(message || DEFAULT_OFFLINE_MESSAGE)}
+    </p>
+  `;
+  }
+
+  /** 音を出してよい状態か（'mock' は /api/current 不通時のフォールバック） */
+  function isPlayable(payload) {
+    return Boolean(payload) && PLAYABLE_STATUSES.includes(payload.status);
+  }
+
+  /**
+   * 入店前画面にも「臨時休業中です」を出す。
+   * status が maintenance / paused のときだけ、API の message をそのまま見せる。
+   */
+  function renderEntranceNotice(payload) {
+    if (!entranceNotice) return;
+    const offline =
+      Boolean(payload) && (payload.status === 'maintenance' || payload.status === 'paused');
+    const text = offline ? payload.message || DEFAULT_OFFLINE_MESSAGE : '';
+    entranceNotice.textContent = text;
+    if (text) entranceNotice.classList.remove('hidden');
+    else entranceNotice.classList.add('hidden');
+  }
+
+  function updatePrBanner(label) {
+    if (!prBanner || !prBannerText) return;
+    if (label) {
+      prBannerText.textContent = label;
+      prBanner.classList.remove('hidden');
+    } else {
+      prBanner.classList.add('hidden');
+    }
+  }
+
+  /** イベント単位の PR 表記 → 枠単位（案件枠・企画回）の PR 表記 の順で解決する */
+  function eventPrLabel(event) {
+    if (event && event.sponsor) return event.sponsor;
+    if (currentPayload && currentPayload.prLabel) return currentPayload.prLabel;
+    return null;
+  }
+
+  function showPending() {
+    stopSchedule();
+    state.history = [];
+    if (subtitleHistory) subtitleHistory.innerHTML = '';
+    if (subtitleCurrent) {
+      subtitleCurrent.dataset.hasContent = 'false';
+      subtitleCurrent.innerHTML = PENDING_SUBTITLE;
+    }
+    renderRoster([], null);
+    updatePrBanner(null);
+  }
+
+  /**
+   * メンテナンス・休止中: 会話を止めて、店内アナウンスだけを見せる。
+   * 一時停止ボタンは意味を持たないため無効化する（席を立つは常に可能）。
+   */
+  function showStreamNotice(message) {
+    stopSchedule();
+    state.history = [];
+    if (subtitleHistory) subtitleHistory.innerHTML = '';
+    if (subtitleCurrent) {
+      subtitleCurrent.dataset.hasContent = 'false';
+      subtitleCurrent.innerHTML = noticeHtml(message);
+    }
+    renderRoster([], null);
+    updatePrBanner(null);
+    if (btnPauseStream) {
+      btnPauseStream.disabled = true;
+      btnPauseStream.setAttribute('aria-pressed', 'false');
+    }
+    if (pauseIcon) pauseIcon.textContent = 'pause';
+    if (pauseLabel) pauseLabel.textContent = '一時停止';
+  }
+
+  /** 一時停止ボタンの有効・無効（休止中は押しても意味がないので無効化） */
+  function setPauseEnabled(enabled) {
+    if (!btnPauseStream) return;
+    btnPauseStream.disabled = !enabled;
+  }
+
+  /** 隣のテーブルの着席メンバー（属性名のみ・最大4名を2行2列で）描き直す */
+  function renderRoster(cast, activeSpeakerId) {
+    if (!rosterSection || !rosterEl) return;
+
+    const members = (cast || []).slice(0, MAX_ROSTER);
+    if (!members.length) {
+      rosterEl.innerHTML = '';
+      rosterSection.classList.add('hidden');
+      rosterSection.classList.remove('flex');
+      if (castCountLabel) castCountLabel.textContent = '';
+      return;
+    }
+
+    rosterEl.innerHTML = members
+      .map((member) => {
+        const speaking = Boolean(activeSpeakerId) && member.id === activeSpeakerId;
+        const chipClass = speaking
+          ? 'border-primary bg-surface-container-high text-primary'
+          : 'border-outline-variant/40 bg-surface-container text-on-surface-variant';
+        const dotClass = speaking ? 'bg-primary animate-live-dot' : 'bg-outline-variant';
+        return `
+          <div class="flex items-center justify-center gap-1 min-w-0 px-gutter-xs py-gutter-xs rounded-sm border ${chipClass} transition-colors duration-state-change" title="${escapeHtml(member.name)}">
+            <span class="h-1.5 w-1.5 rounded-full shrink-0 ${dotClass}" aria-hidden="true"></span>
+            <span class="font-label text-label-sm min-w-0 text-center leading-snug break-words" data-design-text-token="label-sm">${escapeHtml(member.name)}</span>
+          </div>
+        `;
+      })
+      .join('');
+
+    rosterSection.classList.remove('hidden');
+    rosterSection.classList.add('flex');
+
+    // 「着席人数 / 全キャスト人数」— 分母は VOICEVOX クレジットの人数（名前は出さない）
+    const credits = currentPayload && Array.isArray(currentPayload.credits) ? currentPayload.credits.length : 0;
+    const total = credits > members.length ? credits : members.length;
+    if (castCountLabel) castCountLabel.textContent = `${members.length} / ${total} 名`;
+  }
+
+  /** 表示中の行を履歴へ送る（最新3件・古い行ほど薄く） */
+  function pushHistory() {
+    if (!subtitleCurrent || !subtitleHistory) return;
+    if (subtitleCurrent.dataset.hasContent !== 'true') return;
+
+    state.history.push(subtitleCurrent.innerHTML);
+    if (state.history.length > HISTORY_LIMIT) state.history.shift();
+
+    const offset = HISTORY_LIMIT - state.history.length;
+    subtitleHistory.innerHTML = state.history
+      .map((html, idx) => {
+        const opacityClass = HISTORY_OPACITY[Math.min(HISTORY_OPACITY.length - 1, idx + offset)];
+        return `<div class="${opacityClass} transition-opacity duration-dialogue-fade pointer-events-none select-none">${html}</div>`;
+      })
+      .join('');
+  }
+
+  function renderSubtitleStage(event) {
+    // 表示中のセリフを履歴へ（最新3件まで）
+    pushHistory();
+
+    // 案件枠のPR表記（イベント単位 → 枠単位の順で解決）
+    updatePrBanner(eventPrLabel(event));
+
+    // 着席メンバーのうち、いま話している人だけ点灯（効果音では誰も点灯させない）
+    renderRoster(currentPayload.cast, event.type === 'dialogue' ? event.speakerId : null);
+
+    // 効果音イベントは音も鳴らす（素材が定義されている sound 名のみ）
+    if (event.type === 'sfx' && event.sound) {
+      audio.playSfx(event.sound);
+    }
+
+    subtitleCurrent.dataset.hasContent = 'true';
+    subtitleCurrent.classList.remove('animate-dialogue-in');
+    void subtitleCurrent.offsetWidth; // アニメーションを再生し直すためのリフロー
+    subtitleCurrent.classList.add('animate-dialogue-in');
+
+    if (event.type === 'sfx') {
+      subtitleCurrent.innerHTML = `
+        <p class="font-body text-body-sm text-outline italic text-center py-gutter-sm" data-design-text-token="body-sm">
+          * ${escapeHtml(event.text)} *
+        </p>
+      `;
+    } else {
+      subtitleCurrent.innerHTML = `
+        <div class="flex flex-col gap-gutter-xs">
+          <span class="font-label text-label-md text-primary tracking-wide" data-design-text-token="label-md">${escapeHtml(event.speaker)}</span>
+          <p class="font-display text-body-lg text-on-surface text-pretty" data-design-text-token="body-lg">
+            ${escapeHtml(event.text)}
+          </p>
+        </div>
+      `;
+    }
+  }
+
+  /**
+   * その枠の空気感を1行だけ脚注として流す。
+   * `* 隣の席の気配に耳を澄ませています *` の直後に出す想定で、
+   * 履歴には積まない（次のセリフでそのまま上書きされる）。
+   */
+  function renderSceneNote(note) {
+    if (!note || !subtitleCurrent) return false;
+    subtitleCurrent.dataset.hasContent = 'false';
+    subtitleCurrent.classList.remove('animate-dialogue-in');
+    void subtitleCurrent.offsetWidth;
+    subtitleCurrent.classList.add('animate-dialogue-in');
+    subtitleCurrent.innerHTML = `
+      <p class="font-body text-body-sm text-outline italic text-center py-gutter-sm" data-design-text-token="body-sm" data-scene-note="true">
+        * ${escapeHtml(note)} *
+      </p>
+    `;
+    return true;
+  }
+
+  /**
+   * 字幕の進行は setTimeout の連鎖ではなく「予定時刻との比較」で行う。
+   * これにより一時停止／再開でタイマーを積み直さずに残り時間を保てる。
+   */
+  function startTicker() {
+    if (state.tickId) return;
+    state.tickId = setInterval(tick, TICK_INTERVAL_MS);
+  }
+
+  function stopTicker() {
+    if (state.tickId) {
+      clearInterval(state.tickId);
+      state.tickId = null;
+    }
+  }
+
+  function tick() {
+    if (!state.seated || state.paused || state.suspended) return;
+    if (!state.events || !state.events.length) return;
+    if (Date.now() < state.nextDueAt) return;
+
+    // 枠のイベントを使い切った: 同じ会話を繰り返さず、枠が変わるのを静かに待つ
+    if (state.currentIndex >= state.events.length) {
+      stopTicker();
+      scheduleSlotWait();
+      return;
+    }
+
+    renderSubtitleStage(state.events[state.currentIndex]);
+
+    state.currentIndex += 1;
+    const next = state.events[state.currentIndex];
+    state.nextDueAt = Date.now() + ((next && next.delayMs) || 0);
+  }
+
+  /**
+   * @param {Array} events イベント列（delayMs は直前イベントからの相対値）
+   * @param {number} extraFirstDelay 最初のイベントだけ足す待ち時間（sceneNote の表示時間）
+   */
+  function startSchedule(events, extraFirstDelay) {
+    if (!state.seated || !events || !events.length) {
+      stopSchedule();
+      return;
+    }
+
+    state.events = events;
+    const index = Math.min(state.currentIndex, events.length - 1);
+    const first = events[index];
+    const waitMs = Math.max(0, ((first && first.delayMs) || 0) + (extraFirstDelay || 0));
+
+    if (state.paused) {
+      state.remainingMs = waitMs;
+    } else {
+      state.nextDueAt = Date.now() + waitMs;
+    }
+    startTicker();
+  }
+
+  function stopSchedule() {
+    stopTicker();
+    state.events = [];
+    state.nextDueAt = 0;
+    state.remainingMs = 0;
+  }
+
+  /** 字幕・音声の一時停止／再開（残り時間を保ったまま再開する） */
+  function setPaused(paused) {
+    if (!state.seated || state.suspended || state.paused === paused) return;
+
+    state.paused = paused;
+    if (paused) {
+      state.remainingMs = Math.max(0, state.nextDueAt - Date.now());
+    } else {
+      state.nextDueAt = Date.now() + state.remainingMs;
+    }
+
+    audio.setPaused(paused);
+    updatePauseButton();
+  }
+
+  function updatePauseButton() {
+    if (pauseIcon) pauseIcon.textContent = state.paused ? 'play_arrow' : 'pause';
+    if (pauseLabel) pauseLabel.textContent = state.paused ? '再開する' : '一時停止';
+    if (btnPauseStream) btnPauseStream.setAttribute('aria-pressed', String(state.paused));
+  }
+
+  // =========================================================
+  // 8.5 枠の再生開始と、生成待ち（pending）時の自動リトライ
+  // =========================================================
+  const REFRESH_INTERVAL_MS = 60000;
+
+  function startStream(payload) {
+    currentPayload = payload;
+    renderEntranceNotice(payload);
+
+    // メンテナンス・休止中は音を出さず、店内アナウンスだけを見せる
+    if (!isPlayable(payload)) {
+      showStreamNotice(payload.message);
+      scheduleStreamRefresh(payload.retryAfterSec * 1000);
+      return;
+    }
+
+    state.currentIndex = 0;
+    state.suspended = false;
+    state.history = [];
+    if (subtitleHistory) subtitleHistory.innerHTML = '';
+    if (subtitleCurrent) subtitleCurrent.dataset.hasContent = 'false';
+    setPauseEnabled(true);
+
+    // 疑似ライブ同期: 枠内の経過秒へシークして途中から再生する
+    audio.setAmbienceSource(payload.ambienceUrl || null);
+    audio.setDialogueSource(payload.audioUrl, payload.startOffsetSec || 0);
+    updatePrBanner(payload.prLabel || null);
+    renderRoster(payload.cast, null);
+
+    if (!payload.events || !payload.events.length) {
+      showPending();
+      scheduleStreamRefresh();
+      return;
+    }
+
+    stopStreamRefresh();
+    // 入店・枠切替時は「脚注 → その枠の空気感（sceneNote）→ 会話」の順に見せる
+    const holdMs = renderSceneNote(payload.sceneNote) ? SCENE_NOTE_HOLD_MS : 0;
+    startSchedule(payload.events, holdMs);
+  }
+
+  function stopStreamRefresh() {
+    if (state.refreshId) {
+      clearTimeout(state.refreshId);
+      state.refreshId = null;
+    }
+  }
+
+  /** 生成待ち・休止中に /api/current を取り直す（delayMs 省略時は 60 秒後） */
+  function scheduleStreamRefresh(delayMs) {
+    stopStreamRefresh();
+    const wait = Number(delayMs) > 0 ? Number(delayMs) : REFRESH_INTERVAL_MS;
+    state.refreshId = setTimeout(async () => {
+      state.refreshId = null;
+      if (!state.seated) return;
+      const payload = await fetchCurrentStream();
+      if (!state.seated) return;
+      if (isPlayable(payload) && !payload.events.length) scheduleStreamRefresh(wait);
+      else startStream(payload);
+    }, wait);
+  }
+
+  /**
+   * 枠のイベントを使い切ったあと、枠が変わる（または休止になる）まで静かに待つ。
+   * 最後の字幕と環境音はそのまま残す。
+   */
+  function scheduleSlotWait() {
+    stopStreamRefresh();
+    state.refreshId = setTimeout(async () => {
+      state.refreshId = null;
+      if (!state.seated) return;
+      const payload = await fetchCurrentStream();
+      if (!state.seated) return;
+
+      if (!isPlayable(payload)) {
+        suspendForNotice(payload);
+        return;
+      }
+      if (!payload.slot || payload.slot === currentPayload.slot) {
+        scheduleSlotWait();
+        return;
+      }
+      startStream(payload);
+    }, REFRESH_INTERVAL_MS);
+  }
+
+  // =========================================================
+  // 8.6 再生中の見直し（メンテナンス・休止・枠切り替えの検知）
+  //     /api/current を一定間隔で引き直し、状態が変わっていれば追従する。
+  //     変化が無ければ何もしない（字幕の進行を乱さない）。
+  // =========================================================
+  function startRecheck() {
+    stopRecheck();
+    state.recheckId = setInterval(() => {
+      void recheckNow();
+    }, RECHECK_INTERVAL_MS);
+  }
+
+  function stopRecheck() {
+    if (state.recheckId) {
+      clearInterval(state.recheckId);
+      state.recheckId = null;
+    }
+  }
+
+  async function recheckNow() {
+    if (!state.seated) return;
+    const previous = currentPayload;
+    const payload = await fetchCurrentStream();
+    if (!state.seated) return;
+
+    const sameSlot = Boolean(previous.slot) && payload.slot === previous.slot;
+    if (sameSlot && payload.status === previous.status) return;
+
+    // メンテナンス開始・休止枠へ切り替わった
+    if (!isPlayable(payload)) {
+      suspendForNotice(payload);
+      return;
+    }
+
+    // メンテナンス・休止が明けた: 入店の演出から静かに戻す
+    if (state.suspended) {
+      resumeAfterNotice(payload);
+      return;
+    }
+
+    // 枠が切り替わった（または配信が始まった）
+    if (payload.events && payload.events.length) startStream(payload);
+    else {
+      showPending();
+      scheduleStreamRefresh();
+    }
+  }
+
+  /** 配信を止めて、店内アナウンスへ切り替える（audio.leave のフェードで余韻を残す） */
+  function suspendForNotice(payload) {
+    state.suspended = true;
+    state.paused = false;
+    currentPayload = payload;
+    renderEntranceNotice(payload);
+    stopSchedule();
+    stopStreamRefresh();
+    audio.setPaused(false);
+    audio.leave(); // 環境音・会話をフェードアウトして停止
+    showStreamNotice(payload.message);
+    scheduleStreamRefresh(payload.retryAfterSec * 1000);
+  }
+
+  /** メンテナンス・休止が明けたら、入店の演出から戻す（画面は着席のまま） */
+  function resumeAfterNotice(payload) {
+    state.suspended = false;
+    currentPayload = payload;
+    audio.setAmbienceSource(payload.ambienceUrl || null);
+    audio.setDialogueSource(payload.audioUrl, payload.startOffsetSec || 0);
+    const entranceDone = audio.playEntrance();
+    entranceDone.then(() => {
+      if (!state.seated || state.suspended) return;
+      startStream(currentPayload);
+    });
+  }
+
+  // =========================================================
+  // 9. 状態遷移（入店前 <-> 着席中）
+  // =========================================================
+  function takeSeat() {
+    if (state.seated) return;
+
+    // iOS 対策: タップと同時に全音源をアンロックする
+    audio.unlock();
+
+    state.seated = true;
+    state.currentIndex = 0;
+    state.history = [];
+    state.paused = false;
+    state.suspended = false;
+    setPauseEnabled(true);
+    startRecheck();
+
+    // UI は先に着席画面へ切り替え、演出音は 0.0 秒から鳴らす
+    if (subtitleHistory) subtitleHistory.innerHTML = '';
+    if (subtitleCurrent) {
+      subtitleCurrent.dataset.hasContent = 'false';
+      subtitleCurrent.innerHTML = IDLE_SUBTITLE;
+    }
+    if (prBanner) prBanner.classList.add('hidden');
+    if (elEntrance) elEntrance.classList.add('hidden');
+    if (elSeated) elSeated.classList.remove('hidden');
+
+    updatePauseButton();
+    renderRoster(currentPayload.cast, null);
+
+    // 現在のトグル・音量をエンジンへ反映
+    audio.setVoiceEnabled(state.voiceEnabled);
+    audio.setAmbienceEnabled(state.ambienceEnabled);
+    audio.setVoiceVolume(state.voiceVolume);
+    audio.setAmbienceVolume(state.ambienceVolume);
+
+    // 会話トラック（生成音声）を先に差し込むと 2.8 秒でそのままフェードインできる
+    audio.setAmbienceSource(currentPayload.ambienceUrl || null);
+    audio.setDialogueSource(currentPayload.audioUrl, currentPayload.startOffsetSec || 0);
+
+    // 0.0s ドアが開く → 0.4s ベル → 0.6s 環境音 → 1.8s ドアが閉まる → 2.8s 会話
+    const entranceDone = audio.playEntrance();
+
+    // 入店演出の尺に合わせて字幕（疑似ライブ）を開始する
+    entranceDone.then(() => {
+      if (!state.seated) return;
+      startStream(currentPayload);
+    });
+  }
+
+  function leaveSeat() {
+    state.seated = false;
+    state.paused = false;
+    state.suspended = false;
+    stopSchedule();
+    stopStreamRefresh();
+    stopRecheck();
+    setPauseEnabled(true);
+    audio.leave(); // 環境音・会話をフェードアウトして停止
+
+    state.currentIndex = 0;
+    state.history = [];
+    if (subtitleHistory) subtitleHistory.innerHTML = '';
+    if (subtitleCurrent) {
+      subtitleCurrent.dataset.hasContent = 'false';
+      subtitleCurrent.innerHTML = IDLE_SUBTITLE;
+    }
+    renderRoster([], null);
+    updatePauseButton();
+    if (prBanner) prBanner.classList.add('hidden');
+    if (elSeated) elSeated.classList.add('hidden');
+    if (elEntrance) elEntrance.classList.remove('hidden');
+    // 退席後に入店前画面へ戻ったとき、休止中なら告知を出したままにする
+    renderEntranceNotice(currentPayload);
+  }
+
+  if (btnTakeSeat) btnTakeSeat.addEventListener('click', takeSeat);
+  if (btnLeaveSeat) btnLeaveSeat.addEventListener('click', leaveSeat);
+  if (btnPauseStream) btnPauseStream.addEventListener('click', () => setPaused(!state.paused));
+
+  // =========================================================
+  // 10. 初期化
+  // =========================================================
+  loadPrefs();
+  syncAllControls();
+  setVolumePanelOpen(state.volumePanelOpen, false);
+  updatePauseButton();
+
+  // 入店と同時に音を出せるよう、現在枠の情報は先読みしておく
+  fetchCurrentStream()
+    .then((payload) => {
+      currentPayload = payload;
+      renderEntranceNotice(payload);
+      renderRoster(payload.cast, null);
+      audio.setAmbienceSource(payload.ambienceUrl || null);
+      audio.setDialogueSource(payload.audioUrl, payload.startOffsetSec || 0);
+    })
+    .catch(() => {
+      currentPayload = MOCK_STREAM_PAYLOAD;
+    });
+})();
+
+

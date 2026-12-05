@@ -1,0 +1,1192 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""scripts/generate.py — 1枠ぶんの台本生成 → 音声化 → R2 / D1 反映
+
+契約（docs/OVERVIEW.md §7.1）:
+  1. POST /internal/next-slot-config   設定・キャスト・秘匿プロンプトを取得
+     ※ maintenance_mode='true'（全枠停止）/ slot_plans.kind='rest'（枠休止）/
+        案件枠はここで終了する（Gemini・VOICEVOX・R2 を一切使わない）
+  2. Gemini（または --from-meta）      台本 JSON（meta）を生成
+     ※ slot_plans.kind='theme' は base_prompt に「お題」を差し込んで自由に喋らせる
+       'script' は台本テキストを一字一句守らせる（source も theme / script で残す）
+  3. scripts/validate_meta.py          契約チェック（NG ワード含む）
+  4. POST /internal/save-script        D1 slot_scripts + R2 meta/ logs/
+  5. VOICEVOX → ffmpeg                 audio/{slot}.mp3（会話のみ・64kbps モノラル）
+  6. npx wrangler r2 object put        MP3 をアップロード
+  7. POST /internal/complete-slot      broadcast_logs を done に確定
+
+効果音・字幕は meta/{slot}.json を /api/current が配信し、フロントが再生する。
+そのため MP3 には「会話」だけを入れる（SE を混ぜると二重再生になる）。
+
+クォータ枯渇時の自動停止（クォータ検証を兼ねる）:
+  - Gemini が 429（日次クォータ）を返したら POST /internal/system-config で
+    maintenance_mode='true' + maintenance_until を書き、サイトを「臨時休業」にする
+    （毎分のレート制限では停止しない。次の枠で自然回復するため）
+  - 停止・生成の記録は Discord Webhook へ送る（DISCORD_WEBHOOK_ALERT /
+    DISCORD_WEBHOOK_SCENARIO。未設定なら何もしない）
+
+ログ秘匿ルール: 出してよいのは slot / status / 件数 / sceneNote だけ。
+プロンプト・人格・NG ワード・セリフ・案件内容は標準出力にも Discord にも出さない。
+
+使い方（ローカル）:
+  python scripts/generate.py --slot 2026-12-05T16:00 --from-meta .tmp/sample.json
+  python scripts/generate.py                      # 次の正時枠を Gemini で生成
+  python scripts/generate.py --local-r2           # ローカル R2（wrangler --local）へ
+  python scripts/generate.py --dry-run            # 台本生成＋保存まで（音声なし）
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - 依存関係の案内は main() で出す
+    np = None  # type: ignore[assignment]
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+VALIDATE_SCRIPT = REPO_ROOT / "scripts" / "validate_meta.py"
+
+DEFAULT_SAMPLE_RATE = 24000
+CHUNK_SECONDS = 30
+TARGET_PEAK = 0.95
+MIN_GAP_SEC = 0.05
+MAX_TEXT_LEN = 400
+META_MAX_BYTES = 512 * 1024
+
+
+# =========================================================
+# 例外
+# =========================================================
+
+
+class GenerateError(Exception):
+    """失敗理由を短いコードで表す（complete-slot の errorCode に使う）。"""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(detail or code)
+        self.code = code
+        self.detail = detail
+
+
+class ApiError(GenerateError):
+    def __init__(self, status: int, body: str = "") -> None:
+        super().__init__(f"http_{status}", body[:200])
+        self.status = status
+
+
+# =========================================================
+# 設定（.env → 環境変数。環境変数が優先）
+# =========================================================
+
+
+def load_dotenv(path: Path) -> None:
+    """プロセス環境変数が優先。`KEY=VALUE` と `export KEY=VALUE` を読む。"""
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :]
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def env(name: str, default: str = "") -> str:
+    return (os.environ.get(name) or default).strip()
+
+
+def require_env(name: str) -> str:
+    value = env(name)
+    if not value:
+        raise GenerateError("missing_env", f"{name} が未設定です")
+    return value
+
+
+# =========================================================
+# HTTP
+# =========================================================
+
+
+def http_request(
+    url: str,
+    *,
+    method: str = "GET",
+    payload: object | None = None,
+    raw_body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 120.0,
+) -> bytes:
+    data = raw_body
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(url, data=data, method=method)
+    if data is not None:
+        request.add_header("content-type", "application/json; charset=utf-8")
+    for key, value in (headers or {}).items():
+        request.add_header(key, value)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read()
+    except urllib.error.HTTPError as err:
+        body = b""
+        try:
+            body = err.read()
+        except Exception:  # pragma: no cover - 読み取り失敗は無視
+            pass
+        raise ApiError(err.code, body.decode("utf-8", "replace")) from None
+    except urllib.error.URLError as err:
+        raise GenerateError("network_error", str(err.reason)) from None
+
+
+def http_json(url: str, **kwargs: object) -> dict:
+    raw = http_request(url, **kwargs)  # type: ignore[arg-type]
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise GenerateError("invalid_json", str(err)) from None
+    return parsed if isinstance(parsed, dict) else {"value": parsed}
+
+
+# =========================================================
+# Discord 通知（Webhook。未設定なら何もしない）
+# =========================================================
+# 送ってよいのは slot / status / 件数 / sceneNote（場面の要約）だけ。
+# プロンプト・人格・NG ワード・セリフ全文は送らない。
+
+DISCORD_MAX_LEN = 1900  # Discord の 2000 文字制限に対する安全マージン
+
+# クォータ（429）で止まったと判断するコード
+QUOTA_CODES = ("gemini_http_429",)
+
+# クォータ枯渇で自動停止したときの一文（functions/_lib/config.ts と同文）
+AUTO_STOP_MESSAGE = "* 本日は臨時休業とさせていただきます *"
+
+
+def notify(webhook: str, content: str) -> bool:
+    """Discord Webhook へ1通送る。送れたら True（失敗は握りつぶす）。"""
+    url = (webhook or "").strip()
+    if not url:
+        return False
+    try:
+        http_request(
+            url,
+            method="POST",
+            payload={
+                "content": content[:DISCORD_MAX_LEN],
+                "allowed_mentions": {"parse": []},  # 誤メンション防止
+            },
+            timeout=15.0,
+        )
+        return True
+    except Exception:  # 通知の失敗で本体処理を止めない
+        return False
+
+
+def notify_alert(content: str) -> bool:
+    """停止・失敗の通知（#alert 用）"""
+    return notify(env("DISCORD_WEBHOOK_ALERT"), content)
+
+
+def notify_topic(content: str) -> bool:
+    """生成された場面・話題の記録（#scenario 用。未設定なら alert へ）"""
+    return notify(env("DISCORD_WEBHOOK_SCENARIO") or env("DISCORD_WEBHOOK_ALERT"), content)
+
+
+def mark_alert_sent() -> None:
+    """ワークフローの failure 通知ステップと二重送信しないためのフラグ"""
+    path = os.environ.get("GITHUB_ENV", "").strip()
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("ALERT_SENT=1\n")
+    except OSError:  # 書けなくても本処理は続ける
+        pass
+
+
+def quota_kind(detail: str) -> str:
+    """Gemini の 429 詳細から「日次（PerDay）」と「毎分（PerMinute）」を判別する"""
+    text = detail or ""
+    if "PerDay" in text or "per_day" in text:
+        return "daily_quota"
+    if "PerMinute" in text or "per_minute" in text:
+        return "rate_limit"
+    return "quota_unknown"
+
+
+def next_quota_reset_iso(now: float | None = None) -> str:
+    """Gemini の日次クォータ（PT 深夜）が明ける時刻を ISO8601(UTC) で返す。
+
+    太平洋時間の深夜は UTC 07:00（夏時間）/ 08:00（冬時間）。どちらでも明けて
+    いる 08:15 UTC を解除予定にして、無駄な再開→即停止を避ける。
+    """
+    current = datetime.datetime.fromtimestamp(
+        time.time() if now is None else now, datetime.timezone.utc
+    )
+    target = current.replace(hour=8, minute=15, second=0, microsecond=0)
+    if target <= current:
+        target += datetime.timedelta(days=1)
+    return target.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def auto_stop_maintenance(api: "InternalApi", slot: str, until: str) -> bool:
+    """クォータ枯渇時に全枠停止（臨時休業）へ切り替える。
+
+    `maintenance_until` を過ぎれば /api/current 側が自動で通常配信へ戻すため、
+    止めっぱなしにはならない（手動で解除する場合は maintenance_until を消す）。
+    """
+    try:
+        api.post(
+            "system-config",
+            {
+                "updates": {
+                    "maintenance_mode": "true",
+                    "maintenance_message": AUTO_STOP_MESSAGE,
+                    "maintenance_until": until,
+                }
+            },
+            timeout=30.0,
+        )
+        print(f"[INFO] slot={slot} stage=auto_stop until={until}")
+        return True
+    except GenerateError as err:
+        print(f"[WARN] slot={slot} stage=auto_stop status=failed code={err.code}", file=sys.stderr)
+        return False
+
+
+def describe_cast(config: dict, meta: dict) -> str:
+    """meta.cast の id 並びを公開名（属性名）へ変換する"""
+    names = {
+        str(member.get("id")): str(member.get("name") or "").strip()
+        for member in config.get("cast") or []
+    }
+    labels = [names.get(str(cid)) or str(cid) for cid in meta.get("cast") or []]
+    labels = [label for label in labels if label]
+    return " / ".join(labels[:6]) if labels else "-"
+
+
+def notify_topic_created(
+    config: dict, meta: dict, save: dict, slot: str, dry_run: bool = False
+) -> None:
+    """生成された場面・話題を Discord へ記録する（秘匿情報は送らない）"""
+    scene = str(meta.get("sceneNote") or "").replace("\n", " ").strip() or "(場面の記録なし)"
+    lines = save.get("lineCount")
+    sfx = save.get("sfxCount")
+    plan_kind = str((config.get("plan") or {}).get("kind") or "")
+    source = {"theme": "theme", "script": "script"}.get(plan_kind, "llm")
+    suffix = " (dry-run)" if dry_run else ""
+    message = (
+        f"☕ **KIKI-MIMI 生成完了**{suffix} (`{slot}`)\n"
+        f"・場面/トピック: {scene}\n"
+        f"・出演: {describe_cast(config, meta)}\n"
+        f"・構成: {lines}行 / SFX {sfx} / 生成元: {source}"
+    )
+    notify_topic(message)
+
+
+def to_jst_label(iso_utc: str) -> str:
+    """'2026-12-06T08:15:00Z' → '12-06 17:15 JST'（読めなければそのまま）"""
+    try:
+        parsed = datetime.datetime.strptime(iso_utc, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return iso_utc
+    jst = parsed.replace(tzinfo=datetime.timezone.utc).astimezone(
+        datetime.timezone(datetime.timedelta(hours=9))
+    )
+    return jst.strftime("%m-%d %H:%M JST")
+
+
+def build_alert_message(
+    slot: str | None, err: "GenerateError", kind: str, stopped: bool, until: str
+) -> str:
+    """停止通知の本文（秘匿情報は入れない）"""
+    labels = {
+        "daily_quota": "Gemini 日次クォータの枯渇",
+        "rate_limit": "Gemini の毎分レート制限",
+        "quota_unknown": "Gemini のクォータ超過（種別不明）",
+    }
+    reason = labels.get(kind, f"生成失敗（{err.code}）")
+    lines = [
+        f"🛑 **KIKI-MIMI 生成停止** (`{slot or '-'}`)",
+        f"・理由: {reason}",
+        f"・code: {err.code}",
+    ]
+    if kind in labels:
+        if stopped:
+            lines.append(f"・自動停止: 臨時休業へ切り替え（解除予定 {to_jst_label(until)}）")
+        else:
+            lines.append("・自動停止: なし（手動で maintenance_mode を確認してください）")
+    return "\n".join(lines)
+
+
+# =========================================================
+# /internal/* API
+# =========================================================
+
+
+class InternalApi:
+    def __init__(self, base_url: str, token: str) -> None:
+        self.base = base_url.rstrip("/")
+        self.token = token
+
+    def post(self, endpoint: str, payload: dict, timeout: float = 60.0) -> dict:
+        url = f"{self.base}/internal/{endpoint.lstrip('/')}"
+        try:
+            return http_json(
+                url,
+                method="POST",
+                payload=payload,
+                headers={"authorization": f"Bearer {self.token}"},
+                timeout=timeout,
+            )
+        except ApiError as err:
+            if err.status in (401, 403):
+                raise GenerateError("unauthorized", "INTERNAL_TOKEN が一致しません") from None
+            raise GenerateError(f"api_{endpoint}_{err.status}", err.detail) from None
+
+
+def fetch_config(api: InternalApi, slot: str | None) -> dict:
+    payload = {"slot": slot} if slot else {}
+    config = api.post("next-slot-config", payload, timeout=90.0)
+    if config.get("ok") is False:
+        raise GenerateError("config_failed", str(config.get("error") or ""))
+    return config
+
+
+# =========================================================
+# 台本生成（Gemini）
+# =========================================================
+
+GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
+
+SYSTEM_HINTS = "出力は JSON オブジェクト1つだけ。前後に説明文・見出し・コードフェンスを付けない。"
+
+
+def build_prompt(config: dict) -> str:
+    """basePrompt のプレースホルダを差し込み、キャストと出力契約を足す。"""
+    prompt_config = config.get("config") or {}
+    base = (prompt_config.get("basePrompt") or "").strip()
+    if not base:
+        raise GenerateError("missing_config", "base_prompt が D1 にありません")
+
+    theme = str(prompt_config.get("theme") or "").strip()
+    brief = str(prompt_config.get("brief") or "").strip()
+    script_text = str(prompt_config.get("scriptText") or "").strip()
+
+    prompt = (
+        base.replace("{slot_time}", str(config.get("slot") or ""))
+        .replace("{time_of_day}", str(config.get("timeOfDay") or ""))
+        .replace("{next_is_sponsor}", "true" if config.get("nextIsSponsor") else "false")
+        .replace("{slot_theme}", theme)
+        .replace("{slot_brief}", brief)
+    )
+
+    cast = [m for m in (config.get("cast") or []) if isinstance(m, dict) and m.get("id")]
+    cast_lines = [
+        "- speaker_id: {id} / 性別: {gender} / 年齢層: {age} / 属性の例: {attribute} / 人物像: {persona}".format(
+            id=member.get("id"),
+            gender=member.get("gender") or "",
+            age=member.get("ageGroup") or "",
+            attribute=member.get("attributeHint") or member.get("name") or "",
+            persona=member.get("persona") or "",
+        )
+        for member in cast
+    ]
+    cast_ids = ", ".join(str(member.get("id")) for member in cast)
+
+    style = (prompt_config.get("styleRules") or "").strip()
+    topics = (prompt_config.get("topicSeeds") or "").strip()
+    ng_words = (prompt_config.get("ngWords") or "").strip()
+
+    contract = config.get("metaContract") or {}
+    example = contract.get("example") or {}
+    notes = contract.get("notes") or []
+    sound_keys = contract.get("soundKeys") or []
+
+    sections = [prompt]
+
+    if cast_lines:
+        sections.append(
+            "【登場人物】\n"
+            f"cast は次の {len(cast)} 人で固定。speaker_id は必ず下の id を使う。\n"
+            + "\n".join(cast_lines)
+            + f"\ncast 配列には [{cast_ids}] を必ず入れる。"
+        )
+    if style:
+        sections.append(f"【文体ルール】\n{style}")
+    if topics:
+        sections.append(f"【話題の種（この中から選ぶ・全部使わなくてよい）】\n{topics}")
+    # 枠プラン（slot_plans）による差し込み。台本指定があればお題より優先する。
+    if script_text:
+        sections.append(
+            "【この枠の台本（一字一句この内容で。順序・話者は変えない）】\n"
+            + script_text
+            + "\nこの台本に沿って話し、台本にない話題の追加はしない。"
+        )
+    elif theme:
+        theme_block = f"【この枠のお題】\n{theme}"
+        if brief:
+            theme_block += f"\n補足: {brief}"
+        theme_block += (
+            "\nお題には自然に触れ、説明・講義口調にはしない。"
+            "お題から外れた日常の雑談を挟んでもよい（枠全体を一つの話題で埋めなくてよい）。"
+        )
+        sections.append(theme_block)
+    if ng_words:
+        sections.append(f"【禁止（セリフ・sceneNote に含めない）】\n{ng_words}")
+    if sound_keys:
+        sections.append(f"【効果音キー（se[].sound はこの中からのみ）】\n{', '.join(sound_keys)}")
+    if example:
+        sections.append(
+            "【出力する JSON の形（このキー構成を厳守）】\n"
+            + json.dumps(example, ensure_ascii=False, indent=2)
+        )
+    if notes:
+        sections.append("【注意】\n" + "\n".join(f"- {note}" for note in notes))
+    sections.append(SYSTEM_HINTS)
+    return "\n\n".join(sections)
+
+
+def call_gemini(prompt: str, model: str, api_key: str, retries: int = 3) -> dict:
+    url = f"{GEMINI_ENDPOINT}/{urllib.parse.quote(model)}:generateContent"
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 1.0,
+            "topP": 0.95,
+            "maxOutputTokens": 65536,
+            "responseMimeType": "application/json",
+        },
+    }
+    headers = {"x-goog-api-key": api_key}
+    data: dict = {}
+    for attempt in range(1, retries + 1):
+        try:
+            data = http_json(url, method="POST", payload=payload, headers=headers, timeout=900.0)
+            break
+        except ApiError as err:
+            if err.status in (401, 403):
+                raise GenerateError("gemini_unauthorized", "GEMINI_API_KEY が拒否されました") from None
+            if err.status == 404:
+                raise GenerateError(
+                    "gemini_model_not_found", f"GEMINI_MODEL={model} が見つかりません"
+                ) from None
+            if err.status not in (429, 500, 502, 503, 504) or attempt == retries:
+                raise GenerateError(f"gemini_http_{err.status}", err.detail) from None
+            time.sleep(5 * attempt)
+        except GenerateError:
+            if attempt == retries:
+                raise
+            time.sleep(5 * attempt)
+
+    text = extract_gemini_text(data)
+    if not text:
+        raise GenerateError("gemini_empty", "応答が空でした")
+    return parse_json_object(text)
+
+
+def extract_gemini_text(data: dict) -> str:
+    for candidate in data.get("candidates") or []:
+        content = candidate.get("content") or {}
+        joined = "".join(part.get("text") or "" for part in content.get("parts") or []).strip()
+        if joined:
+            return joined
+    return ""
+
+
+def parse_json_object(text: str) -> dict:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z]*\s*", "", cleaned)
+        cleaned = re.sub(r"```\s*$", "", cleaned).strip()
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start >= 0 and end > start:
+        cleaned = cleaned[start : end + 1]
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as err:
+        raise GenerateError("gemini_invalid_json", str(err)) from None
+    if not isinstance(parsed, dict):
+        raise GenerateError("gemini_invalid_json", "JSON オブジェクトではありません")
+    return parsed
+
+
+# =========================================================
+# meta の正規化（契約に寄せる）
+# =========================================================
+
+
+def to_float(value: object, fallback: float) -> float:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return fallback
+    return number if number == number else fallback  # NaN 除外
+
+
+def load_meta_file(path: Path) -> dict:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as err:
+        raise GenerateError("meta_read_failed", str(err)) from None
+    except json.JSONDecodeError as err:
+        raise GenerateError("meta_invalid_json", str(err)) from None
+    if isinstance(raw, dict) and isinstance(raw.get("meta"), dict):
+        raw = raw["meta"]
+    if not isinstance(raw, dict):
+        raise GenerateError("meta_invalid_json", "オブジェクトではありません")
+    return raw
+
+
+def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -> dict:
+    """cast / attributes / lines / se を契約の形へ整える（厳密判定は validate_meta.py）。"""
+    cast = [m for m in (config.get("cast") or []) if isinstance(m, dict) and m.get("id")]
+    allowed = [str(member["id"]) for member in cast]
+    fallback_labels = {str(member["id"]): str(member.get("name") or member["id"]) for member in cast}
+
+    duration = duration_sec if duration_sec and duration_sec > 0 else to_float(
+        config.get("durationSec"), 3600.0
+    )
+
+    raw_cast = raw.get("cast")
+    cast_ids = [item for item in raw_cast if isinstance(item, str)] if isinstance(raw_cast, list) else []
+    cast_ids = [cast_id for cast_id in dict.fromkeys(cast_ids) if cast_id in allowed]
+    if not cast_ids:
+        cast_ids = allowed
+
+    attributes_raw = raw.get("attributes")
+    attributes: dict[str, str] = {}
+    if isinstance(attributes_raw, dict):
+        for speaker_id in cast_ids:
+            value = attributes_raw.get(speaker_id)
+            if isinstance(value, str) and value.strip():
+                attributes[speaker_id] = value.strip()[:40]
+    for speaker_id in cast_ids:
+        attributes.setdefault(speaker_id, fallback_labels.get(speaker_id, speaker_id))
+
+    lines_raw = raw.get("lines")
+    lines: list[dict] = []
+    if isinstance(lines_raw, list):
+        for item in lines_raw:
+            if not isinstance(item, dict):
+                continue
+            speaker_id = item.get("speaker_id")
+            text = item.get("text")
+            if speaker_id not in cast_ids or not isinstance(text, str) or not text.strip():
+                continue
+            t = round(max(0.0, min(to_float(item.get("t"), 0.0), duration)), 2)
+            lines.append(
+                {
+                    "t": t,
+                    "speaker_id": speaker_id,
+                    "text": re.sub(r"\s+", " ", text).strip()[:MAX_TEXT_LEN],
+                }
+            )
+    lines.sort(key=lambda line: line["t"])
+
+    se_raw = raw.get("se")
+    se: list[dict] = []
+    if isinstance(se_raw, list):
+        for item in se_raw:
+            if not isinstance(item, dict):
+                continue
+            sound = item.get("sound")
+            if not isinstance(sound, str) or not sound.strip():
+                continue
+            entry = {
+                "t": round(max(0.0, min(to_float(item.get("t"), 0.0), duration)), 2),
+                "sound": sound.strip()[:40],
+            }
+            label = item.get("label")
+            if isinstance(label, str) and label.strip():
+                entry["label"] = label.strip()[:60]
+            se.append(entry)
+    se.sort(key=lambda item: item["t"])
+
+    scene_note = raw.get("sceneNote")
+    scene_note = (
+        re.sub(r"\s+", " ", scene_note).strip()[:120] if isinstance(scene_note, str) else ""
+    )
+
+    return {
+        "sceneNote": scene_note,
+        "durationSec": round(duration, 2),
+        "cast": cast_ids,
+        "attributes": attributes,
+        "lines": lines,
+        "se": se,
+    }
+
+
+# =========================================================
+# 契約チェック（scripts/validate_meta.py を唯一の判定とする）
+# =========================================================
+
+
+def validate_meta_file(meta_path: Path, ng_words: str | None, strict: bool = False) -> None:
+    cmd = [sys.executable, str(VALIDATE_SCRIPT), "--meta", str(meta_path)]
+    if ng_words:
+        cmd += ["--ng-words", ng_words]
+    if strict:
+        cmd.append("--strict")
+    result = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
+    if result.returncode != 0:
+        # 出力にはセリフが含まれうるので、内容はログに出さない
+        raise GenerateError(
+            "validate_failed", "scripts/validate_meta.py が NG（meta は作業ディレクトリに残置）"
+        )
+
+
+# =========================================================
+# VOICEVOX（TTS）
+# =========================================================
+
+
+def ensure_engine(engine_url: str, timeout_sec: float = 120.0) -> None:
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        try:
+            if http_request(f"{engine_url}/version", timeout=5.0):
+                return
+        except GenerateError:
+            pass
+        time.sleep(2)
+    raise GenerateError("voicevox_unavailable", f"{engine_url} に接続できません")
+
+
+def synth_line(
+    engine_url: str, text: str, voice: dict, sample_rate: int, cache_dir: Path
+) -> bytes:
+    """1行ぶんの WAV を返す（同じ入力はキャッシュを使う）。"""
+    speaker = int(to_float(voice.get("speakerId"), 0))
+    speed = to_float(voice.get("speedScale"), 1.0) or 1.0
+    intonation = to_float(voice.get("intonationScale"), 1.0)
+    volume = to_float(voice.get("volumeScale"), 1.0) or 1.0
+
+    cache_key = hashlib.sha1(
+        json.dumps(
+            [text, speaker, speed, intonation, volume, sample_rate], ensure_ascii=False
+        ).encode("utf-8")
+    ).hexdigest()
+    cache_path = cache_dir / f"{cache_key}.wav"
+    if cache_path.is_file() and cache_path.stat().st_size > 44:
+        return cache_path.read_bytes()
+
+    try:
+        query = http_json(
+            f"{engine_url}/audio_query?speaker={speaker}&text={urllib.parse.quote(text)}",
+            method="POST",
+            raw_body=b"",
+            timeout=120.0,
+        )
+    except GenerateError as err:
+        raise GenerateError("tts_query_failed", err.code) from None
+
+    query["speedScale"] = speed
+    query["intonationScale"] = intonation
+    query["volumeScale"] = volume
+    query["outputSamplingRate"] = sample_rate
+    query["outputStereo"] = False
+
+    try:
+        wav = http_request(
+            f"{engine_url}/synthesis?speaker={speaker}",
+            method="POST",
+            payload=query,
+            timeout=300.0,
+        )
+    except GenerateError as err:
+        raise GenerateError("tts_failed", err.code) from None
+
+    if len(wav) <= 44:
+        raise GenerateError("tts_empty", "音声が空でした")
+    cache_path.write_bytes(wav)
+    return wav
+
+
+def wav_to_mono_int16(data: bytes, sample_rate: int) -> "np.ndarray":
+    with wave.open(io.BytesIO(data), "rb") as handle:
+        channels = handle.getnchannels()
+        width = handle.getsampwidth()
+        rate = handle.getframerate()
+        frames = handle.readframes(handle.getnframes())
+    if width != 2:
+        raise GenerateError("tts_format", "16bit PCM 以外の音声が返りました")
+    if rate != sample_rate:
+        raise GenerateError("tts_format", f"想定外のサンプリングレート: {rate}Hz")
+    samples = np.frombuffer(frames, dtype="<i2")
+    if channels > 1:
+        samples = samples.reshape(-1, channels).mean(axis=1).astype("<i2")
+    return samples.copy()
+
+
+# =========================================================
+# ミックス（会話のみ）→ MP3
+# =========================================================
+
+
+def _mix_chunk(
+    prepared: list[tuple[int, "np.ndarray"]], chunk_start: int, size: int
+) -> "np.ndarray":
+    buffer = np.zeros(size, dtype=np.float32)
+    chunk_end = chunk_start + size
+    for start, samples in prepared:
+        if start >= chunk_end:
+            break
+        end = start + samples.size
+        if end <= chunk_start:
+            continue
+        merge_start = max(start, chunk_start)
+        merge_end = min(end, chunk_end)
+        buffer[merge_start - chunk_start : merge_end - chunk_start] += samples[
+            merge_start - start : merge_end - start
+        ]
+    return buffer
+
+
+def build_dialogue_wav(
+    clips: list[tuple[float, "np.ndarray"]],
+    total_sec: float,
+    sample_rate: int,
+    out_path: Path,
+    gain: float = 1.0,
+) -> tuple[float, float]:
+    """無音タイムラインに各セリフを絶対秒で置く（チャンク書き出しで省メモリ）。
+
+    セリフ同士が重なると振幅が 1.0 を超えて歪むため、全体のピークを見て
+    必要なぶんだけ一律に下げる（TARGET_PEAK 以下に収める）。
+    戻り値は (実際の長さ[秒], 適用したゲイン)。
+    """
+    total_samples = max(int(round(total_sec * sample_rate)), 1)
+    prepared: list[tuple[int, "np.ndarray"]] = []
+    for offset_sec, samples in clips:
+        if samples.size == 0:
+            continue
+        start = int(round(offset_sec * sample_rate))
+        if start >= total_samples:
+            continue
+        length = min(samples.size, total_samples - start)
+        prepared.append((start, samples[:length].astype(np.float32) / 32768.0 * gain))
+    prepared.sort(key=lambda item: item[0])
+
+    chunk_samples = CHUNK_SECONDS * sample_rate
+    peak = 0.0
+    for chunk_start in range(0, total_samples, chunk_samples):
+        size = min(chunk_samples, total_samples - chunk_start)
+        chunk_peak = float(np.max(np.abs(_mix_chunk(prepared, chunk_start, size))))
+        peak = max(peak, chunk_peak)
+    scale = TARGET_PEAK / peak if peak > TARGET_PEAK else 1.0
+
+    with wave.open(str(out_path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        for chunk_start in range(0, total_samples, chunk_samples):
+            size = min(chunk_samples, total_samples - chunk_start)
+            buffer = _mix_chunk(prepared, chunk_start, size)
+            if scale != 1.0:
+                buffer *= scale
+            np.clip(buffer, -1.0, 1.0, out=buffer)
+            handle.writeframes((buffer * 32767.0).astype("<i2").tobytes())
+
+    return total_samples / sample_rate, scale
+
+
+
+def ffmpeg_bin() -> str:
+    return env("FFMPEG_BIN") or shutil.which("ffmpeg") or "ffmpeg"
+
+
+def run_external(cmd: list[str], error_code: str, timeout: float = 900.0) -> None:
+    try:
+        if os.name == "nt":
+            # .cmd（npx.cmd 等）を CreateProcess で起動できないためシェル経由にする
+            subprocess.run(subprocess.list2cmdline(cmd), shell=True, check=True, timeout=timeout)
+        else:
+            subprocess.run(cmd, check=True, timeout=timeout)
+    except subprocess.CalledProcessError as err:
+        raise GenerateError(error_code, f"exit={err.returncode}") from None
+    except (FileNotFoundError, OSError) as err:
+        raise GenerateError(error_code, str(err)) from None
+    except subprocess.TimeoutExpired:
+        raise GenerateError(error_code, "timeout") from None
+
+
+def encode_mp3(
+    wav_path: Path,
+    mp3_path: Path,
+    bitrate_kbps: int = 64,
+    channels: int = 1,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+) -> None:
+    cmd = [
+        ffmpeg_bin(),
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(wav_path),
+        "-codec:a",
+        "libmp3lame",
+        "-b:a",
+        f"{max(8, int(bitrate_kbps))}k",
+        "-ac",
+        str(max(1, int(channels))),
+        "-ar",
+        str(int(sample_rate)),
+        str(mp3_path),
+    ]
+    run_external(cmd, "ffmpeg_failed")
+
+
+def upload_mp3(mp3_path: Path, key: str, bucket: str, local: bool) -> None:
+    npx = shutil.which("npx") or shutil.which("npx.cmd") or "npx"
+    cmd = [
+        npx,
+        "--yes",
+        "wrangler@4",
+        "r2",
+        "object",
+        "put",
+        f"{bucket}/{key}",
+        f"--file={mp3_path}",
+        "--content-type=audio/mpeg",
+        "--local" if local else "--remote",
+    ]
+    run_external(cmd, "upload_failed", timeout=300.0)
+
+
+# =========================================================
+# エントリポイント
+# =========================================================
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="KIKI-MIMI の1枠を生成する（台本 → 音声 → R2 / D1）"
+    )
+    parser.add_argument("--slot", help="対象枠 YYYY-MM-DDTHH:00（JST）。省略時は次の正時枠")
+    parser.add_argument(
+        "--from-meta", help="Gemini を使わず、この meta JSON から音声を作る（ローカル検証用）"
+    )
+    parser.add_argument("--site-base-url", help="SITE_BASE_URL を上書き（既定: .env の値）")
+    parser.add_argument("--voicevox-url", help="VOICEVOX ENGINE の URL（既定: VOICEVOX_ENGINE_URL）")
+    parser.add_argument("--model", help="Gemini モデル（既定: GEMINI_MODEL）")
+    parser.add_argument("--local-r2", action="store_true", help="wrangler r2 object put --local")
+    parser.add_argument("--skip-upload", action="store_true", help="R2 への MP3 配置を行わない")
+    parser.add_argument("--no-complete", action="store_true", help="/internal/complete-slot を呼ばない")
+    parser.add_argument("--dry-run", action="store_true", help="台本の生成・保存までで止める（音声なし）")
+    parser.add_argument("--max-seconds", type=float, help="音声をこの秒数で打ち切る（ローカル検証用）")
+    parser.add_argument("--workers", type=int, default=4, help="TTS の並列数（既定: 4）")
+    parser.add_argument("--sample-rate", type=int, default=DEFAULT_SAMPLE_RATE)
+    parser.add_argument("--voice-gain", type=float, default=1.0)
+    parser.add_argument("--llm-attempts", type=int, default=2, help="Gemini の試行回数（既定: 2）")
+    parser.add_argument("--strict-validate", action="store_true", help="警告も NG として扱う")
+    parser.add_argument("--work-dir", help="作業ディレクトリ（既定: .tmp/generate/<slot>）")
+    parser.add_argument("--keep-work", action="store_true", help="作業ディレクトリを残す")
+    parser.add_argument("--meta-out", help="正規化した meta をこのパスにも書き出す")
+    parser.add_argument("--no-notify", action="store_true", help="Discord 通知を送らない")
+    parser.add_argument(
+        "--no-auto-stop",
+        action="store_true",
+        help="日次クォータ枯渇時の自動停止（maintenance_mode の切替）を行わない",
+    )
+    return parser.parse_args(argv)
+
+
+def resolve_meta(args: argparse.Namespace, config: dict, work: Path) -> tuple[dict, str]:
+    """meta を用意して検証する（Gemini 生成 or --from-meta）。"""
+    meta_path = work / "meta.json"
+    ng_words = (config.get("config") or {}).get("ngWords")
+    # slot_scripts.source に残す生成元（差し込み枠は後から監査できるようにする）
+    plan_kind = str((config.get("plan") or {}).get("kind") or "")
+    generated_source = "theme" if plan_kind == "theme" else "script" if plan_kind == "script" else "llm"
+
+    def write_and_validate(meta: dict) -> dict:
+        meta_path.write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        validate_meta_file(meta_path, ng_words, strict=args.strict_validate)
+        return meta
+
+    if args.from_meta:
+        meta = normalize_meta(load_meta_file(Path(args.from_meta)), config, args.max_seconds)
+        return write_and_validate(meta), "manual"
+
+    api_key = require_env("GEMINI_API_KEY")
+    model = args.model or env("GEMINI_MODEL", "gemini-2.5-flash")
+    prompt = build_prompt(config)
+
+    last_error: GenerateError | None = None
+    for attempt in range(1, max(1, args.llm_attempts) + 1):
+        try:
+            meta = normalize_meta(
+                call_gemini(prompt, model, api_key), config, args.max_seconds
+            )
+            return write_and_validate(meta), generated_source
+        except GenerateError as err:
+            if err.code in (
+                "gemini_unauthorized",
+                "gemini_model_not_found",
+                "missing_config",
+                "missing_env",
+            ):
+                raise
+            last_error = err
+            if attempt < max(1, args.llm_attempts):
+                time.sleep(3 * attempt)
+    raise last_error or GenerateError("gemini_failed")
+
+
+def main(argv: list[str] | None = None) -> int:
+    load_dotenv(REPO_ROOT / ".env")
+    args = parse_args(list(argv) if argv is not None else sys.argv[1:])
+
+    api: InternalApi | None = None
+    slot: str | None = args.slot
+    try:
+        if np is None:
+            raise GenerateError(
+                "missing_dependency", "numpy が必要です（pip install -r scripts/requirements.txt）"
+            )
+
+        site = args.site_base_url or require_env("SITE_BASE_URL")
+        api = InternalApi(site, require_env("INTERNAL_TOKEN"))
+        engine = args.voicevox_url or env("VOICEVOX_ENGINE_URL", "http://127.0.0.1:50021")
+
+        config = fetch_config(api, slot)
+        slot = str(config.get("slot") or slot or "")
+        if not slot:
+            raise GenerateError("config_failed", "slot を特定できません")
+        delivery = config.get("delivery") or {}
+        print(f"[INFO] slot={slot} stage=config attempts={config.get('attempts')}")
+
+        if config.get("alreadyGenerated"):
+            print(f"[INFO] slot={slot} status=skip already_generated")
+            return 0
+
+        # メンテナンス（maintenance_mode='true'）: 生成も API 消費もしない
+        if config.get("maintenance") or str(config.get("status") or "") == "maintenance":
+            print(f"[INFO] slot={slot} status=skip maintenance")
+            return 0
+
+        plan = config.get("plan") or {}
+        plan_kind = str(plan.get("kind") or "")
+
+        # 休止枠（slot_plans.kind='rest'）: 生成せず、complete-slot も呼ばない
+        if plan_kind == "rest":
+            print(f"[INFO] slot={slot} status=skip rest")
+            return 0
+
+        # 案件枠は音声を作らない（事前に用意した MP3 を確定するだけ）
+        if config.get("skipGeneration"):
+            if not args.no_complete:
+                api.post(
+                    "complete-slot",
+                    {
+                        "slot": slot,
+                        "status": "done",
+                        "mp3Key": delivery.get("mp3Key"),
+                        "metaKey": delivery.get("metaKey"),
+                        "isSponsor": True,
+                        "durationSec": int(to_float(config.get("durationSec"), 3600)),
+                    },
+                )
+            print(f"[INFO] slot={slot} status=done sponsor=true")
+            return 0
+
+        if plan_kind:
+            print(f"[INFO] slot={slot} stage=plan kind={plan_kind}")
+
+        work = (
+            Path(args.work_dir)
+            if args.work_dir
+            else REPO_ROOT / ".tmp" / "generate" / slot.replace(":", "-")  # Windows は ':' 不可
+        )
+        (work / "tts").mkdir(parents=True, exist_ok=True)
+
+        meta, source = resolve_meta(args, config, work)
+        if args.meta_out:
+            meta_out = Path(args.meta_out)
+            meta_out.parent.mkdir(parents=True, exist_ok=True)
+            meta_out.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # 台本（meta/log）は API 側が D1 slot_scripts と R2 へ保存する
+        save = api.post(
+            "save-script", {"slot": slot, "source": source, "meta": meta}, timeout=120.0
+        )
+        if save.get("ok") is False:
+            raise GenerateError("save_script_failed", str(save.get("error") or ""))
+        meta_key = str(save.get("metaKey") or delivery.get("metaKey") or f"meta/{slot}.json")
+        log_key = save.get("logKey")
+        print(
+            f"[INFO] slot={slot} stage=save line_count={save.get('lineCount')} "
+            f"sfx_count={save.get('sfxCount')}"
+        )
+
+        # どんな場面・話題が作られたかを記録に残す（秘匿情報は送らない）
+        if not args.no_notify:
+            notify_topic_created(config, meta, save, slot, args.dry_run)
+
+        if args.dry_run:
+            print(f"[INFO] slot={slot} status=dry_run")
+            return 0
+
+        lines = meta.get("lines") or []
+        if not lines:
+            raise GenerateError("no_lines", "lines が空です")
+
+        tts_settings = (config.get("config") or {}).get("tts") or {}
+        bitrate = int(to_float(tts_settings.get("bitrateKbps"), 64))
+        channels = int(to_float(tts_settings.get("channels"), 1))
+        sample_rate = int(args.sample_rate)
+
+        ensure_engine(engine)
+        voices = {
+            str(member.get("id")): (member.get("voicevox") or {})
+            for member in config.get("cast") or []
+        }
+        total_lines = len(lines)
+        wavs: dict[int, bytes] = {}
+        progress = {"done": 0}
+        lock = threading.Lock()
+
+        def synth(index: int) -> None:
+            line = lines[index]
+            wavs[index] = synth_line(
+                engine,
+                str(line.get("text") or ""),
+                voices.get(str(line.get("speaker_id"))) or {},
+                sample_rate,
+                work / "tts",
+            )
+            with lock:
+                progress["done"] += 1
+                done = progress["done"]
+            if done % 25 == 0 or done == total_lines:
+                print(f"[INFO] slot={slot} stage=tts progress={done}/{total_lines}")
+
+        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+            list(pool.map(synth, range(total_lines)))
+
+        clips = [
+            (float(line.get("t") or 0.0), wav_to_mono_int16(wavs[index], sample_rate))
+            for index, line in enumerate(lines)
+        ]
+        last_end = max(
+            (offset + samples.size / sample_rate for offset, samples in clips), default=0.0
+        )
+        total_sec = max(float(meta.get("durationSec") or 0.0), last_end)
+        if args.max_seconds:
+            total_sec = min(total_sec, float(args.max_seconds))
+
+        wav_path = work / f"{slot.replace(':', '-')}.wav"
+        mp3_path = work / f"{slot.replace(':', '-')}.mp3"
+
+        duration, mix_gain = build_dialogue_wav(
+            clips, total_sec, sample_rate, wav_path, gain=args.voice_gain
+        )
+        encode_mp3(wav_path, mp3_path, bitrate, channels, sample_rate)
+        print(
+            f"[INFO] slot={slot} stage=audio duration={duration:.1f}s mix_gain={mix_gain:.2f}"
+        )
+
+
+        mp3_key = str(delivery.get("mp3Key") or f"audio/{slot}.mp3")
+        if not args.skip_upload:
+            upload_mp3(mp3_path, mp3_key, env("R2_BUCKET", "kikimimi-media"), args.local_r2)
+            print(f"[INFO] slot={slot} stage=upload key={mp3_key}")
+
+        if not args.no_complete:
+            api.post(
+                "complete-slot",
+                {
+                    "slot": slot,
+                    "status": "done",
+                    "mp3Key": mp3_key,
+                    "metaKey": meta_key,
+                    "logKey": log_key,
+                    "castIds": meta.get("cast") or [],
+                    "durationSec": int(round(duration)),
+                    "isSponsor": False,
+                },
+                timeout=60.0,
+            )
+
+        if not args.keep_work:
+            shutil.rmtree(work, ignore_errors=True)
+
+        print(f"[INFO] slot={slot} status=done")
+        return 0
+    except GenerateError as err:
+        print(f"[ERROR] slot={slot or '-'} status=failed code={err.code}", file=sys.stderr)
+        if err.detail:
+            print(f"[ERROR] detail={err.detail[:200]}", file=sys.stderr)
+        if api is not None and slot and not args.no_complete:
+            try:
+                api.post(
+                    "complete-slot",
+                    {"slot": slot, "status": "failed", "errorCode": err.code},
+                    timeout=30.0,
+                )
+            except Exception:  # 失敗通知自体の失敗は握りつぶす
+                pass
+
+        # クォータ枯渇は「毎分（次枠で自然回復）」と「日次（その日はもう無理）」で扱いを分ける
+        kind = quota_kind(err.detail) if err.code in QUOTA_CODES else "error"
+        stopped = False
+        until = ""
+        if kind == "daily_quota" and api is not None and slot and not args.no_auto_stop:
+            until = next_quota_reset_iso()
+            stopped = auto_stop_maintenance(api, slot, until)
+
+        if not args.no_notify and notify_alert(build_alert_message(slot, err, kind, stopped, until)):
+            # ワークフロー側の failure 通知と二重に送らない
+            mark_alert_sent()
+        return 1
+    except KeyboardInterrupt:
+        print(f"[ERROR] slot={slot or '-'} status=aborted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+
+
+
+
+
+
+

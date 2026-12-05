@@ -1,0 +1,411 @@
+<!DOCTYPE html><html lang="ja"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>KIKI-MIMI｜聞き耳カフェ メアリー — Cafe Mary</title>
+  <!-- アイコン / ファビコン（生成: npm run icons:build） -->
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="/img/icon-32.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="/img/icon-192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/site.webmanifest">
+  <meta name="theme-color" content="#18120D">
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'primary': '#FFB778',
+        'on-primary': '#4C2700',
+        'primary-container': '#C9823E',
+        'on-primary-container': '#2E1500',
+        'secondary': '#E9BE9B',
+        'on-secondary': '#452A11',
+        'secondary-container': '#452A11',
+        'on-secondary-container': '#FFDCC1',
+        'background': '#18120D',
+        'on-background': '#EEE0D7',
+        'surface': '#18120D',
+        'surface-container-low': '#211A15',
+        'surface-container': '#251E19',
+        'surface-container-high': '#302923',
+        'surface-container-highest': '#3B332D',
+        'on-surface': '#EEE0D7',
+        'on-surface-variant': '#D7C3B4',
+        'outline': '#A08D80',
+        'outline-variant': '#524439',
+        'error': '#FFB4AB',
+        'on-error': '#690005',
+      },
+      borderRadius: {
+        'sm': '6px',
+        'DEFAULT': '12px',
+        'md': '14px',
+        'lg': '18px',
+        'xl': '24px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '16px',
+        'gutter-lg': '24px',
+        'gutter-xl': '32px',
+        'section': '40px',
+        'page-margin': '24px',
+      },
+      fontFamily: {
+        'display': ['"Shippori Mincho"', 'sans-serif'],
+        'headline': ['"Shippori Mincho"', 'sans-serif'],
+        'title': ['"Noto Sans JP"', 'sans-serif'],
+        'body': ['"Noto Sans JP"', 'sans-serif'],
+        'label': ['"Noto Sans JP"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '44px', letterSpacing: '2.5px', fontWeight: '500' }],
+        'display-lg-mobile': ['30px', { lineHeight: '38px', letterSpacing: '2px', fontWeight: '500' }],
+        'headline-lg': ['22px', { lineHeight: '34px', letterSpacing: '0.5px', fontWeight: '500' }],
+        'headline-md': ['18px', { lineHeight: '30px', letterSpacing: '0.4px', fontWeight: '500' }],
+        'title-md': ['15px', { lineHeight: '22px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'body-lg': ['17px', { lineHeight: '30px', letterSpacing: '0.3px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '22px', letterSpacing: '0.1px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '18px', letterSpacing: '0.2px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0.5px', fontWeight: '500' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.4px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '16px', letterSpacing: '0.5px', fontWeight: '400' }],
+        'mono-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.5px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '180ms',
+        'surface-enter': '350ms',
+        'dialogue-fade': '450ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'dialogue-fade': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'dialogue-fade': 'cubic-bezier(0.22, 1, 0.36, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Noto+Sans+JP:wght@400;500&amp;family=Shippori+Mincho:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+
+    @keyframes fadeSlideUp {
+      from {
+        opacity: 0;
+        transform: translateY(8px);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    .animate-dialogue-in {
+      animation: fadeSlideUp 450ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    }
+
+    @keyframes softPulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+
+    .animate-live-dot {
+      animation: softPulse 2.4s ease-in-out infinite;
+    }
+
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 14px;
+      height: 14px;
+      border-radius: 9999px;
+      background: #FFB778;
+      cursor: pointer;
+      border: 2px solid #251E19;
+    }
+
+    input[type="range"]::-moz-range-thumb {
+      width: 14px;
+      height: 14px;
+      border-radius: 9999px;
+      background: #FFB778;
+      cursor: pointer;
+      border: 2px solid #251E19;
+    }
+  </style>
+  <!-- GA4（測定IDは public/js/analytics.js の GA_MEASUREMENT_ID） -->
+  <script src="./js/analytics.js" defer></script>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased selection:bg-primary/20 selection:text-primary">
+
+  <!-- Root Wrapper: Mobile-first full-bleed, centered slim card on desktop -->
+  <div class="min-h-[884px] w-full bg-surface flex flex-col items-center justify-center sm:p-gutter-lg" data-stitch-vh="min-h-[884px]===min-h-screen">
+    <div class="w-full max-w-md min-h-[884px] sm:min-h-[820px] sm:rounded-xl sm:border sm:border-outline-variant/30 bg-surface sm:bg-surface-container-low/40 flex flex-col justify-between relative overflow-hidden" data-stitch-vh="min-h-[884px]===min-h-screen">
+
+      <!-- ========================================================= -->
+      <!-- STATE 1: 入店前（初期画面 / Entrance Screen）              -->
+      <!-- ========================================================= -->
+      <section id="state-entrance" class="flex-1 flex flex-col justify-between px-gutter-lg py-gutter-xl transition-opacity duration-surface-enter ease-surface-enter">
+        <!-- Top spacer for balanced vertical rhythm -->
+        <div class="flex items-center justify-center pt-gutter-md">
+          <span class="font-mono text-mono-sm text-outline tracking-widest uppercase" data-design-text-token="mono-sm">24H OPEN</span>
+        </div>
+
+        <!-- Center Branding & Sound Pre-settings -->
+        <div class="flex flex-col items-center gap-section my-auto py-gutter-lg">
+          <!-- Brand Mark & Titles: Kissaten Signboard Plaque -->
+          <div class="w-full flex flex-col items-center">
+            <!-- Hanging Bracket Motif -->
+            <div class="flex flex-col items-center" aria-hidden="true">
+              <span class="w-2 h-2 rounded-full border border-primary/60 bg-surface"></span>
+              <span class="w-px h-3 bg-outline-variant/70"></span>
+            </div>
+
+            <!-- Signboard Plaque -->
+            <div class="relative w-full rounded-lg bg-surface-container-low border border-outline-variant/70 px-gutter-lg py-gutter-lg flex flex-col items-center text-center gap-gutter-xs">
+              <!-- Inner Brass-Style Hairline Frame -->
+              <div class="absolute inset-1.5 rounded-md border border-primary/25 pointer-events-none" aria-hidden="true"></div>
+
+              <!-- Four Corner Rivets -->
+              <span class="absolute top-3 left-3 w-1.5 h-1.5 rounded-full bg-primary/45 pointer-events-none" aria-hidden="true"></span>
+              <span class="absolute top-3 right-3 w-1.5 h-1.5 rounded-full bg-primary/45 pointer-events-none" aria-hidden="true"></span>
+              <span class="absolute bottom-3 left-3 w-1.5 h-1.5 rounded-full bg-primary/45 pointer-events-none" aria-hidden="true"></span>
+              <span class="absolute bottom-3 right-3 w-1.5 h-1.5 rounded-full bg-primary/45 pointer-events-none" aria-hidden="true"></span>
+
+              <div class="w-10 h-10 rounded-full bg-surface-container border border-primary/30 flex items-center justify-center text-primary mb-gutter-xs">
+                <span class="material-symbols-outlined text-[20px]" aria-hidden="true">local_cafe</span>
+              </div>
+              <h1 class="font-display text-display-lg-mobile sm:text-display-lg text-on-surface tracking-widest" data-design-text-token="display-lg-mobile">
+                KIKI-MIMI
+              </h1>
+              <div class="flex items-center gap-gutter-sm w-40 my-gutter-xs" aria-hidden="true">
+                <span class="h-px flex-1 bg-primary/35"></span>
+                <span class="w-1 h-1 rounded-full bg-primary/60"></span>
+                <span class="h-px flex-1 bg-primary/35"></span>
+              </div>
+              <p class="font-headline text-headline-md text-secondary text-balance" data-design-text-token="headline-md">
+                聞き耳カフェ メアリー
+              </p>
+              <p class="font-body text-body-sm text-outline tracking-wide mt-gutter-xs" data-design-text-token="body-sm">
+                Cafe Mary — 24/7 Overheard AI Chatter
+              </p>
+            </div>
+          </div>
+
+          <!-- Initial Sound Toggles -->
+          <div class="w-full flex flex-col gap-gutter-sm">
+            <!-- Toggle 1: Dialogue Voice -->
+            <label data-component-id="toggle-label" data-component-type="toggle" data-component-variant="with-label" class="flex w-full items-center justify-between gap-gutter-md px-gutter-md py-gutter-md rounded bg-surface-container-low border border-outline-variant/40 cursor-pointer hover:bg-surface-container transition-colors duration-state-change">
+              <span data-design-text-token="body-md" class="font-body text-body-md text-on-surface">隣の席の会話（音声）</span>
+              <button id="entrance-toggle-voice" type="button" role="switch" aria-checked="true" aria-label="隣の席の会話（音声）" class="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full bg-primary p-0.5 transition-colors duration-state-change ease-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+                <span class="pointer-events-none inline-block h-5 w-5 translate-x-5 rounded-full bg-on-primary transition-transform duration-state-change ease-state-change"></span>
+              </button>
+            </label>
+
+            <!-- Toggle 2: Ambience & SFX -->
+            <label data-component-id="toggle-label" data-component-type="toggle" data-component-variant="with-label" class="flex w-full items-center justify-between gap-gutter-md px-gutter-md py-gutter-md rounded bg-surface-container-low border border-outline-variant/40 cursor-pointer hover:bg-surface-container transition-colors duration-state-change">
+              <span data-design-text-token="body-md" class="font-body text-body-md text-on-surface">店内の環境音・効果音</span>
+              <button id="entrance-toggle-ambience" type="button" role="switch" aria-checked="true" aria-label="店内の環境音・効果音" class="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full bg-primary p-0.5 transition-colors duration-state-change ease-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+                <span class="pointer-events-none inline-block h-5 w-5 translate-x-5 rounded-full bg-on-primary transition-transform duration-state-change ease-state-change"></span>
+              </button>
+            </label>
+          </div>
+
+          <!-- Primary CTA: 席に着く -->
+          <div class="w-full pt-gutter-xs">
+            <button id="btn-take-seat" data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" type="button" class="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-md rounded-md bg-primary text-on-primary font-label text-label-lg transition-colors duration-state-change ease-state-change hover:bg-secondary active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+              <span class="material-symbols-outlined text-[20px]" aria-hidden="true">chair</span>
+              <span data-design-text-token="label-lg">席に着く</span>
+            </button>
+            <!-- 臨時休業・休止中の告知（/api/current が maintenance / paused のときだけ表示） -->
+            <p id="entrance-notice" role="status" aria-live="polite" class="hidden mt-gutter-sm font-body text-body-sm text-outline italic text-balance text-center" data-design-text-token="body-sm"></p>
+          </div>
+        </div>
+
+        <!-- Entrance Footer: ご案内リンク / 運営ロゴ -->
+        <footer class="text-center pb-gutter-xs flex flex-col gap-gutter-sm">
+          <nav aria-label="ご案内" class="flex flex-wrap items-center justify-center gap-x-gutter-md gap-y-gutter-xs font-body text-label-sm text-outline" data-design-text-token="label-sm">
+            <a href="./about.html" class="underline decoration-outline-variant/60 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">KIKI-MIMIについて</a>
+            <a href="./terms.html" class="underline decoration-outline-variant/60 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">利用規約</a>
+            <a href="./privacy.html" class="underline decoration-outline-variant/60 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">プライバシーポリシー</a>
+            <a href="./disclaimer.html" class="underline decoration-outline-variant/60 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">免責事項</a>
+          </nav>
+          <p class="font-body text-body-sm text-outline" data-design-text-token="body-sm">
+            AIによる24時間自動生成プロジェクト
+          </p>
+          <p class="font-body text-label-sm text-outline/80 leading-relaxed text-balance" data-design-text-token="label-sm">
+            VOICEVOX:<span class="whitespace-nowrap">青山龍星</span> / <span class="whitespace-nowrap">玄野武宏</span> / <span class="whitespace-nowrap">白上虎太郎</span> / <span class="whitespace-nowrap">九州そら</span> / <span class="whitespace-nowrap">春日部つむぎ</span> / <span class="whitespace-nowrap">雨晴はう</span>
+            <br>効果音: <a href="https://pixabay.com/" target="_blank" rel="noopener noreferrer" class="underline decoration-outline-variant/60 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">Pixabay</a>
+          </p>
+          <a href="https://lifewarelab.com/" target="_blank" rel="noopener noreferrer" aria-label="運営: LifeWareLab（新しいタブで開きます）" class="mx-auto inline-flex items-center rounded-sm opacity-70 hover:opacity-100 transition-opacity duration-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+            <img src="./img/lifewarelab-logo.svg" alt="LifeWareLab" width="1440" height="405" class="h-8 w-auto" loading="lazy" decoding="async">
+          </a>
+        </footer>
+      </section>
+
+      <!-- ========================================================= -->
+      <!-- STATE 2: 着席中（再生画面 / Seated Radio Screen）          -->
+      <!-- ========================================================= -->
+      <section id="state-seated" class="hidden flex-1 flex flex-col justify-between transition-opacity duration-surface-enter ease-surface-enter">
+
+        <!-- Header -->
+        <header class="flex items-center justify-between px-gutter-lg pt-gutter-lg pb-gutter-md border-b border-outline-variant/25">
+          <div class="relative inline-flex items-center gap-gutter-sm px-gutter-md py-gutter-xs rounded-sm bg-surface-container-low border border-outline-variant/60">
+            <span class="absolute inset-0.5 rounded-sm border border-primary/20 pointer-events-none" aria-hidden="true"></span>
+            <span class="w-1 h-1 rounded-full bg-primary/45 shrink-0" aria-hidden="true"></span>
+            <span class="material-symbols-outlined text-[16px] text-primary shrink-0" aria-hidden="true">local_cafe</span>
+            <div class="flex flex-col">
+              <span class="font-display text-headline-md text-on-surface tracking-widest leading-tight" data-design-text-token="headline-md">KIKI-MIMI</span>
+              <span class="font-body text-body-sm text-outline" data-design-text-token="body-sm">聞き耳カフェ メアリー</span>
+            </div>
+            <span class="w-1 h-1 rounded-full bg-primary/45 shrink-0" aria-hidden="true"></span>
+          </div>
+
+          <div class="flex items-center gap-gutter-sm">
+            <span id="live-clock" class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">22:14</span>
+            <span data-component-id="badge-status" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-gutter-sm py-gutter-xs rounded-full bg-surface-container-high border border-outline-variant/50 text-primary">
+              <span class="h-1.5 w-1.5 rounded-full bg-primary animate-live-dot" aria-hidden="true"></span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm tracking-wider">ON AIR</span>
+            </span>
+          </div>
+        </header>
+
+        <!-- Conditional PR Banner (Hidden by default, shown only during sponsor slot) -->
+        <div id="pr-banner" class="hidden px-gutter-lg pt-gutter-md flex justify-center">
+          <span data-component-id="badge-pr" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-surface-container-low border border-outline-variant/40 text-on-surface-variant">
+            <span id="pr-banner-text" data-design-text-token="label-md" class="font-label text-label-md">PR: 琥珀堂珈琲店 提供</span>
+          </span>
+        </div>
+
+        <!-- Seated Table Roster (最大4名まで同時着席) -->
+        <section id="table-roster-section" aria-label="隣のテーブルの着席メンバー" class="hidden px-gutter-lg py-gutter-sm bg-surface-container-low/70 border-b border-outline-variant/25 flex-col gap-gutter-xs">
+          <div class="flex items-center justify-between">
+            <span class="font-label text-label-sm text-outline" data-design-text-token="label-sm">隣のテーブル</span>
+            <span id="cast-count-label" class="font-mono text-mono-sm text-outline tabular-nums" data-design-text-token="mono-sm"></span>
+          </div>
+          <div id="table-roster" class="grid grid-cols-2 gap-gutter-xs">
+            <!-- Populated dynamically by JS（最大4名を 2行2列で表示） -->
+          </div>
+        </section>
+
+        <!-- Real-time Overheard Subtitle Stage -->
+        <main class="flex-1 min-h-0 flex flex-col justify-end px-gutter-lg py-gutter-lg gap-gutter-md overflow-hidden" aria-live="polite">
+          <!-- Faded Stream History (previous 3 utterances / SFX) -->
+          <div id="subtitle-history" class="flex flex-col gap-gutter-md">
+            <!-- Populated dynamically by JS -->
+          </div>
+
+          <!-- Subtle Divider -->
+          <div class="w-8 h-px bg-outline-variant/40 mx-auto my-gutter-xs"></div>
+
+          <!-- Current Active Line or Sound Effect -->
+          <div id="subtitle-current" class="min-h-[112px] flex flex-col justify-center gap-gutter-sm">
+            <p class="font-body text-body-sm text-outline italic text-center" data-design-text-token="body-sm">
+              * 隣の席の気配に耳を澄ませています *
+            </p>
+          </div>
+        </main>
+
+        <!-- Bottom Fixed Sound Control Panel & Credits -->
+        <div class="bg-surface-container border-t border-outline-variant/40 px-gutter-lg pt-gutter-md pb-gutter-md flex flex-col gap-gutter-md">
+          <!-- Sound Controls -->
+          <div class="flex flex-col gap-gutter-sm">
+            <!-- 音量スライダーの開閉（既定は折りたたみ・開閉状態は端末内に保存） -->
+            <button id="btn-volume-toggle" data-component-id="button-text" data-component-type="button" data-component-variant="text" type="button" aria-expanded="false" aria-controls="slider-voice slider-ambience" class="flex w-full items-center gap-gutter-xs px-gutter-xs py-gutter-xs rounded-sm font-label text-label-sm text-outline transition-colors duration-state-change ease-state-change hover:text-on-surface-variant focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">tune</span>
+              <span id="volume-toggle-label" data-design-text-token="label-sm">音量を調整</span>
+              <span id="volume-toggle-icon" class="material-symbols-outlined text-[18px] ml-auto transition-transform duration-state-change ease-state-change" aria-hidden="true">expand_more</span>
+            </button>
+
+            <!-- Dialogue Audio Control -->
+            <div class="flex items-center gap-gutter-md">
+              <button id="seated-toggle-voice" data-component-id="toggle-standard" data-component-type="toggle" data-component-variant="standard" type="button" role="switch" aria-checked="true" aria-label="会話音声" class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full bg-primary p-0.5 transition-colors duration-state-change ease-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+                <span class="pointer-events-none inline-block h-5 w-5 translate-x-5 rounded-full bg-on-primary transition-transform duration-state-change ease-state-change"></span>
+              </button>
+              <span class="font-label text-label-md text-on-surface w-24 shrink-0" data-design-text-token="label-md">会話音声</span>
+              <input id="slider-voice" data-component-id="slider-continuous" data-component-type="slider" data-component-variant="continuous" type="range" min="0" max="100" value="80" step="1" aria-label="会話音声の音量" class="hidden flex-1 min-w-0 h-1.5 rounded-full bg-surface-container-highest accent-primary cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+              <span class="ml-auto flex items-baseline gap-0.5 shrink-0">
+                <span id="val-voice" class="font-mono text-mono-sm text-outline tabular-nums" data-design-text-token="mono-sm">80</span>
+                <span class="font-mono text-label-sm text-outline/70" data-design-text-token="label-sm" aria-hidden="true">%</span>
+              </span>
+            </div>
+
+            <!-- Ambience & SFX Control -->
+            <div class="flex items-center gap-gutter-md">
+              <button id="seated-toggle-ambience" data-component-id="toggle-standard" data-component-type="toggle" data-component-variant="standard" type="button" role="switch" aria-checked="true" aria-label="環境音・効果音" class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full bg-primary p-0.5 transition-colors duration-state-change ease-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+                <span class="pointer-events-none inline-block h-5 w-5 translate-x-5 rounded-full bg-on-primary transition-transform duration-state-change ease-state-change"></span>
+              </button>
+              <span class="font-label text-label-md text-on-surface w-24 shrink-0" data-design-text-token="label-md">環境音・効果音</span>
+              <input id="slider-ambience" data-component-id="slider-continuous" data-component-type="slider" data-component-variant="continuous" type="range" min="0" max="100" value="60" step="1" aria-label="環境音・効果音の音量" class="hidden flex-1 min-w-0 h-1.5 rounded-full bg-surface-container-highest accent-primary cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+              <span class="ml-auto flex items-baseline gap-0.5 shrink-0">
+                <span id="val-ambience" class="font-mono text-mono-sm text-outline tabular-nums" data-design-text-token="mono-sm">60</span>
+                <span class="font-mono text-label-sm text-outline/70" data-design-text-token="label-sm" aria-hidden="true">%</span>
+              </span>
+            </div>
+          </div>
+
+          <!-- Action Row: 一時停止 / 席を立つ -->
+          <div class="grid grid-cols-2 gap-gutter-sm">
+            <button id="btn-pause-stream" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-sm rounded-md bg-surface-container-high text-on-surface border border-outline-variant/60 font-label text-label-md transition-colors duration-state-change ease-state-change hover:bg-surface-container-highest active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+              <span id="pause-icon" class="material-symbols-outlined text-[18px]" aria-hidden="true">pause</span>
+              <span id="pause-label" data-design-text-token="label-md">一時停止</span>
+            </button>
+
+            <button id="btn-leave-seat" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-sm rounded-md bg-surface-container-high text-on-surface border border-outline-variant/60 font-label text-label-md transition-colors duration-state-change ease-state-change hover:bg-surface-container-highest active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">logout</span>
+              <span data-design-text-token="label-md">席を立つ</span>
+            </button>
+          </div>
+
+          <!-- Mandatory VOICEVOX Credits / ご案内リンク / 運営ロゴ -->
+          <footer class="pt-gutter-sm border-t border-outline-variant/20 text-center flex flex-col gap-gutter-xs">
+            <p class="font-body text-label-sm text-outline leading-relaxed text-balance" data-design-text-token="label-sm">
+              VOICEVOX:<span class="whitespace-nowrap">青山龍星</span> / <span class="whitespace-nowrap">玄野武宏</span> / <span class="whitespace-nowrap">白上虎太郎</span> / <span class="whitespace-nowrap">九州そら</span> / <span class="whitespace-nowrap">春日部つむぎ</span> / <span class="whitespace-nowrap">雨晴はう</span>
+              <br>効果音: <a href="https://pixabay.com/" target="_blank" rel="noopener noreferrer" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">Pixabay</a>
+            </p>
+            <nav aria-label="ご案内" class="flex flex-wrap items-center justify-center gap-x-gutter-sm gap-y-1 font-body text-label-sm text-outline/80" data-design-text-token="label-sm">
+              <a href="./about.html" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">KIKI-MIMIについて</a>
+              <a href="./terms.html" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">利用規約</a>
+              <a href="./privacy.html" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">プライバシーポリシー</a>
+              <a href="./disclaimer.html" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">免責事項</a>
+            </nav>
+            <a href="https://lifewarelab.com/" target="_blank" rel="noopener noreferrer" aria-label="運営: LifeWareLab（新しいタブで開きます）" class="mx-auto inline-flex items-center rounded-sm opacity-70 hover:opacity-100 transition-opacity duration-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+              <img src="./img/lifewarelab-logo.svg" alt="LifeWareLab" width="1440" height="405" class="h-8 w-auto" loading="lazy" decoding="async">
+            </a>
+          </footer>
+        </div>
+
+      </section>
+
+    </div>
+  </div>
+
+  <!-- 音響エンジン / プレイヤーUI -->
+  <script src="./js/audio-engine.js"></script>
+  <script src="./js/app.js"></script>
+
+</body></html>

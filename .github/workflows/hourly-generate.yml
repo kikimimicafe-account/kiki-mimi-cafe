@@ -1,0 +1,145 @@
+name: Hourly generate
+
+# 毎時35分（UTC = JST も毎時35分）に「次の正時枠」を事前生成する。
+# ログには slot / status のみを出し、プロンプト・人格・案件内容は出力しない。
+#
+# 必要な GitHub Secrets / Variables は README「GitHub Actions の設定」を参照。
+# scripts/generate.py が未実装の間は自動でスキップする（赤いバッチを出さない）。
+
+on:
+  schedule:
+    - cron: '35 * * * *'
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: '対象スロット（YYYY-MM-DDTHH:00 / JST）。空なら次の正時枠'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hourly-generate
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Tokyo
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    # VOICEVOX ENGINE（CPU）。ジョブ内 localhost:50021 で待ち受ける。
+    services:
+      voicevox:
+        image: voicevox/voicevox_engine:cpu-latest
+        ports:
+          - 50021:50021
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # メンテナンス中は VOICEVOX の起動待ち・生成・アップロードを丸ごと省く
+      # （system_configs.maintenance_mode='true' が /api/current の status に出る）
+      - name: メンテナンス判定
+        env:
+          SITE_BASE_URL: ${{ vars.SITE_BASE_URL }}
+        run: |
+          if [ -z "$SITE_BASE_URL" ]; then
+            echo "::notice::SITE_BASE_URL が未設定のためメンテナンス判定をスキップします"
+            exit 0
+          fi
+          status=$(curl -fsS "$SITE_BASE_URL/api/current" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status',''))" 2>/dev/null || echo "")
+          echo "current_status=$status"
+          if [ "$status" = "maintenance" ]; then
+            echo "::notice::メンテナンス中のため生成をスキップしました"
+            echo "SKIP_GENERATE=1" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/setup-node@v4
+        if: env.SKIP_GENERATE != '1'
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-python@v5
+        if: env.SKIP_GENERATE != '1'
+        with:
+          python-version: '3.12'
+
+      - name: Python 依存関係
+        if: env.SKIP_GENERATE != '1'
+        run: |
+          if [ -f scripts/requirements.txt ]; then
+            pip install -r scripts/requirements.txt
+          else
+            pip install requests
+          fi
+
+      - name: VOICEVOX の起動待ち
+        if: env.SKIP_GENERATE != '1'
+        env:
+          VOICEVOX_ENGINE_URL: ${{ vars.VOICEVOX_ENGINE_URL || 'http://127.0.0.1:50021' }}
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS "$VOICEVOX_ENGINE_URL/version" > /dev/null; then
+              echo "engine ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::VOICEVOX ENGINE が起動しませんでした"
+          exit 1
+
+      - name: 生成（scripts/generate.py 未実装ならスキップ）
+        if: env.SKIP_GENERATE != '1'
+        env:
+          SITE_BASE_URL: ${{ vars.SITE_BASE_URL }}
+          INTERNAL_TOKEN: ${{ secrets.INTERNAL_TOKEN }}
+          VOICEVOX_ENGINE_URL: ${{ vars.VOICEVOX_ENGINE_URL || 'http://127.0.0.1:50021' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          R2_BUCKET: ${{ vars.R2_BUCKET || 'kikimimi-media' }}
+          TARGET_SLOT: ${{ inputs.slot }}
+          # 通知（未設定なら generate.py 側が no-op）
+          DISCORD_WEBHOOK_ALERT: ${{ secrets.DISCORD_WEBHOOK_ALERT }}
+          DISCORD_WEBHOOK_SCENARIO: ${{ secrets.DISCORD_WEBHOOK_SCENARIO }}
+        run: |
+          if [ ! -f scripts/generate.py ]; then
+            echo "::notice::scripts/generate.py が未実装のため生成をスキップしました"
+            exit 0
+          fi
+          if [ -n "$TARGET_SLOT" ]; then
+            python scripts/generate.py --slot "$TARGET_SLOT"
+          else
+            python scripts/generate.py
+          fi
+
+      # generate.py が停止通知を送れなかった失敗（VOICEVOX 不調・依存関係・
+      # ネットワーク断など）を拾う。Python 側が送信済みなら ALERT_SENT=1 でスキップ。
+      - name: 失敗通知（Discord）
+        if: failure() && env.SKIP_GENERATE != '1' && env.ALERT_SENT != '1'
+        env:
+          DISCORD_WEBHOOK_ALERT: ${{ secrets.DISCORD_WEBHOOK_ALERT }}
+          TARGET_SLOT: ${{ inputs.slot }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$DISCORD_WEBHOOK_ALERT" ]; then
+            echo "::notice::DISCORD_WEBHOOK_ALERT が未設定のため通知をスキップします"
+            exit 0
+          fi
+          payload=$(python3 - <<'PY'
+          import json, os
+          slot = os.environ.get("TARGET_SLOT") or "-"
+          run = os.environ.get("RUN_URL", "")
+          print(json.dumps({
+              "content": f"🛑 **KIKI-MIMI 生成ワークフロー失敗** (`{slot}`)\n・run: {run}\n・詳細は Actions のログを確認してください",
+              "allowed_mentions": {"parse": []},
+          }, ensure_ascii=False))
+          PY
+          )
+          curl -fsS -H "content-type: application/json" -d "$payload" "$DISCORD_WEBHOOK_ALERT" > /dev/null
+          echo "::notice::Discord へ失敗を通知しました"

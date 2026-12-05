@@ -1,0 +1,3 @@
+# scripts/generate.py の依存（標準ライブラリ以外）
+# GitHub Actions は scripts/requirements.txt があればそれを pip install する。
+numpy>=1.26,<3

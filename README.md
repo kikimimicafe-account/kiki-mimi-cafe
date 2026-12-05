@@ -1,0 +1,305 @@
+# KIKI-MIMI — 聞き耳カフェ メアリー
+
+隣の席の他愛ない会話を 24 時間聴ける、作業用 BGM 型の Web プレイヤー。
+Cloudflare（Pages / D1 / R2）＋ GitHub Actions ＋ Gemini API ＋ VOICEVOX で、**無料枠のみ**で 24/7 稼働する構成です。
+
+- 公開 URL: `https://kikimimi.lifewarelab.com`（準備中）
+- 完全無料・サーバーレス（自宅 PC を使わない）
+
+## 仕組み
+
+1. GitHub Actions が毎時、次の正時枠の会話脚本を生成（Gemini）
+2. VOICEVOX（Docker / CPU）で音声合成し、MP3 を R2 へ、台本（セリフ・SE・sceneNote）を D1 `slot_scripts` と R2 `meta/` `logs/` へ保存
+3. Cloudflare Pages Functions が「現在の枠」を配信（音声・字幕・PR 表記）
+4. ブラウザは「席に着く」を押すと入店演出（ドア・ベル・環境音）のあと、枠内の途中から疑似ライブ再生
+
+```text
+kikimimi/
+├── public/                     # プレイヤー（静的配信）
+│   ├── index.html
+│   ├── js/audio-engine.js      # 入店演出・3トラック制御
+│   ├── js/app.js               # 状態遷移・字幕・設定
+│   └── sounds/                 # 効果音素材（出典は CREDITS.md）
+├── functions/
+│   ├── _middleware.ts          # クローズドテスト保護（本番ホスト以外は noindex）
+│   ├── robots.txt.ts           # GET /robots.txt（本番ホストのみ Allow）
+│   ├── api/current.ts          # GET /api/current（公開）
+│   ├── api/media/[[path]].ts   # GET /api/media/*（R2 中継・Range 対応）
+│   ├── internal/next-slot-config.ts  # POST /internal/next-slot-config（Bearer）
+│   ├── internal/save-script.ts       # POST /internal/save-script（Bearer・台本を D1/R2 へ保存）
+│   └── internal/complete-slot.ts     # POST /internal/complete-slot（Bearer）
+├── schema.sql                  # D1 スキーマ（DDL のみ）
+├── seed.example.sql            # 初期データのテンプレート（値は空）
+├── scripts/
+│   ├── normalize_sfx.py        # se/ の生素材を public/sounds/ 用に正規化
+│   └── validate_meta.py        # meta/{slot}.json の契約チェック（NG ワード・属性・効果音キー）
+└── wrangler.toml
+```
+
+## 効果音の追加・差し替え
+
+Pixabay から取得した生素材はリポジトリ直下の `se/`（Git 管理外）に置き、
+配信用のファイルだけを `public/sounds/` に生成します（ffmpeg が必要）。
+
+```bash
+npm run sfx:normalize                 # 未生成のものだけ変換
+npm run sfx:normalize -- --force      # 全部作り直す
+npm run sfx:normalize -- --only cup_put chair_pull
+```
+
+変換後は `public/js/audio-engine.js` の `SFX_FILES`（キー → ファイル名）と
+`SFX_GAIN`（音量補正）に追記してください。キー一覧は `/internal/next-slot-config`
+の `metaContract.soundKeys` として生成側にも渡されます。
+
+## シナリオ JSON の検証
+
+生成した `meta/{slot}.json` は、配信前に `scripts/validate_meta.py` で機械チェックできます
+（`sceneNote` の長さ・`attributes` の統一・`speaker_id` の妥当性・効果音キー・NG ワード）。
+
+```bash
+python scripts/validate_meta.py --meta .tmp/meta.json --ng-words-file seed/ng_words.json
+python scripts/validate_meta.py --meta .tmp/meta.json --ng-words "差別,ヘイト,死ね" --strict
+```
+
+終了コードは 0（OK）/ 1（契約違反）/ 2（入力エラー）。有効な効果音キーは
+`audio-engine.js` の `SFX_FILES` から自動で読み取ります。
+
+## セットアップ
+
+```bash
+npm install
+
+# 1) D1 と R2 を作成し、wrangler.toml の database_id / bucket_name を合わせる
+npx wrangler d1 create kikimimi
+npx wrangler r2 bucket create kikimimi-media
+
+# 2) スキーマ投入
+npm run db:schema:remote
+
+# 3) 初期データ（キャスト・設定）投入
+mkdir -p seed && cp seed.example.sql seed/seed.sql   # 値を埋めてから
+npm run db:seed:remote
+
+# 4) Internal API のトークン（GitHub Secrets と同名で登録）
+openssl rand -hex 32
+npx wrangler pages secret put INTERNAL_TOKEN
+
+# 5) ローカル起動
+npm run dev     # http://localhost:8788
+```
+
+### 環境変数 / シークレット
+
+ページ配信（Pages Functions）が読むのは次の2つだけです。`DB` / `BUCKET` は `wrangler.toml` のバインディングです。
+
+| 名前 | 種別 | 用途 |
+| --- | --- | --- |
+| `INTERNAL_TOKEN` | Secret（必須） | `/internal/*` の Bearer トークン。未設定なら**全リクエスト拒否**。Pages と GitHub Secrets に**同一値**を登録する |
+| `MEDIA_BASE_URL` | Variable（任意） | 空なら同一オリジンの `/api/media` 経由で配信。R2 カスタムドメイン運用時のみ設定 |
+
+トークンなどの実値は **リポジトリに置かない**（`.dev.vars` / `wrangler pages secret put`）。
+テンプレートは Pages 用が `.dev.vars.example`、生成バッチ用が `.env.example` です。
+
+### GitHub Actions の設定
+
+`Settings → Secrets and variables → Actions` に登録します。CI（`.github/workflows/ci.yml`）は秘匿情報を使いません。
+
+**Secrets（秘匿）**
+
+| 名前 | 用途 |
+| --- | --- |
+| `INTERNAL_TOKEN` | Pages の同名 Secret と同じ値（`openssl rand -hex 32`）。`/internal/next-slot-config` の認証に使う |
+| `GEMINI_API_KEY` | 脚本生成（Google AI Studio の無料枠キー） |
+| `CLOUDFLARE_ACCOUNT_ID` | R2 へのアップロード（`wrangler r2 object put`）用 |
+| `CLOUDFLARE_API_TOKEN` | 同上。権限は **Account → Workers R2 Storage:Edit** のみで足りる（Pages も Actions からデプロイするなら **Cloudflare Pages:Edit** を追加） |
+| `DISCORD_WEBHOOK_ALERT` | 任意。停止・失敗の通知先（`https://discord.com/api/webhooks/...`）。未設定なら通知しない |
+| `DISCORD_WEBHOOK_SCENARIO` | 任意。生成された場面・話題の記録先。未設定なら `DISCORD_WEBHOOK_ALERT` へ送る |
+
+**Variables（秘匿でない設定値）**
+
+| 名前 | 既定値 | 用途 |
+| --- | --- | --- |
+| `SITE_BASE_URL` | （必須） | 例 `https://kikimimi.pages.dev`。`/internal/*` の呼び出し先 |
+| `VOICEVOX_ENGINE_URL` | `http://127.0.0.1:50021` | ワークフロー内の VOICEVOX ENGINE（サービスコンテナ） |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | 使用モデル |
+| `R2_BUCKET` | `kikimimi-media` | アップロード先バケット名 |
+
+- 生成バッチは `.github/workflows/hourly-generate.yml`（毎時35分 UTC / `workflow_dispatch` で任意枠も可）。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` あり）。
+- 実行ログには `slot` と `status` のみを出し、プロンプト・人格・案件内容は出力しません。Discord 通知も同じ方針（枠・状態・件数・`sceneNote` まで）。
+- `wrangler.toml` の `database_id`（D1）と `bucket_name`（R2）は各自の値に置き換えてください。
+
+
+## 運用スイッチ（メンテナンス・枠の休止・テーマ差し込み）
+
+デプロイもワークフロー停止もせず、**D1 の 1〜2 行だけ**で配信を止める／差し込める。
+反映は `/api/current` のキャッシュ（最大15秒）＋プレイヤーの見直し（最大5分）。
+
+### 1) 全枠を緊急停止する（メンテナンス）
+
+```bash
+# 停止（status: "maintenance" を返し、生成バッチも動かなくなる）
+npx wrangler d1 execute kikimimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('maintenance_mode','true',datetime('now')),('maintenance_message','* 本日は店内の調整のため、隣の席はお休みしています *',datetime('now'))"
+
+# 期限つき停止（ISO8601 UTC を過ぎたら自動で再開＝止めっぱなし防止）
+npx wrangler d1 execute kikimimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('maintenance_mode','true',datetime('now')),('maintenance_until','2026-12-06T08:15:00Z',datetime('now'))"
+
+# 再開
+npx wrangler d1 execute kikimimi --remote --command "UPDATE system_configs SET config_value='false', updated_at=datetime('now') WHERE config_key='maintenance_mode'"
+```
+
+- 再生中は 450ms のフェードで止まり、`maintenance_message` の一文へ切り替わる（エラー画面は出さない）。
+- 生成バッチは開始直後の判定で終了し、Gemini / VOICEVOX / R2 を消費しない。
+- **期限つき停止（自動復旧）**: `maintenance_until`（ISO8601 UTC）を併記すると、その時刻を過ぎた時点で `/api/current` は通常配信へ自動で戻る（止めっぱなし防止）。
+- **クォータ枯渇時の自動停止**: 生成バッチが Gemini の **日次クォータ枯渇（429 / `PerDay`）** を検知すると、自分で `POST /internal/system-config` を叩いて `maintenance_mode='true'`（`maintenance_message`＝臨時休業の一文、`maintenance_until`＝翌 08:15 UTC）へ切り替え、Discord へ通知する。**毎分のレート制限（`PerMinute`）では停止しない**（次の枠で自然回復するため）。止めたくないときは `scripts/generate.py --no-auto-stop`。
+- **D1 を直接触らずに切り替える**: 同じ更新は `POST /internal/system-config`（Bearer）でもできる。`{"updates":{"maintenance_mode":"true","maintenance_message":"…","maintenance_until":"…"}}` を送り、解除は `null` を渡す（キーは allowlist のみ・それ以外は 400）。
+
+### 2) 特定の枠だけ休止する
+
+```bash
+npx wrangler d1 execute kikimimi --remote --command "INSERT OR REPLACE INTO slot_plans (target_slot, kind, message, is_active) VALUES ('2026-12-06T21:00','rest','* この時間帯の席は少し静かにしております *',1)"
+```
+
+### 3) テーマでシナリオを差し込む（推奨）
+
+```bash
+npx wrangler d1 execute kikimimi --remote --command "INSERT OR REPLACE INTO slot_plans (target_slot, kind, theme, brief, pr_label, is_active, note) VALUES ('2026-12-06T21:00','theme','雨の日の珈琲豆','焙煎の話は軽く触れる程度',NULL,1,'企画回')"
+```
+
+- お題だけ渡して、キャストに自由に喋らせる（既存のプロンプト・NGワード検証に乗る）。
+- 一字一句固定したい告知だけ `kind='script'` ＋ `script_text`。
+- **前枠の生成（毎時35分）までに登録**する。done 済みの枠は再生成されない。
+- 取り消しは `UPDATE slot_plans SET is_active=0, updated_at=datetime('now') WHERE target_slot='...'`。
+
+案件枠（`sponsor_schedules` の固定 MP3）と重なった場合は案件が優先される。詳細は `docs/OVERVIEW.md` §6.3・§7.4。
+
+---
+
+## クローズドテスト（オンライン先行確認）
+
+ローカル確認が済んだら、まず **限定公開のオンライン環境**で確認します。
+`closed-test` ブランチとしてデプロイすると `https://closed-test.kiki-mimi-cafe.pages.dev` が払い出され、本番ドメインはまだ触りません。
+
+```bash
+# 1) Cloudflare へログイン（ブラウザが開く）
+npx wrangler login
+
+# 2) D1 / R2 を作成し、wrangler.toml の database_id / bucket_name を実値へ
+npx wrangler d1 create kikimimi
+npx wrangler r2 bucket create kikimimi-media
+
+# 3) リモート DB にスキーマとシード（キャスト設定・システム設定）を投入
+npm run db:schema:remote
+npm run db:seed:remote
+
+# 4) Pages プロジェクト作成（初回のみ）＋ Internal API のトークン
+npm run pages:project:create
+npx wrangler pages secret put INTERNAL_TOKEN --project-name kiki-mimi-cafe
+
+# 5) クローズドテスト用にデプロイ
+npm run pages:deploy:closed
+
+# 6) 確認
+curl -s  https://closed-test.kiki-mimi-cafe.pages.dev/api/current | head -c 400
+curl -sI https://closed-test.kiki-mimi-cafe.pages.dev/ | grep -i x-robots-tag
+curl -s  https://closed-test.kiki-mimi-cafe.pages.dev/robots.txt
+```
+
+**クローズドテスト中の保護（設定不要・自動）**
+
+| 仕組み | 動き |
+| --- | --- |
+| `functions/_middleware.ts` | `PRODUCTION_HOST` と一致しないホストの全レスポンスに `X-Robots-Tag: noindex, nofollow` を付与 |
+| `functions/robots.txt.ts` | 本番以外は `Disallow: /`、本番ホストのみ `Allow: /` を返す |
+| `wrangler.toml` の `PRODUCTION_HOST` | `kikimimi.lifewarelab.com`。**カスタムドメインを変えたらここも変える**（未設定なら全ホスト noindex の安全側） |
+| `public/_headers` | `nosniff` / `X-Frame-Options: DENY` などの静的配信ヘッダ |
+
+さらに URL 自体を限定したい場合は、Cloudflare Zero Trust の **Access** で
+`closed-test.kiki-mimi-cafe.pages.dev` にアプリケーションを作成し、メール許可リストのポリシーを付けます（無料枠 50 ユーザー）。
+
+**本番公開時の手順**
+
+```bash
+npm run pages:deploy:prod      # branch=main → 本番デプロイ
+```
+
+1. Pages のカスタムドメインに `kikimimi.lifewarelab.com` を追加（DNS は同アカウントの `lifewarelab.com` ゾーン）
+2. `PRODUCTION_HOST` が実際のドメインと一致していることを確認（一致しないと本番でも noindex になる）
+3. 余裕があれば Access のポリシーを外す（`*.pages.dev` は noindex のままなので直接アクセスは残る点に注意）
+
+> `INTERNAL_TOKEN` は Pages の Secret と GitHub Secrets に**同じ値**を入れます。未設定の場合 `/internal/*` はすべて拒否（fail-closed）され、生成バッチが台本を保存できません。
+
+## 設計方針（公開リポジトリの前提）
+
+- **キャラクターは属性名で表示**する（例:「若い男性」「落ち着いた女性」）。属性名は枠ごとに生成側が決め（`meta.attributes`）、1時間の枠内では変わりません。作中に VOICEVOX の話者名は出さず、クレジット欄にのみ表記します。
+- **シナリオの方向性**: 10〜15分ごとの小話の詰め合わせ／中庸〜ポジティブ寄り／不快・差別・マウント表現なし。入店時は `* 隣の席の気配に耳を澄ませています *` に続けて、その枠の空気感を1行だけ表示します（方針の詳細は非公開ドキュメントで管理）。
+- **プロンプト・人格・NG ワード・VOICEVOX の話者割当は D1 にのみ保存**します。`schema.sql` は DDL のみ、実データは Git 管理外の `seed/seed.sql` から投入します。
+- GitHub Actions のログには `[INFO] slot=... status=done` 等のステータスのみを出し、プロンプトやキャスト設定は出力しません。
+
+## クレジット
+
+- 音声合成: [VOICEVOX](https://voicevox.hiroshiba.jp/)（各キャラクターの規約に従います）
+  - 画面表記: `VOICEVOX:青山龍星 / 玄野武宏 / 白上虎太郎 / 九州そら / 春日部つむぎ / 雨晴はう`
+- 効果音: [Pixabay](https://pixabay.com/)（詳細は `public/sounds/CREDITS.md`）
+- ホスティング: Cloudflare Pages / D1 / R2, GitHub Actions, Google Gemini API
+- 運営: [LifeWareLab](https://lifewarelab.com/)（フッターはロゴ `public/img/lifewarelab-logo.svg` のみ。URL のテキスト表記は置かず、ロゴ自体をリンクにしている）
+
+## ご案内ページ
+
+`public/` 配下に以下の静的ページがあります（本文は `scripts/gen_pages.py` で生成、`npm run pages:build` で再生成）。
+
+| パス | 内容 |
+| --- | --- |
+| `about.html` | KIKI-MIMIについて（コンセプト・名前の由来・楽しみ方・仕組み・クレジット・運営） |
+| `terms.html` | 利用規約 |
+| `privacy.html` | プライバシーポリシー |
+| `disclaimer.html` | 免責事項 |
+
+## アイコン / ファビコン
+
+配布用のアイコン一式は **`kiki-mimi icon.svg` と `favicon.ico`（リポジトリ直下）から生成**します。手作業でサイズ違いを作らないでください。
+
+```bash
+npm run icons:build   # = node scripts/build_icons.mjs（sharp を使用）
+```
+
+| 出力 | 用途 |
+| --- | --- |
+| `public/favicon.ico` | ブラウザのタブ（16/24/32/48/64/128/256 の 7 サイズ入り。元 ICO のコピー） |
+| `public/apple-touch-icon.png` | iOS のホーム画面（180×180。透過は背景色 `#18120D` で埋める） |
+| `public/img/icon-32.png` | タブ・ブックマークの高解像度向け |
+| `public/img/icon-192.png` / `icon-512.png` | Android・PWA（`purpose: any`） |
+| `public/img/icon-maskable-512.png` | Android のアダプティブアイコン（`purpose: maskable`。外周 10% を内側に寄せてセーフゾーンを確保） |
+| `public/site.webmanifest` | PWA マニフェスト（名前・テーマ色 `#18120D`・上記アイコン） |
+
+- `<head>` に読み込むタグは 5 ページ共通で次の 6 行（`index.html` と `scripts/gen_pages.py` の `page_head()` に入れてあります）:
+  ```html
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="/img/icon-32.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="/img/icon-192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/site.webmanifest">
+  <meta name="theme-color" content="#18120D">
+  ```
+- キャッシュは `public/_headers` で指定（`/favicon.ico`・`/apple-touch-icon.png`・`/img/*` は 24 時間、`/site.webmanifest` は 1 時間＋`application/manifest+json`）
+- アイコンを差し替えるときは元ファイルを置き換えて `npm run icons:build` → `git status` で `public/` の生成物を確認 → コミット（生成物もリポジトリに含めます）
+
+## アクセス解析（Google Analytics 4）
+
+測定IDを入れるのは **`public/js/analytics.js` の 1 行だけ**です。全ページ（`index.html` と生成した 4 ページ）が同じファイルを `defer` で読み込みます。
+
+```js
+// public/js/analytics.js
+const GA_MEASUREMENT_ID = 'G-XXXXXXXXXX';   // ← GA4 の測定IDに置き換える（例: 'G-ABC123XYZ9'）
+```
+
+- **測定IDの場所:** GA4 管理画面 → 管理 → データストリーム → ウェブ → 「測定ID」（`G-` で始まる ID。`UA-` のユニバーサル アナリティクスは不可）
+- **未設定でも安全:** プレースホルダ（`G-XXXXXXXXXX`）のまま／空文字なら、タグを読み込まないだけで 404 も警告も出ません
+- **ローカルは計測しない:** `localhost` / `127.0.0.1` では自動的に無効（開発中のデータ混入を防ぐ）
+- **計測するホストの制御:** `GA_ALLOWED_HOSTS = []`（既定 = localhost 以外すべて）。本番ドメインだけで計測したい場合は `['kikimimi.lifewarelab.com']` を設定
+- **ページを増やすとき:** `<head>` に `<script src="./js/analytics.js" defer></script>` を 1 行足す（`scripts/gen_pages.py` の `page_head()` は対応済み）
+- **表記:** `privacy.html` の「5. 外部サービスの利用」「6. Cookie・アクセス解析・広告について」に GA4・Cookie・オプトアウトを記載済み。解析ツールを変えたらこの記載も更新すること
+- 測定IDは計測タグとして HTML に載る公開情報です（秘匿扱い不要）。`G-` ID を知っていれば誰でもイベントを送れる点だけ留意
+
+## ライセンス
+
+コードは MIT 相当の扱いを想定していますが、音声・効果音・キャラクターには各提供元のライセンスが適用されます。

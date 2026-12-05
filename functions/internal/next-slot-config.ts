@@ -1,0 +1,330 @@
+/* =========================================================
+ * POST /internal/next-slot-config
+ * ---------------------------------------------------------
+ * GitHub Actions（音声生成バッチ）専用。Bearer 認証必須。
+ * 指定枠の生成に必要な「秘匿プロンプト・人格・音声パラメータ」を
+ * D1 から取得して返す。プロンプトはリポジトリにもログにも出さない。
+ *
+ * 生成しない枠（`skipGeneration: true`）は 3 種類。呼び出し側は
+ * status / plan.kind を見て complete-slot を呼ぶかどうかを変える。
+ *   - maintenance … system_configs.maintenance_mode = 'true'（全枠停止）
+ *   - paused      … slot_plans.kind = 'rest'（その枠だけ休止）
+ *   - sponsor     … sponsor_schedules（固定 MP3 を確定するだけ）
+ * ========================================================= */
+
+import { isAuthorized } from '../_lib/auth';
+import { pickCastSize, selectCast, type CastSelection } from '../_lib/casting';
+import { DEFAULT_REST_MESSAGE, normalizeMessage, readMaintenance } from '../_lib/config';
+import {
+  errorResponse,
+  jsonResponse,
+  methodNotAllowed,
+  NO_STORE,
+  parseJsonBody,
+  unauthorizedResponse,
+} from '../_lib/http';
+import { SFX_KEYS } from '../_lib/sfx';
+import {
+  isValidSlot,
+  jstDateKey,
+  nextSlot,
+  slotEndMs,
+  slotFromMs,
+  slotStartMs,
+  SLOT_DURATION_MS,
+  timeOfDay,
+} from '../_lib/time';
+import type { BroadcastLogRow, CharacterRow, Env, SlotPlanRow, SponsorRow } from '../_lib/types';
+
+interface NextSlotRequest {
+  slot?: string;
+}
+
+interface ConfigRow {
+  config_key: string;
+  config_value: string;
+}
+
+interface TtsSettings {
+  format: string;
+  bitrateKbps: number;
+  channels: number;
+}
+
+const DEFAULT_TTS: TtsSettings = { format: 'mp3', bitrateKbps: 64, channels: 1 };
+
+export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
+  if (request.method !== 'POST') return methodNotAllowed('POST');
+  if (!isAuthorized(request, env)) return unauthorizedResponse();
+  if (!env || !env.DB) return errorResponse(503, 'database_not_configured');
+
+  const body = (await parseJsonBody<NextSlotRequest>(request)) ?? {};
+  const slot = resolveSlot(body.slot);
+  if (!slot) return errorResponse(400, 'invalid_slot');
+
+  const slotStart = slotStartMs(slot);
+
+  try {
+    // 0) メンテナンス中は「記録も生成もしない」で即返す（attempts を汚さない）
+    const maintenance = await readMaintenance(env);
+    if (maintenance.active) {
+      return noStoreJson({
+        ok: true,
+        slot,
+        status: 'maintenance',
+        skipGeneration: true,
+        maintenance: true,
+        message: maintenance.message,
+        // 自動停止（クォータ枯渇など）の解除予定。手動停止なら null。
+        maintenanceUntil: maintenance.until,
+      });
+    }
+
+    const existing = await env.DB.prepare(
+      'SELECT slot, cast_ids, r2_mp3_key, r2_meta_key, r2_log_key, is_sponsor, status, attempts FROM broadcast_logs WHERE slot = ?'
+    )
+      .bind(slot)
+      .first<BroadcastLogRow>();
+
+    if (existing && existing.status === 'done') {
+      return noStoreJson({ ok: true, slot, alreadyGenerated: true, status: 'done' });
+    }
+
+    // 枠プラン（テーマ／台本／休止）。1 枠 1 行・is_active=0 は予約キャンセル扱い。
+    const plan = await env.DB.prepare(
+      'SELECT target_slot, kind, theme, brief, script_text, message, pr_label, is_active ' +
+        'FROM slot_plans WHERE target_slot = ? AND is_active = 1'
+    )
+      .bind(slot)
+      .first<SlotPlanRow>();
+
+    // 休止枠: 生成せず、プレイヤーへ出す一文だけ返す（broadcast_logs も作らない）
+    if (plan && plan.kind === 'rest') {
+      return noStoreJson({
+        ok: true,
+        slot,
+        status: 'paused',
+        skipGeneration: true,
+        maintenance: false,
+        message: normalizeMessage(plan.message, DEFAULT_REST_MESSAGE),
+        plan: serializePlan(plan),
+      });
+    }
+
+    const sponsor = await env.DB.prepare(
+      'SELECT target_slot, r2_mp3_key, r2_json_key, pr_label FROM sponsor_schedules WHERE target_slot = ? AND is_active = 1'
+    )
+      .bind(slot)
+      .first<SponsorRow>();
+
+    // 次の枠が案件かどうか（直前の枠を「心穏やかなトーン」で締めるために使う）
+    const followingSlot = nextSlot(slot);
+    const nextSponsor = await env.DB.prepare(
+      'SELECT target_slot FROM sponsor_schedules WHERE target_slot = ? AND is_active = 1'
+    )
+      .bind(followingSlot)
+      .first<{ target_slot: string }>();
+
+    // 生成開始を記録（二重実行・再実行の追跡用）
+    await env.DB.prepare(
+      "INSERT INTO broadcast_logs (slot, cast_ids, status, attempts, is_sponsor) VALUES (?, '[]', 'pending', 1, ?) " +
+        'ON CONFLICT(slot) DO UPDATE SET attempts = broadcast_logs.attempts + 1'
+    )
+      .bind(slot, sponsor ? 1 : 0)
+      .run();
+
+    const claim = await env.DB.prepare('SELECT attempts FROM broadcast_logs WHERE slot = ?')
+      .bind(slot)
+      .first<{ attempts: number }>();
+
+    const previous = await env.DB.prepare(
+      'SELECT cast_ids FROM broadcast_logs WHERE slot < ? ORDER BY slot DESC LIMIT 1'
+    )
+      .bind(slot)
+      .first<{ cast_ids: string }>();
+
+    const characters = await env.DB.prepare(
+      'SELECT id, display_name, gender, age_group, role_hint, attribute_hint, voicevox_speaker_id, voicevox_style_id, ' +
+        'voicevox_credit_name, speed_scale, intonation_scale, volume_scale, persona_prompt ' +
+        'FROM characters WHERE is_active = 1 ORDER BY sort_order'
+    ).all<CharacterRow>();
+
+    const configs = await env.DB.prepare('SELECT config_key, config_value FROM system_configs').all<ConfigRow>();
+    const configMap = new Map((configs.results ?? []).map((row) => [row.config_key, row.config_value]));
+
+    const pool = characters.results ?? [];
+    const selection: CastSelection = sponsor
+      ? { cast: [], reusedIds: [] }
+      : selectCast(pool, pickCastSize(), parseIdList(previous?.cast_ids));
+
+    const tts = parseTts(configMap.get('tts_settings'));
+    const isSponsor = Boolean(sponsor);
+
+    return noStoreJson({
+      ok: true,
+      slot,
+      nextSlot: followingSlot,
+      slotStartMs: slotStart,
+      slotStartUnix: Math.floor(slotStart / 1000),
+      slotEndUnix: Math.floor(slotEndMs(slot) / 1000),
+      durationSec: SLOT_DURATION_MS / 1000,
+      timeOfDay: timeOfDay(slot),
+      nextIsSponsor: Boolean(nextSponsor),
+      alreadyGenerated: false,
+      attempts: claim?.attempts ?? 1,
+      skipGeneration: isSponsor,
+      isSponsor,
+      maintenance: false,
+      // 枠プラン（テーマ／台本）。休止は上で早期 return 済みなのでここでは null か theme/script。
+      plan: plan ? serializePlan(plan) : null,
+      sponsor: sponsor
+        ? { mp3Key: sponsor.r2_mp3_key, jsonKey: sponsor.r2_json_key, prLabel: sponsor.pr_label }
+        : null,
+      delivery: {
+        mp3Key: sponsor ? sponsor.r2_mp3_key : `audio/${slot}.mp3`,
+        metaKey: sponsor ? sponsor.r2_json_key : `meta/${slot}.json`,
+        logKey: `logs/${jstDateKey(slotStart)}/${slot}.txt`,
+      },
+      peopleCount: selection.cast.length,
+      reusedIds: selection.reusedIds,
+      cast: selection.cast.map((character) => ({
+        id: character.id,
+        name: character.display_name,
+        gender: character.gender,
+        ageGroup: character.age_group,
+        roleHint: character.role_hint,
+        attributeHint: character.attribute_hint,
+        voicevox: {
+          speakerId: character.voicevox_speaker_id,
+          styleId: character.voicevox_style_id,
+          speedScale: character.speed_scale,
+          intonationScale: character.intonation_scale,
+          volumeScale: character.volume_scale,
+        },
+        persona: character.persona_prompt,
+      })),
+      // 案件枠は生成しないため、秘匿プロンプトは返さない（最小権限）
+      config: isSponsor
+        ? null
+        : {
+            basePrompt: configMap.get('base_prompt') ?? null,
+            styleRules: configMap.get('style_rules') ?? null,
+            ngWords: configMap.get('ng_words') ?? null,
+            // 旧キー（seasonal_topics）も読めるようにしておく
+            topicSeeds: configMap.get('topic_seeds') ?? configMap.get('seasonal_topics') ?? null,
+            // 枠プラン（テーマ／台本の差し込み）。無ければ null。
+            theme: plan?.kind === 'theme' ? plan.theme ?? null : null,
+            brief: plan?.kind === 'theme' ? plan.brief ?? null : null,
+            scriptText: plan?.kind === 'script' ? plan.script_text ?? null : null,
+            tts,
+          },
+      metaContract: buildMetaContract(slot, selection.cast, sponsor?.r2_json_key ?? undefined, plan),
+    });
+  } catch {
+    return errorResponse(500, 'internal_error');
+  }
+};
+
+/* ---------------------------------------------------------
+ * 内部処理
+ * ------------------------------------------------------- */
+
+function noStoreJson(payload: unknown): Response {
+  return jsonResponse(payload, 200, { 'cache-control': NO_STORE });
+}
+
+/** body の slot を検証。未指定なら「次の正時枠」を返す */
+function resolveSlot(value: unknown): string | null {
+  if (value === undefined || value === null || value === '') {
+    return nextSlot(slotFromMs(Date.now()));
+  }
+  return isValidSlot(value) ? value : null;
+}
+
+function parseIdList(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseTts(raw: string | undefined): TtsSettings {
+  if (!raw) return DEFAULT_TTS;
+  try {
+    const parsed = JSON.parse(raw) as Partial<TtsSettings>;
+    return {
+      format: typeof parsed.format === 'string' && parsed.format ? parsed.format : DEFAULT_TTS.format,
+      bitrateKbps: Number.isFinite(parsed.bitrateKbps)
+        ? Number(parsed.bitrateKbps)
+        : DEFAULT_TTS.bitrateKbps,
+      channels: Number.isFinite(parsed.channels) ? Number(parsed.channels) : DEFAULT_TTS.channels,
+    };
+  } catch {
+    return DEFAULT_TTS;
+  }
+}
+
+/** public/js/audio-engine.js の SFX_FILES と一致（未定義の sound は無音スキップ） */
+
+/** 生成スクリプトとフロントの共通契約（meta/{slot}.json） */
+function buildMetaContract(
+  slot: string,
+  cast: CharacterRow[],
+  metaKey = `meta/${slot}.json`,
+  plan: SlotPlanRow | null = null
+) {
+  const firstSpeaker = cast[0]?.id ?? 'young_man';
+  const attributeExample = cast[0]?.display_name ?? '若い男性';
+  const notes = [
+    'sceneNote は 30〜50 文字の1文。入店時に「* 隣の席の気配に耳を澄ませています *」の直後に脚注として流れる（あらすじ・ネタバレ不要）。',
+    'attributes は cast 全員分を用意し、枠内では変更しない（途中入店でも誰が話しているか分かるように）。属性は固定せず、その枠の設定と声質に合うものを選ぶ。',
+    'lines[].t / se[].t は枠内の絶対秒（0〜3600）。',
+    'speaker_id は characters.id（属性スラッグ）。字幕に出るのは attributes の値（無ければ characters.display_name）。',
+    'sound は soundKeys のいずれか。未定義キーは無音スキップで字幕だけ出る。',
+    'se は 1 時間あたり 10〜20 個まで。会話の邪魔にならない位置（沈黙の直前など）に置く。',
+    '構成は 10〜15 分の小話 3〜4 本の詰め合わせ。各小話にプチオチ（着地・余韻）を置き、大逆転や強いギャグは使わない。',
+    '1人（電話）の枠は相手の返答待ちの間を入れ、オチは「勘違いに気づいて照れる」等の穏やかな着地か、オチなしの余韻で終える。',
+    '次の枠が案件（nextIsSponsor = true）の場合は、枠の後半から心穏やかなトーンにして余韻で締める。',
+  ];
+
+  if (plan?.kind === 'theme' && plan.theme) {
+    notes.push(
+      'この枠はお題の指定あり。お題には自然に触れ、説明・講義口調にはしない。お題から外れた日常の雑談を挟んでもよい。'
+    );
+  }
+  if (plan?.kind === 'script' && plan.script_text) {
+    notes.push('この枠は台本の指定あり。台本の内容・順序を変えず、話者と間（ま）だけ自然に整える。');
+  }
+
+  return {
+    version: 1,
+    key: metaKey,
+    example: {
+      slot,
+      durationSec: 3600,
+      sceneNote: '夕方の窓際で、若い男性と女子高生が帰り道のことをぼんやり話しています',
+      cast: cast.map((character) => character.id),
+      attributes: { [firstSpeaker]: attributeExample },
+      lines: [{ t: 12.5, speaker_id: firstSpeaker, text: '……ここ、静かでいいですね。' }],
+      se: [{ t: 30.2, sound: 'cup_put', label: 'カップを置く音' }],
+    },
+    soundKeys: [...SFX_KEYS],
+    notes,
+  };
+}
+
+/** 枠プランのうち生成バッチへ渡してよい項目だけを返す（note は出さない） */
+function serializePlan(plan: SlotPlanRow) {
+  return {
+    kind: plan.kind,
+    theme: plan.theme,
+    brief: plan.brief,
+    scriptText: plan.kind === 'script' ? plan.script_text : null,
+    prLabel: plan.pr_label,
+  };
+}

@@ -1,0 +1,80 @@
+name: CI
+
+# 秘匿情報を一切使わない検証のみ（PR / main push）。
+# 型チェック・JS 構文・Python 構文・meta 契約のセルフテストを回す。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: 依存関係
+        run: npm ci
+
+      - name: 型チェック（Pages Functions）
+        run: npx tsc --noEmit
+
+      - name: フロントの構文チェック
+        run: |
+          node --check public/js/app.js
+          node --check public/js/audio-engine.js
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Python 構文チェック
+        run: python -m py_compile scripts/normalize_sfx.py scripts/validate_meta.py scripts/generate.py
+
+      - name: meta バリデータのセルフテスト
+        run: |
+          python scripts/validate_meta.py --help > /dev/null
+          python - <<'PY'
+          import json, subprocess, sys, tempfile, pathlib
+
+          # 正常系: 契約を満たす最小の meta が exit 0 になること
+          good = {
+              "slot": "2026-12-05T14:00",
+              "sceneNote": "夕方の窓際で、若い男性と女子高生が帰り道のことを話しています",
+              "cast": ["young_man", "plain_woman"],
+              "attributes": {"young_man": "若い男性", "plain_woman": "女子高生"},
+              "lines": [
+                  {"t": 12.5, "speaker_id": "young_man", "text": "……ここ、静かでいいですね。"},
+                  {"t": 18.0, "speaker_id": "plain_woman", "text": "ですね。ちょっと座ってきます。"},
+              ],
+              "se": [{"t": 30.2, "sound": "cup_put", "label": "カップを置く音"}],
+          }
+          # 異常系: 未定義の効果音キーは exit 1 になること
+          bad = json.loads(json.dumps(good))
+          bad["se"] = [{"t": 30.2, "sound": "chair_scrape", "label": "椅子を引く音"}]
+
+          tmp = pathlib.Path(tempfile.mkdtemp())
+          (tmp / "good.json").write_text(json.dumps(good, ensure_ascii=False), encoding="utf-8")
+          (tmp / "bad.json").write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
+
+          good_code = subprocess.run([sys.executable, "scripts/validate_meta.py", "--meta", str(tmp / "good.json")]).returncode
+          bad_code = subprocess.run([sys.executable, "scripts/validate_meta.py", "--meta", str(tmp / "bad.json")]).returncode
+
+          print(f"good={good_code} bad={bad_code}")
+          if good_code != 0 or bad_code != 1:
+              sys.exit("validate_meta.py の終了コードが想定と違います（good=0 / bad=1 期待）")
+          PY

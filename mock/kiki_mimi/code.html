@@ -1,0 +1,663 @@
+<!DOCTYPE html><html lang="ja"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>KIKI-MIMI｜聞き耳カフェ メアリー — Cafe Mary</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'primary': '#FFB778',
+        'on-primary': '#4C2700',
+        'primary-container': '#C9823E',
+        'on-primary-container': '#2E1500',
+        'secondary': '#E9BE9B',
+        'on-secondary': '#452A11',
+        'secondary-container': '#452A11',
+        'on-secondary-container': '#FFDCC1',
+        'background': '#18120D',
+        'on-background': '#EEE0D7',
+        'surface': '#18120D',
+        'surface-container-low': '#211A15',
+        'surface-container': '#251E19',
+        'surface-container-high': '#302923',
+        'surface-container-highest': '#3B332D',
+        'on-surface': '#EEE0D7',
+        'on-surface-variant': '#D7C3B4',
+        'outline': '#A08D80',
+        'outline-variant': '#524439',
+        'error': '#FFB4AB',
+        'on-error': '#690005',
+      },
+      borderRadius: {
+        'sm': '6px',
+        'DEFAULT': '12px',
+        'md': '14px',
+        'lg': '18px',
+        'xl': '24px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '16px',
+        'gutter-lg': '24px',
+        'gutter-xl': '32px',
+        'section': '40px',
+        'page-margin': '24px',
+      },
+      fontFamily: {
+        'display': ['"Shippori Mincho"', 'sans-serif'],
+        'headline': ['"Shippori Mincho"', 'sans-serif'],
+        'title': ['"Noto Sans JP"', 'sans-serif'],
+        'body': ['"Noto Sans JP"', 'sans-serif'],
+        'label': ['"Noto Sans JP"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '44px', letterSpacing: '2.5px', fontWeight: '500' }],
+        'display-lg-mobile': ['30px', { lineHeight: '38px', letterSpacing: '2px', fontWeight: '500' }],
+        'headline-lg': ['22px', { lineHeight: '34px', letterSpacing: '0.5px', fontWeight: '500' }],
+        'headline-md': ['18px', { lineHeight: '30px', letterSpacing: '0.4px', fontWeight: '500' }],
+        'title-md': ['15px', { lineHeight: '22px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'body-lg': ['17px', { lineHeight: '30px', letterSpacing: '0.3px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '22px', letterSpacing: '0.1px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '18px', letterSpacing: '0.2px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0.5px', fontWeight: '500' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.4px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '16px', letterSpacing: '0.5px', fontWeight: '400' }],
+        'mono-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.5px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '180ms',
+        'surface-enter': '350ms',
+        'dialogue-fade': '450ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'dialogue-fade': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'dialogue-fade': 'cubic-bezier(0.22, 1, 0.36, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Noto+Sans+JP:wght@400;500&amp;family=Shippori+Mincho:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+
+    @keyframes fadeSlideUp {
+      from {
+        opacity: 0;
+        transform: translateY(8px);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    .animate-dialogue-in {
+      animation: fadeSlideUp 450ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    }
+
+    @keyframes softPulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+
+    .animate-live-dot {
+      animation: softPulse 2.4s ease-in-out infinite;
+    }
+
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 14px;
+      height: 14px;
+      border-radius: 9999px;
+      background: #FFB778;
+      cursor: pointer;
+      border: 2px solid #251E19;
+    }
+
+    input[type="range"]::-moz-range-thumb {
+      width: 14px;
+      height: 14px;
+      border-radius: 9999px;
+      background: #FFB778;
+      cursor: pointer;
+      border: 2px solid #251E19;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased selection:bg-primary/20 selection:text-primary">
+
+  <!-- Root Wrapper: Mobile-first full-bleed, centered slim card on desktop -->
+  <div class="min-h-[884px] w-full bg-surface flex flex-col items-center justify-center sm:p-gutter-lg" data-stitch-vh="min-h-[884px]===min-h-screen">
+    <div class="w-full max-w-md min-h-[884px] sm:min-h-[820px] sm:rounded-xl sm:border sm:border-outline-variant/30 bg-surface sm:bg-surface-container-low/40 flex flex-col justify-between relative overflow-hidden" data-stitch-vh="min-h-[884px]===min-h-screen">
+
+      <!-- ========================================================= -->
+      <!-- STATE 1: 入店前（初期画面 / Entrance Screen）              -->
+      <!-- ========================================================= -->
+      <section id="state-entrance" class="flex-1 flex flex-col justify-between px-gutter-lg py-gutter-xl transition-opacity duration-surface-enter ease-surface-enter">
+        <!-- Top spacer for balanced vertical rhythm -->
+        <div class="flex items-center justify-center pt-gutter-md">
+          <span class="font-mono text-mono-sm text-outline tracking-widest uppercase" data-design-text-token="mono-sm">24H OPEN</span>
+        </div>
+
+        <!-- Center Branding & Sound Pre-settings -->
+        <div class="flex flex-col items-center gap-section my-auto py-gutter-lg">
+          <!-- Brand Mark & Titles: Kissaten Signboard Plaque -->
+          <div class="w-full flex flex-col items-center">
+            <!-- Hanging Bracket Motif -->
+            <div class="flex flex-col items-center" aria-hidden="true">
+              <span class="w-2 h-2 rounded-full border border-primary/60 bg-surface"></span>
+              <span class="w-px h-3 bg-outline-variant/70"></span>
+            </div>
+
+            <!-- Signboard Plaque -->
+            <div class="relative w-full rounded-lg bg-surface-container-low border border-outline-variant/70 px-gutter-lg py-gutter-lg flex flex-col items-center text-center gap-gutter-xs">
+              <!-- Inner Brass-Style Hairline Frame -->
+              <div class="absolute inset-1.5 rounded-md border border-primary/25 pointer-events-none" aria-hidden="true"></div>
+
+              <!-- Four Corner Rivets -->
+              <span class="absolute top-3 left-3 w-1.5 h-1.5 rounded-full bg-primary/45 pointer-events-none" aria-hidden="true"></span>
+              <span class="absolute top-3 right-3 w-1.5 h-1.5 rounded-full bg-primary/45 pointer-events-none" aria-hidden="true"></span>
+              <span class="absolute bottom-3 left-3 w-1.5 h-1.5 rounded-full bg-primary/45 pointer-events-none" aria-hidden="true"></span>
+              <span class="absolute bottom-3 right-3 w-1.5 h-1.5 rounded-full bg-primary/45 pointer-events-none" aria-hidden="true"></span>
+
+              <div class="w-10 h-10 rounded-full bg-surface-container border border-primary/30 flex items-center justify-center text-primary mb-gutter-xs">
+                <span class="material-symbols-outlined text-[20px]" aria-hidden="true">local_cafe</span>
+              </div>
+              <h1 class="font-display text-display-lg-mobile sm:text-display-lg text-on-surface tracking-widest" data-design-text-token="display-lg-mobile">
+                KIKI-MIMI
+              </h1>
+              <div class="flex items-center gap-gutter-sm w-40 my-gutter-xs" aria-hidden="true">
+                <span class="h-px flex-1 bg-primary/35"></span>
+                <span class="w-1 h-1 rounded-full bg-primary/60"></span>
+                <span class="h-px flex-1 bg-primary/35"></span>
+              </div>
+              <p class="font-headline text-headline-md text-secondary text-balance" data-design-text-token="headline-md">
+                聞き耳カフェ メアリー
+              </p>
+              <p class="font-body text-body-sm text-outline tracking-wide mt-gutter-xs" data-design-text-token="body-sm">
+                Cafe Mary — 24/7 Overheard AI Chatter
+              </p>
+            </div>
+          </div>
+
+          <!-- Initial Sound Toggles -->
+          <div class="w-full flex flex-col gap-gutter-sm">
+            <!-- Toggle 1: Dialogue Voice -->
+            <label data-component-id="toggle-label" data-component-type="toggle" data-component-variant="with-label" class="flex w-full items-center justify-between gap-gutter-md px-gutter-md py-gutter-md rounded bg-surface-container-low border border-outline-variant/40 cursor-pointer hover:bg-surface-container transition-colors duration-state-change">
+              <span data-design-text-token="body-md" class="font-body text-body-md text-on-surface">隣の席の会話（音声）</span>
+              <button id="entrance-toggle-voice" type="button" role="switch" aria-checked="true" aria-label="隣の席の会話（音声）" class="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full bg-primary p-0.5 transition-colors duration-state-change ease-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+                <span class="pointer-events-none inline-block h-5 w-5 translate-x-5 rounded-full bg-on-primary transition-transform duration-state-change ease-state-change"></span>
+              </button>
+            </label>
+
+            <!-- Toggle 2: Ambience & SFX -->
+            <label data-component-id="toggle-label" data-component-type="toggle" data-component-variant="with-label" class="flex w-full items-center justify-between gap-gutter-md px-gutter-md py-gutter-md rounded bg-surface-container-low border border-outline-variant/40 cursor-pointer hover:bg-surface-container transition-colors duration-state-change">
+              <span data-design-text-token="body-md" class="font-body text-body-md text-on-surface">店内の環境音・効果音</span>
+              <button id="entrance-toggle-ambience" type="button" role="switch" aria-checked="true" aria-label="店内の環境音・効果音" class="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full bg-primary p-0.5 transition-colors duration-state-change ease-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+                <span class="pointer-events-none inline-block h-5 w-5 translate-x-5 rounded-full bg-on-primary transition-transform duration-state-change ease-state-change"></span>
+              </button>
+            </label>
+          </div>
+
+          <!-- Primary CTA: 席に着く -->
+          <div class="w-full pt-gutter-xs">
+            <button id="btn-take-seat" data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" type="button" class="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-md rounded-md bg-primary text-on-primary font-label text-label-lg transition-colors duration-state-change ease-state-change hover:bg-secondary active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+              <span class="material-symbols-outlined text-[20px]" aria-hidden="true">chair</span>
+              <span data-design-text-token="label-lg">席に着く</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Entrance Footer -->
+        <footer class="text-center pb-gutter-xs">
+          <p class="font-body text-body-sm text-outline" data-design-text-token="body-sm">
+            AIによる24時間自動生成プロジェクト
+          </p>
+        </footer>
+      </section>
+
+      <!-- ========================================================= -->
+      <!-- STATE 2: 着席中（再生画面 / Seated Radio Screen）          -->
+      <!-- ========================================================= -->
+      <section id="state-seated" class="hidden flex-1 flex flex-col justify-between transition-opacity duration-surface-enter ease-surface-enter">
+
+        <!-- Header -->
+        <header class="flex items-center justify-between px-gutter-lg pt-gutter-lg pb-gutter-md border-b border-outline-variant/25">
+          <div class="relative inline-flex items-center gap-gutter-sm px-gutter-md py-gutter-xs rounded-sm bg-surface-container-low border border-outline-variant/60">
+            <span class="absolute inset-0.5 rounded-sm border border-primary/20 pointer-events-none" aria-hidden="true"></span>
+            <span class="w-1 h-1 rounded-full bg-primary/45 shrink-0" aria-hidden="true"></span>
+            <span class="material-symbols-outlined text-[16px] text-primary shrink-0" aria-hidden="true">local_cafe</span>
+            <div class="flex flex-col">
+              <span class="font-display text-headline-md text-on-surface tracking-widest leading-tight" data-design-text-token="headline-md">KIKI-MIMI</span>
+              <span class="font-body text-body-sm text-outline" data-design-text-token="body-sm">聞き耳カフェ メアリー</span>
+            </div>
+            <span class="w-1 h-1 rounded-full bg-primary/45 shrink-0" aria-hidden="true"></span>
+          </div>
+
+          <div class="flex items-center gap-gutter-sm">
+            <span id="live-clock" class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">22:14</span>
+            <span data-component-id="badge-status" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-gutter-sm py-gutter-xs rounded-full bg-surface-container-high border border-outline-variant/50 text-primary">
+              <span class="h-1.5 w-1.5 rounded-full bg-primary animate-live-dot" aria-hidden="true"></span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm tracking-wider">ON AIR</span>
+            </span>
+          </div>
+        </header>
+
+        <!-- Conditional PR Banner (Hidden by default, shown only during sponsor slot) -->
+        <div id="pr-banner" class="hidden px-gutter-lg pt-gutter-md flex justify-center">
+          <span data-component-id="badge-pr" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-surface-container-low border border-outline-variant/40 text-on-surface-variant">
+            <span id="pr-banner-text" data-design-text-token="label-md" class="font-label text-label-md">PR: 琥珀堂珈琲店 提供</span>
+          </span>
+        </div>
+
+        <!-- Real-time Overheard Subtitle Stage -->
+        <main class="flex-1 flex flex-col justify-center px-gutter-lg py-gutter-xl gap-gutter-lg overflow-hidden" aria-live="polite">
+          <!-- Faded Previous Lines (1-2 utterances) -->
+          <div id="subtitle-history" class="flex flex-col gap-gutter-md min-h-[96px] justify-end">
+            <!-- Populated dynamically by JS -->
+          </div>
+
+          <!-- Subtle Divider -->
+          <div class="w-8 h-px bg-outline-variant/40 mx-auto"></div>
+
+          <!-- Current Active Line or Sound Effect -->
+          <div id="subtitle-current" class="min-h-[120px] flex flex-col justify-start gap-gutter-sm">
+            <p class="font-body text-body-sm text-outline italic text-center" data-design-text-token="body-sm">
+              * 隣の席の気配に耳を澄ませています *
+            </p>
+          </div>
+        </main>
+
+        <!-- Bottom Fixed Sound Control Panel & Credits -->
+        <div class="bg-surface-container border-t border-outline-variant/40 px-gutter-lg pt-gutter-md pb-gutter-md flex flex-col gap-gutter-md">
+          <!-- Sound Controls -->
+          <div class="flex flex-col gap-gutter-sm">
+            <!-- Dialogue Audio Control -->
+            <div class="flex items-center gap-gutter-md">
+              <button id="seated-toggle-voice" data-component-id="toggle-standard" data-component-type="toggle" data-component-variant="standard" type="button" role="switch" aria-checked="true" aria-label="会話音声" class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full bg-primary p-0.5 transition-colors duration-state-change ease-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+                <span class="pointer-events-none inline-block h-5 w-5 translate-x-5 rounded-full bg-on-primary transition-transform duration-state-change ease-state-change"></span>
+              </button>
+              <span class="font-label text-label-md text-on-surface w-24 shrink-0" data-design-text-token="label-md">会話音声</span>
+              <input id="slider-voice" data-component-id="slider-continuous" data-component-type="slider" data-component-variant="continuous" type="range" min="0" max="100" value="80" step="1" aria-label="会話音声の音量" class="w-full h-1.5 rounded-full bg-surface-container-highest accent-primary cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+              <span id="val-voice" class="font-mono text-mono-sm text-outline tabular-nums w-7 text-right" data-design-text-token="mono-sm">80</span>
+            </div>
+
+            <!-- Ambience & SFX Control -->
+            <div class="flex items-center gap-gutter-md">
+              <button id="seated-toggle-ambience" data-component-id="toggle-standard" data-component-type="toggle" data-component-variant="standard" type="button" role="switch" aria-checked="true" aria-label="環境音・効果音" class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full bg-primary p-0.5 transition-colors duration-state-change ease-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+                <span class="pointer-events-none inline-block h-5 w-5 translate-x-5 rounded-full bg-on-primary transition-transform duration-state-change ease-state-change"></span>
+              </button>
+              <span class="font-label text-label-md text-on-surface w-24 shrink-0" data-design-text-token="label-md">環境音・効果音</span>
+              <input id="slider-ambience" data-component-id="slider-continuous" data-component-type="slider" data-component-variant="continuous" type="range" min="0" max="100" value="60" step="1" aria-label="環境音・効果音の音量" class="w-full h-1.5 rounded-full bg-surface-container-highest accent-primary cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+              <span id="val-ambience" class="font-mono text-mono-sm text-outline tabular-nums w-7 text-right" data-design-text-token="mono-sm">60</span>
+            </div>
+          </div>
+
+          <!-- Leave Seat Button -->
+          <button id="btn-leave-seat" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-sm rounded-md bg-surface-container-high text-on-surface border border-outline-variant/60 font-label text-label-md transition-colors duration-state-change ease-state-change hover:bg-surface-container-highest active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">logout</span>
+            <span data-design-text-token="label-md">席を立つ</span>
+          </button>
+
+          <!-- Mandatory VOICEVOX Footer Credits -->
+          <footer class="pt-gutter-xs border-t border-outline-variant/20 text-center">
+            <p class="font-body text-label-sm text-outline leading-relaxed text-pretty" data-design-text-token="label-sm">
+              VOICEVOX:青山龍星 / 玄野武宏 / 白上虎太郎 / 九州そら / 春日部つむぎ / 雨晴はう
+            </p>
+          </footer>
+        </div>
+
+      </section>
+
+    </div>
+  </div>
+
+  <!-- Interactive Radio & Audio Simulation Script -->
+  <script>
+    (function () {
+      // =========================================================
+      // 1. State & Configuration
+      // =========================================================
+      const state = {
+        seated: false,
+        voiceEnabled: true,
+        ambienceEnabled: true,
+        voiceVolume: 80,
+        ambienceVolume: 60,
+        currentIndex: 0,
+        timerId: null,
+        history: [],
+        audioCtx: null,
+        ambienceGain: null,
+        ambienceSource: null
+      };
+
+      // =========================================================
+      // 2. Mock Data (Mirrors expected /api/current JSON payload)
+      // =========================================================
+      const MOCK_STREAM_PAYLOAD = {
+        channel: "cafe-mary-late-night",
+        audioUrl: null, // In production, populated by /api/current
+        ambienceUrl: null,
+        events: [
+          { type: "sfx", text: "椅子を引く音", delayMs: 900, sponsor: null },
+          { type: "dialogue", speaker: "九州そら", text: "……この時間になると、やっと通りの車の音も遠くなりますね。", delayMs: 3600, sponsor: null },
+          { type: "sfx", text: "カップをソーサーに置く音", delayMs: 2400, sponsor: null },
+          { type: "dialogue", speaker: "玄野武宏", text: "ええ。雨が降り出しそうな湿気がある夜ほど、ここの深煎りは香りが立つ気がします。", delayMs: 4200, sponsor: null },
+          { type: "dialogue", speaker: "九州そら", text: "さっきマスターが淹れていたの、どちらの豆でしょう。すごく甘い香りがしました。", delayMs: 4000, sponsor: "PR: 琥珀堂珈琲店 提供" },
+          { type: "dialogue", speaker: "玄野武宏", text: "たしか、裏の棚にあるエチオピアの古いロットだと思いますよ。酸味が丸くて、夜にちょうどいい。", delayMs: 4500, sponsor: "PR: 琥珀堂珈琲店 提供" },
+          { type: "sfx", text: "小さな着信音（バイブレーション）", delayMs: 2200, sponsor: null },
+          { type: "dialogue", speaker: "春日部つむぎ", text: "あ、ごめんなさい。今の音、私かも。……あー、終電、やっぱり行っちゃったみたい。", delayMs: 4200, sponsor: null },
+          { type: "dialogue", speaker: "青山龍星", text: "急ぐ夜でもないだろう。もう一杯だけ、温かいのでも頼んでいけばいい。", delayMs: 4000, sponsor: null },
+          { type: "sfx", text: "ページをめくる音", delayMs: 2600, sponsor: null }
+        ]
+      };
+
+      // =========================================================
+      // 3. DOM References
+      // =========================================================
+      const elEntrance = document.getElementById("state-entrance");
+      const elSeated = document.getElementById("state-seated");
+      const btnTakeSeat = document.getElementById("btn-take-seat");
+      const btnLeaveSeat = document.getElementById("btn-leave-seat");
+
+      const entranceToggleVoice = document.getElementById("entrance-toggle-voice");
+      const entranceToggleAmbience = document.getElementById("entrance-toggle-ambience");
+      const seatedToggleVoice = document.getElementById("seated-toggle-voice");
+      const seatedToggleAmbience = document.getElementById("seated-toggle-ambience");
+
+      const sliderVoice = document.getElementById("slider-voice");
+      const sliderAmbience = document.getElementById("slider-ambience");
+      const valVoice = document.getElementById("val-voice");
+      const valAmbience = document.getElementById("val-ambience");
+
+      const liveClock = document.getElementById("live-clock");
+      const prBanner = document.getElementById("pr-banner");
+      const prBannerText = document.getElementById("pr-banner-text");
+      const subtitleHistory = document.getElementById("subtitle-history");
+      const subtitleCurrent = document.getElementById("subtitle-current");
+
+      // =========================================================
+      // 4. Live Clock
+      // =========================================================
+      function updateClock() {
+        const now = new Date();
+        const hh = String(now.getHours()).padStart(2, "0");
+        const mm = String(now.getMinutes()).padStart(2, "0");
+        if (liveClock) liveClock.textContent = `${hh}:${mm}`;
+      }
+      updateClock();
+      setInterval(updateClock, 15000);
+
+      // =========================================================
+      // 5. Toggle & Slider Helpers
+      // =========================================================
+      function applyToggleVisual(btn, isOn) {
+        if (!btn) return;
+        btn.setAttribute("aria-checked", String(isOn));
+        const thumb = btn.querySelector("span");
+        if (isOn) {
+          btn.classList.remove("bg-surface-container-highest", "border", "border-outline-variant/60");
+          btn.classList.add("bg-primary");
+          if (thumb) {
+            thumb.classList.remove("translate-x-0", "bg-outline");
+            thumb.classList.add("translate-x-5", "bg-on-primary");
+          }
+        } else {
+          btn.classList.remove("bg-primary");
+          btn.classList.add("bg-surface-container-highest", "border", "border-outline-variant/60");
+          if (thumb) {
+            thumb.classList.remove("translate-x-5", "bg-on-primary");
+            thumb.classList.add("translate-x-0", "bg-outline");
+          }
+        }
+      }
+
+      function syncAllControls() {
+        applyToggleVisual(entranceToggleVoice, state.voiceEnabled);
+        applyToggleVisual(seatedToggleVoice, state.voiceEnabled);
+        applyToggleVisual(entranceToggleAmbience, state.ambienceEnabled);
+        applyToggleVisual(seatedToggleAmbience, state.ambienceEnabled);
+
+        if (sliderVoice) sliderVoice.disabled = !state.voiceEnabled;
+        if (sliderAmbience) sliderAmbience.disabled = !state.ambienceEnabled;
+        updateAmbienceAudio();
+      }
+
+      function toggleVoice() {
+        state.voiceEnabled = !state.voiceEnabled;
+        syncAllControls();
+      }
+
+      function toggleAmbience() {
+        state.ambienceEnabled = !state.ambienceEnabled;
+        syncAllControls();
+      }
+
+      if (entranceToggleVoice) entranceToggleVoice.addEventListener("click", toggleVoice);
+      if (seatedToggleVoice) seatedToggleVoice.addEventListener("click", toggleVoice);
+      if (entranceToggleAmbience) entranceToggleAmbience.addEventListener("click", toggleAmbience);
+      if (seatedToggleAmbience) seatedToggleAmbience.addEventListener("click", toggleAmbience);
+
+      if (sliderVoice) {
+        sliderVoice.addEventListener("input", (e) => {
+          state.voiceVolume = Number(e.target.value);
+          if (valVoice) valVoice.textContent = String(state.voiceVolume);
+        });
+      }
+
+      if (sliderAmbience) {
+        sliderAmbience.addEventListener("input", (e) => {
+          state.ambienceVolume = Number(e.target.value);
+          if (valAmbience) valAmbience.textContent = String(state.ambienceVolume);
+          updateAmbienceAudio();
+        });
+      }
+
+      // =========================================================
+      // 6. Subtle Web Audio Ambience (Unlocked on "席に着く")
+      // =========================================================
+      function startAmbienceAudio() {
+        try {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (!AudioCtx) return;
+          if (!state.audioCtx) {
+            state.audioCtx = new AudioCtx();
+          }
+          if (state.audioCtx.state === "suspended") {
+            state.audioCtx.resume();
+          }
+          if (state.ambienceSource) return;
+
+          // Create gentle brown-noise room tone (cafe rain/hush)
+          const bufferSize = state.audioCtx.sampleRate * 3;
+          const buffer = state.audioCtx.createBuffer(1, bufferSize, state.audioCtx.sampleRate);
+          const data = buffer.getChannelData(0);
+          let lastOut = 0.0;
+          for (let i = 0; i < bufferSize; i++) {
+            const white = Math.random() * 2 - 1;
+            data[i] = (lastOut + 0.02 * white) / 1.02;
+            lastOut = data[i];
+            data[i] *= 0.8;
+          }
+
+          const noise = state.audioCtx.createBufferSource();
+          noise.buffer = buffer;
+          noise.loop = true;
+
+          const filter = state.audioCtx.createBiquadFilter();
+          filter.type = "lowpass";
+          filter.frequency.value = 420;
+
+          const gain = state.audioCtx.createGain();
+          state.ambienceGain = gain;
+          updateAmbienceAudio();
+
+          noise.connect(filter);
+          filter.connect(gain);
+          gain.connect(state.audioCtx.destination);
+          noise.start();
+          state.ambienceSource = noise;
+        } catch (err) {
+          // AudioContext may be blocked in headless or restricted environments
+        }
+      }
+
+      function updateAmbienceAudio() {
+        if (!state.ambienceGain || !state.audioCtx) return;
+        const target = state.seated && state.ambienceEnabled
+          ? (state.ambienceVolume / 100) * 0.06
+          : 0;
+        state.ambienceGain.gain.setTargetAtTime(target, state.audioCtx.currentTime, 0.15);
+      }
+
+      function stopAmbienceAudio() {
+        if (state.ambienceGain && state.audioCtx) {
+          state.ambienceGain.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.1);
+        }
+      }
+
+      // =========================================================
+      // 7. Subtitle & Stream Simulation (/api/current ready)
+      // =========================================================
+      async function fetchCurrentStream() {
+        // Production hook:
+        // try {
+        //   const res = await fetch('/api/current');
+        //   if (res.ok) return await res.json();
+        // } catch (_) {}
+        return MOCK_STREAM_PAYLOAD;
+      }
+
+      function renderSubtitleStage(event) {
+        // Push previous active item to history (keep last 2)
+        if (subtitleCurrent.dataset.hasContent === "true") {
+          state.history.push(subtitleCurrent.innerHTML);
+          if (state.history.length > 2) {
+            state.history.shift();
+          }
+          subtitleHistory.innerHTML = state.history
+            .map((html, idx) => {
+              const opacityClass = state.history.length === 2 && idx === 0 ? "opacity-25" : "opacity-50";
+              return `<div class="${opacityClass} transition-opacity duration-dialogue-fade pointer-events-none select-none">${html}</div>`;
+            })
+            .join("");
+        }
+
+        // Update conditional PR banner
+        if (event.sponsor) {
+          prBannerText.textContent = event.sponsor;
+          prBanner.classList.remove("hidden");
+        } else {
+          prBanner.classList.add("hidden");
+        }
+
+        // Render current utterance or sound effect
+        subtitleCurrent.dataset.hasContent = "true";
+        subtitleCurrent.classList.remove("animate-dialogue-in");
+        void subtitleCurrent.offsetWidth; // Trigger reflow for animation
+        subtitleCurrent.classList.add("animate-dialogue-in");
+
+        if (event.type === "sfx") {
+          subtitleCurrent.innerHTML = `
+            <p class="font-body text-body-sm text-outline italic text-center py-gutter-sm" data-design-text-token="body-sm">
+              * ${event.text} *
+            </p>
+          `;
+        } else {
+          subtitleCurrent.innerHTML = `
+            <div class="flex flex-col gap-gutter-xs">
+              <span class="font-label text-label-md text-primary/90 tracking-wide" data-design-text-token="label-md">${event.speaker}</span>
+              <p class="font-headline text-headline-lg text-on-surface text-pretty" data-design-text-token="headline-lg">
+                ${event.text}
+              </p>
+            </div>
+          `;
+        }
+      }
+
+      function scheduleNextEvent(events) {
+        if (!state.seated) return;
+        const item = events[state.currentIndex % events.length];
+        state.timerId = setTimeout(() => {
+          if (!state.seated) return;
+          renderSubtitleStage(item);
+          state.currentIndex += 1;
+          scheduleNextEvent(events);
+        }, item.delayMs);
+      }
+
+      // =========================================================
+      // 8. State Transitions (入店前 <-> 着席中)
+      // =========================================================
+      async function takeSeat() {
+        state.seated = true;
+        state.currentIndex = 0;
+        state.history = [];
+        subtitleHistory.innerHTML = "";
+        subtitleCurrent.dataset.hasContent = "false";
+        subtitleCurrent.innerHTML = `
+          <p class="font-body text-body-sm text-outline italic text-center" data-design-text-token="body-sm">
+            * 隣の席の気配に耳を澄ませています *
+          </p>
+        `;
+        prBanner.classList.add("hidden");
+
+        elEntrance.classList.add("hidden");
+        elSeated.classList.remove("hidden");
+        syncAllControls();
+        startAmbienceAudio();
+
+        const payload = await fetchCurrentStream();
+        scheduleNextEvent(payload.events);
+      }
+
+      function leaveSeat() {
+        state.seated = false;
+        if (state.timerId) {
+          clearTimeout(state.timerId);
+          state.timerId = null;
+        }
+        stopAmbienceAudio();
+        elSeated.classList.add("hidden");
+        elEntrance.classList.remove("hidden");
+      }
+
+      if (btnTakeSeat) btnTakeSeat.addEventListener("click", takeSeat);
+      if (btnLeaveSeat) btnLeaveSeat.addEventListener("click", leaveSeat);
+
+      // Initialize visuals
+      syncAllControls();
+    })();
+  </script>
+
+
+
+</body></html>

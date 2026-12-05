@@ -1,0 +1,25 @@
+# ============================================================
+# ローカル開発用（Cloudflare Pages Functions）環境変数テンプレート
+# ------------------------------------------------------------
+# このファイルは「キー名だけ」の公開テンプレート。
+# 実値は .dev.vars（Git 管理外）に書く。`wrangler pages dev` が自動で読む。
+# 本番値は `npx wrangler pages secret put <NAME>` で投入する。
+#
+# Python の生成スクリプト用の設定は .env.example（別系統）を参照。
+# ============================================================
+
+# --- Internal API の認証（必須） -----------------------------
+# /internal/* の Bearer トークン。未設定なら全リクエスト拒否（fail-closed）。
+# 生成例: openssl rand -hex 32
+# GitHub Secrets の INTERNAL_TOKEN と同じ値を入れること。
+INTERNAL_TOKEN=
+
+# --- 配信URL（任意） -----------------------------------------
+# 空なら同一オリジンの /api/media 経由で R2 を配信する。
+# R2 カスタムドメイン運用時のみ https://media.example.com 等を設定。
+MEDIA_BASE_URL=
+
+# --- 参照のみ（wrangler.toml で定義済み・ここには書かない）---
+# DB     : D1 バインディング（ローカルは .wrangler/state）
+# BUCKET : R2 バインディング
+

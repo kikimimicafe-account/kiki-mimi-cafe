@@ -1,0 +1,513 @@
+<!DOCTYPE html><html lang="ja"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>会話ストリーム（全6名・最大4人）｜KIKI-MIMI</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'primary': '#FFB778',
+        'on-primary': '#4C2700',
+        'primary-container': '#C9823E',
+        'on-primary-container': '#2E1500',
+        'secondary': '#E9BE9B',
+        'on-secondary': '#452A11',
+        'secondary-container': '#452A11',
+        'on-secondary-container': '#FFDCC1',
+        'background': '#18120D',
+        'on-background': '#EEE0D7',
+        'surface': '#18120D',
+        'surface-container-low': '#211A15',
+        'surface-container': '#251E19',
+        'surface-container-high': '#302923',
+        'surface-container-highest': '#3B332D',
+        'on-surface': '#EEE0D7',
+        'on-surface-variant': '#D7C3B4',
+        'outline': '#A08D80',
+        'outline-variant': '#524439',
+        'error': '#FFB4AB',
+        'on-error': '#690005',
+      },
+      borderRadius: {
+        'sm': '6px',
+        'DEFAULT': '12px',
+        'md': '14px',
+        'lg': '18px',
+        'xl': '24px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '16px',
+        'gutter-lg': '24px',
+        'gutter-xl': '32px',
+        'section': '40px',
+        'page-margin': '24px',
+      },
+      fontFamily: {
+        'display': ['"Shippori Mincho"', 'sans-serif'],
+        'headline': ['"Shippori Mincho"', 'sans-serif'],
+        'title': ['"Noto Sans JP"', 'sans-serif'],
+        'body': ['"Noto Sans JP"', 'sans-serif'],
+        'label': ['"Noto Sans JP"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '44px', letterSpacing: '2.5px', fontWeight: '500' }],
+        'display-lg-mobile': ['30px', { lineHeight: '38px', letterSpacing: '2px', fontWeight: '500' }],
+        'headline-lg': ['22px', { lineHeight: '34px', letterSpacing: '0.5px', fontWeight: '500' }],
+        'headline-md': ['18px', { lineHeight: '30px', letterSpacing: '0.4px', fontWeight: '500' }],
+        'title-md': ['15px', { lineHeight: '22px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'body-lg': ['17px', { lineHeight: '30px', letterSpacing: '0.3px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '22px', letterSpacing: '0.1px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '18px', letterSpacing: '0.2px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0.5px', fontWeight: '500' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.4px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '16px', letterSpacing: '0.5px', fontWeight: '400' }],
+        'mono-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.5px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '180ms',
+        'surface-enter': '350ms',
+        'dialogue-fade': '450ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'dialogue-fade': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'dialogue-fade': 'cubic-bezier(0.22, 1, 0.36, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Noto+Sans+JP:wght@400;500&amp;family=Shippori+Mincho:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+
+    @keyframes streamEnter {
+      from {
+        opacity: 0;
+        transform: translateY(10px);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    .animate-stream-enter {
+      animation: streamEnter 450ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    }
+
+    @keyframes softPulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+
+    .animate-live-dot {
+      animation: softPulse 2.4s ease-in-out infinite;
+    }
+
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 14px;
+      height: 14px;
+      border-radius: 9999px;
+      background: #FFB778;
+      cursor: pointer;
+      border: 2px solid #251E19;
+    }
+
+    input[type="range"]::-moz-range-thumb {
+      width: 14px;
+      height: 14px;
+      border-radius: 9999px;
+      background: #FFB778;
+      cursor: pointer;
+      border: 2px solid #251E19;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased selection:bg-primary/20 selection:text-primary">
+
+  <!-- Root Wrapper: Mobile-first full-bleed, centered slim card on desktop -->
+  <div class="min-h-[884px] w-full bg-surface flex flex-col items-center justify-center sm:p-gutter-lg" data-stitch-vh="min-h-[884px]===min-h-screen">
+    <div class="w-full max-w-md min-h-[884px] sm:min-h-[820px] sm:rounded-xl sm:border sm:border-outline-variant/30 bg-surface sm:bg-surface-container-low/40 flex flex-col justify-between relative overflow-hidden" data-stitch-vh="min-h-[884px]===min-h-screen">
+
+      <!-- Header -->
+      <header class="flex items-center justify-between px-gutter-lg pt-gutter-lg pb-gutter-md border-b border-outline-variant/25">
+        <div class="relative inline-flex items-center gap-gutter-sm px-gutter-md py-gutter-xs rounded-sm bg-surface-container-low border border-outline-variant/60">
+          <span class="absolute inset-0.5 rounded-sm border border-primary/20 pointer-events-none" aria-hidden="true"></span>
+          <span class="w-1 h-1 rounded-full bg-primary/45 shrink-0" aria-hidden="true"></span>
+          <span class="material-symbols-outlined text-[16px] text-primary shrink-0" aria-hidden="true">local_cafe</span>
+          <div class="flex flex-col">
+            <span class="font-display text-headline-md text-on-surface tracking-widest leading-tight" data-design-text-token="headline-md">KIKI-MIMI</span>
+            <span class="font-body text-body-sm text-outline" data-design-text-token="body-sm">隣の席の会話ストリーム</span>
+          </div>
+          <span class="w-1 h-1 rounded-full bg-primary/45 shrink-0" aria-hidden="true"></span>
+        </div>
+
+        <div class="flex items-center gap-gutter-sm">
+          <span id="live-clock" class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">23:42</span>
+          <span data-component-id="badge-status" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-gutter-sm py-gutter-xs rounded-full bg-surface-container-high border border-outline-variant/50 text-primary">
+            <span class="h-1.5 w-1.5 rounded-full bg-primary animate-live-dot" aria-hidden="true"></span>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm tracking-wider">ON AIR</span>
+          </span>
+        </div>
+      </header>
+
+      <!-- Seated Table Roster (Max 4 simultaneous speakers out of 6 total cast) -->
+      <section aria-label="隣のテーブルの着席メンバー" class="px-gutter-lg py-gutter-sm bg-surface-container-low/70 border-b border-outline-variant/25 flex flex-col gap-gutter-xs">
+        <div class="flex items-center justify-between">
+          <span class="font-label text-label-sm text-outline" data-design-text-token="label-sm">隣のテーブル（最大4名）</span>
+          <span id="cast-count-label" class="font-mono text-mono-sm text-outline tabular-nums" data-design-text-token="mono-sm">4 / 6 名</span>
+        </div>
+        <div id="table-roster" class="grid grid-cols-4 gap-gutter-xs">
+          <!-- Populated dynamically with the 4 active speakers -->
+        </div>
+      </section>
+
+      <!-- Flowing Dialogue Stream Stage -->
+      <main class="flex-1 flex flex-col justify-end px-gutter-lg py-gutter-lg gap-gutter-md overflow-hidden" aria-live="polite">
+        <!-- Faded Stream History (previous 3 utterances / SFX) -->
+        <div id="stream-history" class="flex flex-col gap-gutter-md">
+          <!-- Populated by JS -->
+        </div>
+
+        <!-- Subtle Divider -->
+        <div class="w-8 h-px bg-outline-variant/40 mx-auto my-gutter-xs"></div>
+
+        <!-- Current Active Utterance -->
+        <div id="stream-current" class="min-h-[112px] flex flex-col justify-center">
+          <!-- Populated by JS -->
+        </div>
+      </main>
+
+      <!-- Bottom Fixed Sound & Stream Controls -->
+      <div class="bg-surface-container border-t border-outline-variant/40 px-gutter-lg pt-gutter-md pb-gutter-md flex flex-col gap-gutter-md">
+        <!-- Stream Playback & Sound Controls -->
+        <div class="flex flex-col gap-gutter-sm">
+          <!-- Voice Toggle + Volume -->
+          <div class="flex items-center gap-gutter-md">
+            <button id="toggle-voice" data-component-id="toggle-standard" data-component-type="toggle" data-component-variant="standard" type="button" role="switch" aria-checked="true" aria-label="会話音声" class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full bg-primary p-0.5 transition-colors duration-state-change ease-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+              <span class="pointer-events-none inline-block h-5 w-5 translate-x-5 rounded-full bg-on-primary transition-transform duration-state-change ease-state-change"></span>
+            </button>
+            <span class="font-label text-label-md text-on-surface w-24 shrink-0" data-design-text-token="label-md">会話音声</span>
+            <input id="slider-voice" data-component-id="slider-continuous" data-component-type="slider" data-component-variant="continuous" type="range" min="0" max="100" value="80" step="1" aria-label="会話音声の音量" class="w-full h-1.5 rounded-full bg-surface-container-highest accent-primary cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+            <span id="val-voice" class="font-mono text-mono-sm text-outline tabular-nums w-7 text-right" data-design-text-token="mono-sm">80</span>
+          </div>
+
+          <!-- Ambience Toggle + Volume -->
+          <div class="flex items-center gap-gutter-md">
+            <button id="toggle-ambience" data-component-id="toggle-standard" data-component-type="toggle" data-component-variant="standard" type="button" role="switch" aria-checked="true" aria-label="環境音・効果音" class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full bg-primary p-0.5 transition-colors duration-state-change ease-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+              <span class="pointer-events-none inline-block h-5 w-5 translate-x-5 rounded-full bg-on-primary transition-transform duration-state-change ease-state-change"></span>
+            </button>
+            <span class="font-label text-label-md text-on-surface w-24 shrink-0" data-design-text-token="label-md">環境音・効果音</span>
+            <input id="slider-ambience" data-component-id="slider-continuous" data-component-type="slider" data-component-variant="continuous" type="range" min="0" max="100" value="60" step="1" aria-label="環境音・効果音の音量" class="w-full h-1.5 rounded-full bg-surface-container-highest accent-primary cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+            <span id="val-ambience" class="font-mono text-mono-sm text-outline tabular-nums w-7 text-right" data-design-text-token="mono-sm">60</span>
+          </div>
+        </div>
+
+        <!-- Action Row: Pause/Resume + Leave Seat -->
+        <div class="grid grid-cols-2 gap-gutter-sm">
+          <button id="btn-pause-stream" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-sm rounded-md bg-surface-container-high text-on-surface border border-outline-variant/60 font-label text-label-md transition-colors duration-state-change ease-state-change hover:bg-surface-container-highest focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">
+            <span id="pause-icon" class="material-symbols-outlined text-[18px]" aria-hidden="true">pause</span>
+            <span id="pause-label" data-design-text-token="label-md">一時停止</span>
+          </button>
+
+          <a href="../cafe-mary/KikiMimiCafeMary.html" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-sm rounded-md bg-surface-container-high text-on-surface border border-outline-variant/60 font-label text-label-md transition-colors duration-state-change ease-state-change hover:bg-surface-container-highest focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">logout</span>
+            <span data-design-text-token="label-md">席を立つ</span>
+          </a>
+        </div>
+
+        <!-- Mandatory VOICEVOX Footer Credits -->
+        <footer class="pt-gutter-xs border-t border-outline-variant/20 text-center">
+          <p class="font-body text-label-sm text-outline leading-relaxed text-balance" data-design-text-token="label-sm">
+            VOICEVOX:青山龍星 / 玄野武宏 / 白上虎太郎 / 九州そら / 春日部つむぎ / 雨晴はう
+          </p>
+        </footer>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- 6-Character / Max-4-Simultaneous Conversation Stream Logic -->
+  <script>
+    (function () {
+      // All 6 VOICEVOX Characters with understated kissaten identity tags
+      const CHARACTERS = {
+        "青山龍星":   { short: "龍星", role: "常連" },
+        "玄野武宏":   { short: "武宏", role: "小説家" },
+        "白上虎太郎": { short: "虎太郎", role: "大学生" },
+        "九州そら":   { short: "そら", role: "夜勤帰り" },
+        "春日部つむぎ": { short: "つむぎ", role: "常連" },
+        "雨晴はう":   { short: "はう", role: "デザイナー" }
+      };
+
+      // Mock timeline showing up to 4 characters at the table at once,
+      // with seat rotation across all 6 characters.
+      const STREAM_EVENTS = [
+        {
+          seated: ["青山龍星", "玄野武宏", "九州そら", "春日部つむぎ"],
+          type: "dialogue",
+          speaker: "九州そら",
+          text: "この時間のメアリーは、時計の針の音まで聞こえそうなくらい静かですね。",
+          delayMs: 3600
+        },
+        {
+          seated: ["青山龍星", "玄野武宏", "九州そら", "春日部つむぎ"],
+          type: "dialogue",
+          speaker: "玄野武宏",
+          text: "ええ。家だと原稿が止まってしまう夜でも、この席だと不思議と言葉が降りてきます。",
+          delayMs: 4200
+        },
+        {
+          seated: ["青山龍星", "玄野武宏", "九州そら", "春日部つむぎ"],
+          type: "sfx",
+          text: "カップをソーサーに置く音",
+          delayMs: 2200
+        },
+        {
+          seated: ["青山龍星", "玄野武宏", "九州そら", "春日部つむぎ"],
+          type: "dialogue",
+          speaker: "春日部つむぎ",
+          text: "あ、そういえば雨晴さん、今日は少し遅れて来るって言ってたっけ。",
+          delayMs: 3800
+        },
+        {
+          seated: ["青山龍星", "玄野武宏", "九州そら", "春日部つむぎ"],
+          type: "dialogue",
+          speaker: "青山龍星",
+          text: "ああ。その前に、俺はそろそろ席を譲るとしようか。明日の朝が早い。",
+          delayMs: 3800
+        },
+        {
+          seated: ["玄野武宏", "九州そら", "春日部つむぎ", "雨晴はう"],
+          type: "sfx",
+          text: "ドアベルが鳴り、椅子を引く音",
+          delayMs: 2400
+        },
+        {
+          seated: ["玄野武宏", "九州そら", "春日部つむぎ", "雨晴はう"],
+          type: "dialogue",
+          speaker: "雨晴はう",
+          text: "こんばんはー。外の雨が少し冷たくなってきましたね。まだ席、空いてますか？",
+          delayMs: 4000
+        },
+        {
+          seated: ["玄野武宏", "九州そら", "春日部つむぎ", "雨晴はう"],
+          type: "dialogue",
+          speaker: "春日部つむぎ",
+          text: "ちょうど青山さんと入れ替わり！こっちの奥、あったかいよ。",
+          delayMs: 3600
+        },
+        {
+          seated: ["玄野武宏", "白上虎太郎", "春日部つむぎ", "雨晴はう"],
+          type: "sfx",
+          text: "氷がグラスに触れる音",
+          delayMs: 2200
+        },
+        {
+          seated: ["玄野武宏", "白上虎太郎", "春日部つむぎ", "雨晴はう"],
+          type: "dialogue",
+          speaker: "白上虎太郎",
+          text: "すみません、レシート整理してたら遅くなりました。今夜はみんな揃ってますね。",
+          delayMs: 4200
+        }
+      ];
+
+      const state = {
+        playing: true,
+        voiceEnabled: true,
+        ambienceEnabled: true,
+        index: 0,
+        timerId: null,
+        history: []
+      };
+
+      const rosterEl = document.getElementById("table-roster");
+      const historyEl = document.getElementById("stream-history");
+      const currentEl = document.getElementById("stream-current");
+      const btnPause = document.getElementById("btn-pause-stream");
+      const pauseIcon = document.getElementById("pause-icon");
+      const pauseLabel = document.getElementById("pause-label");
+      const liveClock = document.getElementById("live-clock");
+
+      const toggleVoiceBtn = document.getElementById("toggle-voice");
+      const toggleAmbienceBtn = document.getElementById("toggle-ambience");
+      const sliderVoice = document.getElementById("slider-voice");
+      const sliderAmbience = document.getElementById("slider-ambience");
+      const valVoice = document.getElementById("val-voice");
+      const valAmbience = document.getElementById("val-ambience");
+
+      function updateClock() {
+        const now = new Date();
+        const hh = String(now.getHours()).padStart(2, "0");
+        const mm = String(now.getMinutes()).padStart(2, "0");
+        if (liveClock) liveClock.textContent = `${hh}:${mm}`;
+      }
+      updateClock();
+      setInterval(updateClock, 15000);
+
+      function renderRoster(seatedList, activeSpeaker) {
+        rosterEl.innerHTML = seatedList
+          .map((name) => {
+            const info = CHARACTERS[name] || { short: name, role: "" };
+            const isSpeaking = name === activeSpeaker;
+            const borderClass = isSpeaking
+              ? "border-primary bg-surface-container-high text-primary"
+              : "border-outline-variant/40 bg-surface-container text-on-surface-variant";
+            const dotClass = isSpeaking ? "bg-primary animate-live-dot" : "bg-outline-variant";
+            return `
+              <div class="flex items-center justify-center gap-1 px-gutter-xs py-gutter-xs rounded-sm border ${borderClass} transition-colors duration-state-change">
+                <span class="h-1.5 w-1.5 rounded-full shrink-0 ${dotClass}" aria-hidden="true"></span>
+                <span class="font-label text-label-sm truncate" data-design-text-token="label-sm">${info.short}</span>
+              </div>
+            `;
+          })
+          .join("");
+      }
+
+      function renderEvent(ev, animate) {
+        renderRoster(ev.seated, ev.type === "dialogue" ? ev.speaker : null);
+
+        if (currentEl.dataset.hasContent === "true") {
+          state.history.push(currentEl.innerHTML);
+          if (state.history.length > 3) state.history.shift();
+
+          const opacities = ["opacity-75", "opacity-85", "opacity-95"];
+          const offset = 3 - state.history.length;
+          historyEl.innerHTML = state.history
+            .map((html, idx) => `<div class="${opacities[idx + offset]} pointer-events-none select-none">${html}</div>`)
+            .join("");
+        }
+
+        currentEl.dataset.hasContent = "true";
+        if (animate) {
+          currentEl.classList.remove("animate-stream-enter");
+          void currentEl.offsetWidth;
+          currentEl.classList.add("animate-stream-enter");
+        }
+
+        if (ev.type === "sfx") {
+          currentEl.innerHTML = `
+            <p class="font-body text-body-sm text-outline italic text-center py-gutter-sm" data-design-text-token="body-sm">
+              * ${ev.text} *
+            </p>
+          `;
+        } else {
+          const info = CHARACTERS[ev.speaker] || { role: "" };
+          currentEl.innerHTML = `
+            <div class="flex flex-col gap-gutter-xs">
+              <div class="flex items-baseline gap-gutter-sm">
+                <span class="font-label text-label-md text-primary tracking-wide" data-design-text-token="label-md">${ev.speaker}</span>
+                <span class="font-body text-label-sm text-on-surface-variant" data-design-text-token="label-sm">${info.role}</span>
+              </div>
+              <p class="font-display text-body-lg text-on-surface text-pretty" data-design-text-token="body-lg">
+                ${ev.text}
+              </p>
+            </div>
+          `;
+        }
+      }
+
+      function scheduleNext() {
+        if (!state.playing) return;
+        const ev = STREAM_EVENTS[state.index % STREAM_EVENTS.length];
+        state.timerId = setTimeout(() => {
+          if (!state.playing) return;
+          renderEvent(ev, true);
+          state.index += 1;
+          scheduleNext();
+        }, ev.delayMs);
+      }
+
+      // Seed initial 3 lines immediately so the screen is rich on load
+      renderEvent(STREAM_EVENTS[0], false);
+      renderEvent(STREAM_EVENTS[1], false);
+      renderEvent(STREAM_EVENTS[2], false);
+      state.index = 3;
+      scheduleNext();
+
+      // Pause / Resume
+      if (btnPause) {
+        btnPause.addEventListener("click", () => {
+          state.playing = !state.playing;
+          if (state.playing) {
+            pauseIcon.textContent = "pause";
+            pauseLabel.textContent = "一時停止";
+            scheduleNext();
+          } else {
+            pauseIcon.textContent = "play_arrow";
+            pauseLabel.textContent = "再開する";
+            if (state.timerId) clearTimeout(state.timerId);
+          }
+        });
+      }
+
+      // Toggle visuals
+      function applyToggle(btn, isOn) {
+        btn.setAttribute("aria-checked", String(isOn));
+        const thumb = btn.querySelector("span");
+        if (isOn) {
+          btn.classList.remove("bg-surface-container-highest", "border", "border-outline-variant/60");
+          btn.classList.add("bg-primary");
+          thumb.classList.remove("translate-x-0", "bg-outline");
+          thumb.classList.add("translate-x-5", "bg-on-primary");
+        } else {
+          btn.classList.remove("bg-primary");
+          btn.classList.add("bg-surface-container-highest", "border", "border-outline-variant/60");
+          thumb.classList.remove("translate-x-5", "bg-on-primary");
+          thumb.classList.add("translate-x-0", "bg-outline");
+        }
+      }
+
+      toggleVoiceBtn.addEventListener("click", () => {
+        state.voiceEnabled = !state.voiceEnabled;
+        applyToggle(toggleVoiceBtn, state.voiceEnabled);
+        sliderVoice.disabled = !state.voiceEnabled;
+      });
+
+      toggleAmbienceBtn.addEventListener("click", () => {
+        state.ambienceEnabled = !state.ambienceEnabled;
+        applyToggle(toggleAmbienceBtn, state.ambienceEnabled);
+        sliderAmbience.disabled = !state.ambienceEnabled;
+      });
+
+      sliderVoice.addEventListener("input", (e) => {
+        valVoice.textContent = e.target.value;
+      });
+
+      sliderAmbience.addEventListener("input", (e) => {
+        valAmbience.textContent = e.target.value;
+      });
+    })();
+  </script>
+
+
+
+</body></html>

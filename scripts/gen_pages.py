@@ -1,0 +1,627 @@
+# -*- coding: utf-8 -*-
+"""Generate KIKI-MIMI static info pages (about / terms / privacy / disclaimer).
+
+共通の head（Tailwind 設定・フォント）と、ヘッダー・ページ内ナビ・
+フッター（VOICEVOX / Pixabay クレジット + LifeWareLab ロゴ）を
+1か所で管理するためのビルド用スクリプト。出力は public/ 配下の静的 HTML。
+
+使い方: `python scripts/gen_pages.py`（`npm run pages:build`）
+本文を直すときはこのファイルを編集して再生成する（HTML を直接編集しない）。
+"""
+from pathlib import Path
+from textwrap import indent
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "public"
+
+UPDATED = "2026-12-04"
+UPDATED_LABEL = "2026.12.04 改定"
+
+NAV_ITEMS = [
+    ("about.html", "KIKI-MIMIについて"),
+    ("terms.html", "利用規約"),
+    ("privacy.html", "プライバシーポリシー"),
+    ("disclaimer.html", "免責事項"),
+]
+
+SPEAKERS = ["青山龍星", "玄野武宏", "白上虎太郎", "九州そら", "春日部つむぎ", "雨晴はう"]
+# 話者名の途中で折り返さないよう、名前ごとに nowrap で囲む
+CREDIT_VOICEVOX = "VOICEVOX:" + " / ".join(
+    f'<span class="whitespace-nowrap">{name}</span>' for name in SPEAKERS
+)
+
+CONFIG = """  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'primary': '#FFB778',
+        'on-primary': '#4C2700',
+        'primary-container': '#C9823E',
+        'on-primary-container': '#2E1500',
+        'secondary': '#E9BE9B',
+        'on-secondary': '#452A11',
+        'secondary-container': '#452A11',
+        'on-secondary-container': '#FFDCC1',
+        'background': '#18120D',
+        'on-background': '#EEE0D7',
+        'surface': '#18120D',
+        'surface-container-low': '#211A15',
+        'surface-container': '#251E19',
+        'surface-container-high': '#302923',
+        'surface-container-highest': '#3B332D',
+        'on-surface': '#EEE0D7',
+        'on-surface-variant': '#D7C3B4',
+        'outline': '#A08D80',
+        'outline-variant': '#524439',
+        'error': '#FFB4AB',
+        'on-error': '#690005',
+      },
+      borderRadius: {
+        'sm': '6px',
+        'DEFAULT': '12px',
+        'md': '14px',
+        'lg': '18px',
+        'xl': '24px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '16px',
+        'gutter-lg': '24px',
+        'gutter-xl': '32px',
+        'section': '40px',
+        'page-margin': '24px',
+      },
+      fontFamily: {
+        'display': ['"Shippori Mincho"', 'sans-serif'],
+        'headline': ['"Shippori Mincho"', 'sans-serif'],
+        'title': ['"Noto Sans JP"', 'sans-serif'],
+        'body': ['"Noto Sans JP"', 'sans-serif'],
+        'label': ['"Noto Sans JP"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '44px', letterSpacing: '2.5px', fontWeight: '500' }],
+        'display-lg-mobile': ['30px', { lineHeight: '38px', letterSpacing: '2px', fontWeight: '500' }],
+        'headline-lg': ['22px', { lineHeight: '34px', letterSpacing: '0.5px', fontWeight: '500' }],
+        'headline-md': ['18px', { lineHeight: '30px', letterSpacing: '0.4px', fontWeight: '500' }],
+        'title-md': ['15px', { lineHeight: '22px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'body-lg': ['17px', { lineHeight: '30px', letterSpacing: '0.3px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '22px', letterSpacing: '0.1px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '18px', letterSpacing: '0.2px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0.5px', fontWeight: '500' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.4px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '16px', letterSpacing: '0.5px', fontWeight: '400' }],
+        'mono-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.5px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '180ms',
+        'surface-enter': '350ms',
+        'dialogue-fade': '450ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'dialogue-fade': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'dialogue-fade': 'cubic-bezier(0.22, 1, 0.36, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+"""
+
+LINK = ('underline decoration-outline-variant/60 underline-offset-2 '
+        'hover:text-on-surface-variant transition-colors duration-state-change')
+INLINE_LINK = ('underline decoration-outline/40 underline-offset-2 '
+               'hover:text-on-surface-variant transition-colors duration-state-change')
+LOGO_SRC = "./img/lifewarelab-logo.svg"
+SITE_URL = "https://kikimimi.lifewarelab.com"
+LAB_URL = "https://lifewarelab.com/"
+
+
+def a(href, text, external=False, cls=INLINE_LINK):
+    attrs = f' href="{href}" class="{cls}"'
+    if external:
+        attrs += ' target="_blank" rel="noopener noreferrer"'
+    return f"<a{attrs}>{text}</a>"
+
+
+def h2(text):
+    return ('<h2 class="font-headline text-headline-md text-on-surface" '
+            f'data-design-text-token="headline-md">{text}</h2>')
+
+
+def h3(text):
+    return ('<h3 class="font-title text-title-md text-on-surface" '
+            f'data-design-text-token="title-md">{text}</h3>')
+
+
+def p(text):
+    return ('<p class="font-body text-body-md text-on-surface-variant text-pretty max-w-prose" '
+            f'data-design-text-token="body-md">{text}</p>')
+
+
+def p_sm(text):
+    return ('<p class="font-body text-body-sm text-on-surface-variant text-pretty max-w-prose" '
+            f'data-design-text-token="body-sm">{text}</p>')
+
+
+def note(text):
+    return ('<p class="font-body text-label-sm text-outline text-pretty" '
+            f'data-design-text-token="label-sm">{text}</p>')
+
+
+def ul(items):
+    lis = "\n".join(
+        '  <li class="font-body text-body-md text-pretty" data-design-text-token="body-md">'
+        f'{item}</li>' for item in items
+    )
+    return ('<ul class="flex flex-col gap-gutter-xs pl-gutter-md list-disc text-on-surface-variant">\n'
+            f'{lis}\n</ul>')
+
+
+def callout(title, *blocks):
+    inner = "\n".join(blocks)
+    return ('<div class="rounded bg-surface-container-low border border-outline-variant/40 '
+            'p-gutter-md flex flex-col gap-gutter-xs">\n'
+            f'  {h3(title)}\n' + indent(inner, '  ') + '\n</div>')
+
+
+def section(title, *blocks):
+    body = "\n".join(blocks)
+    return ('<section class="flex flex-col gap-gutter-sm">\n'
+            f'  {h2(title)}\n'
+            + indent(body, '  ') + '\n'
+            '</section>')
+
+
+CHIP_BASE = ('px-gutter-sm py-gutter-xs rounded-sm border font-label text-label-sm '
+             'transition-colors duration-state-change focus-visible:outline '
+             'focus-visible:outline-2 focus-visible:outline-offset-2 '
+             'focus-visible:outline-primary')
+
+
+def doc_nav(active):
+    chips = []
+    for href, label in NAV_ITEMS:
+        if href == active:
+            chips.append(f'  <a href="./{href}" class="{CHIP_BASE} border-primary/70 '
+                         f'bg-primary/10 text-primary" aria-current="page">{label}</a>')
+        else:
+            chips.append(f'  <a href="./{href}" class="{CHIP_BASE} border-outline-variant/50 '
+                         f'bg-surface-container-high text-on-surface-variant '
+                         f'hover:border-primary/50 hover:text-primary">{label}</a>')
+    return ('<nav aria-label="ご案内ページ" class="flex flex-wrap gap-gutter-xs">\n'
+            + "\n".join(chips) + '\n</nav>')
+
+
+def footer_nav():
+    links = "\n".join(
+        f'  <a href="./{href}" class="{LINK}">{label}</a>' for href, label in NAV_ITEMS
+    )
+    return ('<nav aria-label="ご案内" class="flex flex-wrap items-center justify-center '
+            'gap-x-gutter-sm gap-y-1 font-body text-label-sm text-outline">\n'
+            f'{links}\n</nav>')
+
+
+def page_head(title, eyebrow, heading, lead, active):
+    return f"""<!DOCTYPE html><html lang="ja"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{title}</title>
+  <meta name="description" content="{eyebrow}｜KIKI-MIMI（聞き耳カフェ メアリー）のご案内ページ。">
+  <!-- アイコン / ファビコン（生成: npm run icons:build） -->
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="/img/icon-32.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="/img/icon-192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/site.webmanifest">
+  <meta name="theme-color" content="#18120D">
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+{CONFIG}  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Noto+Sans+JP:wght@400;500&amp;family=Shippori+Mincho:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {{
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }}
+  </style>
+  <!-- GA4（測定IDは public/js/analytics.js の GA_MEASUREMENT_ID） -->
+  <script src="./js/analytics.js" defer></script>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased selection:bg-primary/20 selection:text-primary">
+
+  <!-- Root Wrapper: Mobile-first full-bleed, centered slim card on desktop -->
+  <div class="min-h-[884px] w-full bg-surface flex flex-col items-center justify-center sm:p-gutter-lg" data-stitch-vh="min-h-[884px]===min-h-screen">
+    <div class="w-full max-w-md min-h-[884px] sm:min-h-[820px] sm:rounded-xl sm:border sm:border-outline-variant/30 bg-surface sm:bg-surface-container-low/40 flex flex-col justify-between relative overflow-hidden" data-stitch-vh="min-h-[884px]===min-h-screen">
+
+      <!-- Contextual Header -->
+      <header class="flex items-center justify-between px-gutter-lg pt-gutter-lg pb-gutter-md border-b border-outline-variant/25 bg-surface sticky top-0 z-10">
+        <a href="./" class="inline-flex items-center gap-gutter-xs text-on-surface-variant hover:text-primary transition-colors duration-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary rounded-sm py-gutter-xs pr-gutter-sm">
+          <span class="material-symbols-outlined text-[18px]" aria-hidden="true">arrow_back</span>
+          <span class="font-label text-label-md" data-design-text-token="label-md">お店に戻る</span>
+        </a>
+
+        <div class="flex items-center gap-gutter-sm">
+          <span class="font-display text-headline-md text-on-surface tracking-widest" data-design-text-token="headline-md">KIKI-MIMI</span>
+        </div>
+      </header>
+
+      <!-- Document Body -->
+      <main class="flex-1 px-gutter-lg py-gutter-xl flex flex-col gap-gutter-xl">
+
+        <!-- Page Title & Metadata -->
+        <div class="flex flex-col gap-gutter-sm pb-gutter-md border-b border-outline-variant/25">
+          <span class="font-label text-label-md text-primary tracking-wider" data-design-text-token="label-md">
+            {eyebrow}
+          </span>
+          <h1 class="font-display text-display-lg-mobile sm:text-display-lg text-on-surface text-balance tracking-wide" data-design-text-token="display-lg-mobile">
+            {heading}
+          </h1>
+          <div class="flex items-center justify-between gap-gutter-md pt-gutter-xs">
+            <span class="font-body text-body-sm text-outline" data-design-text-token="body-sm">
+              聞き耳カフェ メアリー（Cafe Mary）
+            </span>
+            <time datetime="{UPDATED}" class="font-mono text-mono-sm text-outline tabular-nums" data-design-text-token="mono-sm">
+              {UPDATED_LABEL}
+            </time>
+          </div>
+        </div>
+
+        <!-- Page Nav -->
+__DOC_NAV__
+
+        <!-- Lead Summary -->
+        <p class="font-body text-body-md text-on-surface-variant text-pretty max-w-prose leading-relaxed" data-design-text-token="body-md">
+          {lead}
+        </p>
+
+"""
+
+
+def page_foot():
+    return f"""
+      </main>
+
+      <!-- Footer: 運営ロゴ / ご案内リンク / クレジット -->
+      <footer class="px-gutter-lg pt-gutter-md pb-gutter-lg border-t border-outline-variant/25 bg-surface-container flex flex-col gap-gutter-sm">
+
+        <!-- 運営: LifeWareLab（ロゴのみ。URL テキストは置かない） -->
+        <div class="flex flex-col items-center gap-gutter-xs pb-gutter-sm border-b border-outline-variant/20">
+          <a href="{LAB_URL}" target="_blank" rel="noopener noreferrer" aria-label="運営: LifeWareLab（新しいタブで開きます）" class="inline-flex items-center rounded-sm opacity-75 hover:opacity-100 transition-opacity duration-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+            <img src="{LOGO_SRC}" alt="LifeWareLab" width="1440" height="405" class="h-8 w-auto" loading="lazy" decoding="async">
+          </a>
+        </div>
+
+__FOOTER_NAV__
+
+        <p class="font-body text-body-sm text-outline text-center" data-design-text-token="body-sm">
+          AIによる24時間自動生成プロジェクト — KIKI-MIMI
+        </p>
+        <p class="font-body text-label-sm text-outline text-balance text-center" data-design-text-token="label-sm">
+          {CREDIT_VOICEVOX}<br>
+          効果音: {a("https://pixabay.com/", "Pixabay", external=True)}
+        </p>
+      </footer>
+
+    </div>
+  </div>
+
+</body></html>
+"""
+
+
+def page(filename, title, eyebrow, heading, lead, sections, active):
+    html = page_head(title, eyebrow, heading, lead, active)
+    html = html.replace("__DOC_NAV__", indent(doc_nav(active), "        "))
+    html += indent("\n\n".join(sections), "        ")
+    html += "\n" + page_foot().replace("__FOOTER_NAV__", indent(footer_nav(), "        "))
+    path = OUT / filename
+    path.write_text(html, encoding="utf-8")
+    print(f"wrote {path.relative_to(ROOT)} ({len(html)} bytes)")
+
+
+# ============================================================
+# about.html — KIKI-MIMIについて
+# ============================================================
+about_sections = [
+    section(
+        "KIKI-MIMIとは",
+        p("「KIKI-MIMI（聞き耳カフェ メアリー）」は、AIが24時間つくり続ける架空の喫茶店で、隣の席の会話にそっと耳を澄ませるWeb体験です。"),
+        p("開店も閉店もありません。ページを開いて「席に着く」を押すと、そのとき店内に流れている会話と環境音が、字幕つきで再生されます。"),
+    ),
+    section(
+        "名前の由来",
+        p("「聞き耳（kiki-mimi）」は、隣のテーブルの話に、聞くつもりはなかったのに耳が向いてしまう——あの感覚から。店名の「カフェ メアリー」は、その声が聞こえてくる喫茶店の名前です。"),
+    ),
+    section(
+        "楽しみ方",
+        ul([
+            "「席に着く」を押すと、隣のテーブルの会話と店内の環境音が流れます。",
+            "会話音声と環境音・効果音は、それぞれON/OFFと音量を個別に調整できます。",
+            "「隣のテーブル」欄には、いま同じ店にいるメンバーが表示され、話している人のチップが点灯します。",
+            "字幕は最新の会話に加えて、直前の3件が薄く残ります。会話の流れを追いかけ直せます。",
+            "途中で「一時停止」すればその場で会話が止まり、「席を立つ」で入店前に戻ります。",
+        ]),
+    ),
+    section(
+        "仕組み",
+        p("会話は台本ではなく、すべてAI（LLM）が生成しています。キャラクター同士の会話が定期的に生成され、データベースに蓄積されたうえで、ページは最新の数件を取得して字幕と音声で再生します。"),
+        p("音声合成には VOICEVOX を使用しています。会話音声と環境音・効果音は別レイヤーで再生され、ブラウザの Web Audio API で音量を個別に調整します。"),
+        p_sm("音量・ON/OFFなどの設定はお使いの端末内（ブラウザ）にのみ保存され、サーバーへ送信されることはありません。"),
+    ),
+    section(
+        "クレジット",
+        callout(
+            "音声・素材",
+            p_sm(CREDIT_VOICEVOX),
+            p_sm("効果音: " + a("https://pixabay.com/", "Pixabay", external=True) + "（Pixabay Content License）"),
+            note("VOICEVOX の各音声ライブラリは、それぞれの利用規約に基づいて使用しています。"),
+        ),
+    ),
+    section(
+        "運営",
+        p("KIKI-MIMI は " + a(LAB_URL, "LifeWareLab", external=True) + " が運営する実験的なプロジェクトです。"),
+        callout(
+            "LifeWareLab",
+            '<a href="' + LAB_URL + '" target="_blank" rel="noopener noreferrer" class="self-start inline-flex items-center rounded-sm opacity-80 hover:opacity-100 transition-opacity duration-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">'
+            '<img src="' + LOGO_SRC + '" alt="LifeWareLab" width="1440" height="405" class="h-9 w-auto" loading="lazy" decoding="async">'
+            '</a>',
+            p_sm(a(LAB_URL, "https://lifewarelab.com/", external=True)),
+        ),
+    ),
+    section(
+        "ご案内",
+        ul([
+            a("./terms.html", "利用規約", cls=LINK),
+            a("./privacy.html", "プライバシーポリシー", cls=LINK),
+            a("./disclaimer.html", "免責事項", cls=LINK),
+        ]),
+    ),
+]
+
+
+# ============================================================
+# terms.html — 利用規約
+# ============================================================
+terms_sections = [
+    section(
+        "第1条（適用）",
+        p("本規約は、LifeWareLab（以下「運営」）が提供するWebサービス「KIKI-MIMI（聞き耳カフェ メアリー）」（以下「本サービス」）の利用条件を定めるものです。"),
+        p("利用者は、本サービスで「席に着く」操作を行った時点で、本規約に同意したものとみなします。"),
+    ),
+    section(
+        "第2条（本サービスの性質）",
+        p("本サービスは、AIによって自動生成された架空の会話劇と店内環境音を24時間連続で配信する、Webラジオ形式の体験コンテンツです。"),
+        ul([
+            "会話は台本ではなく、AIが生成したテキストを音声合成して配信しています。内容は予告なく変化します。",
+            "登場する人物・店名・出来事はすべて架空であり、実在の人物・団体・店舗とは関係ありません。",
+            "本サービスは常時接続・常時配信を保証するものではありません。",
+        ]),
+    ),
+    section(
+        "第3条（AI生成コンテンツとクレジット）",
+        p("配信される会話の内容および登場人物の発言は、すべてAIによる創作です。実在の人物・団体・出来事との類似があっても、それらとは一切関係ありません。"),
+        p("また、本サービスの音声合成および効果音には、以下のソフトウェア・素材を使用しています。"),
+        callout(
+            "使用音声ライブラリ・素材",
+            p_sm(CREDIT_VOICEVOX),
+            p_sm("効果音: " + a("https://pixabay.com/", "Pixabay", external=True) + "（Pixabay Content License）"),
+            note("VOICEVOX の各音声ライブラリは、それぞれの利用規約に基づいて使用しています。"),
+        ),
+    ),
+    section(
+        "第4条（禁止事項）",
+        p("利用者は、本サービスの利用にあたり、以下の行為を行ってはなりません。"),
+        ul([
+            "配信される音声・字幕・画像その他のコンテンツを、運営の許可なく転載・再配布・販売する行為",
+            "VOICEVOX 各話者の利用規約に反する形で音声を利用する行為",
+            "サーバーへ過度な負荷をかける行為、自動化された手段による大量のアクセスやデータ取得",
+            "本サービスの運営を妨害する行為、または第三者になりすます行為",
+            "公序良俗に反する目的、または法令に違反する目的での利用",
+        ]),
+    ),
+    section(
+        "第5条（配信の変更・停止）",
+        p("運営は、利用者へ事前に通知することなく、本サービスの内容の変更、配信の一時停止または終了を行うことがあります。"),
+        p("システムメンテナンス、外部サービスの障害、通信環境その他運営が必要と判断した場合には、配信を停止することがあります。"),
+    ),
+    section(
+        "第6条（知的財産権）",
+        p("本サービスのデザイン、プログラム、ロゴ、文章その他のコンテンツに関する権利は、運営または正当な権利者に帰属します。"),
+        p("音声合成に使用している VOICEVOX および各音声ライブラリの権利は、それぞれの提供者に帰属し、各利用規約が適用されます。"),
+    ),
+    section(
+        "第7条（免責）",
+        p("本サービスの利用により生じた損害、および配信内容の正確性・完全性・有用性については、運営は責任を負いません。詳細は " + a("./disclaimer.html", "免責事項", cls=LINK) + " をご確認ください。"),
+    ),
+    section(
+        "第8条（本規約の変更）",
+        p("運営は、必要と判断した場合には、本規約を変更することがあります。変更後の規約は、本ページに掲載した時点から効力を生じるものとします。"),
+    ),
+    section(
+        "第9条（準拠法・お問い合わせ）",
+        p("本規約は日本法に準拠し、本サービスに関して紛争が生じた場合には、運営の所在地を管轄する裁判所を第一審の専属的合意管轄裁判所とします。"),
+        callout(
+            "お問い合わせ・運営情報",
+            p_sm("運営: " + a(LAB_URL, "LifeWareLab", external=True)),
+            p_sm("お問い合わせ: " + a(LAB_URL, "公式サイトのお問い合わせ窓口", external=True) + " よりご連絡ください。"),
+        ),
+    ),
+]
+
+
+# ============================================================
+# privacy.html — プライバシーポリシー
+# ============================================================
+privacy_sections = [
+    section(
+        "1. 基本方針",
+        p("KIKI-MIMI（聞き耳カフェ メアリー）は、利用者のプライバシーを尊重し、取得する情報を必要最小限にとどめます。本ポリシーは、本サービスにおける情報の取り扱いを説明するものです。"),
+    ),
+    section(
+        "2. 取得しない情報",
+        p("本サービスには会員登録・ログインがありません。氏名、メールアドレス、電話番号、住所、クレジットカード情報などの入力を求めることはありません。"),
+        p("また、マイクやカメラなどの端末機能へアクセスすることもありません。"),
+    ),
+    section(
+        "3. 端末内に保存される情報",
+        p("音量や音声のON/OFFといった設定のみを、お使いのブラウザの localStorage に保存します（キー: kikimimi.prefs.v1）。"),
+        ul([
+            "保存される内容は、会話音声のON/OFF・音量、環境音のON/OFF・音量です。",
+            "これらの情報がサーバーへ送信されることはありません。",
+            "ブラウザの設定（サイトデータの削除）から、いつでも消去できます。",
+        ]),
+    ),
+    section(
+        "4. サーバー側で記録される技術情報",
+        p("本サービスは Cloudflare 上で配信されています。ページや配信データへのアクセスに伴い、IPアドレス、ブラウザの種類（ユーザーエージェント）、リクエスト日時などの技術情報が、配信基盤のログとして記録される場合があります。"),
+        p("これらの情報は、サービスの提供・障害対応・不正アクセスの防止を目的として扱い、個人を特定したり行動を追跡したりする目的では利用しません。"),
+    ),
+    section(
+        "5. 外部サービスの利用",
+        p("本サービスでは、表示および利用状況の把握のために以下の外部サービスを利用しています。これらの利用に伴い、各事業者へIPアドレス等の技術情報が送信される場合があります（電気通信事業法第27条の12に基づく公表）。取り扱いは各事業者のプライバシーポリシーに従います。"),
+        ul([
+            "Cloudflare（ホスティング・配信基盤）",
+            "Google Fonts（フォント配信）",
+            "Tailwind CSS CDN（スタイル配信）",
+            "Google Analytics 4（アクセス解析。Cookie を用いた計測。詳細は次項）",
+        ]),
+    ),
+    section(
+        "6. Cookie・アクセス解析・広告について",
+        p("本サービスでは、利用状況の把握のために Google Analytics 4（GA4）を利用しています。GA4 は Cookie（_ga など）を用いて、閲覧されたページ、参照元、端末・ブラウザの種類、おおよその地域などの統計情報を収集します。個人を特定する情報は含まれず、IPアドレスは Google により匿名化されます。"),
+        p("収集された情報は Google のプライバシーポリシーに従って処理され、当サービスでは利用状況の把握（統計分析）のみに使用します。行動ターゲティング広告の配信や、情報の第三者への販売は行いません。"),
+        p("計測を望まない場合は、ブラウザの設定で Cookie を拒否するか、" + a("https://tools.google.com/dlpage/gaoptout?hl=ja", "Google Analytics オプトアウト アドオン", external=True) + " を利用して無効化できます（計測を停止しても本サービスの利用に支障はありません）。"),
+        p("店内のスポンサー提供枠（PR表記）は、会話劇の設定として表示されるものであり、利用者の情報を収集するものではありません。"),
+    ),
+    section(
+        "7. 開示・訂正・削除などのご請求",
+        p("本サービスは個人情報の入力を受け付けていないため、通常、開示・訂正・削除の対象となる個人情報は保有していません。配信ログ等についてご不明な点がある場合は、" + a(LAB_URL, "LifeWareLab の公式サイト", external=True) + " よりお問い合わせください。"),
+    ),
+    section(
+        "8. 本ポリシーの改定",
+        p("本ポリシーは、サービスの変更や法令の改正などに応じて改定することがあります。改定後の内容は、本ページに掲載した時点から適用されます。"),
+    ),
+]
+
+
+# ============================================================
+# disclaimer.html — 免責事項
+# ============================================================
+disclaimer_sections = [
+    section(
+        "1. 免責事項（総則）",
+        p("本ページは、KIKI-MIMI（聞き耳カフェ メアリー）（以下「本サービス」）の利用に際しての免責事項を定めるものです。本サービスの利用により生じた損害について、運営は以下の範囲で責任を負いません。"),
+    ),
+    section(
+        "2. AI生成コンテンツについて",
+        p("本サービスで配信される会話・字幕・登場人物・店名・出来事は、すべてAIによって生成されたフィクションです。実在の人物・団体・店舗・事件・商品とは一切関係がありません。"),
+        ul([
+            "会話内容の正確性・完全性・最新性・有用性を保証するものではありません。",
+            "医療・法律・会計・投資その他の専門的助言を提供するものではありません。",
+            "生成内容には、意図しない表現や不正確な情報が含まれる場合があります。",
+        ]),
+    ),
+    section(
+        "3. 音声・効果音・素材の権利",
+        p("音声合成には VOICEVOX を使用しています。各音声ライブラリの利用条件は、それぞれの提供者が定める規約に従います。"),
+        p("効果音は " + a("https://pixabay.com/", "Pixabay", external=True) + " の素材（Pixabay Content License）を使用しています。"),
+        p("配信音声の無断転載・再配布・販売はご遠慮ください。"),
+    ),
+    section(
+        "4. 外部リンク",
+        p("本サービスからリンクする外部サイト（" + a(LAB_URL, "LifeWareLab", external=True) + " など）の内容・サービス・プライバシー慣行について、運営は責任を負いません。外部サイトの利用は、各サイトの条件に従ってください。"),
+    ),
+    section(
+        "5. サービスの可用性",
+        p("本サービスは24時間の連続配信を目標としていますが、次の場合に配信が停止・遅延することがあります。"),
+        ul([
+            "システムメンテナンスやアップデートを行う場合",
+            "クラウド基盤・通信回線等の障害が発生した場合",
+            "AIによる会話生成や音声合成が一時的に遅延・失敗した場合",
+        ]),
+        p("音声の再生に伴う通信量は利用者の負担となります。"),
+    ),
+    section(
+        "6. 責任の範囲",
+        p("運営は、故意または重大な過失がある場合を除き、本サービスの利用または利用不能により生じた損害（機器の不具合、データの消失、逸失利益などを含みます）について責任を負いません。"),
+    ),
+    section(
+        "7. 著作権・商標",
+        p("本サービスのデザイン・プログラム・文章・ロゴの権利は、運営または正当な権利者に帰属します。VOICEVOX および各音声ライブラリに関する権利は、それぞれの提供者に帰属します。"),
+    ),
+    section(
+        "8. 記載内容の変更",
+        p("本ページの内容は、必要に応じて予告なく変更することがあります。変更後の内容は、本ページに掲載した時点から適用されます。"),
+    ),
+]
+
+
+# ============================================================
+# build
+# ============================================================
+page(
+    "about.html",
+    title="KIKI-MIMIについて｜聞き耳カフェ メアリー",
+    eyebrow="コンセプト・仕組み・クレジット",
+    heading="KIKI-MIMIについて",
+    lead="このページでは、KIKI-MIMI（聞き耳カフェ メアリー）がどんな場所で、どうやって生まれ、何を使っているのかをまとめています。はじめて席に着く前に、ひととおり目を通してみてください。",
+    sections=about_sections,
+    active="about.html",
+)
+
+page(
+    "terms.html",
+    title="利用規約｜KIKI-MIMI（聞き耳カフェ メアリー）",
+    eyebrow="ご案内・規約",
+    heading="利用規約",
+    lead="本ページは、KIKI-MIMI（聞き耳カフェ メアリー）を安心して楽しむためのルールをまとめた利用規約です。「席に着く」前に、一度ご確認ください。",
+    sections=terms_sections,
+    active="terms.html",
+)
+
+page(
+    "privacy.html",
+    title="プライバシーポリシー｜KIKI-MIMI（聞き耳カフェ メアリー）",
+    eyebrow="ご案内・プライバシー",
+    heading="プライバシーポリシー",
+    lead="本ページは、KIKI-MIMI（聞き耳カフェ メアリー）における情報の取り扱いについて説明します。会員登録や個人情報の入力は不要です。",
+    sections=privacy_sections,
+    active="privacy.html",
+)
+
+page(
+    "disclaimer.html",
+    title="免責事項｜KIKI-MIMI（聞き耳カフェ メアリー）",
+    eyebrow="ご案内・免責",
+    heading="免責事項",
+    lead="本ページは、KIKI-MIMI（聞き耳カフェ メアリー）のご利用にあたっての免責事項と、AI生成コンテンツ・音声素材の取り扱いについてまとめたものです。",
+    sections=disclaimer_sections,
+    active="disclaimer.html",
+)
+
+
+
+
+
+
+
+

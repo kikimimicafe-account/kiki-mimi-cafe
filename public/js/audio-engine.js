@@ -1,0 +1,494 @@
+/* =========================================================
+ * KIKI-MIMI — カフェ音響エンジン（audio-engine.js）
+ * ---------------------------------------------------------
+ * 「席に着く」タップからの入店演出（ドア開閉・ベル・環境音・会話）を
+ * すべてこのモジュールで管理する。
+ *
+ * 素材（public/sounds/）
+ *   door-open.mp3      … 入口のノブを回してドアを開ける音
+ *   door-bell.mp3      … 入店ベル（カランコロン）
+ *   cafe-ambience.mp3  … 店内のざわめき（ループ／既定）
+ *   rain-ambience.mp3  … 雨の環境音（ループ／APIの ambienceUrl で差し替え可）
+ *   door-close.mp3     … 背後でドアがパタンと閉まる音
+ *   chair-pull.mp3 / cup-put.mp3 / cup-put-table.mp3 / cup-clink.mp3
+ *   pour-water.mp3 / page-turn.mp3 / typing.mp3 / phone-vibrate.mp3
+ *   ice-glass.mp3 / footsteps.mp3 / coffee-grinder.mp3
+ *   … 店内SE。meta/{slot}.json の se[].sound（アンダースコア名）で指定する。
+ *
+ * 入店シーケンス（タップ＝0.0秒）
+ *   0.0s ドアが開く
+ *   0.4s ドアベル
+ *   0.6s 環境音フェードイン開始（2.5秒かけて）
+ *   1.8s ドアが閉まる
+ *   2.8s 会話（VOICEVOX）フェードイン開始（1.5秒かけて）
+ *
+ * 「店内の環境音・効果音」OFF のときは入店用の効果音を鳴らさず、
+ * 会話も 0.0 秒から合流させる。
+ *
+ * 画面の「一時停止／再開」は setPaused(true/false)。全トラックを止め、
+ * 再開時は現在位置から鳴らし直す（字幕側は app.js が残り時間を保持する）。
+ * ========================================================= */
+(function (global) {
+  'use strict';
+
+  var SOUND_BASE = 'sounds/';
+
+  // meta/{slot}.json の sound 名 → 実ファイル名
+  const SFX_FILES = {
+    door_open: 'door-open.mp3',
+    door_bell: 'door-bell.mp3',
+    door_close: 'door-close.mp3',
+    chair_pull: 'chair-pull.mp3',
+    cup_put: 'cup-put.mp3',
+    cup_put_table: 'cup-put-table.mp3',
+    cup_clink: 'cup-clink.mp3',
+    pour_water: 'pour-water.mp3',
+    page_turn: 'page-turn.mp3',
+    typing: 'typing.mp3',
+    phone_vibrate: 'phone-vibrate.mp3',
+    ice_glass: 'ice-glass.mp3',
+    footsteps: 'footsteps.mp3',
+    coffee_grinder: 'coffee-grinder.mp3',
+  };
+
+  // 効果音の音量倍率（環境音スライダーの実音量に対する掛け率）
+  // 素材ごとの実測ラウドネス差（-20〜-30 LUFS）を打ち消して体感音量を揃えている。
+  const SFX_GAIN = {
+    door_open: 2.0,
+    door_bell: 1.6,
+    door_close: 1.8,
+    chair_pull: 2.3,
+    cup_put: 2.6,
+    cup_put_table: 2.6,
+    cup_clink: 1.7,
+    pour_water: 2.6,
+    page_turn: 1.7,
+    typing: 2.2,
+    phone_vibrate: 1.9,
+    ice_glass: 2.6,
+    footsteps: 2.4,
+    coffee_grinder: 1.9,
+  };
+
+  // 環境音ファイルごとの音量補正（-27.5 LUFS の cafe-ambience を基準に揃える）
+  const AMBIENCE_GAIN = {
+    'cafe-ambience.mp3': 1.0,
+    'rain-ambience.mp3': 1.7,
+  };
+
+  // 入店シーケンスのタイムライン（ミリ秒）
+  const TIMELINE = {
+    doorOpenAt: 0,
+    doorBellAt: 400,
+    ambienceAt: 600,
+    ambienceFadeMs: 2500,
+    doorCloseAt: 1800,
+    voiceAt: 2800,
+    voiceFadeMs: 1500,
+  };
+
+  // スライダー100%時の実音量（環境音は会話を埋もれさせない 0.15〜0.25 帯に収める）
+  const AMBIENCE_MAX_GAIN = 0.4;
+  const VOICE_MAX_GAIN = 1.0;
+
+  const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+
+  /** 環境音の指定を URL へ解決する（`rain-ambience.mp3` のようなファイル名も許容） */
+  function normalizeAmbienceUrl(value) {
+    if (!value) return null;
+    const raw = String(value).trim();
+    if (!raw) return null;
+    if (/^(https?:)?\/\//i.test(raw) || raw.startsWith('/')) return raw;
+    return SOUND_BASE + raw.replace(/^sounds\//, '');
+  }
+
+  function createTrack(file, options) {
+    const opts = options || {};
+    const audio = new Audio(SOUND_BASE + file);
+    audio.loop = !!opts.loop;
+    audio.preload = opts.preload || 'auto';
+    return audio;
+  }
+
+  class CafeAudioEngine {
+    constructor() {
+      // 単発効果音（ドア開閉・ベル）
+      this.sfx = {};
+      Object.keys(SFX_FILES).forEach((key) => {
+        this.sfx[key] = createTrack(SFX_FILES[key]);
+      });
+
+      // 常時環境音（ループ）
+      this.ambience = createTrack('cafe-ambience.mp3', { loop: true });
+      this.ambienceBoost = AMBIENCE_GAIN['cafe-ambience.mp3'];
+
+      // 隣の席の会話（VOICEVOX / R2 の audio/{slot}.mp3 を後から差し込む）
+      this.dialogue = new Audio();
+      this.dialogue.preload = 'none';
+
+      this.state = {
+        seated: false,
+        paused: false,
+        voiceEnabled: true,
+        ambienceEnabled: true,
+        voiceLevel: 0.8, // スライダー値 0.0〜1.0
+        ambienceLevel: 0.6, // スライダー値 0.0〜1.0
+      };
+
+      this._unlocked = false;
+      this._entranceDone = true;
+      this._timers = { sfx: [], voice: [], entrance: [] };
+      this._fades = new WeakMap();
+    }
+
+    /* ---------------------------------------------------------
+     * 公開 API
+     * ------------------------------------------------------- */
+
+    get voiceGain() {
+      return this.state.voiceLevel * VOICE_MAX_GAIN;
+    }
+
+    get ambienceGain() {
+      return this.state.ambienceLevel * AMBIENCE_MAX_GAIN * this.ambienceBoost;
+    }
+
+    /** 単発SEの基準音量（環境音のブースト補正は含めない） */
+    get sfxGain() {
+      return this.state.ambienceLevel * AMBIENCE_MAX_GAIN;
+    }
+
+    /**
+     * iOS Safari 等の自動再生制限対策。
+     * タップハンドラ内で同期的に呼び、全音源を 0 音量で一度再生→停止してアンロックする。
+     */
+    unlock() {
+      if (this._unlocked) return;
+      this._unlocked = true;
+
+      const tracks = Object.keys(this.sfx)
+        .map((key) => this.sfx[key])
+        .concat([this.ambience]);
+
+      tracks.forEach((audio) => {
+        const previousVolume = audio.volume;
+        audio.volume = 0;
+        const started = audio.play();
+        if (started && typeof started.then === 'function') {
+          started
+            .then(() => {
+              audio.pause();
+              audio.currentTime = 0;
+              audio.volume = previousVolume;
+            })
+            .catch(() => {
+              audio.volume = previousVolume;
+            });
+        } else {
+          audio.pause();
+          audio.currentTime = 0;
+          audio.volume = previousVolume;
+        }
+      });
+    }
+
+    /** 会話音声の ON / OFF */
+    setVoiceEnabled(enabled) {
+      const next = !!enabled;
+      if (this.state.voiceEnabled === next) return;
+      this.state.voiceEnabled = next;
+
+      if (!next) {
+        this._clearTimers('voice');
+        this._fade(this.dialogue, 0, 200, { pauseOnEnd: true });
+        return;
+      }
+      if (this.state.seated && this._entranceDone) {
+        this._startDialogue(600);
+      }
+    }
+
+    /** 環境音・効果音の ON / OFF */
+    setAmbienceEnabled(enabled) {
+      const next = !!enabled;
+      if (this.state.ambienceEnabled === next) return;
+      this.state.ambienceEnabled = next;
+
+      if (!next) {
+        this._clearTimers('sfx');
+        Object.keys(this.sfx).forEach((key) => this._resetTrack(this.sfx[key]));
+        this._fade(this.ambience, 0, 600, { pauseOnEnd: true });
+        return;
+      }
+      if (this.state.seated) {
+        this._startAmbience(600);
+      }
+    }
+
+    /** 会話音量（0〜100） */
+    setVoiceVolume(percent) {
+      this.state.voiceLevel = clamp(Number(percent) / 100, 0, 1);
+      if (this.state.seated && this.state.voiceEnabled && !this.dialogue.paused) {
+        this._fade(this.dialogue, this.voiceGain, 150);
+      }
+    }
+
+    /** 環境音・効果音の音量（0〜100） */
+    setAmbienceVolume(percent) {
+      this.state.ambienceLevel = clamp(Number(percent) / 100, 0, 1);
+      if (this.state.seated && this.state.ambienceEnabled && !this.ambience.paused) {
+        this._fade(this.ambience, this.ambienceGain, 150);
+      }
+    }
+
+    /**
+     * 会話トラック（audio/{slot}.mp3）を差し込む。
+     * @param {string} url
+     * @param {number} [offsetSeconds] 疑似ライブ同期用のシーク位置
+     */
+    setDialogueSource(url, offsetSeconds) {
+      if (!url) return;
+      if (this.dialogue.getAttribute('src') === url) return;
+
+      this.dialogue.preload = 'auto';
+      this.dialogue.src = url;
+
+      if (typeof offsetSeconds === 'number' && offsetSeconds > 0) {
+        const seek = () => {
+          try {
+            this.dialogue.currentTime = offsetSeconds;
+          } catch (err) {
+            /* シーク不可の場合は先頭から再生 */
+          }
+        };
+        if (this.dialogue.readyState >= 1) seek();
+        else this.dialogue.addEventListener('loadedmetadata', seek, { once: true });
+      }
+    }
+
+    /**
+     * 環境音トラックを差し替える。
+     * `/api/current` の `ambienceUrl`（例: R2 の rain-ambience.mp3）を渡すと雨音などに切り替わる。
+     * `null` を渡すと既定の店内ざわめきへ戻る。
+     * @param {string|null} url
+     */
+    setAmbienceSource(url) {
+      const src = normalizeAmbienceUrl(url) || SOUND_BASE + 'cafe-ambience.mp3';
+      if (this.ambience.getAttribute('src') === src) return;
+
+      const file = String(src).split('/').pop();
+      const wasPlaying = this.state.seated && this.state.ambienceEnabled && !this.ambience.paused;
+
+      this.ambienceBoost = AMBIENCE_GAIN[file] || 1.0;
+
+      this._fades.set(this.ambience, (this._fades.get(this.ambience) || 0) + 1); // 進行中のフェードを中断
+      this._resetTrack(this.ambience);
+      this.ambience.src = src;
+      this.ambience.load();
+
+      if (wasPlaying) {
+        this.ambience.volume = 0;
+        const started = this.ambience.play();
+        if (started && typeof started.catch === 'function') started.catch(() => {});
+        this._fade(this.ambience, this.ambienceGain, 800);
+      }
+    }
+
+    /**
+     * 入店シーケンスを開始する（タップハンドラ内で同期的に呼ぶこと）。
+     * @returns {Promise<number>} 会話トラック再生開始（＝字幕開始）時刻 ms で解決
+     */
+    playEntrance() {
+      this._clearTimers('sfx');
+      this._clearTimers('voice');
+      this._clearTimers('entrance');
+
+      this.state.seated = true;
+      this.state.paused = false;
+      this._entranceDone = false;
+
+      // 前回分の環境音を確実に止めてから演出を組み直す
+      this._fade(this.ambience, 0, 0, { pauseOnEnd: true });
+      this._resetTrack(this.ambience);
+
+      const ambienceOn = this.state.ambienceEnabled;
+      const voiceOn = this.state.voiceEnabled;
+      const entranceMs = ambienceOn ? TIMELINE.voiceAt : 0;
+
+      if (ambienceOn) {
+        this._after('sfx', TIMELINE.doorOpenAt, () => this._playOneShot('door_open'));
+        this._after('sfx', TIMELINE.doorBellAt, () => this._playOneShot('door_bell'));
+        this._after('sfx', TIMELINE.ambienceAt, () => this._startAmbience(TIMELINE.ambienceFadeMs));
+        this._after('sfx', TIMELINE.doorCloseAt, () => this._playOneShot('door_close'));
+      }
+
+      if (voiceOn) {
+        this._after('voice', entranceMs, () => this._startDialogue(TIMELINE.voiceFadeMs));
+      }
+
+      return new Promise((resolve) => {
+        this._after('entrance', entranceMs, () => {
+          this._entranceDone = true;
+          resolve(entranceMs);
+        });
+      });
+    }
+
+    /**
+     * 単発効果音を鳴らす（meta/{slot}.json の `sound` 名をそのまま渡せる）。
+     * @returns {boolean} 再生したかどうか（素材未定義なら false）
+     */
+    playSfx(name) {
+      if (!name || !this.state.ambienceEnabled) return false;
+      if (!this.sfx[name]) return false;
+      this._playOneShot(name);
+      return true;
+    }
+
+    /**
+     * 一時停止／再開。字幕側の状態（app.js）に合わせて全トラックを止める／戻す。
+     * 停止中は入店演出の残りタイマーも破棄し、再開時に現在位置から鳴らし直す。
+     * @param {boolean} paused
+     */
+    setPaused(paused) {
+      const next = !!paused;
+      if (this.state.paused === next) return;
+      this.state.paused = next;
+
+      if (next) {
+        this._clearTimers();
+        Object.keys(this.sfx).forEach((key) => this._resetTrack(this.sfx[key]));
+        try {
+          this.dialogue.pause();
+          this.ambience.pause();
+        } catch (err) {
+          /* 読み込み前は pause できない */
+        }
+        return;
+      }
+
+      if (!this.state.seated) return;
+      if (this.state.voiceEnabled) this._startDialogue(500);
+      if (this.state.ambienceEnabled) this._startAmbience(600);
+    }
+
+    /** 「席を立つ」— 再生中のすべてをフェードアウトして停止する */
+    leave() {
+      this._clearTimers();
+      this.state.seated = false;
+      this.state.paused = false;
+      this._entranceDone = true;
+
+      this._fade(this.ambience, 0, 450, { pauseOnEnd: true });
+      this._fade(this.dialogue, 0, 450, { pauseOnEnd: true });
+      Object.keys(this.sfx).forEach((key) => this._resetTrack(this.sfx[key]));
+    }
+
+    /* ---------------------------------------------------------
+     * 内部処理
+     * ------------------------------------------------------- */
+
+    _startAmbience(fadeMs) {
+      if (!this.state.seated || !this.state.ambienceEnabled || this.state.paused) return;
+      if (this.ambience.paused) {
+        this.ambience.volume = 0;
+        const started = this.ambience.play();
+        if (started && typeof started.catch === 'function') started.catch(() => {});
+      }
+      this._fade(this.ambience, this.ambienceGain, fadeMs);
+    }
+
+    _startDialogue(fadeMs) {
+      if (!this.state.seated || !this.state.voiceEnabled || this.state.paused) return;
+      if (!this.dialogue.getAttribute('src')) return; // 生成音声が未設定（モック動作）
+      if (this.dialogue.paused) {
+        this.dialogue.volume = 0;
+        const started = this.dialogue.play();
+        if (started && typeof started.catch === 'function') started.catch(() => {});
+      }
+      this._fade(this.dialogue, this.voiceGain, fadeMs);
+    }
+
+    _playOneShot(name) {
+      const audio = this.sfx[name];
+      if (!audio || !this.state.ambienceEnabled) return;
+
+      this._resetTrack(audio);
+      audio.volume = clamp(this.sfxGain * (SFX_GAIN[name] || 1), 0, 1);
+      const started = audio.play();
+      if (started && typeof started.catch === 'function') started.catch(() => {});
+    }
+
+    /**
+     * requestAnimationFrame で滑らかに音量を変化させる。
+     * 同一音源に新しいフェードが入った場合は古いフェードを中断する。
+     */
+    _fade(audio, targetVolume, durationMs, options) {
+      const opts = options || {};
+      const token = (this._fades.get(audio) || 0) + 1;
+      this._fades.set(audio, token);
+
+      const target = clamp(targetVolume, 0, 1);
+      const startVolume = audio.volume;
+      const duration = Math.max(0, durationMs);
+
+      if (duration === 0 || Math.abs(target - startVolume) < 0.001) {
+        audio.volume = target;
+        if (opts.pauseOnEnd && target === 0) this._resetTrack(audio);
+        return;
+      }
+
+      const startedAt = performance.now();
+      const step = (now) => {
+        if (this._fades.get(audio) !== token) return; // 新しいフェードで上書きされた
+        const progress = clamp((now - startedAt) / duration, 0, 1);
+        const eased = progress * progress * (3 - 2 * progress); // smoothstep
+        audio.volume = clamp(startVolume + (target - startVolume) * eased, 0, 1);
+        if (progress < 1) {
+          global.requestAnimationFrame(step);
+        } else if (opts.pauseOnEnd && target === 0) {
+          this._resetTrack(audio);
+        }
+      };
+      global.requestAnimationFrame(step);
+
+      // 非表示タブ等で rAF が止まっても最終音量を保証する
+      global.setTimeout(() => {
+        if (this._fades.get(audio) !== token) return;
+        audio.volume = target;
+        if (opts.pauseOnEnd && target === 0) this._resetTrack(audio);
+      }, duration + 120);
+    }
+
+    _resetTrack(audio) {
+      try {
+        audio.pause();
+        audio.currentTime = 0;
+      } catch (err) {
+        /* 読み込み前はシーク不可 */
+      }
+    }
+
+    _after(group, delayMs, callback) {
+      const timers = this._timers[group];
+      if (!timers) return;
+      const id = global.setTimeout(() => {
+        this._timers[group] = this._timers[group].filter((timerId) => timerId !== id);
+        callback();
+      }, Math.max(0, delayMs));
+      timers.push(id);
+    }
+
+    _clearTimers(group) {
+      if (typeof group === 'string') {
+        (this._timers[group] || []).forEach((id) => global.clearTimeout(id));
+        this._timers[group] = [];
+        return;
+      }
+      Object.keys(this._timers).forEach((key) => this._clearTimers(key));
+    }
+  }
+
+  global.CafeAudioEngine = CafeAudioEngine;
+  global.cafeAudio = new CafeAudioEngine();
+})(window);
