@@ -43,7 +43,7 @@ jobs:
           python-version: '3.12'
 
       - name: Python 構文チェック
-        run: python -m py_compile scripts/normalize_sfx.py scripts/validate_meta.py scripts/generate.py
+        run: python -m py_compile scripts/normalize_sfx.py scripts/validate_meta.py scripts/generate.py scripts/sync_wrangler.py
 
       - name: meta バリデータのセルフテスト
         run: |

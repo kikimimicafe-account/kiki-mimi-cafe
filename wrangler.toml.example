@@ -1,8 +1,14 @@
 # ============================================================
-# Cloudflare Pages 設定
+# Cloudflare Pages 設定（テンプレート）
 # ------------------------------------------------------------
-# このファイルには秘匿情報を書かない（PUBLIC リポジトリ）。
-# 実トークンは `wrangler secret put` または .dev.vars で投入する。
+# このリポジトリは PUBLIC のため、`database_id` などのアカウント固有値は
+# コミットしない。実体の `wrangler.toml` は `.env` から生成する（Git 管理外）。
+#
+#   npm run config:sync      # = python scripts/sync_wrangler.py
+#
+# 生成元はこのファイルだけ。`database_name` / `database_id` の 2 行は
+# 生成時に `.env` の D1_DATABASE_NAME / D1_DATABASE_ID で上書きされる。
+# 実トークンは `wrangler pages secret put` または .dev.vars で投入する。
 # ============================================================
 
 name = "kiki-mimi-cafe"
@@ -19,7 +25,9 @@ PRODUCTION_HOST = "kikimimi.lifewarelab.com"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "kikimimi"
+# `npx wrangler d1 list` の name 列（生成時に D1_DATABASE_NAME で上書き可）。
+database_name = "kiki-mimi"
+# `npx wrangler d1 list` の uuid 列。生成時に D1_DATABASE_ID で差し替わる。
 database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 
 [[r2_buckets]]

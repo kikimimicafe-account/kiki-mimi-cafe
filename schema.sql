@@ -5,7 +5,7 @@
 -- 人格プロンプト・会話生成プロンプト・NG ワード等の秘匿データは
 -- ここに書かない。実データは Git 管理外の seed/seed.sql から投入する。
 --
---   wrangler d1 execute kikimimi --remote --file=./schema.sql
+--   wrangler d1 execute kiki-mimi --remote --file=./schema.sql
 -- ============================================================
 
 PRAGMA foreign_keys = ON;

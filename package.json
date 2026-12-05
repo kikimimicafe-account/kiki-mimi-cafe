@@ -5,19 +5,21 @@
   "description": "KIKI-MIMI - 24/7 overheard cafe chatter player (Cloudflare Pages + Functions)",
   "type": "module",
   "scripts": {
-    "dev": "wrangler pages dev",
+    "dev": "python scripts/sync_wrangler.py && wrangler pages dev",
     "check": "tsc --noEmit",
+    "config:sync": "python scripts/sync_wrangler.py",
+    "config:check": "python scripts/sync_wrangler.py --check",
     "pages:build": "python scripts/gen_pages.py",
     "icons:build": "node scripts/build_icons.mjs",
     "sfx:normalize": "python scripts/normalize_sfx.py",
     "meta:validate": "python scripts/validate_meta.py",
-    "db:schema:local": "wrangler d1 execute kikimimi --local --file=./schema.sql",
-    "db:schema:remote": "wrangler d1 execute kikimimi --remote --file=./schema.sql",
-    "db:seed:local": "wrangler d1 execute kikimimi --local --file=./seed/seed.sql",
-    "db:seed:remote": "wrangler d1 execute kikimimi --remote --file=./seed/seed.sql",
+    "db:schema:local": "python scripts/sync_wrangler.py && wrangler d1 execute kiki-mimi --local --file=./schema.sql",
+    "db:schema:remote": "python scripts/sync_wrangler.py --require-id && wrangler d1 execute kiki-mimi --remote --file=./schema.sql",
+    "db:seed:local": "python scripts/sync_wrangler.py && wrangler d1 execute kiki-mimi --local --file=./seed/seed.sql",
+    "db:seed:remote": "python scripts/sync_wrangler.py --require-id && wrangler d1 execute kiki-mimi --remote --file=./seed/seed.sql",
     "pages:project:create": "wrangler pages project create kiki-mimi-cafe --production-branch=main",
-    "pages:deploy:closed": "wrangler pages deploy ./public --project-name kiki-mimi-cafe --branch=closed-test --commit-dirty=true",
-    "pages:deploy:prod": "wrangler pages deploy ./public --project-name kiki-mimi-cafe --branch=main --commit-dirty=true"
+    "pages:deploy:closed": "python scripts/sync_wrangler.py --require-id && wrangler pages deploy ./public --project-name kiki-mimi-cafe --branch=closed-test --commit-dirty=true",
+    "pages:deploy:prod": "python scripts/sync_wrangler.py --require-id && wrangler pages deploy ./public --project-name kiki-mimi-cafe --branch=main --commit-dirty=true"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261203.1",

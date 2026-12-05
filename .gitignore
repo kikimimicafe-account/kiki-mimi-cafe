@@ -37,6 +37,11 @@ build/
 .wrangler/
 .cache/
 
+# --- 生成物（アカウント固有の wrangler 設定）------------------
+# D1 の database_id などは .env から scripts/sync_wrangler.py で生成する。
+# テンプレート（wrangler.toml.example）だけをコミットすること。
+/wrangler.toml
+
 # --- エディタ / OS ------------------------------------------
 .vscode/
 .idea/

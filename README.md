@@ -33,7 +33,8 @@ kikimimi/
 ├── scripts/
 │   ├── normalize_sfx.py        # se/ の生素材を public/sounds/ 用に正規化
 │   └── validate_meta.py        # meta/{slot}.json の契約チェック（NG ワード・属性・効果音キー）
-└── wrangler.toml
+├── wrangler.toml.example       # Pages 設定テンプレート（実体の wrangler.toml は .env から生成・Git 管理外）
+└── .env.example                # ローカル/生成バッチ用の環境変数テンプレート
 ```
 
 ## 効果音の追加・差し替え
@@ -69,28 +70,48 @@ python scripts/validate_meta.py --meta .tmp/meta.json --ng-words "差別,ヘイ�
 ```bash
 npm install
 
-# 1) D1 と R2 を作成し、wrangler.toml の database_id / bucket_name を合わせる
-npx wrangler d1 create kikimimi
+# 1) D1 と R2 を作成（D1 の name は既定で kiki-mimi）
+npx wrangler d1 create kiki-mimi
 npx wrangler r2 bucket create kikimimi-media
 
-# 2) スキーマ投入
+# 2) .env を作り、D1 の uuid を書いてローカル用 wrangler.toml を生成
+cp .env.example .env        # D1_DATABASE_ID は `npx wrangler d1 list` の uuid 列
+npm run config:sync         # = python scripts/sync_wrangler.py
+
+# 3) スキーマ投入
 npm run db:schema:remote
 
-# 3) 初期データ（キャスト・設定）投入
+# 4) 初期データ（キャスト・設定）投入
 mkdir -p seed && cp seed.example.sql seed/seed.sql   # 値を埋めてから
 npm run db:seed:remote
 
-# 4) Internal API のトークン（GitHub Secrets と同名で登録）
+# 5) Internal API のトークン（GitHub Secrets と同名で登録）
 openssl rand -hex 32
 npx wrangler pages secret put INTERNAL_TOKEN
 
-# 5) ローカル起動
+# 6) ローカル起動
 npm run dev     # http://localhost:8788
 ```
 
+### `wrangler.toml` とアカウント固有値（公開リポジトリ向け）
+
+このリポジトリは PUBLIC のため、D1 の `database_id` はコミットしません。
+リポジトリにあるのはテンプレート（`wrangler.toml.example`）だけで、実体の
+`wrangler.toml` は **`.env` から生成する Git 管理外のファイル**です。
+
+| コマンド | 動き |
+| --- | --- |
+| `npm run config:sync` | `.env` の `D1_DATABASE_ID` / `D1_DATABASE_NAME` を差し込んで `wrangler.toml` を生成（`npm run dev` などの前に自動実行される） |
+| `npm run config:check` | 生成物が最新かを検査（0=最新 / 1=要再生成） |
+| `npm run pages:deploy:*` / `db:*:remote` | `--require-id` 付きで生成するため、ID 未設定なら**その場で停止**（誤デプロイ防止） |
+
+- `npx wrangler d1 execute kiki-mimi --remote ...` のように **データベース名で解決**されるため、D1 の参照・更新に `database_id` は不要です。
+- `database_id` が要るのは **Pages へのデプロイ（本番の D1 バインディング）だけ**。`wrangler.toml` は `.gitignore` 済みなので、生成してもコミットされません。
+- D1 の名前を変えた場合は `.env` の `D1_DATABASE_NAME` を変えて `npm run config:sync` し直します。
+
 ### 環境変数 / シークレット
 
-ページ配信（Pages Functions）が読むのは次の2つだけです。`DB` / `BUCKET` は `wrangler.toml` のバインディングです。
+ページ配信（Pages Functions）が読むのは次の2つだけです。`DB` / `BUCKET` は `wrangler.toml`（`.env` から生成）のバインディングです。
 
 | 名前 | 種別 | 用途 |
 | --- | --- | --- |
@@ -120,13 +141,27 @@ npm run dev     # http://localhost:8788
 | 名前 | 既定値 | 用途 |
 | --- | --- | --- |
 | `SITE_BASE_URL` | （必須） | 例 `https://kikimimi.pages.dev`。`/internal/*` の呼び出し先 |
-| `VOICEVOX_ENGINE_URL` | `http://127.0.0.1:50021` | ワークフロー内の VOICEVOX ENGINE（サービスコンテナ） |
+| `VOICEVOX_ENGINE_URL` | `http://127.0.0.1:50021` | VOICEVOX ENGINE の接続先。既定はジョブ内サービスコンテナ（＝GitHub のランナー上で起動）。常時起動のサーバーに置く場合はその URL を設定（下記「VOICEVOX ENGINE の置き場所」） |
 | `GEMINI_MODEL` | `gemini-2.5-flash` | 使用モデル |
 | `R2_BUCKET` | `kikimimi-media` | アップロード先バケット名 |
 
 - 生成バッチは `.github/workflows/hourly-generate.yml`（毎時35分 UTC / `workflow_dispatch` で任意枠も可）。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` あり）。
 - 実行ログには `slot` と `status` のみを出し、プロンプト・人格・案件内容は出力しません。Discord 通知も同じ方針（枠・状態・件数・`sceneNote` まで）。
-- `wrangler.toml` の `database_id`（D1）と `bucket_name`（R2）は各自の値に置き換えてください。
+- `wrangler.toml` は `.env` から生成します（`npm run config:sync`）。R2 のバケット名を変えるときは `wrangler.toml.example` を編集してください（`database_name` / `database_id` は生成時に `.env` で上書きされます）。
+
+### VOICEVOX ENGINE の置き場所（ローカル依存にするか / サーバー側に置くか）
+
+音声合成は **Pages Functions では行いません**。台本生成と音声合成は `scripts/generate.py` を実行する側（＝生成バッチ）で完結し、`VOICEVOX_ENGINE_URL` はそのプロセスから見た ENGINE の URL です。
+
+| 置き場所 | 設定 | 特徴 |
+| --- | --- | --- |
+| GitHub Actions のジョブ内（既定） | 何も設定しない（`http://127.0.0.1:50021`） | `hourly-generate.yml` の `services:` で CPU 版コンテナを起動。**あなたの PC には依存しません**（毎回 GitHub のランナー上で起動します） |
+| 常時起動の自前サーバー / VPS | GitHub Variable `VOICEVOX_ENGINE_URL=https://voicevox.example.com`（`.env` も同じ値に） | 起動待ちが無くなり、話者 ID を固定できる。ENGINE には**認証機構がない**ため、公開するなら Cloudflare Tunnel + Access・IP 制限・リバースプロキシの Basic 認証などで必ず保護する（メモリ 4GB 以上を推奨） |
+| セルフホストランナー | `runs-on: self-hosted` に変更 | Actions の実行時間制限を避けられる。ENGINE はランナー上で起動しておく |
+
+- どの場合も `VOICEVOX_ENGINE_URL` はワークフローの「VOICEVOX の起動待ち」と `generate.py` の両方が同じ変数を見ます（`/version` に到達できなければ失敗します）。
+- ローカルで `python scripts/generate.py` を回すときだけは、手元の Docker（`docker run --rm -p 50021:50021 voicevox/voicevox_engine:cpu-latest`）か、上記サーバーの URL が必要です。
+- Pages（Cloudflare Workers）上で VOICEVOX を動かすことはできません（Python / C++ の重量級プロセスで、Workers の実行モデルに載りません）。
 
 
 ## 運用スイッチ（メンテナンス・枠の休止・テーマ差し込み）
@@ -138,13 +173,13 @@ npm run dev     # http://localhost:8788
 
 ```bash
 # 停止（status: "maintenance" を返し、生成バッチも動かなくなる）
-npx wrangler d1 execute kikimimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('maintenance_mode','true',datetime('now')),('maintenance_message','* 本日は店内の調整のため、隣の席はお休みしています *',datetime('now'))"
+npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('maintenance_mode','true',datetime('now')),('maintenance_message','* 本日は店内の調整のため、隣の席はお休みしています *',datetime('now'))"
 
 # 期限つき停止（ISO8601 UTC を過ぎたら自動で再開＝止めっぱなし防止）
-npx wrangler d1 execute kikimimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('maintenance_mode','true',datetime('now')),('maintenance_until','2026-12-06T08:15:00Z',datetime('now'))"
+npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('maintenance_mode','true',datetime('now')),('maintenance_until','2026-12-06T08:15:00Z',datetime('now'))"
 
 # 再開
-npx wrangler d1 execute kikimimi --remote --command "UPDATE system_configs SET config_value='false', updated_at=datetime('now') WHERE config_key='maintenance_mode'"
+npx wrangler d1 execute kiki-mimi --remote --command "UPDATE system_configs SET config_value='false', updated_at=datetime('now') WHERE config_key='maintenance_mode'"
 ```
 
 - 再生中は 450ms のフェードで止まり、`maintenance_message` の一文へ切り替わる（エラー画面は出さない）。
@@ -156,13 +191,13 @@ npx wrangler d1 execute kikimimi --remote --command "UPDATE system_configs SET c
 ### 2) 特定の枠だけ休止する
 
 ```bash
-npx wrangler d1 execute kikimimi --remote --command "INSERT OR REPLACE INTO slot_plans (target_slot, kind, message, is_active) VALUES ('2026-12-06T21:00','rest','* この時間帯の席は少し静かにしております *',1)"
+npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO slot_plans (target_slot, kind, message, is_active) VALUES ('2026-12-06T21:00','rest','* この時間帯の席は少し静かにしております *',1)"
 ```
 
 ### 3) テーマでシナリオを差し込む（推奨）
 
 ```bash
-npx wrangler d1 execute kikimimi --remote --command "INSERT OR REPLACE INTO slot_plans (target_slot, kind, theme, brief, pr_label, is_active, note) VALUES ('2026-12-06T21:00','theme','雨の日の珈琲豆','焙煎の話は軽く触れる程度',NULL,1,'企画回')"
+npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO slot_plans (target_slot, kind, theme, brief, pr_label, is_active, note) VALUES ('2026-12-06T21:00','theme','雨の日の珈琲豆','焙煎の話は軽く触れる程度',NULL,1,'企画回')"
 ```
 
 - お題だけ渡して、キャストに自由に喋らせる（既存のプロンプト・NGワード検証に乗る）。
@@ -183,9 +218,10 @@ npx wrangler d1 execute kikimimi --remote --command "INSERT OR REPLACE INTO slot
 # 1) Cloudflare へログイン（ブラウザが開く）
 npx wrangler login
 
-# 2) D1 / R2 を作成し、wrangler.toml の database_id / bucket_name を実値へ
-npx wrangler d1 create kikimimi
+# 2) D1 / R2 を作成し、.env の D1_DATABASE_ID を実値にして wrangler.toml を生成
+npx wrangler d1 create kiki-mimi
 npx wrangler r2 bucket create kikimimi-media
+npm run config:sync
 
 # 3) リモート DB にスキーマとシード（キャスト設定・システム設定）を投入
 npm run db:schema:remote
@@ -210,7 +246,7 @@ curl -s  https://closed-test.kiki-mimi-cafe.pages.dev/robots.txt
 | --- | --- |
 | `functions/_middleware.ts` | `PRODUCTION_HOST` と一致しないホストの全レスポンスに `X-Robots-Tag: noindex, nofollow` を付与 |
 | `functions/robots.txt.ts` | 本番以外は `Disallow: /`、本番ホストのみ `Allow: /` を返す |
-| `wrangler.toml` の `PRODUCTION_HOST` | `kikimimi.lifewarelab.com`。**カスタムドメインを変えたらここも変える**（未設定なら全ホスト noindex の安全側） |
+| `wrangler.toml.example` の `PRODUCTION_HOST` | `kikimimi.lifewarelab.com`。**カスタムドメインを変えたらここも変えて `npm run config:sync`**（未設定なら全ホスト noindex の安全側） |
 | `public/_headers` | `nosniff` / `X-Frame-Options: DENY` などの静的配信ヘッダ |
 
 さらに URL 自体を限定したい場合は、Cloudflare Zero Trust の **Access** で
