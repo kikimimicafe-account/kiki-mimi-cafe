@@ -18,6 +18,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from generate import (  # noqa: E402  （scripts/ を import パスに足してから読む）
     COVERAGE_MIN_RATIO,
+    LINE_CHARS_MAX,
+    LINE_CHARS_MIN,
+    LINE_GAP_TARGET_SEC,
     LINE_INTERVAL_MAX_SEC,
     LINE_INTERVAL_MIN_SEC,
     LONG_GAP_WARN_SEC,
@@ -94,14 +97,19 @@ def main() -> int:
     check("効果音も件数に数える", moved, 1)
     check("セリフは動かさない", out_lines[0]["t"], 0.0)
 
-    # 6. 行数密度（「平均して何秒に 1 行か」から逆算。60 分枠は 360〜480 行）
+    # 6. 行数密度（「平均して何秒に 1 行か」から逆算。60 分枠は 462〜514 行）
+    #    行間の目標は 3 秒（1 行 18〜38 文字 ≒ 発話 3〜6 秒 ＋ 間 3 秒）。
+    check("密度（60 分）は 462〜514 行", density_target(3600.0), (462, 514))
+    check("密度（10 分）", density_target(600.0), (77, 87))
+    check("密度の下限 < 上限", density_target(3600.0)[0] < density_target(3600.0)[1], True)
+    check("秒/行の範囲", LINE_INTERVAL_MAX_SEC > LINE_INTERVAL_MIN_SEC, True)
+    typical_speech = (LINE_CHARS_MIN + LINE_CHARS_MAX) / 2 / SPEECH_RATE_EST_CPS * 1.08
     check(
-        "密度（60 分）",
-        density_target(3600.0),
-        (int(3600 / LINE_INTERVAL_MAX_SEC), int(round(3600 / LINE_INTERVAL_MIN_SEC))),
+        "想定する行間（2〜4 秒）",
+        2.0 <= LINE_INTERVAL_MAX_SEC - typical_speech <= 4.0,
+        True,
     )
-    check("密度（60 分）は 360〜480 行", density_target(3600.0), (360, 480))
-    check("密度（10 分）", density_target(600.0), (60, 80))
+    check("行間の目標は 3 秒", LINE_GAP_TARGET_SEC, 3.0)
 
     # 7. 発話量の数え方（句読点・記号・空白は数えない）
     check("effective_chars", effective_chars("……ここ、静かでいいですね。"), 10)
@@ -179,14 +187,15 @@ def main() -> int:
     hint = timeline_hint(3600.0)
     check("会話を途切れさせない指示", "会話はずっと続いているように置く" in hint, True)
     check("行間の無音の上限を秒数で指定", f"長くても {LONG_GAP_WARN_SEC:.0f} 秒まで" in hint, True)
-    check("行数の下限（60 分 -> 360 行）", "行数は必ず 360 行以上" in hint, True)
-    check("1 行の長さを短く指定", "1 行は 15〜35 文字" in hint, True)
+    check("行数の下限（60 分 -> 462 行）", "行数は必ず 462 行以上" in hint, True)
+    check("1 行の長さを指定", f"1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字" in hint, True)
+    check("行間の目標（平均 3 秒）", f"平均 {LINE_GAP_TARGET_SEC:.0f} 秒" in hint, True)
     check("最後まで喋らせる", f"最後の行は {3600 - max(10, round(3600 * 0.02)):.0f}〜3600 秒に置く" in hint, True)
     # 分割生成では「その範囲だけ」を作らせる
     part = timeline_hint(3600.0, 900.0, 1800.0)
     check("範囲を絶対秒で指定", "t は 900〜1800 秒に置く" in part, True)
     check("範囲外は作らせない", "この範囲の外は作らない" in part, True)
-    check("範囲ぶんの行数（15 分 -> 90 行）", "行数は必ず 90 行以上" in part, True)
+    check("範囲ぶんの行数（15 分 -> 116 行）", "行数は必ず 116 行以上" in part, True)
 
     # 12. 分割生成（長い枠は 15 分ずつに分ける）
     check(
@@ -235,6 +244,22 @@ def main() -> int:
     check("行数不足なら間は上限まで", sparse_worst <= 3600.0 / 29 + 1.0, True)
     check("1 行だけなら先頭に置く", lay_out_timeline([{"t": 5.0, "text": "あ"}], [], 3600.0)[0][0]["t"], 10.0)
     check("発話長の推定（24 文字）", round(estimate_line_sec({"text": "あ" * 24}, voices), 2), round(24 / SPEECH_RATE_EST_CPS, 2))
+
+    # 13b. 3 秒ペース: 462 行（下限）・28 文字を 1 時間へ並べたときの平均の間
+    #      （間は行数だけで決まる。lay_out_timeline は枠いっぱいに均等配分する）
+    dense = [{"t": float(index * 7.8), "speaker_id": "a", "text": "あ" * 28} for index in range(462)]
+    dense_laid, _se3, _worst3 = lay_out_timeline(dense, [], 3600.0, voices)
+    speech = estimate_line_sec(dense[0], voices)
+    dense_gaps = [
+        dense_laid[index + 1]["t"] - (dense_laid[index]["t"] + speech)
+        for index in range(len(dense_laid) - 1)
+    ]
+    check(
+        "462 行の平均の間（3 秒前後）",
+        2.5 <= sum(dense_gaps) / len(dense_gaps) <= 4.0,
+        True,
+    )
+    check("462 行なら最後まで喋る", dense_laid[-1]["t"] > 3500.0, True)
 
     if FAILED:
         print(f"\n{FAILED} 件の失敗")

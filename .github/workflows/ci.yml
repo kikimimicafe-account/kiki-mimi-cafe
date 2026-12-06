@@ -82,10 +82,13 @@ jobs:
           python-version: '3.12'
 
       - name: Python 構文チェック
-        run: python -m py_compile scripts/normalize_sfx.py scripts/validate_meta.py scripts/generate.py scripts/check_timeline.py scripts/sync_wrangler.py scripts/gen_pages.py scripts/r2_lifecycle.py scripts/should_skip_generation.py
+        run: python -m py_compile scripts/normalize_sfx.py scripts/validate_meta.py scripts/generate.py scripts/check_timeline.py scripts/scenario_report.py scripts/sync_wrangler.py scripts/gen_pages.py scripts/r2_lifecycle.py scripts/should_skip_generation.py
 
       - name: タイムライン（実測長での t 引き直し）のセルフテスト
         run: python scripts/check_timeline.py
+
+      - name: シナリオレポート（日次取得）のセルフテスト
+        run: python scripts/scenario_report.py --self-test
 
       - name: 再開準備のスキップ判定セルフテスト
         run: |

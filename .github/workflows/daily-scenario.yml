@@ -1,0 +1,131 @@
+name: Daily scenario report
+
+# 過去 1 日ぶんの台本（シナリオ・会話劇）を 1 枚のテキストにまとめる。
+#   - 手動実行（workflow_dispatch）: 期間を指定して取得し、成果物としてダウンロード
+#   - 毎日 00:10 JST（= 15:10 UTC）: 前日 00:00〜23:00 を Discord へ .txt 添付で送信
+#
+# 台本は /internal/slot-script（D1 slot_scripts）から読む。API は台本本文と
+# 話者パラメータしか返さないため、プロンプト・人格・NG ワードは含まれない。
+#
+# ※ このリポジトリは PUBLIC。workflow_dispatch の成果物（artifact）は
+#    リポジトリの閲覧者がダウンロードできる（= 台本が公開される）。それが困る
+#    場合は成果物を使わず、Discord だけにする（schedule は Discord のみ）。
+#    セリフ全文を Actions のログには出さない（対策済み）。
+
+on:
+  schedule:
+    - cron: '10 15 * * *'   # 00:10 JST（前日 00:00〜23:00 を集計）
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: '何時間ぶんを集めるか（1〜168）'
+        required: false
+        default: '24'
+      end_slot:
+        description: '終了枠 YYYY-MM-DDTHH:00（JST）。空なら直近の終わった枠'
+        required: false
+        default: ''
+      send_discord:
+        description: 'Discord にも送る（1=送る / 0=成果物のみ）'
+        required: false
+        type: choice
+        options: ['0', '1']
+        default: '0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-scenario
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Tokyo
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 設定の確認
+        env:
+          SITE_BASE_URL: ${{ vars.SITE_BASE_URL || secrets.SITE_BASE_URL }}
+          INTERNAL_TOKEN: ${{ secrets.INTERNAL_TOKEN }}
+          DISCORD_WEBHOOK_SCENARIO: ${{ secrets.DISCORD_WEBHOOK_SCENARIO }}
+          DISCORD_WEBHOOK_ALERT: ${{ secrets.DISCORD_WEBHOOK_ALERT }}
+        run: |
+          if [ -z "$SITE_BASE_URL" ]; then
+            echo "::error::SITE_BASE_URL が未設定です。Settings → Secrets and variables → Actions →【Variables】タブで追加してください"
+            exit 1
+          fi
+          if [ -z "$INTERNAL_TOKEN" ]; then
+            echo "::error::INTERNAL_TOKEN（Secret）が未設定です。Settings → Secrets and variables → Actions →【Secrets】タブで追加してください"
+            exit 1
+          fi
+          # 定期実行は Discord が唯一の出力（成果物を作らない）。未設定のまま
+          # 「成功」に見えるのを避けるため、ここで止める。
+          if [ "${{ github.event_name }}" = "schedule" ] \
+             && [ -z "$DISCORD_WEBHOOK_SCENARIO" ] && [ -z "$DISCORD_WEBHOOK_ALERT" ]; then
+            echo "::error::定期実行の送信先がありません。DISCORD_WEBHOOK_SCENARIO（または DISCORD_WEBHOOK_ALERT）を Secrets に追加してください"
+            exit 1
+          fi
+
+      - name: 台本を集計
+        env:
+          SITE_BASE_URL: ${{ vars.SITE_BASE_URL || secrets.SITE_BASE_URL }}
+          INTERNAL_TOKEN: ${{ secrets.INTERNAL_TOKEN }}
+          DISCORD_WEBHOOK_SCENARIO: ${{ secrets.DISCORD_WEBHOOK_SCENARIO }}
+          DISCORD_WEBHOOK_ALERT: ${{ secrets.DISCORD_WEBHOOK_ALERT }}
+          HOURS: ${{ inputs.hours || '24' }}
+          END_SLOT: ${{ inputs.end_slot }}
+          # 定期実行は常に送る。手動実行は入力（既定 0 = 成果物のみ）に従う。
+          SEND_DISCORD: ${{ github.event_name == 'schedule' && '1' || inputs.send_discord }}
+        run: |
+          set -euo pipefail
+          args=(--hours "${HOURS:-24}")
+          if [ -n "${END_SLOT:-}" ]; then
+            args+=(--end-slot "$END_SLOT")
+          fi
+          if [ "${SEND_DISCORD:-0}" = "1" ]; then
+            args+=(--discord)
+          fi
+          python scripts/scenario_report.py "${args[@]}"
+
+      # 手動実行のときだけ成果物を残す（定期実行は Discord のみ）。
+      - name: 成果物（手動実行のみ）
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: scenario-report-${{ github.run_number }}
+          path: .tmp/reports/scenario-*.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 失敗通知（Discord）
+        if: failure()
+        env:
+          DISCORD_WEBHOOK_ALERT: ${{ secrets.DISCORD_WEBHOOK_ALERT }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$DISCORD_WEBHOOK_ALERT" ]; then
+            echo "::notice::DISCORD_WEBHOOK_ALERT が未設定のため通知をスキップします"
+            exit 0
+          fi
+          payload=$(python3 - <<'PY'
+          import json, os
+          run = os.environ.get("RUN_URL", "")
+          print(json.dumps({
+              "content": f"🛑 **KIKI-MIMI シナリオレポート失敗**\n・run: {run}\n・詳細は Actions のログを確認してください",
+              "allowed_mentions": {"parse": []},
+          }, ensure_ascii=False))
+          PY
+          )
+          curl -fsS -H "content-type: application/json" -d "$payload" "$DISCORD_WEBHOOK_ALERT" > /dev/null
+          echo "::notice::Discord へ失敗を通知しました"

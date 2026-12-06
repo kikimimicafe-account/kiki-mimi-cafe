@@ -112,9 +112,20 @@ COVERAGE_MIN_RATIO = 0.08
 # 「150 秒超の無音（最長 277 秒）」があった。「11 行喋って 4〜5 分黙る」山を
 # 10 個作っていたためで、体感は「会話が途切れる」。行数ではなく
 # 「平均して何秒に 1 行か」で密度を決め、間の上限を切って連続させる。
-LINE_INTERVAL_MAX_SEC = 10.0  # これより疎だと無言が目立つ（行数の下限になる）
-LINE_INTERVAL_MIN_SEC = 7.5  # これより密だと息継ぎが消える（行数の上限になる）
-# これを超える無言は「詰め直す」うえで警告する（60 分枠で 360 行なら 1 行 10 秒）
+#
+# 2026-12-06 の試聴で「行間が平均 5 秒（60 分枠 360〜480 行）だと少し間延び
+# する」との指摘を受け、**平均 3 秒の間**を狙う密度へ上げた（60 分枠で
+# 462〜514 行）。間の長さは行数だけで決まる（lay_out_timeline が枠いっぱいに
+# 均等配分する）ため、1 行を長くするのではなく行数側で詰める。1 行は
+# 18〜38 文字（発話 3〜6 秒）。長くしすぎると相槌のテンポが消える。
+LINE_CHARS_MIN = 18
+LINE_CHARS_MAX = 38
+LINE_CHARS_TYPICAL = (LINE_CHARS_MIN + LINE_CHARS_MAX) // 2  # 28 文字（間の見積もりの基準）
+# 目標にする行間（平均）。推定発話 4.7 秒（28 文字）× 1.08 の余裕 + 3 秒 ≒ 8 秒/行
+LINE_GAP_TARGET_SEC = 3.0
+LINE_INTERVAL_MAX_SEC = 7.8  # これより疎だと無言が目立つ（60 分枠で 462 行が下限）
+LINE_INTERVAL_MIN_SEC = 7.0  # これより密だと息継ぎが消える（60 分枠で 514 行が上限）
+# これを超える無言は「詰め直す」うえで警告する（60 分枠で 462 行なら 1 行 7.7 秒）
 LONG_GAP_WARN_SEC = 30.0
 # 枠の終わりがこれより長く無音だと「最後が途切れて聞こえる」
 TAIL_SILENCE_WARN_SEC = 60.0
@@ -538,7 +549,7 @@ SYSTEM_HINTS = "出力は JSON オブジェクト1つだけ。前後に説明文
 def density_target(duration: float) -> tuple[int, int]:
     """枠の長さから、確保したい行数（下限・上限）を出す。
 
-    「何秒に 1 行か」から逆算する（60 分枠で 360〜480 行）。
+    「何秒に 1 行か」から逆算する（60 分枠で 462〜514 行）。
     以前は 1.3 行/分（60 分で 78 行）だったが、実測では 133 行でも
     「11 行喋って 4〜5 分黙る」山になり、体感は無言の連続だった。
     行数がそのまま会話の密度になるので、行ではなく秒で指定する。
@@ -572,7 +583,8 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
         "- 会話はずっと続いているように置く。数分の無言を作らない"
         "（長い無言は「放送が止まった」ように聞こえる）。",
         f"- 行数は必ず {low} 行以上（{high} 行程度まで）。{span / max(low, 1):.1f} 秒に 1 行の計算になる。",
-        "- 1 行は 15〜35 文字（発話 2〜6 秒）。行と行の間は 0.5〜4 秒、"
+        f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字（平均 {LINE_CHARS_TYPICAL} 文字・発話 3〜6 秒）。"
+        f"行と行の間は平均 {LINE_GAP_TARGET_SEC:.0f} 秒（0.5〜4 秒）にし、"
         f"長くても {LONG_GAP_WARN_SEC:.0f} 秒までにする。",
         "- 「間」は無音で取らず、相槌・短い呟き・効果音・「……」だけの行で埋める。",
         f"- 最初の行は {start + lead:.0f} 秒前後、最後の行は {end - tail:.0f}〜{end:.0f} 秒に置く"
@@ -953,7 +965,6 @@ def ping_gemini(model: str, api_key: str) -> str:
             ) from None
         raise GenerateError(f"gemini_http_{err.status}", err.detail) from None
     return str(data.get("modelVersion") or model)
-
 
 
 def extract_gemini_text(data: dict) -> str:
@@ -1679,7 +1690,6 @@ def build_dialogue_wav(
     return total_samples / sample_rate, scale
 
 
-
 def ffmpeg_bin() -> str:
     return env("FFMPEG_BIN") or shutil.which("ffmpeg") or "ffmpeg"
 
@@ -1906,7 +1916,7 @@ def resolve_meta(
             "\n\n【再指示（前回の出力は行数・会話量が不足）】\n"
             f"- 前回は {count} 行・推定 {est_coverage * 100:.1f}% でした。"
             f"{min_lines} 行以上に増やすこと。\n"
-            "- 1 行を短く刻み（15〜30 文字）、相槌・ため息・独り言・情景のつぶやきも 1 行として数える。\n"
+            f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字。相槌・ため息・独り言・情景のつぶやきも 1 行として数える。\n"
             f"- 行と行の間は 0.5〜4 秒。{LONG_GAP_WARN_SEC:.0f} 秒を超える無言を作らない"
             "（数分の無言は「放送が止まった」ように聞こえる）。\n"
             "- 同じ話題を引き延ばしてよい。会話の往復（相手の返事）を必ず入れ、"
@@ -1923,7 +1933,7 @@ def resolve_meta(
 def rebuild_from_archive(args: argparse.Namespace, api: "InternalApi") -> int:
     """台本アーカイブ（D1 slot_scripts）から音声だけを作り直す。
 
-    R2 の `audio/{slot}.mp3` は容量対策で 1 日ほどで自動削除する（docs/OVERVIEW.md §7.5）。
+    R2 の `audio/{slot}.mp3` は容量対策で 1 日ほどで自動削除する（docs/OVERVIEW.md §7）。
     会話を戻したいときは、このモードで台本・キャスト・VOICEVOX パラメータを
     `POST /internal/slot-script` から読み、TTS → ミックス → R2 → complete-slot を
     やり直す。Gemini を呼ばないので、クォータやモデル廃止の影響を受けない。
@@ -2323,12 +2333,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-
-
-
-
-
-
-
-
-

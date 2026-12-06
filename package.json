@@ -17,6 +17,8 @@
     "r2:lifecycle": "python scripts/r2_lifecycle.py --check",
     "r2:lifecycle:apply": "python scripts/r2_lifecycle.py --apply",
     "meta:validate": "python scripts/validate_meta.py",
+    "report:scenario": "python scripts/scenario_report.py",
+    "report:scenario:test": "python scripts/scenario_report.py --self-test",
     "db:schema:local": "python scripts/sync_wrangler.py && wrangler d1 execute kiki-mimi --local --file=./schema.sql",
     "db:schema:remote": "python scripts/sync_wrangler.py --require-id && wrangler d1 execute kiki-mimi --remote --file=./schema.sql",
     "db:seed:local": "python scripts/sync_wrangler.py && wrangler d1 execute kiki-mimi --local --file=./seed/seed.sql",

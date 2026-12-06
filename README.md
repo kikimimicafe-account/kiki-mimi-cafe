@@ -91,10 +91,13 @@ python scripts/generate.py --retake-on-audio        # 実測でも足りなけ�
   実測（本番 183 行）の中央値は 6.2〜6.6 文字/秒で、初期の 5.2 は測り方の誤りでした。
 - しきい値を超える `coverage` 不足（8% 未満）・長い無音（30 秒超）・末尾の無音（60 秒超）
   は `[WARN]` で知らせます。無音は台本の置き方の問題なので、台本側で直します。
-  いまは **「平均して 10 秒に 1 行」** を狙って 60 分枠で **360〜480 行** を要求し、
+  いまは **「平均して 7〜8 秒に 1 行（行間は平均 3 秒）」** を狙って 60 分枠で
+  **462〜514 行** を要求し（1 行は 18〜38 文字）、
   1 時間を **15 分ずつ 4 回に分けて生成**（`chunk_windows()`）、生成後に
   `lay_out_timeline()` が行間の無音を上限まで詰めます（実測 2026-12-07T06:00 の
   133 行に適用して、最長の無音 274 秒 → 23 秒・末尾 540 秒 → 31 秒）。
+  行間は行数だけで決まるため、間を詰めたいときは `LINE_INTERVAL_MAX_SEC` /
+  `LINE_INTERVAL_MIN_SEC` を下げます（2026-12-06 に 10/7.5 秒 → 7.8/7.0 秒へ変更）。
 - 恒久的に速くしたい場合は D1 の `characters.speed_scale` を上げてください
   （自動調整は「DB の値 × 1.25 倍、上限 1.32」までなので、DB 側が正になります）。
 - 行数を変えたいときは `scripts/generate.py` の `LINE_INTERVAL_MAX_SEC` /
@@ -171,7 +174,7 @@ npm run dev     # http://localhost:8788
 | `CLOUDFLARE_ACCOUNT_ID` | R2 へのアップロード（`wrangler r2 object put`）用 |
 | `CLOUDFLARE_API_TOKEN` | 同上。権限は **Account → Workers R2 Storage:Edit** のみで足りる（Pages も Actions からデプロイするなら **Cloudflare Pages:Edit** を追加） |
 | `DISCORD_WEBHOOK_ALERT` | 任意。停止・失敗の通知先（`https://discord.com/api/webhooks/...`）。未設定なら通知しない |
-| `DISCORD_WEBHOOK_SCENARIO` | 任意。生成された場面・話題の記録先。未設定なら `DISCORD_WEBHOOK_ALERT` へ送る |
+| `DISCORD_WEBHOOK_SCENARIO` | 任意。生成された場面・話題の記録先／日次シナリオレポート（.txt 添付）の送信先。未設定なら `DISCORD_WEBHOOK_ALERT` へ送る |
 
 **Variables（秘匿でない設定値）**
 
@@ -183,6 +186,7 @@ npm run dev     # http://localhost:8788
 | `R2_BUCKET` | `kikimimi-media` | アップロード先バケット名 |
 
 - 生成バッチは `.github/workflows/hourly-generate.yml`（毎時35分 UTC / `workflow_dispatch` で任意枠も可）。`ffmpeg` はジョブ内で自動インストールし、`--self-check` が VOICEVOX 起動前に ffmpeg・認証・UA・Gemini をまとめて検証します。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` あり）。
+- 台本のレビュー用に `.github/workflows/daily-scenario.yml`（毎日 00:10 JST / `workflow_dispatch` で任意期間）があります。下記「シナリオの日次レポート」を参照してください。
 - 実行ログには `slot` と `status` のみを出し、プロンプト・人格・案件内容は出力しません。Discord 通知も同じ方針（枠・状態・件数・`sceneNote` まで）。
 - `wrangler.toml` は `.env` から生成します（`npm run config:sync`）。R2 のバケット名を変えるときは `wrangler.toml.example` を編集してください（`database_name` / `database_id` は生成時に `.env` で上書きされます）。
 
@@ -200,6 +204,44 @@ npm run dev     # http://localhost:8788
 - ローカルで `python scripts/generate.py` を回すときだけは、手元の Docker（`docker run --rm -p 50021:50021 voicevox/voicevox_engine:cpu-latest`）か、上記サーバーの URL が必要です。
 - Pages（Cloudflare Workers）上で VOICEVOX を動かすことはできません（Python / C++ の重量級プロセスで、Workers の実行モデルに載りません）。
 
+
+## シナリオの日次レポート（レビュー用）
+
+生成された会話劇（シナリオ）をまとめて読み返すための仕組みです。
+`scripts/scenario_report.py` が `POST /internal/slot-script` で D1 `slot_scripts` を
+1 枠ずつ読み、R2 の `logs/{date}/{slot}.txt` と同じ体裁（`[MM:SS] 属性名: セリフ`）で
+1 枚のテキストに連結します。プロンプト・人格・NG ワードは API が返さないため含まれません。
+
+```bash
+# 直近 24 時間（既定）→ .tmp/reports/scenario-*.txt
+npm run report:scenario
+
+# 期間を指定（終了枠は JST）・Discord へ .txt 添付で送る
+python scripts/scenario_report.py --hours 6 --end-slot 2026-12-06T23:00 --discord
+
+# 効果音の行を出さない / ネットワークなしのセルフテスト
+python scripts/scenario_report.py --no-se
+npm run report:scenario:test
+```
+
+- **手動取得（Actions）:** `Actions → Daily scenario report → Run workflow`。`hours`（既定 24）と
+  必要なら `end_slot` を指定して実行し、実行結果ページの成果物
+  `scenario-report-<run_number>` をダウンロードします。Discord にも送りたいときは
+  `send_discord=1` にします。
+- **毎日の送信:** 毎日 **00:10 JST** に前日 00:00〜23:00 の 24 枠を集計し、
+  `DISCORD_WEBHOOK_SCENARIO`（未設定なら `DISCORD_WEBHOOK_ALERT`）へ **.txt 添付**で送ります。
+  Discord のメッセージ本文には枠数・行数・台本が無かった枠だけを出します
+  （セリフ全文は 2000 文字に収まらないため添付側）。定期実行でどちらも未設定のときは、
+  黙って成功に見えないよう preflight で失敗します。
+- **公開範囲:** このリポジトリは PUBLIC のため、**手動実行の成果物（artifact）は
+  リポジトリの閲覧者がダウンロードできます**（＝台本が公開されます）。困る場合は
+  成果物を使わず、`send_discord=1` で Discord だけに送ってください。定期実行は
+  成果物を作らず Discord のみです。
+- **ログ秘匿:** 標準出力には枠・件数・出力パスだけを出し、セリフ本文は出しません。
+  台本が 0 件のときは失敗（赤）にし、`DISCORD_WEBHOOK_ALERT` へ通知します
+  （`--allow-empty` で成功扱いにもできます）。
+- 出力は `.tmp/reports/`（Git 管理外）に置かれます。ファイル名は
+  `scenario-<開始枠>-<終了枠>.txt` です。
 
 ## 音声の保存期間（容量対策）と復元
 
