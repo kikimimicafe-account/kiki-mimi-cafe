@@ -103,6 +103,17 @@ jobs:
             pip install requests
           fi
 
+      # ubuntu-latest には ffmpeg が入っていない（MP3 変換で必須）。
+      # 未インストールだと TTS 47/47 まで回した後のミックスで落ちるため先に入れる。
+      - name: ffmpeg（MP3 変換用）
+        if: env.SKIP_GENERATE != '1'
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+
       # 生成と同じコード（scripts/generate.py）・同じ UA で本番 API に触り、
       # 「INTERNAL_TOKEN 不一致（401）」と「Cloudflare の遮断（403 / error 1010、
       # 既定 UA Python-urllib が BIC に弾かれる）」を VOICEVOX 起動待ち（約 50 秒）

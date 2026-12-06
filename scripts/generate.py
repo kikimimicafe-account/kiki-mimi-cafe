@@ -397,6 +397,11 @@ def self_check(args: argparse.Namespace) -> int:
     """
     print(f"[INFO] self-check ua={USER_AGENT}")
     try:
+        print(f"[OK] self-check ffmpeg={require_ffmpeg()}")
+    except GenerateError as err:
+        print(f"[ERROR] self-check status=failed code={err.code} detail={err.detail}")
+        return 1
+    try:
         site = args.site_base_url or require_env("SITE_BASE_URL")
         token = require_env("INTERNAL_TOKEN")
     except GenerateError as err:
@@ -1001,6 +1006,25 @@ def ffmpeg_bin() -> str:
     return env("FFMPEG_BIN") or shutil.which("ffmpeg") or "ffmpeg"
 
 
+def require_ffmpeg() -> str:
+    """ffmpeg の実体パスを返す。無ければ導入方法を示して落とす。
+
+    GitHub の ubuntu-latest には ffmpeg が入っていない。TTS を回した後に
+    `[Errno 2] No such file or directory: 'ffmpeg'` で落ちると 1〜2 分を無駄に
+    するため、枠を確保する前（main 冒頭）と --self-check で必ず検証する。
+    """
+    binary = ffmpeg_bin()
+    resolved = binary if os.path.isabs(binary) and os.path.exists(binary) else shutil.which(binary)
+    if not resolved:
+        raise GenerateError(
+            "ffmpeg_missing",
+            "ffmpeg が見つかりません（Ubuntu: sudo apt-get install -y ffmpeg / "
+            "macOS: brew install ffmpeg / Windows: winget install Gyan.FFmpeg / "
+            "任意の実体を指すなら FFMPEG_BIN）",
+        )
+    return resolved
+
+
 def run_external(cmd: list[str], error_code: str, timeout: float = 900.0) -> None:
     try:
         if os.name == "nt":
@@ -1024,7 +1048,7 @@ def encode_mp3(
     sample_rate: int = DEFAULT_SAMPLE_RATE,
 ) -> None:
     cmd = [
-        ffmpeg_bin(),
+        require_ffmpeg(),
         "-y",
         "-hide_banner",
         "-loglevel",
@@ -1165,6 +1189,10 @@ def main(argv: list[str] | None = None) -> int:
             raise GenerateError(
                 "missing_dependency", "numpy が必要です（pip install -r scripts/requirements.txt）"
             )
+
+        # 枠を確保（attempts 消費）する前に、音声ミックスの前提を検証する
+        if not args.dry_run:
+            print(f"[INFO] ffmpeg={require_ffmpeg()}")
 
         site = args.site_base_url or require_env("SITE_BASE_URL")
         api = InternalApi(site, require_env("INTERNAL_TOKEN"))
