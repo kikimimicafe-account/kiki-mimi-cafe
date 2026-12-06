@@ -86,8 +86,12 @@ python scripts/generate.py --no-speed-fix           # 遅くても speedScale �
 python scripts/generate.py --retake-on-audio        # 実測でも足りなければ台本を作り直す（Gemini +1 回）
 ```
 
-- `cps < 5.5` なら **VOICEVOX の `speedScale` を自動で上げて TTS だけやり直します**
+- `cps < 6.0` なら **VOICEVOX の `speedScale` を自動で上げて TTS だけやり直します**
   （Gemini は呼ばない＝クォータ消費なし。D1 の `speed_scale` は変更しません）。
+  実測（本番 183 行）の中央値は 6.2〜6.6 文字/秒で、初期の 5.2 は測り方の誤りでした。
+- しきい値を超える `coverage` 不足（8% 未満）・長い無音（150 秒超）・末尾の無音（240 秒超）
+  は `[WARN]` で知らせます。無音は台本の置き方の問題なので、台本側の指示（小話の本数・
+  間隔の秒数）で直します。
 - 恒久的に速くしたい場合は D1 の `characters.speed_scale` を上げてください
   （自動調整は「DB の値 × 1.25 倍、上限 1.32」までなので、DB 側が正になります）。
 - ロジックのセルフテストは `python scripts/check_timeline.py`（CI でも実行）。

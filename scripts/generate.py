@@ -94,11 +94,13 @@ RETIME_EPS_SEC = 0.05
 # 最後のセリフが枠のこの割合より前なら「冒頭に固まっている」とみなして再配置する
 MIN_COVERAGE_RATIO = 0.55
 # --- しゃべる速さ・会話量の検査 -------------------------------------
-# 実測（VOICEVOX speedScale=1.0 / 24kHz / 26 文字前後の行）で約 5.2 文字/秒。
+# 実測（本番 2 枠 / 183 行を MP3 から逆算。speedScale 0.96〜1.03）で中央値 6.2〜6.6 文字/秒。
 # 句読点・記号を除いた文字数で測るので、文の長さより「声の速さ」が素直に出る。
-SPEECH_RATE_EST_CPS = 5.2  # 台本段階の推定（speedScale=1.0 の実測値）
-SPEECH_RATE_MIN_CPS = 5.5  # これを下回ると「やや遅い」と感じる（実測 5.24 を遅い側に置く）
-SPEECH_RATE_TARGET_CPS = 6.0  # 自動調整で狙う速さ
+# ※ 初期値は 26 文字 1 行の実測（5.2）から決めたが、長い行のポーズを無音として
+#   差し引いていたため低めに出ていた（2026-12-07 に測り直して 6.4 へ校正）。
+SPEECH_RATE_EST_CPS = 6.4  # 台本段階の推定（speedScale≒1.0 の実測中央値）
+SPEECH_RATE_MIN_CPS = 6.0  # これを下回ると「やや遅い」と感じる（実測 p10 が 5.4〜5.6）
+SPEECH_RATE_TARGET_CPS = 6.9  # 自動調整で狙う速さ（実測の約 1 割上）
 SPEECH_RATE_MIN_SAMPLES = 5  # 行がこれ未満だと速さの判定をしない（誤差が大きい）
 SPEED_SCALE_MAX = 1.32  # 自動調整の上限（それ以上は早口に聞こえる）
 SPEED_STEP_MAX = 1.25  # 1 回の調整で上げる倍率の上限
@@ -106,6 +108,8 @@ SPEED_STEP_MAX = 1.25  # 1 回の調整で上げる倍率の上限
 COVERAGE_MIN_RATIO = 0.08
 # これより長い無音は「間延び」として警告する（小話の切れ目としては許容）
 LONG_GAP_WARN_SEC = 150.0
+# 枠の終わりがこれより長く無音だと「最後が途切れて聞こえる」ので警告する
+TAIL_SILENCE_WARN_SEC = 240.0
 # --rebuild（台本からの音声復元）で使う書き出し設定（通常生成の既定と同じ）
 REBUILD_BITRATE_KBPS = 64
 REBUILD_CHANNELS = 1
@@ -539,24 +543,38 @@ def timeline_hint(duration: float) -> str:
     実測: gemini-3.5-flash-lite は 1 時間枠に対して 25 行を t=12〜135 秒へ
     固めて返すことがあり、そのまま 3600 秒へ引き伸ばすと残り 57 分が無音になる。
     契約メモだけでは効かないため、プロンプト側でも秒数の置き方を明示する。
+
+    さらに 133 行を「11 行 + 277 秒の無音」の 10 山に分けて返すことがあり（実測
+    2026-12-07T06:00）、無音の上限と小話の本数を秒数で指定する（山が大きいと
+    どう置いても 4 分以上の間が空くため、本数を増やして間を割る）。
     """
     duration = max(60.0, float(duration))
     minutes = duration / 60.0
     low, high = density_target(duration)
-    spacing = max(10, int(round(duration / max(low, 1))))
     marks = [round(duration * ratio) for ratio in (0.25, 0.5, 0.75)]
+    # 1 本の小話が長すぎると、その間の無音が LONG_GAP_WARN_SEC を超える。
+    # 3 分に 1 本を目安にすると 60 分枠で 20 本（1 本 4〜7 行）になり、間が 150 秒前後に収まる。
+    talks = max(6, int(round(minutes / 3)))
+    per_low = max(4, low // talks)
+    per_high = max(per_low + 2, high // talks)
+    tail = max(60.0, min(180.0, duration * 0.05))
     return (
         "【タイムコード（最重要）】\n"
         f"- lines[].t と se[].t は枠の先頭からの絶対秒（0〜{duration:.0f}）。0 秒から始めない。\n"
-        f"- 会話は枠全体に散らす。最初の行は 5〜60 秒、最後の行は {duration * 0.85:.0f}〜{duration:.0f} 秒に置く。\n"
-        f"- 小話を 3〜4 本に分け、枠を時間で区切って配置する（目安: 0〜{marks[0]} / "
-        f"{marks[0]}〜{marks[1]} / {marks[1]}〜{marks[2]} / {marks[2]}〜{duration:.0f} 秒）。\n"
+        f"- 会話は枠全体に散らす。最初の行は 5〜40 秒、最後の行は "
+        f"{max(duration * 0.85, duration - tail):.0f}〜{duration:.0f} 秒に置く。\n"
+        f"- 小話を {talks} 本前後に分け、1 本は {per_low}〜{per_high} 行にする。"
+        f" 目安: 0〜{marks[0]} / {marks[0]}〜{marks[1]} / {marks[1]}〜{marks[2]} / "
+        f"{marks[2]}〜{duration:.0f} 秒。\n"
+        f"- 小話と小話の間（無音）は 60〜{LONG_GAP_WARN_SEC:.0f} 秒。"
+        f"{LONG_GAP_WARN_SEC:.0f} 秒を超える間を空けない（長い無音は「止まって聞こえる」）。\n"
         f"- 行数は必ず {low} 行以上（{high} 行程度まで）。{low} 行未満だと枠の大半が無音になる。\n"
-        f"- 1 行は 20〜40 文字。{spacing} 秒に 1 行の間隔で置き、ため息・相槌・独り言も 1 行として数える。\n"
+        f"- 1 行は 20〜40 文字。小話の中は 5〜10 秒に 1 行のテンポで会話を続け、"
+        "ため息・相槌・独り言も 1 行として数える。\n"
         f"- 前半に固めない。{int(minutes)} 分ぶんの会話量を最後まで均等に置く。\n"
         "- se も枠全体に散らし、1 本の小話に 2〜3 個まで。同じ効果音を続けて置かない"
         "（金属音の連打は耳につく）。\n"
-        "- 枠の終盤（最後の 10%）にも一言か効果音を置き、無音で終わらせない。"
+        f"- 枠の終盤（最後の {tail:.0f} 秒）にも一言か効果音を置き、無音で終わらせない。"
     )
 
 
@@ -1093,6 +1111,11 @@ def log_audit(slot: str, audit: dict, retry: bool = False) -> None:
         print(
             f"[WARN] slot={slot} stage=audit longest_gap={audit['longest_gap']:.0f}s"
             f" > {LONG_GAP_WARN_SEC:.0f}s（間延び）"
+        )
+    if audit["tail_silence"] > TAIL_SILENCE_WARN_SEC:
+        print(
+            f"[WARN] slot={slot} stage=audit tail_silence={audit['tail_silence']:.0f}s"
+            f" > {TAIL_SILENCE_WARN_SEC:.0f}s（枠の終わりが長く無音）"
         )
 
 
@@ -1923,11 +1946,12 @@ def main(argv: list[str] | None = None) -> int:
         meta_key = str(save.get("metaKey") or delivery.get("metaKey") or f"meta/{slot}.json")
         log_key = save.get("logKey")
 
-        # どんな場面・話題が作られたかを記録に残す（秘匿情報は送らない）
-        if not args.no_notify:
-            notify_topic_created(config, meta, save, slot, args.dry_run)
-
+        # 通知は音声の配置と broadcast_logs の確定が済んでから送る（下の complete-slot 後）。
+        # 台本を保存した直後に「生成完了」を送ると、まだ音声が無い枠を完了と誤って知らせる
+        # （実測: 台本の保存 20:27:50 → 音声の完成 20:33:17）。
         if args.dry_run:
+            if not args.no_notify:
+                notify_topic_created(config, meta, save, slot, True)
             print(f"[INFO] slot={slot} status=dry_run")
             return 0
 
@@ -1980,8 +2004,6 @@ def main(argv: list[str] | None = None) -> int:
             save = save_script(meta, source)
             meta_key = str(save.get("metaKey") or meta_key)
             log_key = save.get("logKey") or log_key
-            if not args.no_notify:
-                notify_topic_created(config, meta, save, slot, False)
             lines = meta.get("lines") or []
             if not lines:
                 raise GenerateError("no_lines", "lines が空です")
@@ -2057,6 +2079,9 @@ def main(argv: list[str] | None = None) -> int:
         if not args.keep_work:
             shutil.rmtree(work, ignore_errors=True)
 
+        # 音声の配置と broadcast_logs の確定が済んだので、ここで初めて「完了」を知らせる
+        if not args.no_notify:
+            notify_topic_created(config, meta, save, slot, False)
         print(f"[INFO] slot={slot} status=done")
         return 0
     except GenerateError as err:

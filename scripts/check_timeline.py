@@ -18,12 +18,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from generate import (  # noqa: E402  （scripts/ を import パスに足してから読む）
     COVERAGE_MIN_RATIO,
+    LONG_GAP_WARN_SEC,
     RETIME_MIN_GAP_SEC,
     RETIME_SE_CLEARANCE_SEC,
+    SPEECH_RATE_EST_CPS,
     SPEECH_RATE_MIN_CPS,
     SPEECH_RATE_MIN_SAMPLES,
     SPEECH_RATE_TARGET_CPS,
     SPEED_SCALE_MAX,
+    TAIL_SILENCE_WARN_SEC,
     audit_speech,
     bump_voice_speeds,
     density_target,
@@ -31,6 +34,7 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     estimate_speech_sec,
     retime_timeline,
     speed_is_slow,
+    timeline_hint,
 )
 
 FAILED = 0
@@ -91,17 +95,26 @@ def main() -> int:
     check("effective_chars", effective_chars("……ここ、静かでいいですね。"), 10)
     check("effective_chars（空）", effective_chars("！？…"), 0)
 
-    # 8. 台本段階の推定（実測 5.24 文字/秒 ≒ SPEECH_RATE_EST_CPS）
+    # 8. 台本段階の推定（実測の中央値 ≒ SPEECH_RATE_EST_CPS。本番 183 行で 6.2〜6.6）
     lines = [
         {"t": 0.0, "speaker_id": "a", "text": "あ" * 20},
         {"t": 10.0, "speaker_id": "b", "text": "い" * 32},
     ]
-    check("推定発話秒", round(estimate_speech_sec(lines, {"a": {"speedScale": 1.0}}), 2), 10.0)
+    check(
+        "推定発話秒",
+        round(estimate_speech_sec(lines, {"a": {"speedScale": 1.0}}), 2),
+        round(52 / SPEECH_RATE_EST_CPS, 2),
+    )
     # speedScale を上げると同じ文が短くなる（推定にも効く）
     check(
         "推定発話秒（speed 1.25）",
-        round(estimate_speech_sec(lines, {"a": {"speedScale": 1.25}, "b": {"speedScale": 1.25}}), 2),
-        8.0,
+        round(
+            estimate_speech_sec(
+                lines, {"a": {"speedScale": 1.25}, "b": {"speedScale": 1.25}}
+            ),
+            2,
+        ),
+        round(52 / (SPEECH_RATE_EST_CPS * 1.25), 2),
     )
 
     # 9. 実測の検査（速さ・密度・間延び）
@@ -126,8 +139,9 @@ def main() -> int:
 
     # 10. 速さの自動調整（上限で頭打ち・D1 の値は書き換えない）
     voices = {"a": {"speakerId": 1, "speedScale": 1.0}, "b": {"speedScale": 1.2}}
-    bumped = bump_voice_speeds(voices, min(1.25, SPEECH_RATE_TARGET_CPS / 5.0))
-    check("speed 1.0 -> 1.2", bumped["a"]["speedScale"], 1.2)
+    factor = min(1.25, SPEECH_RATE_TARGET_CPS / 5.0)
+    bumped = bump_voice_speeds(voices, factor)
+    check("speed 1.0 -> 1.25", bumped["a"]["speedScale"], round(min(factor, SPEED_SCALE_MAX), 3))
     check("上限で頭打ち", bumped["b"]["speedScale"], SPEED_SCALE_MAX)
     check("元の voices は変更しない", voices["a"]["speedScale"], 1.0)
     check("話者 ID 以外は保つ", bumped["a"]["speakerId"], 1)
@@ -144,7 +158,22 @@ def main() -> int:
         False,
     )
     check("最低行数", SPEECH_RATE_MIN_SAMPLES, 5)
-    check("遅いと判定する下限", SPEECH_RATE_MIN_CPS, 5.5)
+    # しきい値の関係（実測の校正が崩れていないか）。遅い側の下限 < 推定値 < 自動調整の狙い
+    check("遅い下限は実測より下", 5.0 < SPEECH_RATE_MIN_CPS < SPEECH_RATE_EST_CPS, True)
+    check("自動調整の狙いは下限より上", SPEECH_RATE_MIN_CPS < SPEECH_RATE_TARGET_CPS, True)
+    check("末尾の無音もしきい値を超えたら警告対象", audit["tail_silence"] > TAIL_SILENCE_WARN_SEC, True)
+
+    # 11. タイムコードの指示（無音の上限・小話の本数・最後の行の位置）が入っている
+    hint = timeline_hint(3600.0)
+    check("最初の行は 5〜40 秒", "最初の行は 5〜40 秒" in hint, True)
+    check(
+        "最後の行は残り 3 分以内",
+        f"{3600 - max(60.0, min(180.0, 3600 * 0.05)):.0f}〜3600 秒に置く" in hint,
+        True,
+    )
+    check("無音の上限を秒数で指定", f"{LONG_GAP_WARN_SEC:.0f} 秒を超える間を空けない" in hint, True)
+    check("小話の本数を指定（60 分 -> 20 本）", "小話を 20 本前後に分け" in hint, True)
+    check("行数の下限を維持", "行数は必ず 78 行以上" in hint, True)
 
     if FAILED:
         print(f"\n{FAILED} 件の失敗")
