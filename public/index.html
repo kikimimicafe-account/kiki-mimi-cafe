@@ -284,7 +284,10 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
           </div>
 
           <div class="flex items-center gap-gutter-sm">
-            <span id="live-clock" class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">22:14</span>
+            <span class="inline-flex items-baseline gap-1" title="日本時間（JST）" aria-label="現在時刻（日本時間）">
+              <span id="live-clock" class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">22:14</span>
+              <span class="hidden sm:inline font-mono text-[10px] leading-none tracking-wider text-outline" aria-hidden="true">JST</span>
+            </span>
             <span data-component-id="badge-status" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-gutter-sm py-gutter-xs rounded-full bg-surface-container-high border border-outline-variant/50 text-primary">
               <span class="h-1.5 w-1.5 rounded-full bg-primary animate-live-dot" aria-hidden="true"></span>
               <span data-design-text-token="mono-sm" class="font-mono text-mono-sm tracking-wider">ON AIR</span>

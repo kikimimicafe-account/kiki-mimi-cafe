@@ -12,6 +12,7 @@ Cloudflare（Pages / D1 / R2）＋ GitHub Actions ＋ Gemini API ＋ VOICEVOX �
 2. VOICEVOX（Docker / CPU）で音声合成し、MP3 を R2 へ、台本（セリフ・SE・sceneNote）を D1 `slot_scripts` と R2 `meta/` `logs/` へ保存
 3. Cloudflare Pages Functions が「現在の枠」を配信（音声・字幕・PR 表記）
 4. ブラウザは「席に着く」を押すと入店演出（ドア・ベル・環境音）のあと、枠内の途中から疑似ライブ再生
+5. 画面の時計は **日本時間（JST）固定**（端末のタイムゾーンは参照しない）。日本語版のみの配信なので、海外からアクセスしても枠（JST の正時）とズレない
 
 ```text
 kikimimi/
@@ -34,6 +35,7 @@ kikimimi/
 ├── scripts/
 │   ├── generate.py             # 1枠の生成（Gemini → VOICEVOX → R2/D1）。--rebuild で音声復元
 │   ├── gen_pages.py            # about / terms / privacy / disclaimer の生成
+│   ├── check_clock.mjs         # 画面の時計が JST 固定か（端末 TZ 非依存か）を検証＝npm run check:clock
 │   ├── r2_lifecycle.py         # R2 の自動削除ルール（容量対策）の確認・適用
 │   ├── normalize_sfx.py        # se/ の生素材を public/sounds/ 用に正規化
 │   └── validate_meta.py        # meta/{slot}.json の契約チェック（NG ワード・属性・効果音キー）

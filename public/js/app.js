@@ -206,14 +206,34 @@
   // =========================================================
   // 5. 現在時刻（疑似ライブのベース）
   // =========================================================
-  function updateClock() {
-    const now = new Date();
-    const hh = String(now.getHours()).padStart(2, '0');
-    const mm = String(now.getMinutes()).padStart(2, '0');
-    if (liveClock) liveClock.textContent = `${hh}:${mm}`;
+  // 表示は「日本語版＝日本時間（JST）」に固定する。端末のローカル時刻を出すと、
+  // 海外からのアクセスで配信枠（JST の正時）とズレて「今どの枠か」が分からなくなる。
+  // JST は夏時間が無いので、サーバ側（functions/_lib/time.ts）と同じ +9h 固定で算出する。
+  const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+  /** 任意の瞬間（epoch ms）を JST の HH:MM 表記にする */
+  function jstClockLabel(ms) {
+    const jst = new Date(ms + JST_OFFSET_MS);
+    const hh = String(jst.getUTCHours()).padStart(2, '0');
+    const mm = String(jst.getUTCMinutes()).padStart(2, '0');
+    return `${hh}:${mm}`;
   }
-  updateClock();
-  setInterval(updateClock, 15000);
+
+  function updateClock() {
+    if (liveClock) liveClock.textContent = jstClockLabel(Date.now());
+  }
+
+  /** 分の変わり目に合わせて次回更新を予約する（最大 1 分のズレを防ぐ） */
+  function scheduleClockTick() {
+    updateClock();
+    // JST のオフセットは分単位なので、UTC 基準の端数（0〜59999ms）を引いて次の正分まで待てばよい
+    setTimeout(scheduleClockTick, 60000 - (Date.now() % 60000) + 100);
+  }
+  scheduleClockTick();
+  // 背景タブではタイマーが間引かれるため、復帰したら即座に合わせ直す
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) updateClock();
+  });
 
   // =========================================================
   // 6. トグル・スライダー
