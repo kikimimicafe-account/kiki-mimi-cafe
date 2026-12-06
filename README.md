@@ -35,8 +35,10 @@ kikimimi/
 ├── scripts/
 │   ├── generate.py             # 1枠の生成（Gemini → VOICEVOX → R2/D1）。--rebuild で音声復元
 │   ├── gen_pages.py            # about / terms / privacy / disclaimer の生成
-│   ├── check_clock.mjs         # 画面の時計が JST 固定か（端末 TZ 非依存か）を検証＝npm run check:clock
-│   ├── check_timeline.py       # 実測長での t 引き直し・速さ/会話量の判定を検証＝npm run check:timeline
+│   ├── check_audio_recovery.mjs  # メディアエラーからの復旧（位置復元・リトライ上限）＝npm run check:audio
+│   ├── check_clock.mjs           # 画面の時計が JST 固定か（端末 TZ 非依存か）を検証＝npm run check:clock
+│   ├── check_media_headers.mjs   # /api/media のヘッダ契約（音声に 304 を返さない）＝npm run check:media
+│   ├── check_timeline.py         # 実測長での t 引き直し・速さ/会話量の判定を検証＝npm run check:timeline
 │   ├── r2_lifecycle.py         # R2 の自動削除ルール（容量対策）の確認・適用
 │   ├── normalize_sfx.py        # se/ の生素材を public/sounds/ 用に正規化
 │   └── validate_meta.py        # meta/{slot}.json の契約チェック（NG ワード・属性・効果音キー）
@@ -70,10 +72,46 @@ python scripts/validate_meta.py --meta .tmp/meta.json --ng-words "差別,ヘイ�
 python scripts/validate_meta.py --meta .tmp/meta.json --min-lines 78   # 1時間枠の行数下限を警告
 python scripts/validate_meta.py --meta .tmp/meta.json \
   --cast-gender young_man=male,plain_woman=female   # 属性名と性別の食い違いを警告
+python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話）枠として屋内SEを警告
 ```
 
 終了コードは 0（OK）/ 1（契約違反）/ 2（入力エラー）。有効な効果音キーは
 `audio-engine.js` の `SFX_FILES` から自動で読み取ります。
+
+構成の見張り（すべて**警告**。`--strict` で NG にできます）:
+
+| 警告 | 内容 |
+|---|---|
+| 退場の効果音のあとにセリフ | `chair_pull` / `door_open` / `door_close` が枠の終盤（85% 以降）に鳴ったあと会話が続く |
+| 1人（電話）に屋内SE | `--phone` のとき `cup_put` / `page_turn` / `chair_pull` など屋外で鳴らない音が入っている |
+| 効果音がセリフから離れている | 鳴った前後 8 秒にセリフが無い（「鳴ったら誰かが反応する」形にする） |
+| 相槌が3回続く | 「うん」「はい」などだけの行が 3 連続（単調に聞こえる） |
+| 「……」が足りない | 記号だけの行（間）が 3 行未満 |
+| 「お会計」が早い | 会計・退場の宣言が枠の 90% より前にある |
+| 話題の使い回し | `充電` / `積読` / `肉まん` / `おでん` が 1 枠で 3 行以上（`--repeat-topics` で変更可） |
+
+## シナリオの構成ルール（プロンプト側）
+
+`scripts/generate.py` は D1 の `base_prompt` に加えて、毎回次のブロックを足します
+（D1 を触らずにリポジトリで版管理する＝差分が見える）。
+
+- **【この枠の設計】** 台詞より先に「関係・きっかけ・山場・退場」を決めさせる（逆算構成）。
+  時間配分は 0〜8% 入店 / 8〜75% 本題 / 75〜92% 余韻 / 92〜100% 退場。
+- **【関係と「今日話す理由」】** 関係と呼び方を固定し、二人のあいだに温度差を 1 つ作る。
+  `cast` に居ない人物（マスター・電話の相手）は `speaker_id` を持てないので台詞を書かせず、
+  気配は `se[].label` で表させる。
+- **【会話の呼吸】** 台詞の長さを不揃いにし、相槌の種類を混ぜ、感想の言い換えを禁じる。
+  「間」は「……」の行か効果音で作る。
+- **【効果音の置き方】** 動作に紐づける／鳴った直後に反応する／退場の音のあとに新話題を出さない。
+  1人（電話）の枠では屋内の音を禁止し、足音・ドア・通知音に限定する。
+- **【直近の枠と重ならないようにする】** `/internal/next-slot-config` が返す直近 3 枠の
+  `sceneNote`（`recent`）を渡し、同じ関係・同じ切り口の繰り返しを避けさせる。
+  台本本文やプロンプトは返しません（配信済みの `sceneNote` と同じ粒度だけ）。
+
+効果音の位置は生成後にも補正します。`lay_out_timeline()` は行間の無音を詰めるために
+`lines[].t` を置き直しますが、そのとき `se[].t` も「何行目の後ろで鳴ったか」を保って
+移します（`_remap_se_along()`。以前は se が元のままで、台詞と無関係な位置で鳴っていました）。
+
 
 ## しゃべる速さ・会話量の点検
 
@@ -104,6 +142,33 @@ python scripts/generate.py --retake-on-audio        # 実測でも足りなけ�
   `LINE_INTERVAL_MIN_SEC`（秒/行）と `CHUNK_MINUTES`（1 回に作る分数）を調整します
   （TTS の時間は行数ではなく発話量に比例して増えます）。
 - ロジックのセルフテストは `python scripts/check_timeline.py`（CI でも実行）。
+
+## 音声配信のキャッシュ（304 を返さない理由）
+
+`<audio>` は会話音声を **Range 付き**で取りに来ます。ここで CDN が
+「Range 付きの条件付き GET」に `304 Not Modified` を返すと、本体が返らないため
+Chrome は `net::ERR_HTTP2_PROTOCOL_ERROR` で再生を止めます（2026-12 に実測）。
+とくに一度再生した枠を聴き直すとき、ブラウザが古い `ETag` を持っていて再検証に
+入るため起きます。
+
+そのため `functions/api/media/[[path]].ts` は次の契約にしています。
+
+- **音声（`mp3` / `m4a` など）には `ETag` / `Last-Modified` を付けない**
+  （＝ブラウザが再検証しない）＋ `Cache-Control: public, max-age=3600, immutable`
+- **`Range` 付きの要求には `304` を返さない**（`206` で本体を返す）
+- 字幕・台本の `meta/{slot}.json` は従来どおり `ETag` あり（`304` で再取得を省く）
+
+それでも通信が切れた場合に備えて、`public/js/audio-engine.js` はメディアエラーを
+検知すると **クエリを変えて読み直し、エラー時点の位置から鳴らし直します**
+（同じ枠で 2 回まで。それ以上は字幕だけの再生に切り替えて警告を 1 度出します）。
+
+```bash
+npm run check:media          # 配信ヘッダの契約（音声に 304 を返さない）＝CI でも実行
+npm run check:audio          # メディアエラーからの復旧（位置復元・リトライ上限）
+```
+
+> デプロイ直後は、ブラウザや CDN が以前の `ETag` を掴んでいる間だけ同じ症状が
+> 残ることがあります（CDN の TTL は最大 4 時間）。その間は上記の読み直しが効きます。
 
 ## セットアップ
 

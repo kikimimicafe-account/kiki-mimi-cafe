@@ -4,6 +4,9 @@
  * R2（非公開バケット）から音声・メタ JSON を同一オリジンで配信する。
  * ・Range リクエスト対応（シーク再生用）
  * ・ETag / Cache-Control による再取得抑制
+ *   ただし音声（mp3 等）は ETag / Last-Modified を返さない。
+ *   メディア要素は Range 付きで取りに来るため、CDN が条件付き要求へ 304 を返すと
+ *   `<audio>` が本体を受け取れず ERR_HTTP2_PROTOCOL_ERROR で止まる（詳細は CACHE_CONTROL_MEDIA）。
  * ・許可プレフィックス（audio / meta / logs / sponsors）以外は 404
  *
  * 過剰アクセス対策（L1 防御）:
@@ -18,8 +21,23 @@ import { errorResponse, isSafeStorageKey } from '../../_lib/http';
 import type { Env } from '../../_lib/types';
 
 const CACHE_CONTROL = 'public, max-age=3600';
+/**
+ * 音声（`<audio>` が直接読む mp3）用のキャッシュ指定。
+ * `immutable` を付けると max-age の間はブラウザが再検証しない。
+ *
+ * `immutable` と下の「検証子を返さない」が要点:
+ * メディア要素は Range 付きで取りに来るが、CDN は Range 付きの条件付き GET にも
+ * 304 を返すことがある（範囲要求に 304 は仕様違反で、本来は 206）。
+ * 304 を受け取った `<audio>` は本体を得られず
+ * `net::ERR_HTTP2_PROTOCOL_ERROR` で再生を止めてしまう。
+ * ETag / Last-Modified を返さなければ再検証自体が起きない。
+ */
+const CACHE_CONTROL_MEDIA = 'public, max-age=3600, immutable';
 /** エッジキャッシュに載せる上限（1 時間 64kbps モノラル ≒ 29MB） */
 const MAX_CACHE_BYTES = 64 * 1024 * 1024;
+
+/** `<audio>` が直接読む拡張子（検証子を付けない対象） */
+const AUDIO_EXTENSIONS = new Set(['mp3', 'm4a', 'aac', 'ogg', 'wav']);
 
 const CONTENT_TYPES: Record<string, string> = {
   mp3: 'audio/mpeg',
@@ -53,12 +71,18 @@ async function serve({ request, env, rawPath, headOnly, waitUntil }: ServeArgs):
   const meta = await env.BUCKET.head(key);
   if (!meta) return errorResponse(404, 'not_found');
 
-  const headers = baseHeaders(key, meta);
-  if (request.headers.get('if-none-match') === meta.httpEtag) {
+  const isAudio = AUDIO_EXTENSIONS.has(extensionOf(key));
+  const headers = baseHeaders(key, meta, isAudio);
+  const rangeHeader = request.headers.get('range');
+
+  // 音声は検証子（ETag / Last-Modified）を返さないので原理的に 304 にならない。
+  // 加えて、Range 付きの要求に 304 を返すのは仕様違反（本体が要るのに空を返す）なので、
+  // 万一クライアントが古い ETag を送ってきても 206 を返す。
+  if (!isAudio && !rangeHeader && request.headers.get('if-none-match') === meta.httpEtag) {
     return new Response(null, { status: 304, headers });
   }
 
-  const range = headOnly ? null : parseRange(request.headers.get('range'), meta.size);
+  const range = headOnly ? null : parseRange(rangeHeader, meta.size);
   // 全体を返すリクエストだけをキャッシュ対象にする
   const wholeFile = range === null || (range.offset === 0 && range.length >= meta.size);
 
@@ -131,20 +155,31 @@ function cacheFriendlyHeaders(source: Headers): Headers {
   const headers = new Headers(source);
   headers.delete('content-range');
   headers.delete('x-edge-cache');
-  headers.set('cache-control', CACHE_CONTROL);
+  if (!headers.get('cache-control')) headers.set('cache-control', CACHE_CONTROL);
   return headers;
 }
 
-function baseHeaders(key: string, meta: R2Object): Headers {
-  const extension = key.slice(key.lastIndexOf('.') + 1).toLowerCase();
+/**
+ * R2 のメタデータから共通ヘッダを作る。
+ * `isAudio` のときは ETag / Last-Modified を付けない（304 を起こさないため）。
+ * 代わりに `immutable` を付けて、ブラウザが max-age の間に再検証しないようにする。
+ */
+function baseHeaders(key: string, meta: R2Object, isAudio: boolean): Headers {
   const headers = new Headers({
-    'content-type': meta.httpMetadata?.contentType || CONTENT_TYPES[extension] || 'application/octet-stream',
+    'content-type': meta.httpMetadata?.contentType || CONTENT_TYPES[extensionOf(key)] || 'application/octet-stream',
     'accept-ranges': 'bytes',
-    'cache-control': CACHE_CONTROL,
-    etag: meta.httpEtag,
+    'cache-control': isAudio ? CACHE_CONTROL_MEDIA : CACHE_CONTROL,
   });
-  if (meta.uploaded) headers.set('last-modified', meta.uploaded.toUTCString());
+  if (!isAudio) {
+    headers.set('etag', meta.httpEtag);
+    if (meta.uploaded) headers.set('last-modified', meta.uploaded.toUTCString());
+  }
   return headers;
+}
+
+/** 拡張子（小文字）を取り出す */
+function extensionOf(key: string): string {
+  return key.slice(key.lastIndexOf('.') + 1).toLowerCase();
 }
 
 /** `bytes=start-end` / `bytes=start-` / `bytes=-suffix` に対応 */

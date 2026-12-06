@@ -142,6 +142,15 @@
       this._entranceDone = true;
       this._timers = { sfx: [], voice: [], entrance: [] };
       this._fades = new WeakMap();
+
+      // 会話トラックの復旧用（§ setDialogueSource / _recoverDialogue）
+      this._dialogueUrl = null;
+      this._dialogueOffset = 0;
+      this._dialogueRetry = 0;
+      this._dialogueGaveUp = false;
+      /** 同じ URL での再試行の上限（無線が切れた等で無限に読み直さないため） */
+      this._dialogueMaxRetry = 2;
+      this.dialogue.addEventListener('error', () => this._recoverDialogue());
     }
 
     /* ---------------------------------------------------------
@@ -251,15 +260,21 @@
      */
     setDialogueSource(url, offsetSeconds) {
       if (!url) return;
-      if (this.dialogue.getAttribute('src') === url) return;
+      if (this._dialogueUrl === url) return; // 同じ枠の音声（読み込み済み）
+
+      const offset = typeof offsetSeconds === 'number' && offsetSeconds > 0 ? offsetSeconds : 0;
+      this._dialogueUrl = url;
+      this._dialogueOffset = offset;
+      this._dialogueRetry = 0;
+      this._dialogueGaveUp = false;
 
       this.dialogue.preload = 'auto';
       this.dialogue.src = url;
 
-      if (typeof offsetSeconds === 'number' && offsetSeconds > 0) {
+      if (offset > 0) {
         const seek = () => {
           try {
-            this.dialogue.currentTime = offsetSeconds;
+            this.dialogue.currentTime = offset;
           } catch (err) {
             /* シーク不可の場合は先頭から再生 */
           }
@@ -267,6 +282,67 @@
         if (this.dialogue.readyState >= 1) seek();
         else this.dialogue.addEventListener('loadedmetadata', seek, { once: true });
       }
+    }
+
+    /**
+     * 会話トラックが読めなくなったときの復旧。
+     *
+     * CDN が Range 付きの条件付き GET に 304 を返すと、`<audio>` は本体を
+     * 受け取れず `net::ERR_HTTP2_PROTOCOL_ERROR` で停止したままになる
+     * （サーバ側は `functions/api/media` で ETag を外して対処済みだが、
+     *  デプロイ前の ETag を掴んだブラウザはキャッシュが切れるまで再現する）。
+     * ここではクエリを変えてキャッシュを避け、直前の位置から鳴らし直す。
+     */
+    _recoverDialogue() {
+      if (!this._dialogueUrl) return;
+
+      if (this._dialogueRetry >= this._dialogueMaxRetry) {
+        if (!this._dialogueGaveUp) {
+          this._dialogueGaveUp = true;
+          console.warn('[kiki-mimi] 会話音声を読み込めませんでした（枠が変わるまで字幕のみで再生します）');
+        }
+        return;
+      }
+
+      this._dialogueRetry += 1;
+      const resumeAt = this._dialoguePosition();
+      const base = this._dialogueUrl;
+      const sep = base.indexOf('?') === -1 ? '?' : '&';
+      const busted = base + sep + 'r=' + this._dialogueRetry;
+
+      this.dialogue.preload = 'auto';
+      this.dialogue.src = busted;
+      this.dialogue.addEventListener(
+        'loadedmetadata',
+        () => {
+          try {
+            this.dialogue.currentTime = resumeAt;
+          } catch (err) {
+            /* シーク不可の場合は先頭から再生 */
+          }
+          this._resumeDialogueIfNeeded();
+        },
+        { once: true }
+      );
+      this._resumeDialogueIfNeeded();
+    }
+
+    /** 復旧後、鳴っている途中なら続きから鳴らし直す */
+    _resumeDialogueIfNeeded() {
+      if (!this.state.seated || this.state.paused) return;
+      if (!this.state.voiceEnabled || !this._entranceDone) return;
+      if (!this.dialogue.paused) return;
+      this.dialogue.volume = 0;
+      const started = this.dialogue.play();
+      if (started && typeof started.catch === 'function') started.catch(() => {});
+      this._fade(this.dialogue, this.voiceGain, 500);
+    }
+
+    /** 復旧時に戻す再生位置（エラー時点の位置 → 枠の経過秒の順に使う） */
+    _dialoguePosition() {
+      const current = this.dialogue.currentTime;
+      if (Number.isFinite(current) && current > 0.5) return current;
+      return this._dialogueOffset || 0;
     }
 
     /**

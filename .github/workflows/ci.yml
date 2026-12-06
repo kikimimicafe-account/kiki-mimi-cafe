@@ -38,6 +38,12 @@ jobs:
           node --check public/js/app.js
           node --check public/js/audio-engine.js
 
+      - name: メディア配信ヘッダ（音声に 304 を返さない）のセルフテスト
+        run: node scripts/check_media_headers.mjs
+
+      - name: 会話音声の復旧（メディアエラーからの立て直し）のセルフテスト
+        run: node scripts/check_audio_recovery.mjs
+
       - name: UI 時計（JST 固定）のセルフテスト
         run: node scripts/check_clock.mjs
 
