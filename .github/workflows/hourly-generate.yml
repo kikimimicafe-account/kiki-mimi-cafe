@@ -45,11 +45,13 @@ jobs:
       # （system_configs.maintenance_mode='true' が /api/current の status に出る）
       - name: メンテナンス判定
         env:
-          SITE_BASE_URL: ${{ vars.SITE_BASE_URL }}
+          # Variables タブ推奨（Secret でも可）。未設定だと生成が missing_env で落ちるため
+          # 生成ステップと同じ解決順にそろえる。
+          SITE_BASE_URL: ${{ vars.SITE_BASE_URL || secrets.SITE_BASE_URL }}
         run: |
           if [ -z "$SITE_BASE_URL" ]; then
-            echo "::notice::SITE_BASE_URL が未設定のためメンテナンス判定をスキップします"
-            exit 0
+            echo "::error::SITE_BASE_URL が未設定です。Settings → Secrets and variables → Actions →【Variables】タブで Name=SITE_BASE_URL / Value=https://kikimimi.lifewarelab.com（または https://kiki-mimi-cafe.pages.dev）を追加してください"
+            exit 1
           fi
           status=$(curl -fsS "$SITE_BASE_URL/api/current" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status',''))" 2>/dev/null || echo "")
           echo "current_status=$status"
@@ -95,7 +97,7 @@ jobs:
       - name: 生成（scripts/generate.py 未実装ならスキップ）
         if: env.SKIP_GENERATE != '1'
         env:
-          SITE_BASE_URL: ${{ vars.SITE_BASE_URL }}
+          SITE_BASE_URL: ${{ vars.SITE_BASE_URL || secrets.SITE_BASE_URL }}
           INTERNAL_TOKEN: ${{ secrets.INTERNAL_TOKEN }}
           VOICEVOX_ENGINE_URL: ${{ vars.VOICEVOX_ENGINE_URL || 'http://127.0.0.1:50021' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
