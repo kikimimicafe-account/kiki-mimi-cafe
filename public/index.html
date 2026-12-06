@@ -163,20 +163,20 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
 <body class="bg-surface text-on-surface font-body antialiased selection:bg-primary/20 selection:text-primary">
 
   <!-- Root Wrapper: Mobile-first full-bleed, centered slim card on desktop -->
-  <div class="min-h-[884px] w-full bg-surface flex flex-col items-center justify-center sm:p-gutter-lg" data-stitch-vh="min-h-[884px]===min-h-screen">
-    <div class="w-full max-w-md min-h-[884px] sm:min-h-[820px] sm:rounded-xl sm:border sm:border-outline-variant/30 bg-surface sm:bg-surface-container-low/40 flex flex-col justify-between relative overflow-hidden" data-stitch-vh="min-h-[884px]===min-h-screen">
+  <div class="min-h-[100svh] sm:min-h-0 w-full bg-surface flex flex-col items-center justify-center sm:p-gutter-lg" data-stitch-vh="min-h-[884px]===min-h-screen">
+    <div class="w-full max-w-md min-h-[100svh] sm:min-h-[820px] sm:rounded-xl sm:border sm:border-outline-variant/30 bg-surface sm:bg-surface-container-low/40 flex flex-col justify-between relative overflow-hidden" data-stitch-vh="min-h-[884px]===min-h-screen">
 
       <!-- ========================================================= -->
       <!-- STATE 1: 入店前（初期画面 / Entrance Screen）              -->
       <!-- ========================================================= -->
-      <section id="state-entrance" class="flex-1 flex flex-col justify-between px-gutter-lg py-gutter-xl transition-opacity duration-surface-enter ease-surface-enter">
+      <section id="state-entrance" class="flex-1 flex flex-col justify-between px-gutter-lg py-gutter-md transition-opacity duration-surface-enter ease-surface-enter">
         <!-- Top spacer for balanced vertical rhythm -->
-        <div class="flex items-center justify-center pt-gutter-md">
+        <div class="flex items-center justify-center pt-gutter-xs">
           <span class="font-mono text-mono-sm text-outline tracking-widest uppercase" data-design-text-token="mono-sm">24H OPEN</span>
         </div>
 
         <!-- Center Branding & Sound Pre-settings -->
-        <div class="flex flex-col items-center gap-section my-auto py-gutter-lg">
+        <div class="flex flex-col items-center gap-gutter-lg my-auto py-gutter-sm">
           <!-- Brand Mark & Titles: Kissaten Signboard Plaque -->
           <div class="w-full flex flex-col items-center">
             <!-- Hanging Bracket Motif -->
@@ -246,24 +246,22 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
           </div>
         </div>
 
-        <!-- Entrance Footer: ご案内リンク / 運営ロゴ -->
-        <footer class="text-center pb-gutter-xs flex flex-col gap-gutter-sm">
-          <nav aria-label="ご案内" class="flex flex-wrap items-center justify-center gap-x-gutter-md gap-y-gutter-xs font-body text-label-sm text-outline" data-design-text-token="label-sm">
+        <!-- Entrance Footer: ご案内リンク / 運営ロゴ（スマホでも 2 行に収める） -->
+        <footer class="text-center pb-gutter-xs flex flex-col items-center gap-gutter-xs">
+          <nav aria-label="ご案内" class="flex flex-wrap items-center justify-center gap-x-gutter-sm gap-y-1 font-body text-label-sm text-outline" data-design-text-token="label-sm">
             <a href="./about.html" class="underline decoration-outline-variant/60 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">KIKI-MIMIについて</a>
             <a href="./terms.html" class="underline decoration-outline-variant/60 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">利用規約</a>
             <a href="./privacy.html" class="underline decoration-outline-variant/60 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">プライバシーポリシー</a>
             <a href="./disclaimer.html" class="underline decoration-outline-variant/60 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">免責事項</a>
+            <!-- 音声クレジット（VOICEVOX / Pixabay）は利用規約の第3条に集約 -->
+            <a href="./terms.html#credits" class="underline decoration-outline-variant/60 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">クレジット</a>
           </nav>
-          <p class="font-body text-body-sm text-outline" data-design-text-token="body-sm">
-            AIによる24時間自動生成プロジェクト
-          </p>
-          <p class="font-body text-label-sm text-outline/80 leading-relaxed text-balance" data-design-text-token="label-sm">
-            VOICEVOX:<span class="whitespace-nowrap">青山龍星</span> / <span class="whitespace-nowrap">玄野武宏</span> / <span class="whitespace-nowrap">白上虎太郎</span> / <span class="whitespace-nowrap">九州そら</span> / <span class="whitespace-nowrap">春日部つむぎ</span> / <span class="whitespace-nowrap">雨晴はう</span>
-            <br>効果音: <a href="https://pixabay.com/" target="_blank" rel="noopener noreferrer" class="underline decoration-outline-variant/60 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">Pixabay</a>
-          </p>
-          <a href="https://lifewarelab.com/" target="_blank" rel="noopener noreferrer" aria-label="運営: LifeWareLab（新しいタブで開きます）" class="mx-auto inline-flex items-center rounded-sm opacity-70 hover:opacity-100 transition-opacity duration-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
-            <img src="./img/lifewarelab-logo.svg" alt="LifeWareLab" width="1440" height="405" class="h-8 w-auto" loading="lazy" decoding="async">
-          </a>
+          <div class="flex items-center justify-center gap-gutter-md">
+            <span class="font-body text-label-sm text-outline/70" data-design-text-token="label-sm">AIによる24時間自動生成プロジェクト</span>
+            <a href="https://lifewarelab.com/" target="_blank" rel="noopener noreferrer" aria-label="運営: LifeWareLab（新しいタブで開きます）" class="inline-flex items-center rounded-sm opacity-70 hover:opacity-100 transition-opacity duration-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+              <img src="./img/lifewarelab-logo.svg" alt="LifeWareLab" width="1440" height="405" class="h-6 w-auto" loading="lazy" decoding="async">
+            </a>
+          </div>
         </footer>
       </section>
 
@@ -273,7 +271,7 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
       <section id="state-seated" class="hidden flex-1 flex flex-col justify-between transition-opacity duration-surface-enter ease-surface-enter">
 
         <!-- Header -->
-        <header class="flex items-center justify-between px-gutter-lg pt-gutter-lg pb-gutter-md border-b border-outline-variant/25">
+        <header class="flex items-center justify-between px-gutter-lg pt-gutter-md pb-gutter-sm border-b border-outline-variant/25">
           <div class="relative inline-flex items-center gap-gutter-sm px-gutter-md py-gutter-xs rounded-sm bg-surface-container-low border border-outline-variant/60">
             <span class="absolute inset-0.5 rounded-sm border border-primary/20 pointer-events-none" aria-hidden="true"></span>
             <span class="w-1 h-1 rounded-full bg-primary/45 shrink-0" aria-hidden="true"></span>
@@ -313,7 +311,7 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
         </section>
 
         <!-- Real-time Overheard Subtitle Stage -->
-        <main class="flex-1 min-h-0 flex flex-col justify-end px-gutter-lg py-gutter-lg gap-gutter-md overflow-hidden" aria-live="polite">
+        <main class="flex-1 min-h-0 flex flex-col justify-end px-gutter-lg py-gutter-md gap-gutter-sm overflow-hidden" aria-live="polite">
           <!-- Faded Stream History (previous 3 utterances / SFX) -->
           <div id="subtitle-history" class="flex flex-col gap-gutter-md">
             <!-- Populated dynamically by JS -->
@@ -323,7 +321,7 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
           <div class="w-8 h-px bg-outline-variant/40 mx-auto my-gutter-xs"></div>
 
           <!-- Current Active Line or Sound Effect -->
-          <div id="subtitle-current" class="min-h-[112px] flex flex-col justify-center gap-gutter-sm">
+          <div id="subtitle-current" class="min-h-[96px] flex flex-col justify-center gap-gutter-sm">
             <p class="font-body text-body-sm text-outline italic text-center" data-design-text-token="body-sm">
               * 隣の席の気配に耳を澄ませています *
             </p>
@@ -331,40 +329,45 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
         </main>
 
         <!-- Bottom Fixed Sound Control Panel & Credits -->
-        <div class="bg-surface-container border-t border-outline-variant/40 px-gutter-lg pt-gutter-md pb-gutter-md flex flex-col gap-gutter-md">
-          <!-- Sound Controls -->
-          <div class="flex flex-col gap-gutter-sm">
-            <!-- 音量スライダーの開閉（既定は折りたたみ・開閉状態は端末内に保存） -->
-            <button id="btn-volume-toggle" data-component-id="button-text" data-component-type="button" data-component-variant="text" type="button" aria-expanded="false" aria-controls="slider-voice slider-ambience" class="flex w-full items-center gap-gutter-xs px-gutter-xs py-gutter-xs rounded-sm font-label text-label-sm text-outline transition-colors duration-state-change ease-state-change hover:text-on-surface-variant focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+        <div class="bg-surface-container border-t border-outline-variant/40 px-gutter-lg pt-gutter-sm pb-gutter-sm flex flex-col gap-gutter-sm">
+          <!-- Sound Controls（項目まるごと折りたたみ。閉時は現在値だけを 1 行表示） -->
+          <div class="flex flex-col">
+            <!-- 音量パネルの開閉（既定は折りたたみ・開閉状態は端末内に保存） -->
+            <button id="btn-volume-toggle" data-component-id="button-text" data-component-type="button" data-component-variant="text" type="button" aria-expanded="false" aria-controls="volume-panel" class="flex w-full items-center gap-gutter-xs px-gutter-xs py-gutter-xs rounded-sm font-label text-label-sm text-outline transition-colors duration-state-change ease-state-change hover:text-on-surface-variant focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
               <span class="material-symbols-outlined text-[16px]" aria-hidden="true">tune</span>
               <span id="volume-toggle-label" data-design-text-token="label-sm">音量を調整</span>
-              <span id="volume-toggle-icon" class="material-symbols-outlined text-[18px] ml-auto transition-transform duration-state-change ease-state-change" aria-hidden="true">expand_more</span>
+              <!-- 閉じている間の要約（会話音声 80% ・ 環境音・効果音 60%） -->
+              <span id="volume-summary" class="ml-auto font-mono text-mono-sm text-outline tabular-nums truncate" data-design-text-token="mono-sm"></span>
+              <span id="volume-toggle-icon" class="material-symbols-outlined text-[18px] shrink-0 transition-transform duration-state-change ease-state-change" aria-hidden="true">expand_more</span>
             </button>
 
-            <!-- Dialogue Audio Control -->
-            <div class="flex items-center gap-gutter-md">
-              <button id="seated-toggle-voice" data-component-id="toggle-standard" data-component-type="toggle" data-component-variant="standard" type="button" role="switch" aria-checked="true" aria-label="会話音声" class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full bg-primary p-0.5 transition-colors duration-state-change ease-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
-                <span class="pointer-events-none inline-block h-5 w-5 translate-x-5 rounded-full bg-on-primary transition-transform duration-state-change ease-state-change"></span>
-              </button>
-              <span class="font-label text-label-md text-on-surface w-24 shrink-0" data-design-text-token="label-md">会話音声</span>
-              <input id="slider-voice" data-component-id="slider-continuous" data-component-type="slider" data-component-variant="continuous" type="range" min="0" max="100" value="80" step="1" aria-label="会話音声の音量" class="hidden flex-1 min-w-0 h-1.5 rounded-full bg-surface-container-highest accent-primary cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-primary">
-              <span class="ml-auto flex items-baseline gap-0.5 shrink-0">
-                <span id="val-voice" class="font-mono text-mono-sm text-outline tabular-nums" data-design-text-token="mono-sm">80</span>
-                <span class="font-mono text-label-sm text-outline/70" data-design-text-token="label-sm" aria-hidden="true">%</span>
-              </span>
-            </div>
+            <!-- 折りたたみ対象: トグル / スライダー / 現在値 -->
+            <div id="volume-panel" class="hidden flex-col gap-gutter-sm pt-gutter-xs">
+              <!-- Dialogue Audio Control -->
+              <div class="flex items-center gap-gutter-md">
+                <button id="seated-toggle-voice" data-component-id="toggle-standard" data-component-type="toggle" data-component-variant="standard" type="button" role="switch" aria-checked="true" aria-label="会話音声" class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full bg-primary p-0.5 transition-colors duration-state-change ease-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+                  <span class="pointer-events-none inline-block h-5 w-5 translate-x-5 rounded-full bg-on-primary transition-transform duration-state-change ease-state-change"></span>
+                </button>
+                <span class="font-label text-label-md text-on-surface w-24 shrink-0" data-design-text-token="label-md">会話音声</span>
+                <input id="slider-voice" data-component-id="slider-continuous" data-component-type="slider" data-component-variant="continuous" type="range" min="0" max="100" value="80" step="1" aria-label="会話音声の音量" class="flex-1 min-w-0 h-1.5 rounded-full bg-surface-container-highest accent-primary cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+                <span class="ml-auto flex items-baseline gap-0.5 shrink-0">
+                  <span id="val-voice" class="font-mono text-mono-sm text-outline tabular-nums" data-design-text-token="mono-sm">80</span>
+                  <span class="font-mono text-label-sm text-outline/70" data-design-text-token="label-sm" aria-hidden="true">%</span>
+                </span>
+              </div>
 
-            <!-- Ambience & SFX Control -->
-            <div class="flex items-center gap-gutter-md">
-              <button id="seated-toggle-ambience" data-component-id="toggle-standard" data-component-type="toggle" data-component-variant="standard" type="button" role="switch" aria-checked="true" aria-label="環境音・効果音" class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full bg-primary p-0.5 transition-colors duration-state-change ease-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
-                <span class="pointer-events-none inline-block h-5 w-5 translate-x-5 rounded-full bg-on-primary transition-transform duration-state-change ease-state-change"></span>
-              </button>
-              <span class="font-label text-label-md text-on-surface w-24 shrink-0" data-design-text-token="label-md">環境音・効果音</span>
-              <input id="slider-ambience" data-component-id="slider-continuous" data-component-type="slider" data-component-variant="continuous" type="range" min="0" max="100" value="60" step="1" aria-label="環境音・効果音の音量" class="hidden flex-1 min-w-0 h-1.5 rounded-full bg-surface-container-highest accent-primary cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-primary">
-              <span class="ml-auto flex items-baseline gap-0.5 shrink-0">
-                <span id="val-ambience" class="font-mono text-mono-sm text-outline tabular-nums" data-design-text-token="mono-sm">60</span>
-                <span class="font-mono text-label-sm text-outline/70" data-design-text-token="label-sm" aria-hidden="true">%</span>
-              </span>
+              <!-- Ambience & SFX Control -->
+              <div class="flex items-center gap-gutter-md">
+                <button id="seated-toggle-ambience" data-component-id="toggle-standard" data-component-type="toggle" data-component-variant="standard" type="button" role="switch" aria-checked="true" aria-label="環境音・効果音" class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full bg-primary p-0.5 transition-colors duration-state-change ease-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+                  <span class="pointer-events-none inline-block h-5 w-5 translate-x-5 rounded-full bg-on-primary transition-transform duration-state-change ease-state-change"></span>
+                </button>
+                <span class="font-label text-label-md text-on-surface w-24 shrink-0" data-design-text-token="label-md">環境音・効果音</span>
+                <input id="slider-ambience" data-component-id="slider-continuous" data-component-type="slider" data-component-variant="continuous" type="range" min="0" max="100" value="60" step="1" aria-label="環境音・効果音の音量" class="flex-1 min-w-0 h-1.5 rounded-full bg-surface-container-highest accent-primary cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+                <span class="ml-auto flex items-baseline gap-0.5 shrink-0">
+                  <span id="val-ambience" class="font-mono text-mono-sm text-outline tabular-nums" data-design-text-token="mono-sm">60</span>
+                  <span class="font-mono text-label-sm text-outline/70" data-design-text-token="label-sm" aria-hidden="true">%</span>
+                </span>
+              </div>
             </div>
           </div>
 
@@ -381,20 +384,18 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
             </button>
           </div>
 
-          <!-- Mandatory VOICEVOX Credits / ご案内リンク / 運営ロゴ -->
-          <footer class="pt-gutter-sm border-t border-outline-variant/20 text-center flex flex-col gap-gutter-xs">
-            <p class="font-body text-label-sm text-outline leading-relaxed text-balance" data-design-text-token="label-sm">
-              VOICEVOX:<span class="whitespace-nowrap">青山龍星</span> / <span class="whitespace-nowrap">玄野武宏</span> / <span class="whitespace-nowrap">白上虎太郎</span> / <span class="whitespace-nowrap">九州そら</span> / <span class="whitespace-nowrap">春日部つむぎ</span> / <span class="whitespace-nowrap">雨晴はう</span>
-              <br>効果音: <a href="https://pixabay.com/" target="_blank" rel="noopener noreferrer" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">Pixabay</a>
-            </p>
-            <nav aria-label="ご案内" class="flex flex-wrap items-center justify-center gap-x-gutter-sm gap-y-1 font-body text-label-sm text-outline/80" data-design-text-token="label-sm">
+          <!-- ご案内リンク / クレジット / 運営ロゴ（スマホでも 1〜2 行に収める） -->
+          <footer class="pt-gutter-xs border-t border-outline-variant/20 flex flex-wrap items-center justify-between gap-x-gutter-sm gap-y-1">
+            <nav aria-label="ご案内" class="flex flex-wrap items-center gap-x-gutter-sm gap-y-1 font-body text-label-sm text-outline/80" data-design-text-token="label-sm">
               <a href="./about.html" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">KIKI-MIMIについて</a>
               <a href="./terms.html" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">利用規約</a>
               <a href="./privacy.html" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">プライバシーポリシー</a>
               <a href="./disclaimer.html" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">免責事項</a>
+              <!-- VOICEVOX / Pixabay のクレジットは利用規約の第3条に集約 -->
+              <a href="./terms.html#credits" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">クレジット</a>
             </nav>
-            <a href="https://lifewarelab.com/" target="_blank" rel="noopener noreferrer" aria-label="運営: LifeWareLab（新しいタブで開きます）" class="mx-auto inline-flex items-center rounded-sm opacity-70 hover:opacity-100 transition-opacity duration-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
-              <img src="./img/lifewarelab-logo.svg" alt="LifeWareLab" width="1440" height="405" class="h-8 w-auto" loading="lazy" decoding="async">
+            <a href="https://lifewarelab.com/" target="_blank" rel="noopener noreferrer" aria-label="運営: LifeWareLab（新しいタブで開きます）" class="inline-flex items-center rounded-sm opacity-70 hover:opacity-100 transition-opacity duration-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+              <img src="./img/lifewarelab-logo.svg" alt="LifeWareLab" width="1440" height="405" class="h-6 w-auto" loading="lazy" decoding="async">
             </a>
           </footer>
         </div>

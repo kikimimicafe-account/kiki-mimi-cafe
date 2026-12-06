@@ -28,6 +28,7 @@ import {
   isValidSlot,
   jstDateKey,
   nextSlot,
+  seasonOf,
   slotEndMs,
   slotFromMs,
   slotStartMs,
@@ -65,19 +66,26 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
   const slotStart = slotStartMs(slot);
 
   try {
-    // 0) メンテナンス中は「記録も生成もしない」で即返す（attempts を汚さない）
+    // 0) メンテナンス中は原則「記録も生成もしない」で即返す（attempts を汚さない）。
+    //    ただし maintenance_until があり、この枠が解除時刻に重なる／以降にある場合は
+    //    「再開の準備」として生成を許可する（そうしないと再開後の枠が無く、
+    //    プレイヤーに「19時00分より営業を再開いたします」を出せない）。
     const maintenance = await readMaintenance(env);
     if (maintenance.active) {
-      return noStoreJson({
-        ok: true,
-        slot,
-        status: 'maintenance',
-        skipGeneration: true,
-        maintenance: true,
-        message: maintenance.message,
-        // 自動停止（クォータ枯渇など）の解除予定。手動停止なら null。
-        maintenanceUntil: maintenance.until,
-      });
+      const untilMs = maintenance.until ? Date.parse(maintenance.until) : Number.NaN;
+      const resumable = Number.isFinite(untilMs) && slotEndMs(slot) > untilMs;
+      if (!resumable) {
+        return noStoreJson({
+          ok: true,
+          slot,
+          status: 'maintenance',
+          skipGeneration: true,
+          maintenance: true,
+          message: maintenance.message,
+          // 自動停止（クォータ枯渇など）の解除予定。手動停止なら null。
+          maintenanceUntil: maintenance.until,
+        });
+      }
     }
 
     const existing = await env.DB.prepare(
@@ -169,6 +177,9 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       slotEndUnix: Math.floor(slotEndMs(slot) / 1000),
       durationSec: SLOT_DURATION_MS / 1000,
       timeOfDay: timeOfDay(slot),
+      // 季節感（月・行事）。生成側はプロンプトの {season} / {season_note} と
+      // 【季節感】ブロックに差し込む（docs/SPEC.md §シナリオ）。
+      season: seasonOf(slot),
       nextIsSponsor: Boolean(nextSponsor),
       alreadyGenerated: false,
       attempts: claim?.attempts ?? 1,
@@ -278,6 +289,7 @@ function buildMetaContract(
   metaKey = `meta/${slot}.json`,
   plan: SlotPlanRow | null = null
 ) {
+  const season = seasonOf(slot);
   const firstSpeaker = cast[0]?.id ?? 'young_man';
   const attributeExample = cast[0]?.display_name ?? '若い男性';
   const notes = [
@@ -290,7 +302,14 @@ function buildMetaContract(
     '構成は 10〜15 分の小話 3〜4 本の詰め合わせ。各小話にプチオチ（着地・余韻）を置き、大逆転や強いギャグは使わない。',
     '1人（電話）の枠は相手の返答待ちの間を入れ、オチは「勘違いに気づいて照れる」等の穏やかな着地か、オチなしの余韻で終える。',
     '次の枠が案件（nextIsSponsor = true）の場合は、枠の後半から心穏やかなトーンにして余韻で締める。',
+    `季節感（${season.label}・${season.month}月）を必ずにじませる。窓の外の景色・服装・飲み物・話題の少なくとも2つに、季節の手がかり（${season.note}）を入れる。`,
+    '季節や気温を説明口調で語らない。作中の年月日・西暦は明示しない（「今年の冬は…」程度の言い回しにとどめる）。',
   ];
+  if (season.event) {
+    notes.push(
+      `この時期の行事「${season.event}」に自然に触れてよい（${season.eventNote ?? '控えめに'}）。行事の説明や解説はしない。`
+    );
+  }
 
   if (plan?.kind === 'theme' && plan.theme) {
     notes.push(

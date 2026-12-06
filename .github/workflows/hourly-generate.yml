@@ -15,6 +15,10 @@ on:
         description: '対象スロット（YYYY-MM-DDTHH:00 / JST）。空なら次の正時枠'
         required: false
         type: string
+      rebuild:
+        description: '台本（D1 slot_scripts）から音声だけ復元する（1=有効・slot 必須）'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -42,13 +46,16 @@ jobs:
       - uses: actions/checkout@v4
 
       # メンテナンス中は VOICEVOX の起動待ち・生成・アップロードを丸ごと省く
-      # （system_configs.maintenance_mode='true' が /api/current の status に出る）
+      # （system_configs.maintenance_mode='true' が /api/current の status に出る）。
+      # ただし maintenance_until に重なる枠だけは「再開の準備」として生成を許可する
+      # （解除後に resumeLabel を出せるようにするため）。
       - name: メンテナンス判定
         env:
           # Variables タブ推奨（Secret でも可）。未設定だと生成が missing_env で落ちるため
           # 生成ステップと同じ解決順にそろえる。
           SITE_BASE_URL: ${{ vars.SITE_BASE_URL || secrets.SITE_BASE_URL }}
           INTERNAL_TOKEN: ${{ secrets.INTERNAL_TOKEN }}
+          REBUILD: ${{ inputs.rebuild }}
         run: |
           if [ -z "$SITE_BASE_URL" ]; then
             echo "::error::SITE_BASE_URL が未設定です。Settings → Secrets and variables → Actions →【Variables】タブで Name=SITE_BASE_URL / Value=https://kikimimi.lifewarelab.com（または https://kiki-mimi-cafe.pages.dev）を追加してください"
@@ -77,11 +84,22 @@ jobs:
             429) echo "::notice::レート制限中のためプリフライトをスキップします" ;;
             *) echo "::warning::プリフライトが想定外の応答 ($code)。生成を続行します" ;;
           esac
-          status=$(curl -fsS "$SITE_BASE_URL/api/current" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status',''))" 2>/dev/null || echo "")
+          current=$(curl -fsS "$SITE_BASE_URL/api/current" || echo '{}')
+          status=$(printf '%s' "$current" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status',''))" 2>/dev/null || echo "")
           echo "current_status=$status"
-          if [ "$status" = "maintenance" ]; then
-            echo "::notice::メンテナンス中のため生成をスキップしました"
-            echo "SKIP_GENERATE=1" >> "$GITHUB_ENV"
+
+          # 復元（rebuild）はメンテナンス中でも実行できる（止まっている枠の音声を戻すため）
+          # 通常生成は、maintenance_until に重なる枠（＝再開に使う枠）だけ許可する。
+          # → 再開後の台本と音声が用意できていれば /api/current が resumeLabel を返せる。
+          if [ "$REBUILD" = "1" ]; then
+            echo "::notice::復元（rebuild=1）のためメンテナンス判定をスキップします"
+          else
+            decision=$(printf '%s' "$current" | python3 scripts/should_skip_generation.py 2>/dev/null || echo "generate")
+            echo "generation_decision=$decision"
+            if [ "$decision" = "skip" ]; then
+              echo "::notice::メンテナンス中のため生成をスキップしました"
+              echo "SKIP_GENERATE=1" >> "$GITHUB_ENV"
+            fi
           fi
 
       - uses: actions/setup-node@v4
@@ -155,6 +173,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           R2_BUCKET: ${{ vars.R2_BUCKET || 'kikimimi-media' }}
           TARGET_SLOT: ${{ inputs.slot }}
+          REBUILD: ${{ inputs.rebuild }}
           # 通知（未設定なら generate.py 側が no-op）
           DISCORD_WEBHOOK_ALERT: ${{ secrets.DISCORD_WEBHOOK_ALERT }}
           DISCORD_WEBHOOK_SCENARIO: ${{ secrets.DISCORD_WEBHOOK_SCENARIO }}
@@ -163,7 +182,13 @@ jobs:
             echo "::notice::scripts/generate.py が未実装のため生成をスキップしました"
             exit 0
           fi
-          if [ -n "$TARGET_SLOT" ]; then
+          if [ "$REBUILD" = "1" ]; then
+            if [ -z "$TARGET_SLOT" ]; then
+              echo "::error::復元（rebuild=1）には slot の指定が必要です（例: 2026-12-06T18:00）"
+              exit 1
+            fi
+            python scripts/generate.py --rebuild "$TARGET_SLOT"
+          elif [ -n "$TARGET_SLOT" ]; then
             python scripts/generate.py --slot "$TARGET_SLOT"
           else
             python scripts/generate.py

@@ -65,6 +65,8 @@
     tickId: null,
     refreshId: null,
     recheckId: null,
+    // 入店前画面で停止・再開の告知を見直すタイマー
+    entranceWatchId: null,
     // メンテナンス・休止で配信を止めている間は true（再開時に true → false）
     suspended: false,
     history: [],
@@ -88,6 +90,10 @@
     prLabel: null,
     // 入店直後に脚注として流す「その枠の空気感」1行（本番は meta.sceneNote 由来）
     sceneNote: '雨の気配がある夜の窓際で、会社員の男性と落ち着いた女性が静かに話しています',
+    // 停止・休止の告知（モックでは常に null）
+    message: null,
+    resumeAt: null,
+    resumeLabel: null,
     cast: [
       { id: 'office_man', name: '会社員の男性' },
       { id: 'calm_woman', name: '落ち着いた女性' },
@@ -131,11 +137,13 @@
   const valVoice = document.getElementById('val-voice');
   const valAmbience = document.getElementById('val-ambience');
 
-  // 音量スライダーの折りたたみ（「音量を調整」で開閉）
+  // 音量パネルの折りたたみ（「音量を調整」で開閉）
   const btnVolumeToggle = document.getElementById('btn-volume-toggle');
   const volumeToggleLabel = document.getElementById('volume-toggle-label');
   const volumeToggleIcon = document.getElementById('volume-toggle-icon');
-  const volumeSliders = [sliderVoice, sliderAmbience].filter(Boolean);
+  // 折りたたみ対象（トグル / スライダー / 現在値）と、閉じている間の 1 行要約
+  const volumePanel = document.getElementById('volume-panel');
+  const volumeSummary = document.getElementById('volume-summary');
 
   const VOLUME_OPEN_LABEL = '音量を閉じる';
   const VOLUME_CLOSED_LABEL = '音量を調整';
@@ -247,19 +255,31 @@
     }
     if (valVoice) valVoice.textContent = String(state.voiceVolume);
     if (valAmbience) valAmbience.textContent = String(state.ambienceVolume);
+    updateVolumeSummary();
+  }
+
+  /** 閉じている間の 1 行要約（会話音声 80% ・ 環境音・効果音 60%） */
+  function updateVolumeSummary() {
+    if (!volumeSummary) return;
+    const voice = state.voiceEnabled ? `${state.voiceVolume}%` : 'オフ';
+    const ambience = state.ambienceEnabled ? `${state.ambienceVolume}%` : 'オフ';
+    volumeSummary.textContent = `会話音声 ${voice} ・ 環境音・効果音 ${ambience}`;
   }
 
   /**
-   * 音量スライダーの折りたたみを反映する。
-   * 既定は閉じた状態（トグルと現在値だけ表示）で、開閉状態は端末内に保存する。
+   * 音量パネル（トグル・スライダー・現在値）を丸ごと折りたたむ。
+   * 既定は閉じた状態で、閉じている間は「会話音声 80% ・ 環境音・効果音 60%」だけを見せる。
+   * 開閉状態は端末内に保存する。
    */
   function setVolumePanelOpen(open, persist) {
     state.volumePanelOpen = Boolean(open);
 
-    volumeSliders.forEach((slider) => {
-      if (state.volumePanelOpen) slider.classList.remove('hidden');
-      else slider.classList.add('hidden');
-    });
+    if (volumePanel) {
+      volumePanel.classList.toggle('hidden', !state.volumePanelOpen);
+      volumePanel.classList.toggle('flex', state.volumePanelOpen);
+    }
+    // 開いている間は各スライダーの現在値が見えるので、要約は隠す
+    if (volumeSummary) volumeSummary.classList.toggle('hidden', state.volumePanelOpen);
 
     if (btnVolumeToggle) btnVolumeToggle.setAttribute('aria-expanded', String(state.volumePanelOpen));
     if (volumeToggleLabel) {
@@ -270,6 +290,7 @@
       else volumeToggleIcon.classList.remove('rotate-180');
     }
 
+    updateVolumeSummary();
     if (persist) savePrefs();
   }
 
@@ -382,6 +403,12 @@
         prLabel: payload.prLabel || null,
         // メンテナンス・休止中に出す一文（通常時は null）
         message: typeof payload.message === 'string' && payload.message.trim() ? payload.message.trim() : null,
+        // 再開予定（台本と音声が用意できた枠があるときだけ API が返す）
+        resumeAt: typeof payload.resumeAt === 'string' && payload.resumeAt ? payload.resumeAt : null,
+        resumeLabel:
+          typeof payload.resumeLabel === 'string' && payload.resumeLabel.trim()
+            ? payload.resumeLabel.trim()
+            : null,
         // 次に確認するまでの目安（秒）
         retryAfterSec: Number(payload.retryAfterSec) > 0 ? Math.min(Number(payload.retryAfterSec), 3600) : 60,
         sceneNote: typeof payload.sceneNote === 'string' ? payload.sceneNote : null,
@@ -405,11 +432,20 @@
   `;
 
   /** メンテナンス・休止中に出す一文（世界観を壊さない「お店の都合のお休み」） */
-  function noticeHtml(message) {
+  function noticeHtml(payload) {
+    const message = (payload && payload.message) || DEFAULT_OFFLINE_MESSAGE;
+    const resume = payload && payload.resumeLabel ? String(payload.resumeLabel) : '';
+    // 再開予定は 2 行目（台本と音声が用意できた枠があるときだけ API が返す）
+    const resumeHtml = resume
+      ? `
+      <p class="font-body text-label-sm text-outline/80 text-center mt-gutter-xs" data-design-text-token="label-sm" data-resume-notice="true">
+        ${escapeHtml(resume)}
+      </p>`
+      : '';
     return `
     <p class="font-body text-body-sm text-outline italic text-center" data-design-text-token="body-sm">
-      ${escapeHtml(message || DEFAULT_OFFLINE_MESSAGE)}
-    </p>
+      ${escapeHtml(message)}
+    </p>${resumeHtml}
   `;
   }
 
@@ -419,17 +455,30 @@
   }
 
   /**
-   * 入店前画面にも「臨時休業中です」を出す。
-   * status が maintenance / paused のときだけ、API の message をそのまま見せる。
+   * 入店前画面にも「ただいま店内の準備をしております」と再開予定を出す。
+   * status が maintenance / paused のときだけ、API の message / resumeLabel を見せる。
+   * （「隣の席の気配に耳を澄ませています」より先に準備中の一文を出す）
    */
   function renderEntranceNotice(payload) {
     if (!entranceNotice) return;
     const offline =
       Boolean(payload) && (payload.status === 'maintenance' || payload.status === 'paused');
-    const text = offline ? payload.message || DEFAULT_OFFLINE_MESSAGE : '';
-    entranceNotice.textContent = text;
-    if (text) entranceNotice.classList.remove('hidden');
-    else entranceNotice.classList.add('hidden');
+    const message = offline ? payload.message || DEFAULT_OFFLINE_MESSAGE : '';
+    const resume = offline && payload.resumeLabel ? String(payload.resumeLabel) : '';
+
+    if (!message && !resume) {
+      entranceNotice.textContent = '';
+      entranceNotice.classList.add('hidden');
+      return;
+    }
+
+    entranceNotice.innerHTML = [
+      message ? escapeHtml(message) : '',
+      resume
+        ? `<span class="block mt-gutter-xs font-mono text-mono-sm text-outline/80" data-resume-notice="true">${escapeHtml(resume)}</span>`
+        : '',
+    ].join('');
+    entranceNotice.classList.remove('hidden');
   }
 
   function updatePrBanner(label) {
@@ -463,15 +512,16 @@
 
   /**
    * メンテナンス・休止中: 会話を止めて、店内アナウンスだけを見せる。
+   * 1 行目が「* ただいま店内の準備をしております *」、2 行目が再開予定。
    * 一時停止ボタンは意味を持たないため無効化する（席を立つは常に可能）。
    */
-  function showStreamNotice(message) {
+  function showStreamNotice(payload) {
     stopSchedule();
     state.history = [];
     if (subtitleHistory) subtitleHistory.innerHTML = '';
     if (subtitleCurrent) {
       subtitleCurrent.dataset.hasContent = 'false';
-      subtitleCurrent.innerHTML = noticeHtml(message);
+      subtitleCurrent.innerHTML = noticeHtml(payload);
     }
     renderRoster([], null);
     updatePrBanner(null);
@@ -696,9 +746,17 @@
     currentPayload = payload;
     renderEntranceNotice(payload);
 
-    // メンテナンス・休止中は音を出さず、店内アナウンスだけを見せる
+    // 停止中（suspended）から音声が用意できた: 入店演出から静かに戻す
+    // （silence() で止めているため、そのままでは再生が始まらない）
+    if (state.suspended && isPlayable(payload)) {
+      resumeAfterNotice(payload);
+      return;
+    }
+
+    // メンテナンス・休止中は音を出さず（環境音も止める）、店内アナウンスだけを見せる
     if (!isPlayable(payload)) {
-      showStreamNotice(payload.message);
+      audio.silence();
+      showStreamNotice(payload);
       scheduleStreamRefresh(payload.retryAfterSec * 1000);
       return;
     }
@@ -792,6 +850,37 @@
     }
   }
 
+  /** 停止中のアナウンス内容を比較するためのキー */
+  function noticeKey(payload) {
+    if (!payload) return '';
+    return `${payload.status || ''}|${payload.message || ''}|${payload.resumeLabel || ''}`;
+  }
+
+  // =========================================================
+  // 8.7 入店前画面の見直し（停止中の告知と再開予定を最新にする）
+  //     着席前は音を出さないので、API は 5 分に 1 回だけ見る。
+  // =========================================================
+  function startEntranceWatch() {
+    stopEntranceWatch();
+    state.entranceWatchId = setInterval(async () => {
+      if (state.seated) return;
+      const payload = await fetchCurrentStream();
+      if (state.seated) return;
+      // 取得失敗（フォールバック）で本番の状態を上書きしない
+      if (payload.status === 'mock' && currentPayload.status !== 'mock') return;
+      if (noticeKey(payload) === noticeKey(currentPayload) && payload.slot === currentPayload.slot) return;
+      currentPayload = payload;
+      renderEntranceNotice(payload);
+    }, RECHECK_INTERVAL_MS);
+  }
+
+  function stopEntranceWatch() {
+    if (state.entranceWatchId) {
+      clearInterval(state.entranceWatchId);
+      state.entranceWatchId = null;
+    }
+  }
+
   async function recheckNow() {
     if (!state.seated) return;
     const previous = currentPayload;
@@ -799,7 +888,16 @@
     if (!state.seated) return;
 
     const sameSlot = Boolean(previous.slot) && payload.slot === previous.slot;
-    if (sameSlot && payload.status === previous.status) return;
+    if (sameSlot && payload.status === previous.status) {
+      // 停止中は再開予定が進む（19:00 → 20:00 など）ことがあるので、
+      // 文言が変わったときだけ描き直す（字幕の進行は乱さない）
+      if (!isPlayable(payload) && noticeKey(payload) !== noticeKey(previous)) {
+        currentPayload = payload;
+        renderEntranceNotice(payload);
+        showStreamNotice(payload);
+      }
+      return;
+    }
 
     // メンテナンス開始・休止枠へ切り替わった
     if (!isPlayable(payload)) {
@@ -821,7 +919,7 @@
     }
   }
 
-  /** 配信を止めて、店内アナウンスへ切り替える（audio.leave のフェードで余韻を残す） */
+  /** 配信を止めて、店内アナウンスへ切り替える（停止中は環境音も鳴らさない） */
   function suspendForNotice(payload) {
     state.suspended = true;
     state.paused = false;
@@ -830,8 +928,8 @@
     stopSchedule();
     stopStreamRefresh();
     audio.setPaused(false);
-    audio.leave(); // 環境音・会話をフェードアウトして停止
-    showStreamNotice(payload.message);
+    audio.silence(); // 環境音・会話をフェードアウトして停止
+    showStreamNotice(payload);
     scheduleStreamRefresh(payload.retryAfterSec * 1000);
   }
 
@@ -839,6 +937,7 @@
   function resumeAfterNotice(payload) {
     state.suspended = false;
     currentPayload = payload;
+    stopStreamRefresh();
     audio.setAmbienceSource(payload.ambienceUrl || null);
     audio.setDialogueSource(payload.audioUrl, payload.startOffsetSec || 0);
     const entranceDone = audio.playEntrance();
@@ -857,32 +956,45 @@
     // iOS 対策: タップと同時に全音源をアンロックする
     audio.unlock();
 
+    const playable = isPlayable(currentPayload);
+
     state.seated = true;
     state.currentIndex = 0;
     state.history = [];
     state.paused = false;
     state.suspended = false;
     setPauseEnabled(true);
+    stopEntranceWatch();
     startRecheck();
 
-    // UI は先に着席画面へ切り替え、演出音は 0.0 秒から鳴らす
+    // UI は先に着席画面へ切り替える。
+    // 停止中は最初から「* ただいま店内の準備をしております *」を出し、
+    // 「* 隣の席の気配に耳を澄ませています *」は挟まない（順序の逆転を防ぐ）。
     if (subtitleHistory) subtitleHistory.innerHTML = '';
     if (subtitleCurrent) {
       subtitleCurrent.dataset.hasContent = 'false';
-      subtitleCurrent.innerHTML = IDLE_SUBTITLE;
+      subtitleCurrent.innerHTML = playable ? IDLE_SUBTITLE : noticeHtml(currentPayload);
     }
     if (prBanner) prBanner.classList.add('hidden');
     if (elEntrance) elEntrance.classList.add('hidden');
     if (elSeated) elSeated.classList.remove('hidden');
 
     updatePauseButton();
-    renderRoster(currentPayload.cast, null);
+    renderRoster(playable ? currentPayload.cast : [], null);
 
     // 現在のトグル・音量をエンジンへ反映
     audio.setVoiceEnabled(state.voiceEnabled);
     audio.setAmbienceEnabled(state.ambienceEnabled);
     audio.setVoiceVolume(state.voiceVolume);
     audio.setAmbienceVolume(state.ambienceVolume);
+
+    // 停止中（メンテナンス・休止）は入店演出も環境音も鳴らさない
+    if (!playable) {
+      audio.silence();
+      showStreamNotice(currentPayload);
+      scheduleStreamRefresh((currentPayload.retryAfterSec || 60) * 1000);
+      return;
+    }
 
     // 会話トラック（生成音声）を先に差し込むと 2.8 秒でそのままフェードインできる
     audio.setAmbienceSource(currentPayload.ambienceUrl || null);
@@ -922,6 +1034,7 @@
     if (elEntrance) elEntrance.classList.remove('hidden');
     // 退席後に入店前画面へ戻ったとき、休止中なら告知を出したままにする
     renderEntranceNotice(currentPayload);
+    startEntranceWatch();
   }
 
   if (btnTakeSeat) btnTakeSeat.addEventListener('click', takeSeat);
@@ -948,6 +1061,9 @@
     .catch(() => {
       currentPayload = MOCK_STREAM_PAYLOAD;
     });
+
+  // 入店前画面でも「準備中／再開予定」が古くならないよう、5 分ごとに見直す
+  startEntranceWatch();
 })();
 
 

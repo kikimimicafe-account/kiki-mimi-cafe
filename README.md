@@ -27,10 +27,14 @@ kikimimi/
 │   ├── api/media/[[path]].ts   # GET /api/media/*（R2 中継・Range 対応）
 │   ├── internal/next-slot-config.ts  # POST /internal/next-slot-config（Bearer）
 │   ├── internal/save-script.ts       # POST /internal/save-script（Bearer・台本を D1/R2 へ保存）
+│   ├── internal/slot-script.ts       # POST /internal/slot-script（Bearer・台本の読み出し＝音声復元用）
 │   └── internal/complete-slot.ts     # POST /internal/complete-slot（Bearer）
 ├── schema.sql                  # D1 スキーマ（DDL のみ）
 ├── seed.example.sql            # 初期データのテンプレート（値は空）
 ├── scripts/
+│   ├── generate.py             # 1枠の生成（Gemini → VOICEVOX → R2/D1）。--rebuild で音声復元
+│   ├── gen_pages.py            # about / terms / privacy / disclaimer の生成
+│   ├── r2_lifecycle.py         # R2 の自動削除ルール（容量対策）の確認・適用
 │   ├── normalize_sfx.py        # se/ の生素材を public/sounds/ 用に正規化
 │   └── validate_meta.py        # meta/{slot}.json の契約チェック（NG ワード・属性・効果音キー）
 ├── wrangler.toml.example       # Pages 設定テンプレート（実体の wrangler.toml は .env から生成・Git 管理外）
@@ -164,6 +168,45 @@ npm run dev     # http://localhost:8788
 - Pages（Cloudflare Workers）上で VOICEVOX を動かすことはできません（Python / C++ の重量級プロセスで、Workers の実行モデルに載りません）。
 
 
+## 音声の保存期間（容量対策）と復元
+
+音声 mp3 は 1 枠あたり約 28.8MB（3600 秒 × 64kbps モノラル）。そのままだと
+1 日で約 690MB、1 か月で 20GB を超え、R2 の無料枠（10GB）を超えて課金が発生します。
+そこで **mp3 は短命にし、会話の復元に必要なデータだけを残す** 方針にしています。
+
+| R2 キー / D1 | 保存期間 | 中身 |
+| --- | --- | --- |
+| `audio/{slot}.mp3` | **1 日で自動削除** | 会話音声（いつでも再生成できる） |
+| `meta/{slot}.json` | 3 日で自動削除 | 字幕・SE のタイムライン（D1 `slot_scripts.meta_json` と同一内容） |
+| `logs/{date}/{slot}.txt` | 削除しない | 人が読むテキストアーカイブ（1 枠 20〜40KB） |
+| `sponsors/*` | 削除しない | 案件枠の固定音声（運用側で管理） |
+| D1 `slot_scripts` | 削除しない | 台本・キャスト・属性名・SE（**復元の元データ**） |
+
+ライフサイクルは Cloudflare のダッシュボード（R2 → 対象バケット → Settings →
+Object lifecycle rules）でも設定できますが、API からも入れられます。
+
+```bash
+npm run r2:lifecycle          # 現在のルールを表示
+npm run r2:lifecycle:apply    # audio/ 1日・meta/ 3日・tmp/ 1日 を適用
+```
+
+### 削除された音声を戻す（会話の復元）
+
+台本と配役は D1 `slot_scripts` に残っているため、**Gemini を使わずに音声だけ**を
+作り直せます（VOICEVOX ENGINE が必要）。
+
+```bash
+# ローカル（VOICEVOX が 127.0.0.1:50021 で動いている場合）
+python scripts/generate.py --rebuild 2026-12-06T18:00
+
+# GitHub Actions から（Actions → Hourly generate → Run workflow）
+#   slot: 2026-12-06T18:00 / rebuild: 1
+```
+
+`--rebuild` は `POST /internal/slot-script` で台本と VOICEVOX パラメータを読み、
+TTS → ミックス → R2 アップロード → `complete-slot` をやり直します。
+失敗しても配信中の枠を `failed` に落としません（`--no-complete` 相当の扱い）。
+
 ## 運用スイッチ（メンテナンス・枠の休止・テーマ差し込み）
 
 デプロイもワークフロー停止もせず、**D1 の 1〜2 行だけ**で配信を止める／差し込める。
@@ -183,6 +226,10 @@ npx wrangler d1 execute kiki-mimi --remote --command "UPDATE system_configs SET 
 ```
 
 - 再生中は 450ms のフェードで止まり、`maintenance_message` の一文へ切り替わる（エラー画面は出さない）。
+- **停止中は環境音も止める**: プレイヤーは `cafeAudio.silence()` で環境音・効果音・会話をすべてフェードアウトする（閉店中の店内にざわめきを残さない）。
+- **再開告知**: 再開後の枠の台本と音声が用意済みなら、`/api/current` が `resumeLabel`（例: `2026年12月6日 19時00分より営業を再開いたします`）を返し、プレイヤーは準備中の一文の下に 2 行目として表示する。`maintenance_until` があり、その時刻を含む枠が `done` なら分単位（`18時42分より…`）で出す。
+- **入店前画面の順序**: 停止中に入店すると「* ただいま店内の準備をしております *」を最初に表示し、「* 隣の席の気配に耳を澄ませています *」は挟まない。
+- **再開の準備（メンテナンス中の例外生成）**: `maintenance_until` があるとき、その時刻に**重なる枠**だけは生成バッチが生成を許可する（`next-slot-config` の `resumable` 判定＋ `scripts/should_skip_generation.py` が `/api/current` の `maintenanceUntil` を見て `SKIP_GENERATE` を決める）。これにより再開後の台本と音声が用意でき、`resumeLabel` を出せる。解除予定が無い（手動停止の）ときは従来どおり何も生成しない。
 - 生成バッチは開始直後の判定で終了し、Gemini / VOICEVOX / R2 を消費しない。
 - **期限つき停止（自動復旧）**: `maintenance_until`（ISO8601 UTC）を併記すると、その時刻を過ぎた時点で `/api/current` は通常配信へ自動で戻る（止めっぱなし防止）。
 - **クォータ枯渇時の自動停止**: 生成バッチが Gemini の **日次クォータ枯渇（429 / `PerDay`）** を検知すると、自分で `POST /internal/system-config` を叩いて `maintenance_mode='true'`（`maintenance_message`＝臨時休業の一文、`maintenance_until`＝翌 08:15 UTC）へ切り替え、Discord へ通知する。**毎分のレート制限（`PerMinute`）では停止しない**（次の枠で自然回復するため）。止めたくないときは `scripts/generate.py --no-auto-stop`。

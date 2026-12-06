@@ -2,8 +2,11 @@
 """Generate KIKI-MIMI static info pages (about / terms / privacy / disclaimer).
 
 共通の head（Tailwind 設定・フォント）と、ヘッダー・ページ内ナビ・
-フッター（VOICEVOX / Pixabay クレジット + LifeWareLab ロゴ）を
-1か所で管理するためのビルド用スクリプト。出力は public/ 配下の静的 HTML。
+フッター（ご案内リンク + LifeWareLab ロゴ）を 1 か所で管理するための
+ビルド用スクリプト。出力は public/ 配下の静的 HTML。
+
+音声・効果音のクレジット（VOICEVOX / Pixabay）は利用規約の第3条に集約する
+（フッターには置かない。`public/index.html` からは `terms.html#credits` へリンク）。
 
 使い方: `python scripts/gen_pages.py`（`npm run pages:build`）
 本文を直すときはこのファイルを編集して再生成する（HTML を直接編集しない）。
@@ -14,8 +17,8 @@ from textwrap import indent
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "public"
 
-UPDATED = "2026-12-04"
-UPDATED_LABEL = "2026.12.04 改定"
+UPDATED = "2026-12-05"
+UPDATED_LABEL = "2026.12.05 改定"
 
 NAV_ITEMS = [
     ("about.html", "KIKI-MIMIについて"),
@@ -127,6 +130,8 @@ INLINE_LINK = ('underline decoration-outline/40 underline-offset-2 '
 LOGO_SRC = "./img/lifewarelab-logo.svg"
 SITE_URL = "https://kikimimi.lifewarelab.com"
 LAB_URL = "https://lifewarelab.com/"
+# 利用規約に載せる連絡先（+ 付きアドレスでフィルタリングできるようにする）
+CONTACT_EMAIL = "info+kikimimi@lifewarelab.com"
 
 
 def a(href, text, external=False, cls=INLINE_LINK):
@@ -177,9 +182,10 @@ def callout(title, *blocks):
             f'  {h3(title)}\n' + indent(inner, '  ') + '\n</div>')
 
 
-def section(title, *blocks):
+def section(title, *blocks, anchor=None):
     body = "\n".join(blocks)
-    return ('<section class="flex flex-col gap-gutter-sm">\n'
+    id_attr = f' id="{anchor}"' if anchor else ""
+    return (f'<section{id_attr} class="flex flex-col gap-gutter-sm">\n'
             f'  {h2(title)}\n'
             + indent(body, '  ') + '\n'
             '</section>')
@@ -300,7 +306,7 @@ def page_foot():
     return f"""
       </main>
 
-      <!-- Footer: 運営ロゴ / ご案内リンク / クレジット -->
+      <!-- Footer: 運営ロゴ / ご案内リンク（クレジットは利用規約の第3条） -->
       <footer class="px-gutter-lg pt-gutter-md pb-gutter-lg border-t border-outline-variant/25 bg-surface-container flex flex-col gap-gutter-sm">
 
         <!-- 運営: LifeWareLab（ロゴのみ。URL テキストは置かない） -->
@@ -316,8 +322,7 @@ __FOOTER_NAV__
           AIによる24時間自動生成プロジェクト — KIKI-MIMI
         </p>
         <p class="font-body text-label-sm text-outline text-balance text-center" data-design-text-token="label-sm">
-          {CREDIT_VOICEVOX}<br>
-          効果音: {a("https://pixabay.com/", "Pixabay", external=True)}
+          音声・効果音のクレジットは {a("./terms.html#credits", "利用規約（第3条）", cls=LINK)} に記載しています。
         </p>
       </footer>
 
@@ -426,6 +431,7 @@ terms_sections = [
             p_sm("効果音: " + a("https://pixabay.com/", "Pixabay", external=True) + "（Pixabay Content License）"),
             note("VOICEVOX の各音声ライブラリは、それぞれの利用規約に基づいて使用しています。"),
         ),
+        anchor="credits",
     ),
     section(
         "第4条（禁止事項）",
@@ -462,7 +468,8 @@ terms_sections = [
         callout(
             "お問い合わせ・運営情報",
             p_sm("運営: " + a(LAB_URL, "LifeWareLab", external=True)),
-            p_sm("お問い合わせ: " + a(LAB_URL, "公式サイトのお問い合わせ窓口", external=True) + " よりご連絡ください。"),
+            p_sm("お問い合わせ: " + a(f"mailto:{CONTACT_EMAIL}", CONTACT_EMAIL) + " までご連絡ください。"),
+            note("内容によっては回答までお時間をいただく場合があります。"),
         ),
     ),
 ]

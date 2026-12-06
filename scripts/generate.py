@@ -33,6 +33,14 @@
   python scripts/generate.py                      # 次の正時枠を Gemini で生成
   python scripts/generate.py --local-r2           # ローカル R2（wrangler --local）へ
   python scripts/generate.py --dry-run            # 台本生成＋保存まで（音声なし）
+  python scripts/generate.py --rebuild 2026-12-06T18:00
+                                                  # 台本（D1 slot_scripts）から音声だけ復元
+
+季節感:
+  `/internal/next-slot-config` が枠の日付から季節（月・行事）を決めて返す。
+  プロンプトは `{season}` / `{season_note}` / `{season_event}` を差し替え、
+  さらに【季節感】ブロックを足して「窓の外・服装・飲み物・話題」に
+  季節をにじませる（docs/SPEC.md §シナリオ）。
 """
 
 from __future__ import annotations
@@ -78,6 +86,11 @@ MAX_TEXT_LEN = 400
 META_MAX_BYTES = 512 * 1024
 # 最後のセリフが枠のこの割合より前なら「冒頭に固まっている」とみなして再配置する
 MIN_COVERAGE_RATIO = 0.55
+# --rebuild（台本からの音声復元）で使う書き出し設定（通常生成の既定と同じ）
+REBUILD_BITRATE_KBPS = 64
+REBUILD_CHANNELS = 1
+# 枠文字列（--rebuild の入力検証）
+SLOT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):00$")
 
 
 # =========================================================
@@ -511,6 +524,37 @@ def timeline_hint(duration: float) -> str:
     )
 
 
+def season_hint(season: dict) -> str:
+    """季節感の指示を組み立てる（API が枠の日付から決めた月・行事を使う）。
+
+    「時間帯」だけでは 1 年を通して同じ空気感になるため、窓の外の景色・服装・
+    飲み物・話題に季節をにじませる。説明口調や西暦の明示は禁止する。
+    """
+    if not isinstance(season, dict):
+        return ""
+
+    label = str(season.get("label") or "").strip()
+    note = str(season.get("note") or "").strip()
+    event = str(season.get("event") or "").strip()
+    event_note = str(season.get("eventNote") or "").strip()
+    month = season.get("month")
+    if not label and not note:
+        return ""
+
+    lines = ["【季節感（必ずにじませる）】"]
+    head = f"- いまは{month}月（{label}）。" if month else f"- いまは{label}。"
+    lines.append(head + "窓の外の景色・服装・飲み物・話題の少なくとも2つに季節を入れる。")
+    if note:
+        lines.append(f"- 季節の手がかり: {note}")
+    if event:
+        detail = f"（{event_note}）" if event_note else ""
+        lines.append(f"- この時期の行事: {event}{detail}。自然に触れてよいが、説明・解説はしない。")
+    else:
+        lines.append("- 特定の行事には触れない（季節の空気だけをにじませる）。")
+    lines.append("- 季節や気温を説明口調で語らない。作中の年月日・西暦は明示しない。")
+    return "\n".join(lines)
+
+
 def build_prompt(config: dict) -> str:
     """basePrompt のプレースホルダを差し込み、キャストと出力契約を足す。"""
     prompt_config = config.get("config") or {}
@@ -521,6 +565,7 @@ def build_prompt(config: dict) -> str:
     theme = str(prompt_config.get("theme") or "").strip()
     brief = str(prompt_config.get("brief") or "").strip()
     script_text = str(prompt_config.get("scriptText") or "").strip()
+    season = config.get("season") if isinstance(config.get("season"), dict) else {}
 
     prompt = (
         base.replace("{slot_time}", str(config.get("slot") or ""))
@@ -528,6 +573,9 @@ def build_prompt(config: dict) -> str:
         .replace("{next_is_sponsor}", "true" if config.get("nextIsSponsor") else "false")
         .replace("{slot_theme}", theme)
         .replace("{slot_brief}", brief)
+        .replace("{season}", str(season.get("label") or ""))
+        .replace("{season_note}", str(season.get("note") or ""))
+        .replace("{season_event}", str(season.get("event") or ""))
     )
 
     cast = [m for m in (config.get("cast") or []) if isinstance(m, dict) and m.get("id")]
@@ -565,6 +613,10 @@ def build_prompt(config: dict) -> str:
         sections.append(f"【文体ルール】\n{style}")
     if topics:
         sections.append(f"【話題の種（この中から選ぶ・全部使わなくてよい）】\n{topics}")
+    # 季節感（月・行事）。話題の種と並べて早い段階で効かせる。
+    season_block = season_hint(season)
+    if season_block:
+        sections.append(season_block)
     # 枠プラン（slot_plans）による差し込み。台本指定があればお題より優先する。
     if script_text:
         sections.append(
@@ -1168,6 +1220,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--from-meta", help="Gemini を使わず、この meta JSON から音声を作る（ローカル検証用）"
     )
+    parser.add_argument(
+        "--rebuild",
+        metavar="SLOT",
+        help="D1 slot_scripts の台本から音声だけを作り直す（mp3 自動削除後の復元用）",
+    )
     parser.add_argument("--site-base-url", help="SITE_BASE_URL を上書き（既定: .env の値）")
     parser.add_argument(
         "--self-check",
@@ -1245,6 +1302,113 @@ def resolve_meta(args: argparse.Namespace, config: dict, work: Path) -> tuple[di
     raise last_error or GenerateError("gemini_failed")
 
 
+def rebuild_from_archive(args: argparse.Namespace, api: "InternalApi") -> int:
+    """台本アーカイブ（D1 slot_scripts）から音声だけを作り直す。
+
+    R2 の `audio/{slot}.mp3` は容量対策で 1 日ほどで自動削除する（docs/OVERVIEW.md §7.5）。
+    会話を戻したいときは、このモードで台本・キャスト・VOICEVOX パラメータを
+    `POST /internal/slot-script` から読み、TTS → ミックス → R2 → complete-slot を
+    やり直す。Gemini を呼ばないので、クォータやモデル廃止の影響を受けない。
+    """
+    slot = str(args.rebuild or "").strip()
+    if not SLOT_RE.match(slot):
+        raise GenerateError("invalid_slot", "slot は YYYY-MM-DDTHH:00 形式で指定してください")
+
+    print(f"[INFO] slot={slot} stage=archive")
+    data = api.post("slot-script", {"slot": slot}, timeout=90.0)
+    if data.get("ok") is False:
+        raise GenerateError("archive_failed", str(data.get("error") or "not_found"))
+
+    meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+    lines = meta.get("lines") if isinstance(meta.get("lines"), list) else []
+    if not lines:
+        raise GenerateError("no_lines", "slot_scripts に lines がありません")
+    voices = data.get("voices") if isinstance(data.get("voices"), dict) else {}
+    cast_ids = meta.get("cast") or data.get("castIds") or []
+    print(f"[INFO] slot={slot} stage=archive lines={len(lines)} cast={len(cast_ids)}")
+
+    engine = args.voicevox_url or env("VOICEVOX_ENGINE_URL", "http://127.0.0.1:50021")
+    work = (
+        Path(args.work_dir)
+        if args.work_dir
+        else REPO_ROOT / ".tmp" / "rebuild" / slot.replace(":", "-")
+    )
+    (work / "tts").mkdir(parents=True, exist_ok=True)
+
+    sample_rate = int(args.sample_rate)
+    ensure_engine(engine)
+
+    total_lines = len(lines)
+    wavs: dict[int, bytes] = {}
+    progress = {"done": 0}
+    lock = threading.Lock()
+
+    def synth(index: int) -> None:
+        line = lines[index]
+        wavs[index] = synth_line(
+            engine,
+            str(line.get("text") or ""),
+            voices.get(str(line.get("speaker_id"))) or {},
+            sample_rate,
+            work / "tts",
+        )
+        with lock:
+            progress["done"] += 1
+            done = progress["done"]
+        if done % 25 == 0 or done == total_lines:
+            print(f"[INFO] slot={slot} stage=tts progress={done}/{total_lines}")
+
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        list(pool.map(synth, range(total_lines)))
+
+    clips = [
+        (float(line.get("t") or 0.0), wav_to_mono_int16(wavs[index], sample_rate))
+        for index, line in enumerate(lines)
+    ]
+    last_end = max(
+        (offset + samples.size / sample_rate for offset, samples in clips), default=0.0
+    )
+    total_sec = max(float(meta.get("durationSec") or data.get("durationSec") or 0.0), last_end)
+    if args.max_seconds:
+        total_sec = min(total_sec, float(args.max_seconds))
+
+    wav_path = work / f"{slot.replace(':', '-')}.wav"
+    mp3_path = work / f"{slot.replace(':', '-')}.mp3"
+
+    duration, mix_gain = build_dialogue_wav(
+        clips, total_sec, sample_rate, wav_path, gain=args.voice_gain
+    )
+    encode_mp3(wav_path, mp3_path, REBUILD_BITRATE_KBPS, REBUILD_CHANNELS, sample_rate)
+    print(f"[INFO] slot={slot} stage=audio duration={duration:.1f}s mix_gain={mix_gain:.2f}")
+
+    mp3_key = f"audio/{slot}.mp3"
+    if not args.skip_upload:
+        upload_mp3(mp3_path, mp3_key, env("R2_BUCKET", "kikimimi-media"), args.local_r2)
+        print(f"[INFO] slot={slot} stage=upload key={mp3_key}")
+
+    if not args.no_complete:
+        api.post(
+            "complete-slot",
+            {
+                "slot": slot,
+                "status": "done",
+                "mp3Key": mp3_key,
+                "metaKey": f"meta/{slot}.json",
+                "logKey": f"logs/{slot[:10]}/{slot}.txt",
+                "castIds": cast_ids,
+                "durationSec": int(round(duration)),
+                "isSponsor": False,
+            },
+            timeout=60.0,
+        )
+
+    if not args.keep_work:
+        shutil.rmtree(work, ignore_errors=True)
+
+    print(f"[INFO] slot={slot} status=rebuilt")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     load_dotenv(REPO_ROOT / ".env")
     args = parse_args(list(argv) if argv is not None else sys.argv[1:])
@@ -1267,6 +1431,11 @@ def main(argv: list[str] | None = None) -> int:
         site = args.site_base_url or require_env("SITE_BASE_URL")
         api = InternalApi(site, require_env("INTERNAL_TOKEN"))
         engine = args.voicevox_url or env("VOICEVOX_ENGINE_URL", "http://127.0.0.1:50021")
+
+        # 台本からの音声復元（--rebuild）は next-slot-config / Gemini を使わない
+        if args.rebuild:
+            slot = str(args.rebuild)
+            return rebuild_from_archive(args, api)
 
         config = fetch_config(api, slot)
         slot = str(config.get("slot") or slot or "")
@@ -1436,7 +1605,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[ERROR] slot={slot or '-'} status=failed code={err.code}", file=sys.stderr)
         if err.detail:
             print(f"[ERROR] detail={err.detail[:200]}", file=sys.stderr)
-        if api is not None and slot and not args.no_complete:
+        # 復元（--rebuild）の失敗で、配信中の枠を failed に落とさない
+        if api is not None and slot and not args.no_complete and not args.rebuild:
             try:
                 api.post(
                     "complete-slot",

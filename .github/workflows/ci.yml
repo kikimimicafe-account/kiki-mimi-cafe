@@ -38,12 +38,73 @@ jobs:
           node --check public/js/app.js
           node --check public/js/audio-engine.js
 
+      - name: 時刻・季節ヘルパーのセルフテスト
+        run: |
+          # functions/_lib/time.ts は純粋関数だけなので、単体で JS に落として検証できる
+          npx tsc functions/_lib/time.ts --outDir .tmp/tsout --target es2022 \
+            --module es2022 --moduleResolution bundler --skipLibCheck
+          cat > .tmp/check_time.mjs <<'JS'
+          import { seasonOf, jstSlotLabel, jstDateTimeLabel, pickResumeSlot } from './tsout/time.js';
+
+          let failed = 0;
+          const assert = (label, actual, expected) => {
+            if (actual !== expected) {
+              console.error('[NG]', label, 'actual=', actual, 'expected=', expected);
+              failed += 1;
+            } else {
+              console.log('[OK]', label, '=', actual);
+            }
+          };
+
+          // 季節（月・行事）
+          assert('season winter', seasonOf('2026-12-25T21:00').event, 'クリスマス');
+          assert('season spring', seasonOf('2026-04-02T10:00').key, 'spring');
+          assert('season autumn label', seasonOf('2026-10-20T10:00').label, '秋');
+          // 日本語表記（JST）
+          assert('slot label', jstSlotLabel('2026-12-06T19:00'), '2026年12月6日 19時00分');
+          assert('datetime label', jstDateTimeLabel(Date.UTC(2026, 11, 6, 9, 42)), '2026年12月6日 18時42分');
+          // 再開予定の枠選び（now = 2026-12-06 18:10 JST）
+          const now = Date.UTC(2026, 11, 6, 9, 10);
+          const done = ['2026-12-06T20:00', '2026-12-06T19:00', '2026-12-06T17:00'];
+          assert('resume next slot', pickResumeSlot(done, now, 0), '2026-12-06T19:00');
+          assert('resume after until', pickResumeSlot(done, now, Date.UTC(2026, 11, 6, 10, 30)), '2026-12-06T20:00');
+          assert('resume none', pickResumeSlot(['2026-12-06T17:00'], now, 0), null);
+
+          if (failed > 0) process.exit(1);
+          JS
+          node .tmp/check_time.mjs
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Python 構文チェック
-        run: python -m py_compile scripts/normalize_sfx.py scripts/validate_meta.py scripts/generate.py scripts/sync_wrangler.py
+        run: python -m py_compile scripts/normalize_sfx.py scripts/validate_meta.py scripts/generate.py scripts/sync_wrangler.py scripts/gen_pages.py scripts/r2_lifecycle.py scripts/should_skip_generation.py
+
+      - name: 再開準備のスキップ判定セルフテスト
+        run: |
+          python - <<'PY'
+          import json, subprocess, sys
+
+          cases = [
+              ({"status": "live"}, "generate"),
+              ({"status": "maintenance", "maintenanceUntil": None, "nextSlot": "2026-12-06T19:00"}, "skip"),
+              ({"status": "maintenance", "maintenanceUntil": "2026-12-06T10:00:00.000Z", "nextSlot": "2026-12-06T19:00"}, "generate"),
+              ({"status": "maintenance", "maintenanceUntil": "2026-12-06T10:00:00.000Z", "nextSlot": "2026-12-06T18:00"}, "skip"),
+              ({"status": "maintenance", "maintenanceUntil": "2026-12-06T23:15:00.000Z", "nextSlot": "2026-12-07T08:00"}, "generate"),
+          ]
+          for payload, expected in cases:
+              result = subprocess.run(
+                  [sys.executable, "scripts/should_skip_generation.py"],
+                  input=json.dumps(payload),
+                  capture_output=True,
+                  text=True,
+              )
+              out = result.stdout.strip()
+              print(payload.get("status"), payload.get("maintenanceUntil"), "->", out)
+              if out != expected:
+                  sys.exit(f"unexpected decision: {out} (expected {expected})")
+          PY
 
       - name: meta バリデータのセルフテスト
         run: |

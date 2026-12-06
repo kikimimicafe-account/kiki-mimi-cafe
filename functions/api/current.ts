@@ -11,6 +11,9 @@
  *   maintenance … 全枠停止（system_configs.maintenance_mode = 'true'）
  *   paused      … その枠だけ休止（slot_plans.kind = 'rest'）
  * maintenance / paused は audioUrl を返さず、message に店内アナウンスを入れる。
+ * 再開の目処が立っている（＝再開後の枠の台本と音声が用意済み）ときは
+ * resumeAt（枠）と resumeLabel（「2026年12月6日 19時00分より営業を再開いたします」）
+ * を返す。フロントはこれをアナウンスの 2 行目に出す。
  * ========================================================= */
 
 import {
@@ -24,7 +27,10 @@ import { memo } from '../_lib/edge-cache';
 import { errorResponse, jsonResponse } from '../_lib/http';
 import {
   elapsedSeconds,
+  jstDateTimeLabel,
+  jstSlotLabel,
   nextSlot,
+  pickResumeSlot,
   slotEndMs,
   slotFromMs,
   slotStartMs,
@@ -53,6 +59,12 @@ const REFRESH_HINT_SEC = 60;
  */
 const SNAPSHOT_TTL_MS = 5000;
 
+/**
+ * 再開予定（resumeLabel）の使い回し時間（ms）。
+ * 60 秒ごとに 1 枠ずつ進むだけなので 30 秒で十分。D1 の読み取りを増やさない。
+ */
+const RESUME_TTL_MS = 30000;
+
 interface CurrentSnapshot {
   sponsor: SponsorRow | null;
   log: BroadcastLogRow | null;
@@ -61,6 +73,18 @@ interface CurrentSnapshot {
   ambienceKey: string | null;
   maintenance: boolean;
   maintenanceMessage: string | null;
+  /** 自動停止の解除予定（ISO8601 UTC）。手動停止・未設定は null */
+  maintenanceUntil: string | null;
+}
+
+/** 停止中に出す「再開の目処」（台本と音声が用意済みの枠だけを対象にする） */
+interface ResumeInfo {
+  /** その枠（YYYY-MM-DDTHH:00） */
+  slot: string;
+  /** 再開時刻（Unix ms） */
+  atMs: number;
+  /** 「2026年12月6日 19時00分より営業を再開いたします」 */
+  label: string;
 }
 
 interface PublicEvent {
@@ -90,6 +114,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   let ambienceKey: string | null = null;
   let maintenance = false;
   let maintenanceMessage: string | null = null;
+  let maintenanceUntil: string | null = null;
 
   try {
     // 同時アクセスが集中しても D1 読み取りは 5 秒に 1 回で済む（L2 防御）
@@ -101,6 +126,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
     ambienceKey = snapshot.ambienceKey;
     maintenance = snapshot.maintenance;
     maintenanceMessage = snapshot.maintenanceMessage;
+    maintenanceUntil = snapshot.maintenanceUntil;
   } catch {
     // 詳細はログに出さない（秘匿情報の漏洩防止）
     return errorResponse(500, 'database_error');
@@ -112,7 +138,17 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   // 1) メンテナンス（全枠停止）: 音声もイベントも返さない
   // ---------------------------------------------------------
   if (maintenance) {
-    return offlineResponse('maintenance', slot, nowMs, maintenanceMessage, REFRESH_HINT_SEC, credits);
+    const resume = await resolveResume(env, slot, nowMs, maintenanceUntil);
+    return offlineResponse(
+      'maintenance',
+      slot,
+      nowMs,
+      maintenanceMessage,
+      REFRESH_HINT_SEC,
+      credits,
+      resume,
+      maintenanceUntil
+    );
   }
 
   // ---------------------------------------------------------
@@ -120,13 +156,15 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   // ---------------------------------------------------------
   if (plan && plan.kind === 'rest') {
     const untilSlotEnd = Math.max(60, Math.round((slotEndMs(slot) - nowMs) / 1000));
+    const resume = await resolveResume(env, slot, nowMs, null);
     return offlineResponse(
       'paused',
       slot,
       nowMs,
       normalizeMessage(plan.message, DEFAULT_REST_MESSAGE),
       untilSlotEnd,
-      credits
+      credits,
+      resume
     );
   }
 
@@ -181,6 +219,8 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
       sceneNote,
       // 休止・メンテナンス以外は追加情報なし（プレイヤーはキーの有無だけ見る）
       message: null,
+      resumeAt: null,
+      resumeLabel: null,
       retryAfterSec: REFRESH_HINT_SEC,
       events: isReady ? buildEvents(meta, nameById, attributeById, fromSec) : [],
     },
@@ -193,6 +233,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
  * メンテナンス／休止中のレスポンス。
  * 通常時と同じキー構成のまま音声・イベントを空にし、
  * `message` に店内アナウンス用の一文を入れる（キャッシュは必ず no-store）。
+ * `resumeLabel` は「台本と音声が用意済みの枠」があるときだけ入る。
  */
 function offlineResponse(
   status: 'maintenance' | 'paused',
@@ -200,7 +241,9 @@ function offlineResponse(
   nowMs: number,
   message: string | null,
   retryAfterSec: number,
-  credits: string[]
+  credits: string[],
+  resume: ResumeInfo | null = null,
+  maintenanceUntil: string | null = null
 ): Response {
   return jsonResponse(
     {
@@ -222,12 +265,85 @@ function offlineResponse(
       credits,
       sceneNote: null,
       message,
+      /** 再開予定の枠（無ければ null）。プレイヤーは表示にだけ使う */
+      resumeAt: resume ? resume.slot : null,
+      resumeLabel: resume ? resume.label : null,
+      /** 解除予定（ISO8601 UTC）。生成バッチが「再開準備の枠か」を判断するのに使う */
+      maintenanceUntil,
       retryAfterSec,
       events: [],
     },
     200,
     { 'cache-control': NO_STORE }
   );
+}
+
+/**
+ * 「いつ営業を再開できるか」を台本と音声が用意済みの枠から決める。
+ *
+ *   1. maintenance_until ちょうどの時刻に再開できる（その枠の音声が done）
+ *      → 「2026年12月6日 18時42分より営業を再開いたします」
+ *   2. それ以外は、これから始まる枠のうち最初に用意が済んでいるもの
+ *      → 「2026年12月6日 19時00分より営業を再開いたします」
+ *
+ * 台本・音声が無い枠は「再開」できないため対象にしない（準備中とだけ出す）。
+ * 読み取り失敗はアナウンスを壊さないよう null（＝目処なし）に倒す。
+ */
+async function resolveResume(
+  env: Env,
+  slot: string,
+  nowMs: number,
+  maintenanceUntil: string | null
+): Promise<ResumeInfo | null> {
+  return memo(`resume:${slot}:${maintenanceUntil ?? ''}`, RESUME_TTL_MS, async () => {
+    const untilMs = maintenanceUntil ? Date.parse(maintenanceUntil) : Number.NaN;
+    const hasUntil = Number.isFinite(untilMs) && untilMs > nowMs;
+
+    try {
+      // 1) 解除予定の時刻ちょうどに再開できるか（分単位の告知ができる）
+      if (hasUntil) {
+        const untilSlot = slotFromMs(untilMs);
+        if (await isSlotPrepared(env, untilSlot)) {
+          return {
+            slot: untilSlot,
+            atMs: untilMs,
+            label: `${jstDateTimeLabel(untilMs)}より営業を再開いたします`,
+          };
+        }
+      }
+
+      // 2) 用意済みの「これから始まる枠」の頭から
+      const rows = await env.DB.prepare(
+        "SELECT slot FROM broadcast_logs WHERE status = 'done' AND slot >= ? ORDER BY slot ASC LIMIT 48"
+      )
+        .bind(slot)
+        .all<{ slot: string }>();
+
+      const candidates = (rows.results ?? [])
+        .map((row) => row.slot)
+        .filter((value): value is string => typeof value === 'string');
+      const resumeSlot = pickResumeSlot(candidates, nowMs, hasUntil ? untilMs : 0);
+      if (!resumeSlot) return null;
+
+      return {
+        slot: resumeSlot,
+        atMs: slotStartMs(resumeSlot),
+        label: `${jstSlotLabel(resumeSlot)}より営業を再開いたします`,
+      };
+    } catch {
+      return null;
+    }
+  });
+}
+
+/** その枠の音声（mp3）が用意済みか（done かつキーあり） */
+async function isSlotPrepared(env: Env, slot: string): Promise<boolean> {
+  const row = await env.DB.prepare(
+    "SELECT slot FROM broadcast_logs WHERE slot = ? AND status = 'done' AND r2_mp3_key IS NOT NULL"
+  )
+    .bind(slot)
+    .first<{ slot: string }>();
+  return Boolean(row);
 }
 
 /* ---------------------------------------------------------
@@ -267,6 +383,7 @@ async function readSnapshot(env: Env, slot: string): Promise<CurrentSnapshot> {
     ambienceKey: configs.get('ambience_key') ?? null,
     maintenance: maintenanceState.active,
     maintenanceMessage: maintenanceState.message,
+    maintenanceUntil: maintenanceState.until,
   };
 }
 

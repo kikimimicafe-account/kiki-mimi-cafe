@@ -12,6 +12,8 @@
     "pages:build": "python scripts/gen_pages.py",
     "icons:build": "node scripts/build_icons.mjs",
     "sfx:normalize": "python scripts/normalize_sfx.py",
+    "r2:lifecycle": "python scripts/r2_lifecycle.py --check",
+    "r2:lifecycle:apply": "python scripts/r2_lifecycle.py --apply",
     "meta:validate": "python scripts/validate_meta.py",
     "db:schema:local": "python scripts/sync_wrangler.py && wrangler d1 execute kiki-mimi --local --file=./schema.sql",
     "db:schema:remote": "python scripts/sync_wrangler.py --require-id && wrangler d1 execute kiki-mimi --remote --file=./schema.sql",

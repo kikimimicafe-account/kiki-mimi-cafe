@@ -27,6 +27,9 @@
  *
  * 画面の「一時停止／再開」は setPaused(true/false)。全トラックを止め、
  * 再開時は現在位置から鳴らし直す（字幕側は app.js が残り時間を保持する）。
+ *
+ * メンテナンス・休止中は silence() を呼ぶ。着席状態は保ったまま
+ * 環境音・会話・効果音を止める（閉店中の店内にざわめきを残さない）。
  * ========================================================= */
 (function (global) {
   'use strict';
@@ -381,6 +384,24 @@
 
       this._fade(this.ambience, 0, 450, { pauseOnEnd: true });
       this._fade(this.dialogue, 0, 450, { pauseOnEnd: true });
+      Object.keys(this.sfx).forEach((key) => this._resetTrack(this.sfx[key]));
+    }
+
+    /**
+     * 配信を止めて無音にする（メンテナンス・休止中）。
+     * 「席を立つ」(leave) と違い、着席状態は保ったまま環境音・会話・効果音を
+     * フェードアウトして止める。閉店中の店内にざわめきが残らないようにする。
+     * @param {number} [fadeMs] フェードアウトの長さ（既定 450ms）
+     */
+    silence(fadeMs) {
+      const duration = Number.isFinite(fadeMs) ? Math.max(0, fadeMs) : 450;
+
+      // 予約済みの入店演出・効果音・会話開始を破棄する
+      this._clearTimers();
+      this.state.paused = false;
+
+      this._fade(this.ambience, 0, duration, { pauseOnEnd: true });
+      this._fade(this.dialogue, 0, duration, { pauseOnEnd: true });
       Object.keys(this.sfx).forEach((key) => this._resetTrack(this.sfx[key]));
     }
 
