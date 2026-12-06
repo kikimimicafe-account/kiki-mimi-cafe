@@ -357,6 +357,15 @@
         cache: 'no-store',
         headers: { accept: 'application/json' },
       });
+      // 429（過剰アクセス対策のレート制限）は「異常」ではなく「待て」の合図。
+      // 現在の配信をそのまま続け、次の定期確認で追いつく（フォールバックへ落とさない）。
+      if (res.status === 429) {
+        const retryAfterSec = Number(res.headers.get('retry-after'));
+        console.warn(
+          `[kiki-mimi] アクセスが集中しています。${Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec : 60} 秒ほど待って再確認します。`
+        );
+        return currentPayload;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const payload = await res.json();
       if (!payload || typeof payload !== 'object') throw new Error('invalid payload');

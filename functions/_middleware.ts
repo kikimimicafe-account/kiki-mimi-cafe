@@ -1,23 +1,54 @@
 /* =========================================================
  * Pages Functions 共通ミドルウェア
  * ---------------------------------------------------------
- * クローズドテスト用の安全策：本番ホスト以外のレスポンスへ
- * `X-Robots-Tag: noindex, nofollow` を付ける。
- * これにより `closed-test.kiki-mimi-cafe.pages.dev` のような
- * プレビュー URL が検索結果に出ない（本番ホストでは何もしない）。
+ * 1) 過剰アクセス対策（レート制限）
+ *    Cloudflare 無料枠の WAF レート制限（1 ルール）を補完し、
+ *    経路ごとの上限を IP 単位でかける（`_lib/ratelimit.ts`）。
+ *    静的アセット（.js / .css / 画像 / フォント / map）は数えない
+ *    ＝ WAF ルールの除外条件と揃えてある。
+ * 2) セキュリティヘッダの補完（Functions のレスポンスにも付ける）
+ *    `public/_headers` は静的アセットにしか効かないため。
+ * 3) クローズドテスト用の安全策
+ *    本番ホスト以外のレスポンスへ `X-Robots-Tag: noindex, nofollow`。
+ *    `closed-test.kiki-mimi-cafe.pages.dev` のようなプレビュー URL が
+ *    検索結果に出ない（本番ホストでは付けない）。
  * ========================================================= */
 
+import { errorResponse } from './_lib/http';
 import { isProductionRequest } from './_lib/hosts';
+import { consume, isStaticAssetPath } from './_lib/ratelimit';
 import type { Env } from './_lib/types';
 
 const NOINDEX = 'noindex, nofollow';
 
-export const onRequest: PagesFunction<Env> = async (context) => {
-  const response = await context.next();
-  if (isProductionRequest(context.request, context.env)) return response;
+/** `/internal/*` のボディ上限（Workers 側でも早めに弾く） */
+const MAX_INTERNAL_BODY_BYTES = 1024 * 1024;
 
+export const onRequest: PagesFunction<Env> = async (context) => {
+  const url = new URL(context.request.url);
+
+  // 1) レート制限（静的アセットは対象外）
+  if (!isStaticAssetPath(url.pathname)) {
+    const verdict = consume(context.request, url.pathname);
+    if (!verdict.ok) {
+      return withSecurityHeaders(
+        errorResponse(429, 'rate_limited', {
+          'retry-after': String(verdict.retryAfterSec),
+          'x-ratelimit-limit': String(verdict.limit),
+        })
+      );
+    }
+    if (url.pathname.startsWith('/internal/') && hasOversizedBody(context.request)) {
+      return withSecurityHeaders(errorResponse(413, 'payload_too_large'));
+    }
+  }
+
+  const response = await context.next();
   const headers = new Headers(response.headers);
-  headers.set('x-robots-tag', NOINDEX);
+  applySecurityHeaders(headers);
+
+  if (!isProductionRequest(context.request, context.env)) headers.set('x-robots-tag', NOINDEX);
+  else headers.delete('x-robots-tag');
 
   const init: ResponseInit = {
     status: response.status,
@@ -31,3 +62,32 @@ export const onRequest: PagesFunction<Env> = async (context) => {
   }
   return new Response(response.body, init);
 };
+
+/** ヘッダだけのレスポンスにもセキュリティヘッダを揃える */
+function withSecurityHeaders(response: Response): Response {
+  const headers = new Headers(response.headers);
+  applySecurityHeaders(headers);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/**
+ * `public/_headers` と同じ内容を Functions 側でも付ける。
+ * 既に付いている場合は上書きしない（`_headers` を優先）。
+ */
+function applySecurityHeaders(headers: Headers): void {
+  if (!headers.has('x-content-type-options')) headers.set('x-content-type-options', 'nosniff');
+  if (!headers.has('referrer-policy')) headers.set('referrer-policy', 'strict-origin-when-cross-origin');
+  if (!headers.has('x-frame-options')) headers.set('x-frame-options', 'DENY');
+  if (!headers.has('content-security-policy')) headers.set('content-security-policy', "frame-ancestors 'none'");
+}
+
+/** `/internal/*` への巨大なボディを本文読み取り前に弾く */
+function hasOversizedBody(request: Request): boolean {
+  if (request.method === 'GET' || request.method === 'HEAD') return false;
+  const length = Number(request.headers.get('content-length'));
+  return Number.isFinite(length) && length > MAX_INTERNAL_BODY_BYTES;
+}

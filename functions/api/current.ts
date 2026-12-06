@@ -20,6 +20,7 @@ import {
   parseMaintenance,
   readSystemConfigs,
 } from '../_lib/config';
+import { memo } from '../_lib/edge-cache';
 import { errorResponse, jsonResponse } from '../_lib/http';
 import {
   elapsedSeconds,
@@ -45,6 +46,22 @@ const UNKNOWN_SPEAKER = '誰か';
 const FALLBACK_SFX_LABEL = '物音';
 /** メンテナンス中にプレイヤーへ再確認を促す間隔（秒） */
 const REFRESH_HINT_SEC = 60;
+/**
+ * D1 / R2 の読み取り結果を isolate 内で使い回す時間（ms）。
+ * 同時アクセスが集中しても読み取りは 5 秒に 1 回だけになる。
+ * メンテナンス切り替えの反映遅れも最大 5 秒に収まる。
+ */
+const SNAPSHOT_TTL_MS = 5000;
+
+interface CurrentSnapshot {
+  sponsor: SponsorRow | null;
+  log: BroadcastLogRow | null;
+  plan: SlotPlanRow | null;
+  characters: CharacterRow[];
+  ambienceKey: string | null;
+  maintenance: boolean;
+  maintenanceMessage: string | null;
+}
 
 interface PublicEvent {
   type: 'dialogue' | 'sfx';
@@ -75,37 +92,15 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   let maintenanceMessage: string | null = null;
 
   try {
-    const [sponsorResult, logResult, planResult, charactersResult, configs] = await Promise.all([
-      env.DB.prepare(
-        'SELECT target_slot, r2_mp3_key, r2_json_key, pr_label FROM sponsor_schedules WHERE target_slot = ? AND is_active = 1'
-      )
-        .bind(slot)
-        .first<SponsorRow>(),
-      env.DB.prepare(
-        'SELECT slot, cast_ids, r2_mp3_key, r2_meta_key, r2_log_key, is_sponsor, status, attempts FROM broadcast_logs WHERE slot = ?'
-      )
-        .bind(slot)
-        .first<BroadcastLogRow>(),
-      env.DB.prepare(
-        'SELECT target_slot, kind, theme, brief, script_text, message, pr_label, is_active FROM slot_plans WHERE target_slot = ? AND is_active = 1'
-      )
-        .bind(slot)
-        .first<SlotPlanRow>(),
-      env.DB.prepare(
-        'SELECT id, display_name, voicevox_credit_name FROM characters WHERE is_active = 1 ORDER BY sort_order'
-      ).all<CharacterRow>(),
-      readSystemConfigs(env, ['ambience_key', ...MAINTENANCE_KEYS]),
-    ]);
-
-    sponsor = sponsorResult;
-    log = logResult;
-    plan = planResult;
-    characters = charactersResult.results ?? [];
-    ambienceKey = configs.get('ambience_key') ?? null;
-
-    const maintenanceState = parseMaintenance(configs);
-    maintenance = maintenanceState.active;
-    maintenanceMessage = maintenanceState.message;
+    // 同時アクセスが集中しても D1 読み取りは 5 秒に 1 回で済む（L2 防御）
+    const snapshot = await memo(`current:${slot}`, SNAPSHOT_TTL_MS, () => readSnapshot(env, slot));
+    sponsor = snapshot.sponsor;
+    log = snapshot.log;
+    plan = snapshot.plan;
+    characters = snapshot.characters;
+    ambienceKey = snapshot.ambienceKey;
+    maintenance = snapshot.maintenance;
+    maintenanceMessage = snapshot.maintenanceMessage;
   } catch {
     // 詳細はログに出さない（秘匿情報の漏洩防止）
     return errorResponse(500, 'database_error');
@@ -148,7 +143,10 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
       ? log?.r2_meta_key || `meta/${slot}.json`
       : null;
 
-  const meta = isReady && metaKey ? await loadMeta(env, metaKey) : null;
+  const meta =
+    isReady && metaKey
+      ? await memo(`meta:${metaKey}`, SNAPSHOT_TTL_MS, () => loadMeta(env, metaKey))
+      : null;
 
   const nameById = new Map(characters.map((character) => [character.id, character.display_name]));
   // 枠ごとの属性名（生成側が決める）。無ければ display_name を既定値として使う。
@@ -235,6 +233,42 @@ function offlineResponse(
 /* ---------------------------------------------------------
  * 内部処理
  * ------------------------------------------------------- */
+
+/** D1 から現在枠の材料をまとめて読む（`memo` 経由で 5 秒だけ使い回す） */
+async function readSnapshot(env: Env, slot: string): Promise<CurrentSnapshot> {
+  const [sponsorResult, logResult, planResult, charactersResult, configs] = await Promise.all([
+    env.DB.prepare(
+      'SELECT target_slot, r2_mp3_key, r2_json_key, pr_label FROM sponsor_schedules WHERE target_slot = ? AND is_active = 1'
+    )
+      .bind(slot)
+      .first<SponsorRow>(),
+    env.DB.prepare(
+      'SELECT slot, cast_ids, r2_mp3_key, r2_meta_key, r2_log_key, is_sponsor, status, attempts FROM broadcast_logs WHERE slot = ?'
+    )
+      .bind(slot)
+      .first<BroadcastLogRow>(),
+    env.DB.prepare(
+      'SELECT target_slot, kind, theme, brief, script_text, message, pr_label, is_active FROM slot_plans WHERE target_slot = ? AND is_active = 1'
+    )
+      .bind(slot)
+      .first<SlotPlanRow>(),
+    env.DB.prepare(
+      'SELECT id, display_name, voicevox_credit_name FROM characters WHERE is_active = 1 ORDER BY sort_order'
+    ).all<CharacterRow>(),
+    readSystemConfigs(env, ['ambience_key', ...MAINTENANCE_KEYS]),
+  ]);
+
+  const maintenanceState = parseMaintenance(configs);
+  return {
+    sponsor: sponsorResult,
+    log: logResult,
+    plan: planResult,
+    characters: charactersResult.results ?? [],
+    ambienceKey: configs.get('ambience_key') ?? null,
+    maintenance: maintenanceState.active,
+    maintenanceMessage: maintenanceState.message,
+  };
+}
 
 async function loadMeta(env: Env, key: string): Promise<SlotMetaFile | null> {
   if (!env.BUCKET) return null;
