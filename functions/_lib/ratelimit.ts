@@ -25,19 +25,27 @@ export interface RateVerdict {
   retryAfterSec: number;
 }
 
-/** 経路ごとの上限（scope はカウンタの名前空間） */
+/**
+ * 経路ごとの上限（scope はカウンタの名前空間）。
+ *
+ * Cloudflare 無料枠の WAF レート制限（1 ルール）を「外側の網」として、
+ * ここの値は **必ず WAF のしきい値より小さく**しておく。
+ * そうすると過剰アクセスは WAF の HTML 429 ではなく、アプリ側の
+ * `429 rate_limited`（JSON + Retry-After）で先に返り、プレイヤーは
+ * 配信を止めずに待てる（docs/OVERVIEW.md §7.3.1）。
+ */
 const ROUTE_POLICIES: Array<{ scope: string; pattern: RegExp; policy: RatePolicy }> = [
   // 生成バッチ専用。正規の呼び出しは 1 枠あたり数回なので、総当たりは即座に止める
   { scope: 'internal', pattern: /^\/internal\//, policy: { limit: 30, windowMs: 5 * 60_000 } },
-  // 音声・メタ配信。シークすると Range が増えるため余裕を持たせる
-  { scope: 'media', pattern: /^\/api\/media\//, policy: { limit: 240, windowMs: 60_000 } },
+  // 音声・メタ配信。シークすると Range が増えるため 1 秒 1 回まで許す
+  { scope: 'media', pattern: /^\/api\/media\//, policy: { limit: 60, windowMs: 60_000 } },
   // 公開 API。プレイヤーは 60 秒ごとに 1 回だけ呼ぶ
-  { scope: 'api', pattern: /^\/api\//, policy: { limit: 120, windowMs: 60_000 } },
+  { scope: 'api', pattern: /^\/api\//, policy: { limit: 40, windowMs: 60_000 } },
 ];
 
 /** 上記以外（HTML・robots.txt などのオンデマンド配信） */
 const PAGE_SCOPE = 'page';
-const PAGE_POLICY: RatePolicy = { limit: 90, windowMs: 60_000 };
+const PAGE_POLICY: RatePolicy = { limit: 45, windowMs: 60_000 };
 
 /** 静的アセット判定（Pages のアセット配信で完結するものは数えない） */
 const STATIC_PATTERN = /\.(?:js|mjs|css|png|jpe?g|webp|avif|svg|gif|ico|woff2?|ttf|map|webmanifest)$/i;
