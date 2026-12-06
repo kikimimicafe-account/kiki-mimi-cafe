@@ -11,7 +11,11 @@
        'script' は台本テキストを一字一句守らせる（source も theme / script で残す）
   3. scripts/validate_meta.py          契約チェック（NG ワード含む）
   4. POST /internal/save-script        D1 slot_scripts + R2 meta/ logs/
-  5. VOICEVOX → ffmpeg                 audio/{slot}.mp3（会話のみ・64kbps モノラル）
+  5. VOICEVOX → 検査 → ffmpeg           audio/{slot}.mp3（会話のみ・64kbps モノラル）
+     ※ 合成した WAV の実測長で t を引き直し（retime_timeline）、文字数 ÷ 発話秒（cps）と
+       発話量（coverage）を測る（audit_speech）。cps が遅ければ speedScale を上げて
+       TTS だけやり直す（Gemini は呼ばない＝クォータ 0）。--retake-on-audio を付けた
+       ときだけ、実測でも会話量が足りなければ台本を作り直す（Gemini +1 回）。
   6. npx wrangler r2 object put        MP3 をアップロード
   7. POST /internal/complete-slot      broadcast_logs を done に確定
 
@@ -89,6 +93,19 @@ RETIME_SE_CLEARANCE_SEC = 0.45
 RETIME_EPS_SEC = 0.05
 # 最後のセリフが枠のこの割合より前なら「冒頭に固まっている」とみなして再配置する
 MIN_COVERAGE_RATIO = 0.55
+# --- しゃべる速さ・会話量の検査 -------------------------------------
+# 実測（VOICEVOX speedScale=1.0 / 24kHz / 26 文字前後の行）で約 5.2 文字/秒。
+# 句読点・記号を除いた文字数で測るので、文の長さより「声の速さ」が素直に出る。
+SPEECH_RATE_EST_CPS = 5.2  # 台本段階の推定（speedScale=1.0 の実測値）
+SPEECH_RATE_MIN_CPS = 5.5  # これを下回ると「やや遅い」と感じる（実測 5.24 を遅い側に置く）
+SPEECH_RATE_TARGET_CPS = 6.0  # 自動調整で狙う速さ
+SPEECH_RATE_MIN_SAMPLES = 5  # 行がこれ未満だと速さの判定をしない（誤差が大きい）
+SPEED_SCALE_MAX = 1.32  # 自動調整の上限（それ以上は早口に聞こえる）
+SPEED_STEP_MAX = 1.25  # 1 回の調整で上げる倍率の上限
+# 発話量が枠に対して少なすぎる（無音だらけ）判定。60 分枠で 5 分未満が目安
+COVERAGE_MIN_RATIO = 0.08
+# これより長い無音は「間延び」として警告する（小話の切れ目としては許容）
+LONG_GAP_WARN_SEC = 150.0
 # --rebuild（台本からの音声復元）で使う書き出し設定（通常生成の既定と同じ）
 REBUILD_BITRATE_KBPS = 64
 REBUILD_CHANNELS = 1
@@ -537,7 +554,8 @@ def timeline_hint(duration: float) -> str:
         f"- 行数は必ず {low} 行以上（{high} 行程度まで）。{low} 行未満だと枠の大半が無音になる。\n"
         f"- 1 行は 20〜40 文字。{spacing} 秒に 1 行の間隔で置き、ため息・相槌・独り言も 1 行として数える。\n"
         f"- 前半に固めない。{int(minutes)} 分ぶんの会話量を最後まで均等に置く。\n"
-        f"- se も枠全体に散らし、1 本の小話に 2〜5 個ずつ置く。\n"
+        "- se も枠全体に散らし、1 本の小話に 2〜3 個まで。同じ効果音を続けて置かない"
+        "（金属音の連打は耳につく）。\n"
         "- 枠の終盤（最後の 10%）にも一言か効果音を置き、無音で終わらせない。"
     )
 
@@ -625,7 +643,10 @@ def build_prompt(config: dict) -> str:
             "【登場人物】\n"
             f"cast は次の {len(cast)} 人で固定。speaker_id は必ず下の id を使う。\n"
             + "\n".join(cast_lines)
-            + f"\ncast 配列には [{cast_ids}] を必ず入れる。"
+            + f"\ncast 配列には [{cast_ids}] を必ず入れる。\n"
+            "attributes の属性名は、その人物の性別・年齢層・人物像と矛盾させない"
+            "（男性キャラに「女子高生」「主婦」「お母さん」、女性キャラに「男子学生」「お父さん」を付けない）。"
+            "属性名は cast 全員に 1 つずつ、枠内で同じ名前を使い続ける。"
         )
     if style:
         sections.append(f"【文体ルール】\n{style}")
@@ -942,6 +963,151 @@ def retime_timeline(
     return out_lines, out_se, moved, overlapped
 
 
+# =========================================================
+# 速さ・会話量の検査（Gemini を使わない）
+# =========================================================
+
+# 発話量を数えるときに落とす文字（句読点・記号・空白）。「……」だけで 1 行の相槌を
+# 0 文字と数えないよう、記号はすべて除去し、残った文字だけを発話量とみなす。
+SPEECH_PUNCT_RE = re.compile(r"[\s、。，．,.・！？!?…‥「」『』（）()ー~〜\-—―:;：；]")
+
+
+def effective_chars(text: object) -> int:
+    """発話量の目安になる文字数（句読点・記号・空白を除く）。"""
+    return len(SPEECH_PUNCT_RE.sub("", str(text or "")))
+
+
+def voice_map(config: dict) -> dict[str, dict]:
+    """cast（/internal/next-slot-config）から speaker_id → VOICEVOX 設定を引く。"""
+    return {
+        str(member.get("id")): dict(member.get("voicevox") or {})
+        for member in (config.get("cast") or [])
+        if isinstance(member, dict) and member.get("id")
+    }
+
+
+def cast_gender_arg(config: dict) -> str:
+    """validate_meta.py --cast-gender 用の `speaker_id=gender` を作る。"""
+    pairs = [
+        f"{member.get('id')}={member.get('gender')}"
+        for member in (config.get("cast") or [])
+        if isinstance(member, dict) and member.get("id") and member.get("gender")
+    ]
+    return ",".join(pairs)
+
+
+def estimate_speech_sec(lines: list[dict], voices: dict[str, dict] | None = None) -> float:
+    """台本の文字数から発話量を見積もる（TTS 前に「無音だらけ」を弾くため）。
+
+    実測 5.24 文字/秒（speedScale=1.0）を基準に、キャストごとの speedScale で補正する。
+    誤差は 1 割程度なので、境界の判断（枠の 8% 未満か）にだけ使う。
+    """
+    voices = voices or {}
+    total = 0.0
+    for line in lines:
+        voice = voices.get(str(line.get("speaker_id"))) or {}
+        speed = to_float(voice.get("speedScale"), 1.0) or 1.0
+        total += effective_chars(line.get("text")) / (SPEECH_RATE_EST_CPS * speed)
+    return total
+
+
+def audit_speech(
+    lines: list[dict],
+    durations: dict[int, float],
+    duration: float,
+    voices: dict[str, dict] | None = None,
+) -> dict:
+    """実測した発話長から「速さ・密度・間延び」を測る（Gemini も VOICEVOX も使わない）。
+
+    cps（1 秒あたりの文字数）は speedScale にほぼ比例する。遅いときは台本を作り直すより
+    `speedScale` を上げて TTS だけやり直す方が速く、クォータも消費しない。
+    """
+    span = max(1.0, float(duration or 0.0))
+    speech_sec = sum(max(0.0, float(value)) for value in durations.values())
+    chars = sum(effective_chars(line.get("text")) for line in lines)
+    rows = sorted(
+        (
+            to_float(line.get("t"), 0.0),
+            max(0.0, float(durations.get(index, 0.0))),
+        )
+        for index, line in enumerate(lines)
+    )
+    longest_gap = 0.0
+    previous_end = 0.0
+    for start, length in rows:
+        longest_gap = max(longest_gap, max(0.0, start - previous_end))
+        previous_end = max(previous_end, start + length)
+    return {
+        "lines": len(rows),
+        "chars": chars,
+        "speech_sec": speech_sec,
+        "cps": (chars / speech_sec) if speech_sec > 0.5 else 0.0,
+        "coverage": speech_sec / span,
+        "longest_gap": longest_gap,
+        "tail_silence": max(0.0, span - previous_end) if rows else span,
+        "speed_scale": {
+            speaker_id: to_float(voice.get("speedScale"), 1.0) or 1.0
+            for speaker_id, voice in (voices or {}).items()
+        },
+    }
+
+
+def speed_is_slow(audit: dict) -> bool:
+    """「やや遅い」判定。行が極端に少ないときは測らない（1 行の長さに引きずられる）。"""
+    return (
+        int(audit.get("lines") or 0) >= SPEECH_RATE_MIN_SAMPLES
+        and 0.0 < float(audit.get("cps") or 0.0) < SPEECH_RATE_MIN_CPS
+    )
+
+
+def bump_voice_speeds(voices: dict[str, dict], factor: float) -> dict[str, dict]:
+    """speedScale を持ち上げた voices を返す（SPEED_SCALE_MAX で頭打ち）。
+
+    D1 の speed_scale は書き換えない（毎回 DB の値から同じ倍率で計算する）ので、
+    何度生成しても 1 段だけ持ち上がった値に収束する。
+    """
+    bumped: dict[str, dict] = {}
+    for speaker_id, voice in voices.items():
+        current = to_float(voice.get("speedScale"), 1.0) or 1.0
+        target = min(current * max(1.0, factor), SPEED_SCALE_MAX)
+        updated = dict(voice)
+        updated["speedScale"] = round(max(current, target), 3)
+        bumped[speaker_id] = updated
+    return bumped
+
+
+def log_audit(slot: str, audit: dict, retry: bool = False) -> None:
+    """検査結果を 1 行で出す（セリフ本文は出さない）。"""
+    print(
+        f"[INFO] slot={slot} stage=audit speech={audit['speech_sec']:.0f}s"
+        f" coverage={audit['coverage'] * 100:.1f}% cps={audit['cps']:.2f}"
+        f" longest_gap={audit['longest_gap']:.0f}s"
+        + (" retry=1" if retry else "")
+    )
+    if audit["coverage"] < COVERAGE_MIN_RATIO:
+        print(
+            f"[WARN] slot={slot} stage=audit coverage={audit['coverage'] * 100:.1f}%"
+            f" < {COVERAGE_MIN_RATIO * 100:.0f}%（発話が少なすぎます）"
+        )
+    if audit["longest_gap"] > LONG_GAP_WARN_SEC:
+        print(
+            f"[WARN] slot={slot} stage=audit longest_gap={audit['longest_gap']:.0f}s"
+            f" > {LONG_GAP_WARN_SEC:.0f}s（間延び）"
+        )
+
+
+def coverage_hint(audit: dict, min_lines: int, duration: float) -> str:
+    """TTS 後の実測値から台本の作り直しを指示する（--retake-on-audio 用）。"""
+    return (
+        "\n\n【再指示（合成した音声が薄すぎた）】\n"
+        f"- 前回は {audit['lines']} 行・発話 {audit['speech_sec']:.0f} 秒で、"
+        f"{duration:.0f} 秒の枠に対して会話が少なすぎました"
+        f"（目安 {COVERAGE_MIN_RATIO * 100:.0f}% に対して {audit['coverage'] * 100:.1f}%）。\n"
+        f"- {min_lines} 行以上に増やし、無音の間隔が {int(LONG_GAP_WARN_SEC)} 秒を超えないようにする。\n"
+        "- 相槌・独り言・情景のつぶやきも 1 行として数え、t は枠全体へ均等に置く。"
+    )
+
+
 def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -> dict:
     """cast / attributes / lines / se を契約の形へ整える（厳密判定は validate_meta.py）。"""
     cast = [m for m in (config.get("cast") or []) if isinstance(m, dict) and m.get("id")]
@@ -1036,13 +1202,19 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
 
 
 def validate_meta_file(
-    meta_path: Path, ng_words: str | None, strict: bool = False, min_lines: int | None = None
+    meta_path: Path,
+    ng_words: str | None,
+    strict: bool = False,
+    min_lines: int | None = None,
+    cast_gender: str | None = None,
 ) -> None:
     cmd = [sys.executable, str(VALIDATE_SCRIPT), "--meta", str(meta_path)]
     if ng_words:
         cmd += ["--ng-words", ng_words]
     if min_lines:
         cmd += ["--min-lines", str(int(min_lines))]
+    if cast_gender:
+        cmd += ["--cast-gender", cast_gender]
     if strict:
         cmd.append("--strict")
     result = subprocess.run(
@@ -1136,6 +1308,81 @@ def wav_to_mono_int16(data: bytes, sample_rate: int) -> "np.ndarray":
     if channels > 1:
         samples = samples.reshape(-1, channels).mean(axis=1).astype("<i2")
     return samples.copy()
+
+
+def synth_all(
+    engine: str,
+    lines: list[dict],
+    voices: dict[str, dict],
+    sample_rate: int,
+    work: Path,
+    slot: str,
+    workers: int,
+) -> dict[int, bytes]:
+    """全行を TTS する（同じ入力はキャッシュ。進捗だけログに出す）。"""
+    total = len(lines)
+    wavs: dict[int, bytes] = {}
+    progress = {"done": 0}
+    lock = threading.Lock()
+
+    def synth(index: int) -> None:
+        line = lines[index]
+        wavs[index] = synth_line(
+            engine,
+            str(line.get("text") or ""),
+            voices.get(str(line.get("speaker_id"))) or {},
+            sample_rate,
+            work / "tts",
+        )
+        with lock:
+            progress["done"] += 1
+            done = progress["done"]
+        if done % 25 == 0 or done == total:
+            print(f"[INFO] slot={slot} stage=tts progress={done}/{total}")
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        list(pool.map(synth, range(total)))
+    return wavs
+
+
+def prepare_audio(
+    *,
+    engine: str,
+    lines: list[dict],
+    voices: dict[str, dict],
+    sample_rate: int,
+    work: Path,
+    slot: str,
+    workers: int,
+    duration: float,
+    speed_fix: bool = True,
+) -> tuple[dict[int, "np.ndarray"], dict[int, float], dict, dict[str, dict]]:
+    """TTS → 速さの検査 →（遅ければ speedScale を上げて TTS だけやり直す）。
+
+    戻り値は (サンプル, 実測長, 検査結果, 調整後の voices)。
+    Gemini は呼ばないので、この工程は何度やり直してもクォータを消費しない。
+    """
+    wavs = synth_all(engine, lines, voices, sample_rate, work, slot, workers)
+    samples = {index: wav_to_mono_int16(wavs[index], sample_rate) for index in sorted(wavs)}
+    durations = {index: item.size / float(sample_rate) for index, item in samples.items()}
+    audit = audit_speech(lines, durations, duration, voices)
+    log_audit(slot, audit)
+
+    if speed_fix and speed_is_slow(audit):
+        factor = min(SPEED_STEP_MAX, SPEECH_RATE_TARGET_CPS / max(audit["cps"], 0.1))
+        bumped = bump_voice_speeds(voices, factor)
+        if bumped != voices:
+            print(
+                f"[INFO] slot={slot} stage=speed cps={audit['cps']:.2f} < {SPEECH_RATE_MIN_CPS}"
+                f" → speedScale x{factor:.2f} で TTS をやり直します"
+            )
+            voices = bumped
+            wavs = synth_all(engine, lines, voices, sample_rate, work, slot, workers)
+            samples = {index: wav_to_mono_int16(wavs[index], sample_rate) for index in sorted(wavs)}
+            durations = {index: item.size / float(sample_rate) for index, item in samples.items()}
+            audit = audit_speech(lines, durations, duration, voices)
+            log_audit(slot, audit, retry=True)
+    return samples, durations, audit, voices
 
 
 # =========================================================
@@ -1328,6 +1575,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--workers", type=int, default=4, help="TTS の並列数（既定: 4）")
     parser.add_argument("--sample-rate", type=int, default=DEFAULT_SAMPLE_RATE)
     parser.add_argument("--voice-gain", type=float, default=1.0)
+    parser.add_argument(
+        "--no-speed-fix",
+        action="store_true",
+        help="実測が遅くても speedScale を自動で上げない（既定は自動調整する）",
+    )
+    parser.add_argument(
+        "--retake-on-audio",
+        action="store_true",
+        help="音声化後の検査で発話量が足りなければ台本を作り直す（Gemini を最大 1 回多く呼ぶ）",
+    )
     parser.add_argument("--llm-attempts", type=int, default=2, help="Gemini の試行回数（既定: 2）")
     parser.add_argument("--strict-validate", action="store_true", help="警告も NG として扱う")
     parser.add_argument("--work-dir", help="作業ディレクトリ（既定: .tmp/generate/<slot>）")
@@ -1342,21 +1599,35 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def resolve_meta(args: argparse.Namespace, config: dict, work: Path) -> tuple[dict, str]:
-    """meta を用意して検証する（Gemini 生成 or --from-meta）。"""
+def resolve_meta(
+    args: argparse.Namespace, config: dict, work: Path, extra_hint: str = ""
+) -> tuple[dict, str]:
+    """meta を用意して検証する（Gemini 生成 or --from-meta）。
+
+    `extra_hint` は TTS 後の検査（--retake-on-audio）から渡す作り直しの指示。
+    """
     meta_path = work / "meta.json"
-    ng_words = (config.get("config") or {}).get("ngWords")
+    prompt_config = config.get("config") or {}
+    ng_words = prompt_config.get("ngWords")
     # slot_scripts.source に残す生成元（差し込み枠は後から監査できるようにする）
     plan_kind = str((config.get("plan") or {}).get("kind") or "")
     generated_source = "theme" if plan_kind == "theme" else "script" if plan_kind == "script" else "llm"
     duration = to_float(args.max_seconds, 0.0) or to_float(config.get("durationSec"), 3600.0)
     min_lines, _max_lines = density_target(duration)
+    cast_gender = cast_gender_arg(config)
+    voices = voice_map(config)
 
     def write_and_validate(meta: dict) -> dict:
         meta_path.write_text(
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
         )
-        validate_meta_file(meta_path, ng_words, strict=args.strict_validate, min_lines=min_lines)
+        validate_meta_file(
+            meta_path,
+            ng_words,
+            strict=args.strict_validate,
+            min_lines=min_lines,
+            cast_gender=cast_gender,
+        )
         return meta
 
     if args.from_meta:
@@ -1372,7 +1643,7 @@ def resolve_meta(args: argparse.Namespace, config: dict, work: Path) -> tuple[di
 
     last_error: GenerateError | None = None
     attempts = max(1, args.llm_attempts)
-    dense_hint = ""
+    dense_hint = extra_hint
     for attempt in range(1, attempts + 1):
         try:
             meta = normalize_meta(
@@ -1392,17 +1663,22 @@ def resolve_meta(args: argparse.Namespace, config: dict, work: Path) -> tuple[di
                 time.sleep(3 * attempt)
             continue
 
-        # 行数が足りない枠は「無音だらけ」になるため、指示を強めて 1 度だけ作り直す
-        count = len(meta.get("lines") or [])
-        if count >= min_lines:
+        # 行数が足りない・発話量が少なすぎる枠は「無音だらけ」になる。
+        # 音声を作る前に（＝TTS の時間を使う前に）指示を強めて 1 度だけ作り直す。
+        lines = list(meta.get("lines") or [])
+        count = len(lines)
+        est_coverage = estimate_speech_sec(lines, voices) / max(1.0, duration)
+        if count >= min_lines and est_coverage >= COVERAGE_MIN_RATIO:
             return meta, generated_source
         print(
-            f"[WARN] 行数が不足しています lines={count} < {min_lines}"
+            f"[WARN] 会話量が不足しています lines={count}/{min_lines}"
+            f" est_coverage={est_coverage * 100:.1f}% < {COVERAGE_MIN_RATIO * 100:.0f}%"
             f"（{attempt}/{attempts} 回目）"
         )
         dense_hint = (
-            "\n\n【再指示（前回の出力は行数不足）】\n"
-            f"- 前回は {count} 行でした。{min_lines} 行以上に増やすこと。\n"
+            "\n\n【再指示（前回の出力は行数・会話量が不足）】\n"
+            f"- 前回は {count} 行・推定 {est_coverage * 100:.1f}% でした。"
+            f"{min_lines} 行以上に増やすこと。\n"
             "- 行を短く刻み、相槌・ため息・独り言・情景のつぶやきも 1 行として数える。\n"
             "- 同じ話題を引き延ばしてよい。1 行 20〜30 文字で数を稼ぐのではなく、"
             "会話の往復（相手の返事）を必ず入れる。\n"
@@ -1452,41 +1728,25 @@ def rebuild_from_archive(args: argparse.Namespace, api: "InternalApi") -> int:
     sample_rate = int(args.sample_rate)
     ensure_engine(engine)
 
-    total_lines = len(lines)
-    wavs: dict[int, bytes] = {}
-    progress = {"done": 0}
-    lock = threading.Lock()
-
-    def synth(index: int) -> None:
-        line = lines[index]
-        wavs[index] = synth_line(
-            engine,
-            str(line.get("text") or ""),
-            voices.get(str(line.get("speaker_id"))) or {},
-            sample_rate,
-            work / "tts",
-        )
-        with lock:
-            progress["done"] += 1
-            done = progress["done"]
-        if done % 25 == 0 or done == total_lines:
-            print(f"[INFO] slot={slot} stage=tts progress={done}/{total_lines}")
-
-    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-        list(pool.map(synth, range(total_lines)))
-
-    # 実測した発話長で t を引き直す（台本の t と音声の位置を一致させる）
-    samples_by_index = {
-        index: wav_to_mono_int16(wavs[index], sample_rate) for index in range(total_lines)
-    }
-    durations = {
-        index: samples.size / float(sample_rate) for index, samples in samples_by_index.items()
-    }
+    # 実測した発話長で t を引き直す（台本の t と音声の位置を一致させる）。
+    # 復元は「元の音声に合わせる」ため、速さの自動調整はしない（--no-speed-fix 相当）。
+    duration_span = float(meta.get("durationSec") or data.get("durationSec") or 0.0)
+    samples_by_index, durations, _audit, _voices = prepare_audio(
+        engine=engine,
+        lines=lines,
+        voices=voices,
+        sample_rate=sample_rate,
+        work=work,
+        slot=slot,
+        workers=args.workers,
+        duration=duration_span,
+        speed_fix=False,
+    )
     retimed_lines, retimed_se, moved, overlapped = retime_timeline(
         lines,
         list(meta.get("se") or []),
         durations,
-        float(meta.get("durationSec") or data.get("durationSec") or 0.0),
+        duration_span,
     )
     if overlapped:
         print(
@@ -1633,24 +1893,35 @@ def main(argv: list[str] | None = None) -> int:
         )
         (work / "tts").mkdir(parents=True, exist_ok=True)
 
-        meta, source = resolve_meta(args, config, work)
-        if args.meta_out:
-            meta_out = Path(args.meta_out)
-            meta_out.parent.mkdir(parents=True, exist_ok=True)
-            meta_out.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        def write_meta_copies(current: dict) -> None:
+            """作業ディレクトリ・--meta-out の控えを最新化する（--keep-work で中身を見られる）。"""
+            text = json.dumps(current, ensure_ascii=False, indent=2)
+            (work / "meta.json").write_text(text, encoding="utf-8")
+            if args.meta_out:
+                meta_out = Path(args.meta_out)
+                meta_out.parent.mkdir(parents=True, exist_ok=True)
+                meta_out.write_text(text, encoding="utf-8")
 
-        # 台本（meta/log）は API 側が D1 slot_scripts と R2 へ保存する
-        save = api.post(
-            "save-script", {"slot": slot, "source": source, "meta": meta}, timeout=120.0
-        )
-        if save.get("ok") is False:
-            raise GenerateError("save_script_failed", str(save.get("error") or ""))
+        def save_script(current: dict, source_name: str) -> dict:
+            """台本（meta/log）は API 側が D1 slot_scripts と R2 へ保存する。"""
+            saved = api.post(
+                "save-script",
+                {"slot": slot, "source": source_name, "meta": current},
+                timeout=120.0,
+            )
+            if saved.get("ok") is False:
+                raise GenerateError("save_script_failed", str(saved.get("error") or ""))
+            print(
+                f"[INFO] slot={slot} stage=save line_count={saved.get('lineCount')} "
+                f"sfx_count={saved.get('sfxCount')}"
+            )
+            return saved
+
+        meta, source = resolve_meta(args, config, work)
+        write_meta_copies(meta)
+        save = save_script(meta, source)
         meta_key = str(save.get("metaKey") or delivery.get("metaKey") or f"meta/{slot}.json")
         log_key = save.get("logKey")
-        print(
-            f"[INFO] slot={slot} stage=save line_count={save.get('lineCount')} "
-            f"sfx_count={save.get('sfxCount')}"
-        )
 
         # どんな場面・話題が作られたかを記録に残す（秘匿情報は送らない）
         if not args.no_notify:
@@ -1670,45 +1941,58 @@ def main(argv: list[str] | None = None) -> int:
         sample_rate = int(args.sample_rate)
 
         ensure_engine(engine)
-        voices = {
-            str(member.get("id")): (member.get("voicevox") or {})
-            for member in config.get("cast") or []
-        }
-        total_lines = len(lines)
-        wavs: dict[int, bytes] = {}
-        progress = {"done": 0}
-        lock = threading.Lock()
+        voices = voice_map(config)
+        duration_span = float(meta.get("durationSec") or 0.0)
+        min_lines, _max_lines = density_target(duration_span or 3600.0)
 
-        def synth(index: int) -> None:
-            line = lines[index]
-            wavs[index] = synth_line(
-                engine,
-                str(line.get("text") or ""),
-                voices.get(str(line.get("speaker_id"))) or {},
-                sample_rate,
-                work / "tts",
+        # TTS → 実測の検査 →（遅ければ speedScale を上げて TTS だけやり直す）。
+        # --retake-on-audio のときだけ、それでも会話量が足りない場合に台本を作り直す
+        # （Gemini を 1 回多く呼ぶ。既定は音声側の調整だけで完結させ、クォータを増やさない）。
+        retakes = 0
+        while True:
+            samples_by_index, durations, audit, voices = prepare_audio(
+                engine=engine,
+                lines=lines,
+                voices=voices,
+                sample_rate=sample_rate,
+                work=work,
+                slot=slot,
+                workers=args.workers,
+                duration=duration_span,
+                speed_fix=not args.no_speed_fix,
             )
-            with lock:
-                progress["done"] += 1
-                done = progress["done"]
-            if done % 25 == 0 or done == total_lines:
-                print(f"[INFO] slot={slot} stage=tts progress={done}/{total_lines}")
-
-        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-            list(pool.map(synth, range(total_lines)))
+            if not (
+                args.retake_on_audio
+                and not args.from_meta
+                and retakes < 1
+                and audit["coverage"] < COVERAGE_MIN_RATIO
+            ):
+                break
+            retakes += 1
+            print(
+                f"[WARN] slot={slot} stage=retake reason=coverage"
+                f" coverage={audit['coverage'] * 100:.1f}% → 台本を作り直します"
+            )
+            meta, source = resolve_meta(
+                args, config, work, extra_hint=coverage_hint(audit, min_lines, duration_span)
+            )
+            write_meta_copies(meta)
+            save = save_script(meta, source)
+            meta_key = str(save.get("metaKey") or meta_key)
+            log_key = save.get("logKey") or log_key
+            if not args.no_notify:
+                notify_topic_created(config, meta, save, slot, False)
+            lines = meta.get("lines") or []
+            if not lines:
+                raise GenerateError("no_lines", "lines が空です")
+            duration_span = float(meta.get("durationSec") or duration_span)
 
         # 実測した発話長で t を引き直す（重なった声・字幕のズレをここで解消する）
-        samples_by_index = {
-            index: wav_to_mono_int16(wavs[index], sample_rate) for index in range(total_lines)
-        }
-        durations = {
-            index: samples.size / float(sample_rate) for index, samples in samples_by_index.items()
-        }
         retimed_lines, retimed_se, moved, overlapped = retime_timeline(
             lines,
             list(meta.get("se") or []),
             durations,
-            float(meta.get("durationSec") or 0.0),
+            duration_span,
         )
         if overlapped:
             print(
@@ -1719,16 +2003,8 @@ def main(argv: list[str] | None = None) -> int:
             meta = {**meta, "lines": retimed_lines, "se": retimed_se}
             lines = retimed_lines
             # 音声と字幕の基準を一致させるため、台本も直した t で保存し直す（冪等）
-            resave = api.post(
-                "save-script", {"slot": slot, "source": source, "meta": meta}, timeout=120.0
-            )
-            if resave.get("ok") is False:
-                raise GenerateError("save_script_failed", str(resave.get("error") or ""))
-            # 作業ディレクトリ・--meta-out の控えも最新化（--keep-work で中身を確認できるように）
-            retimed_json = json.dumps(meta, ensure_ascii=False, indent=2)
-            (work / "meta.json").write_text(retimed_json, encoding="utf-8")
-            if args.meta_out:
-                Path(args.meta_out).write_text(retimed_json, encoding="utf-8")
+            save_script(meta, source)
+            write_meta_copies(meta)
             print(
                 f"[INFO] slot={slot} stage=retime moved={moved} lines={len(lines)} "
                 f"se={len(retimed_se)}"

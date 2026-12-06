@@ -17,10 +17,20 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from generate import (  # noqa: E402  （scripts/ を import パスに足してから読む）
+    COVERAGE_MIN_RATIO,
     RETIME_MIN_GAP_SEC,
     RETIME_SE_CLEARANCE_SEC,
+    SPEECH_RATE_MIN_CPS,
+    SPEECH_RATE_MIN_SAMPLES,
+    SPEECH_RATE_TARGET_CPS,
+    SPEED_SCALE_MAX,
+    audit_speech,
+    bump_voice_speeds,
     density_target,
+    effective_chars,
+    estimate_speech_sec,
     retime_timeline,
+    speed_is_slow,
 )
 
 FAILED = 0
@@ -76,6 +86,65 @@ def main() -> int:
     # 6. 行数密度（1 時間枠は 78〜138 行、10 分枠は 13〜23 行）
     check("密度（60 分）", density_target(3600.0), (78, 138))
     check("密度（10 分）", density_target(600.0), (13, 23))
+
+    # 7. 発話量の数え方（句読点・記号・空白は数えない）
+    check("effective_chars", effective_chars("……ここ、静かでいいですね。"), 10)
+    check("effective_chars（空）", effective_chars("！？…"), 0)
+
+    # 8. 台本段階の推定（実測 5.24 文字/秒 ≒ SPEECH_RATE_EST_CPS）
+    lines = [
+        {"t": 0.0, "speaker_id": "a", "text": "あ" * 20},
+        {"t": 10.0, "speaker_id": "b", "text": "い" * 32},
+    ]
+    check("推定発話秒", round(estimate_speech_sec(lines, {"a": {"speedScale": 1.0}}), 2), 10.0)
+    # speedScale を上げると同じ文が短くなる（推定にも効く）
+    check(
+        "推定発話秒（speed 1.25）",
+        round(estimate_speech_sec(lines, {"a": {"speedScale": 1.25}, "b": {"speedScale": 1.25}}), 2),
+        8.0,
+    )
+
+    # 9. 実測の検査（速さ・密度・間延び）
+    lines = [
+        {"t": 0.0, "speaker_id": "a", "text": "あ" * 10},
+        {"t": 5.0, "speaker_id": "b", "text": "い" * 10},
+        {"t": 200.0, "speaker_id": "a", "text": "う" * 10},
+    ]
+    durations = {0: 2.0, 1: 2.0, 2: 2.0}
+    audit = audit_speech(lines, durations, 600.0)
+    check("cps（30 文字 / 6 秒）", round(audit["cps"], 2), 5.0)
+    check("coverage（6 秒 / 600 秒）", round(audit["coverage"], 3), 0.01)
+    check("最長の無音（5→200 秒）", round(audit["longest_gap"], 1), 193.0)
+    check("末尾の無音", round(audit["tail_silence"], 1), 398.0)
+    # 3 行だけでは速さを判定しない（1 行の長さに引きずられるため）
+    check("行数不足では判定しない", speed_is_slow(audit), False)
+    # 同じ速さ（5.0 文字/秒）でも行が揃えば「遅い」と判定する
+    slow_lines = [{"t": float(index * 10), "text": "あ" * 10} for index in range(5)]
+    slow_audit = audit_speech(slow_lines, {index: 2.0 for index in range(5)}, 600.0)
+    check("遅い判定（5.0 < MIN）", speed_is_slow(slow_audit), True)
+    check("coverage は下限未満", audit["coverage"] < COVERAGE_MIN_RATIO, True)
+
+    # 10. 速さの自動調整（上限で頭打ち・D1 の値は書き換えない）
+    voices = {"a": {"speakerId": 1, "speedScale": 1.0}, "b": {"speedScale": 1.2}}
+    bumped = bump_voice_speeds(voices, min(1.25, SPEECH_RATE_TARGET_CPS / 5.0))
+    check("speed 1.0 -> 1.2", bumped["a"]["speedScale"], 1.2)
+    check("上限で頭打ち", bumped["b"]["speedScale"], SPEED_SCALE_MAX)
+    check("元の voices は変更しない", voices["a"]["speedScale"], 1.0)
+    check("話者 ID 以外は保つ", bumped["a"]["speakerId"], 1)
+    # まだ遅いときだけ反応する（十分な速さ・行数不足では動かない）
+    fast_lines = [{"t": float(index * 10), "text": "あ" * 10} for index in range(5)]
+    check(
+        "速さが足りていれば調整しない",
+        speed_is_slow(audit_speech(fast_lines, {index: 1.0 for index in range(5)}, 3600.0)),
+        False,
+    )
+    check(
+        "行数が少ないと判定しない",
+        speed_is_slow(audit_speech([{"t": 0, "text": "あ"}], {0: 1.0}, 3600.0)),
+        False,
+    )
+    check("最低行数", SPEECH_RATE_MIN_SAMPLES, 5)
+    check("遅いと判定する下限", SPEECH_RATE_MIN_CPS, 5.5)
 
     if FAILED:
         print(f"\n{FAILED} 件の失敗")

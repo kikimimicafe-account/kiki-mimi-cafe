@@ -32,6 +32,12 @@ SFX_IDEAL = (10, 20)
 # 1 行の長さ（短すぎると相槌だけになり、長すぎると VOICEVOX が間延びする）
 LINE_TEXT_LIMITS = (2, 120)
 LINE_TEXT_IDEAL = (6, 45)
+# 属性名と性別の食い違い（男性キャラに「女子高生」等）は画面にそのまま出るため機械的に見る。
+# 誤検知で枠を落とさないよう警告に留め、--strict（CI）でだけ NG にする。
+GENDER_NG_TERMS = {
+    "male": ("女子", "女性", "彼女", "お母さん", "ママ", "母", "姉", "妹", "主婦", "女の子", "おばさん"),
+    "female": ("男子", "男性", "彼氏", "お父さん", "パパ", "父", "兄", "弟", "男の子", "息子", "おじさん"),
+}
 
 
 def load_sound_keys() -> set[str]:
@@ -68,6 +74,20 @@ def parse_ng_words(args: argparse.Namespace) -> list[str]:
     return [word.strip() for word in re.split(r"[,\n]", raw) if word.strip()]
 
 
+def parse_cast_gender(raw: str | None) -> dict[str, str]:
+    """`--cast-gender young_man=male,plain_woman=female` を辞書にする。"""
+    mapping: dict[str, str] = {}
+    for chunk in (raw or "").split(","):
+        if "=" not in chunk:
+            continue
+        speaker_id, gender = chunk.split("=", 1)
+        speaker_id = speaker_id.strip()
+        gender = gender.strip().lower()
+        if speaker_id and gender in GENDER_NG_TERMS:
+            mapping[speaker_id] = gender
+    return mapping
+
+
 def read_meta(path: str) -> dict:
     raw = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
     parsed = json.loads(raw)
@@ -91,6 +111,10 @@ def main() -> int:
     parser.add_argument("--ng-words-file", help="NG ワードのファイル（JSON 配列 or 1行1語）")
     parser.add_argument("--sound-keys", nargs="*", help="有効な効果音キー（未指定なら audio-engine.js から読む）")
     parser.add_argument("--min-lines", type=int, help="この行数を下回ったら警告する（枠の長さに応じて生成側が渡す）")
+    parser.add_argument(
+        "--cast-gender",
+        help="speaker_id=gender のカンマ区切り（例: young_man=male,plain_woman=female）。属性名の性別整合を見る",
+    )
     parser.add_argument("--strict", action="store_true", help="警告もエラーとして扱う（CI 用）")
     args = parser.parse_args()
 
@@ -142,6 +166,18 @@ def main() -> int:
         labels[speaker_id] = label.strip()
     if len(set(labels.values())) != len(labels):
         warnings.append("同じ属性名が複数のキャストに付いています（聞き分けが難しくなる）")
+
+    # --- 属性名と性別（男性キャラに「女子高生」等が付いていないか）--------
+    cast_gender = parse_cast_gender(args.cast_gender)
+    for speaker_id, label in labels.items():
+        gender = cast_gender.get(speaker_id)
+        if not gender:
+            continue
+        hits = [term for term in GENDER_NG_TERMS[gender] if term in label]
+        if hits:
+            warnings.append(
+                f"attributes[{speaker_id}]（{label}）が性別（{gender}）と合いません（{', '.join(hits)}）"
+            )
 
     # --- lines --------------------------------------------------------
     lines = meta.get("lines")

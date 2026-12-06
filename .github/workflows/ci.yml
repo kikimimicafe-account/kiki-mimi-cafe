@@ -116,7 +116,7 @@ jobs:
         run: |
           python scripts/validate_meta.py --help > /dev/null
           python - <<'PY'
-          import json, subprocess, sys, tempfile, pathlib
+          import json, os, subprocess, sys, tempfile, pathlib
 
           # 正常系: 契約を満たす最小の meta が exit 0 になること
           good = {
@@ -133,15 +133,33 @@ jobs:
           # 異常系: 未定義の効果音キーは exit 1 になること
           bad = json.loads(json.dumps(good))
           bad["se"] = [{"t": 30.2, "sound": "chair_scrape", "label": "椅子を引く音"}]
+          # 属性と性別の食い違い: 警告（非 strict は exit 0 / strict は exit 1）
+          gender = json.loads(json.dumps(good))
+          gender["attributes"]["young_man"] = "女子高生"
 
           tmp = pathlib.Path(tempfile.mkdtemp())
           (tmp / "good.json").write_text(json.dumps(good, ensure_ascii=False), encoding="utf-8")
           (tmp / "bad.json").write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
+          (tmp / "gender.json").write_text(json.dumps(gender, ensure_ascii=False), encoding="utf-8")
 
           good_code = subprocess.run([sys.executable, "scripts/validate_meta.py", "--meta", str(tmp / "good.json")]).returncode
           bad_code = subprocess.run([sys.executable, "scripts/validate_meta.py", "--meta", str(tmp / "bad.json")]).returncode
 
-          print(f"good={good_code} bad={bad_code}")
+          cast = ["--cast-gender", "young_man=male,plain_woman=female"]
+          env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+          gender_run = subprocess.run(
+              [sys.executable, "scripts/validate_meta.py", "--meta", str(tmp / "gender.json"), *cast],
+              capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+          )
+          gender_strict = subprocess.run(
+              [sys.executable, "scripts/validate_meta.py", "--meta", str(tmp / "gender.json"), *cast, "--strict"]
+          ).returncode
+
+          print(f"good={good_code} bad={bad_code} gender={gender_run.returncode} gender_strict={gender_strict}")
           if good_code != 0 or bad_code != 1:
               sys.exit("validate_meta.py の終了コードが想定と違います（good=0 / bad=1 期待）")
+          if gender_run.returncode != 0 or "male" not in gender_run.stdout:
+              sys.exit("属性と性別の食い違いが警告として出ていません")
+          if gender_strict != 1:
+              sys.exit("--strict で属性と性別の食い違いが NG になっていません")
           PY
