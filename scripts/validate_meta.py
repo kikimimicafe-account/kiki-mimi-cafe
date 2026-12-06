@@ -9,6 +9,8 @@
     python scripts/validate_meta.py --meta .tmp/meta.json
     python scripts/validate_meta.py --meta meta.json --ng-words-file seed/ng_words.json
     python scripts/validate_meta.py --meta meta.json --ng-words "差別,ヘイト,死ね"
+    python scripts/validate_meta.py --meta meta.json --phone       # 1人（電話）の枠として屋内SEを見る
+    python scripts/validate_meta.py --meta meta.json --repeat-topics 充電 積読 肉まん
     python scripts/validate_meta.py --meta - --strict        # 標準入力から読む
 
 終了コード: 0 = OK（警告のみ） / 1 = 契約違反あり / 2 = 入力エラー
@@ -39,6 +41,58 @@ GENDER_NG_TERMS = {
     "male": ("女子", "女性", "彼女", "お母さん", "ママ", "主婦", "女の子", "女子高生", "女子大生", "OL"),
     "female": ("男子", "男性", "彼氏", "お父さん", "パパ", "男の子", "男子高生", "男子学生"),
 }
+
+# ---------------------------------------------------------------
+# 構成のチェック（試聴レビューの指摘を機械的に見る）
+# ---------------------------------------------------------------
+# 退場の合図。これ以降にセリフがあると「帰る宣言のあと会話が続く」枠になる。
+# scripts/generate.py の EXIT_SFX と同じ定義（プロンプトの指示と検証を揃える）。
+EXIT_SFX = ("chair_pull", "door_open", "door_close")
+# 屋内の効果音。1 人（電話）の枠＝屋外では鳴らさない（generate.py の INDOOR_SFX と同じ）。
+INDOOR_SFX = (
+    "cup_put",
+    "cup_put_table",
+    "cup_clink",
+    "pour_water",
+    "ice_glass",
+    "page_turn",
+    "typing",
+    "coffee_grinder",
+    "chair_pull",
+    "door_close",
+)
+# 退場の効果音とみなす位置（枠のこの割合以降に鳴ったもの）。途中の入店音と区別する。
+EXIT_SFX_RATIO = 0.85
+EXIT_TALK_GRACE_SEC = 2.0  # 効果音と同時に置いた「あ、すみません」等は許す
+# 効果音の直後に反応（セリフ）があるか。反応が無いと「唐突に鳴った」と聞こえる。
+SE_REACTION_SEC = 8.0
+# 相槌だけの行が何回続いたら単調とみなすか
+BACKCHANNEL_TERMS = (
+    "うん",
+    "うんうん",
+    "へえ",
+    "ふーん",
+    "ふうん",
+    "そう",
+    "そうですね",
+    "そうか",
+    "はい",
+    "え",
+    "あ",
+    "ああ",
+    "なるほど",
+    "たしかに",
+)
+BACKCHANNEL_RUN_LIMIT = 2  # 3 連続から警告（2 連続までは自然）
+# 「……」だけの行（間）の最低数
+PAUSE_TEXT_RE = re.compile(r"^[\s…‥。、，．,.・！？!?ー~〜\-—―:;：；「」『』（）()]*$")
+MIN_PAUSES = 3
+# 「帰る宣言」が早すぎないか（枠のこの割合より前に出たら警告）
+EXIT_ANNOUNCE_TERMS = ("お会計", "帰りましょう", "帰ろうか", "そろそろ行こう", "出ようか", "帰ります")
+EXIT_ANNOUNCE_RATIO = 0.9
+# 使い回しが目立つ話題（1 枠でこの行数を超えたら警告）
+REPEATED_TOPIC_TERMS = ("充電", "積読", "肉まん", "おでん")
+REPEATED_TOPIC_MAX_LINES = 2
 
 
 def load_sound_keys() -> set[str]:
@@ -115,6 +169,16 @@ def main() -> int:
     parser.add_argument(
         "--cast-gender",
         help="speaker_id=gender のカンマ区切り（例: young_man=male,plain_woman=female）。属性名の性別整合を見る",
+    )
+    parser.add_argument(
+        "--phone",
+        action="store_true",
+        help="1人（電話）の枠として見る。屋内の効果音（cup_put 等）が入っていたら警告する",
+    )
+    parser.add_argument(
+        "--repeat-topics",
+        nargs="*",
+        help=f"使い回しを見る話題（未指定なら {'/'.join(REPEATED_TOPIC_TERMS)}）",
     )
     parser.add_argument("--strict", action="store_true", help="警告もエラーとして扱う（CI 用）")
     args = parser.parse_args()
@@ -257,6 +321,104 @@ def main() -> int:
             errors.append(f"se[{index}] の t（{t}）が枠外です（0〜{duration:.0f} 秒）")
     if se and not SFX_IDEAL[0] <= len(se) <= SFX_IDEAL[1]:
         warnings.append(f"se が {len(se)} 個。1時間あたり {SFX_IDEAL[0]}〜{SFX_IDEAL[1]} 個が目安")
+
+    # --- 効果音の位置と反応（唐突に鳴らないか）----------------------------
+    se_items = [item for item in se if isinstance(item, dict)]
+    line_times = [as_number(line.get("t"), 0.0) for line in lines if isinstance(line, dict)]
+
+    # 退場の効果音（枠の終盤の chair_pull / door_open 等）のあとに会話が続く
+    exit_times = [
+        as_number(item.get("t"), 0.0)
+        for item in se_items
+        if str(item.get("sound") or "") in EXIT_SFX
+        and as_number(item.get("t"), 0.0) >= duration * EXIT_SFX_RATIO
+    ]
+    if exit_times and line_times:
+        last_exit = max(exit_times)
+        after = [t for t in line_times if t > last_exit + EXIT_TALK_GRACE_SEC]
+        if after:
+            warnings.append(
+                f"退場の効果音（t={last_exit:.0f}）のあとにセリフが {len(after)} 行あります"
+                "（最後は退場の音で終える）"
+            )
+
+    # 1人（電話）の枠に屋内の効果音が入っていないか（店内か外か分からなくなる）
+    if args.phone:
+        indoor = [
+            f"{item.get('sound')}(t={as_number(item.get('t'), 0):.0f})"
+            for item in se_items
+            if str(item.get("sound") or "") in INDOOR_SFX
+        ]
+        if indoor:
+            warnings.append(
+                "1人（電話）の枠に屋内の効果音があります（"
+                + ", ".join(indoor)
+                + "）。足音・ドア・通知音だけにする"
+            )
+
+    # 鳴った直後に誰も反応していない効果音
+    if line_times:
+        last_line_t = max(line_times)
+        orphans = []
+        for item in se_items:
+            t = as_number(item.get("t"), -1)
+            if t < 0:
+                continue
+            # 退場の音は「最後に鳴って終わる」ので、反応の行が無いのが正しい
+            if str(item.get("sound") or "") in EXIT_SFX and t > last_line_t:
+                continue
+            if not any(t - 1.0 <= line_t <= t + SE_REACTION_SEC for line_t in line_times):
+                orphans.append(f"{item.get('sound')}(t={t:.0f})")
+        if orphans:
+            warnings.append(
+                f"効果音 {len(orphans)} 個がセリフから離れています（{', '.join(orphans[:5])}）。"
+                "鳴った直後に誰かが反応する形にする"
+            )
+
+    # --- 会話の呼吸（相槌の連続・「間」の数）------------------------------
+    line_texts = [str(line.get("text") or "") for line in lines if isinstance(line, dict)]
+    run_term = ""
+    run_len = 0
+    for text in line_texts:
+        bare = re.sub(r"[\s…‥。、，．,.・！？!?ー~〜\-—―:;：；「」『』（）()]", "", text)
+        term = next((word for word in BACKCHANNEL_TERMS if bare == word), "")
+        if term and term == run_term:
+            run_len += 1
+        else:
+            run_term, run_len = term, 1
+        if run_term and run_len == BACKCHANNEL_RUN_LIMIT + 1:
+            warnings.append(f"相槌「{run_term}」が {run_len} 回続いています（単調に聞こえる）")
+            run_term, run_len = "", 0  # 同じ連続で何度も出さない
+
+    pauses = sum(1 for text in line_texts if PAUSE_TEXT_RE.match(text))
+    if line_texts and pauses < MIN_PAUSES:
+        warnings.append(f"「……」だけの行が {pauses} 行（1 枠に {MIN_PAUSES} 回以上ほしい）")
+
+    # --- 「帰る宣言」が早すぎないか -------------------------------------
+    if duration > 0:
+        for line in lines:
+            if not isinstance(line, dict):
+                continue
+            text = str(line.get("text") or "")
+            t = as_number(line.get("t"), 0.0)
+            hit = next((word for word in EXIT_ANNOUNCE_TERMS if word in text), "")
+            if hit and t < duration * EXIT_ANNOUNCE_RATIO:
+                warnings.append(
+                    f"「{hit}」が枠の途中（t={t:.0f}）にあります（会計・退場は最後に一度だけ）"
+                )
+                break
+
+    # --- 使い回しの話題 -------------------------------------------------
+    repeat_terms = [word for word in (args.repeat_topics or []) if word] or list(
+        REPEATED_TOPIC_TERMS
+    )
+    for term in repeat_terms:
+        hits = sum(1 for text in texts if term in text)
+        if hits > REPEATED_TOPIC_MAX_LINES:
+            warnings.append(
+                f"「{term}」が {hits} 行で出てきます"
+                f"（{REPEATED_TOPIC_MAX_LINES} 行まで。使うなら役割を変える）"
+            )
 
     # --- NG ワード（プロンプトの禁止事項の二重チェック）------------------
     ng_words = parse_ng_words(args)

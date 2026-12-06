@@ -132,6 +132,34 @@ TAIL_SILENCE_WARN_SEC = 60.0
 # 長い枠を 1 回の生成で作らせると山になるため、この分数ずつに分けて作る。
 CHUNK_MINUTES = 15.0
 CHUNK_MAX = 6
+# --- 台本の構成（逆算）と効果音の役割 -------------------------------------
+# 退場の合図になる効果音。これを置いたあとに新しい話題を足させない
+# （validate_meta.py も同じ定義で「退場の音のあとにセリフがある」を警告する）。
+EXIT_SFX = ("chair_pull", "door_open", "door_close")
+# 入店の合図。客が増えた情報なので、聞き手役が一度反応する。
+ENTRANCE_SFX = ("door_open", "door_bell")
+# 屋内の効果音。1 人（電話）の枠＝屋外では鳴らさない。
+# 実測の 19:00 電話枠は「今ちょうど店を出るところ」と言いながら cup_put /
+# page_turn が鳴り、店内に居るのか歩いているのか分からなくなっていた。
+INDOOR_SFX = (
+    "cup_put",
+    "cup_put_table",
+    "cup_clink",
+    "pour_water",
+    "ice_glass",
+    "page_turn",
+    "typing",
+    "coffee_grinder",
+    "chair_pull",
+    "door_close",
+)
+# 1 人枠を「電話（屋外）」とみなすかの手がかり。cast が 1 人なら相手
+# （電話の相手・マスター）は cast に居ない＝台詞を書けないため、原則は電話。
+# 役割やお題にこの語があれば「店内の独り言」として扱う（屋内 SE を許可）。
+PHONE_INDOOR_HINTS = ("常連", "マスター", "店内", "独り言", "ひとりごと")
+# 使い回しが目立つ話題（実際の出力で繰り返されたもの）。1 枠での行数に上限を置く。
+REPEATED_TOPIC_TERMS = ("充電", "積読", "肉まん", "おでん")
+REPEATED_TOPIC_MAX_LINES = 2
 # --rebuild（台本からの音声復元）で使う書き出し設定（通常生成の既定と同じ）
 REBUILD_BITRATE_KBPS = 64
 REBUILD_CHANNELS = 1
@@ -740,6 +768,170 @@ def season_hint(season: dict) -> str:
     return "\n".join(lines)
 
 
+def is_phone_slot(config: dict) -> bool:
+    """1 人枠を「電話（屋外）」として書くかどうか。
+
+    効果音の可否が変わるため、生成側（プロンプト）と検証側（validate_meta.py
+    --phone）で同じ判定を使う。cast が 1 人なら相手（電話の相手・マスター）は
+    cast に居ない＝台詞を書けないので、原則は電話。役割やお題に「常連」
+    「マスター」等がある枠だけ店内の独り言として扱う。
+    """
+    cast = [m for m in (config.get("cast") or []) if isinstance(m, dict) and m.get("id")]
+    if len(cast) != 1:
+        return False
+    prompt_config = config.get("config") or {}
+    plan = config.get("plan") or {}
+    haystack = " ".join(
+        str(value)
+        for value in (
+            cast[0].get("roleHint"),
+            prompt_config.get("theme"),
+            prompt_config.get("brief"),
+            prompt_config.get("scriptText"),
+            plan.get("theme"),
+            plan.get("brief"),
+        )
+        if value
+    )
+    return not any(hint in haystack for hint in PHONE_INDOOR_HINTS)
+
+
+def plan_hint(duration: float, phone: bool = False) -> str:
+    """1 枠の「逆算構成」（関係・きっかけ・山場・退場を先に決める）を指示する。
+
+    試聴レビューでは ①終わり方が決まっていない ②二人の関係と「今日これを話す
+    理由」が無い ③会話のリズムが一定、の 3 つが根で、話題の使い回しや効果音の
+    唐突さはその症状だった。台詞より先に「退場」を固定させる。
+    """
+    span = max(60.0, float(duration))
+    intro = span * 0.08
+    turn = span * 0.75
+    outro = span * 0.92
+    lines = [
+        "【この枠の設計（台詞より先に決める・決めた内容は出力に含めない）】",
+        "- 書き始める前に次の 4 点を決める。うち「関係」と「きっかけ」だけを sceneNote の"
+        " 1 文に圧縮し、「山場」と「退場」は台詞と効果音で表す。",
+        "  1. 関係: 誰と誰か／どれくらいの距離感か（呼び方も決め、枠内で変えない）",
+        "  2. きっかけ: なぜ今日、この店で、この話をするのか（用事を 1 つ）",
+        "  3. 山場: 枠の中で 1 回だけ動く瞬間（打ち明け・勘違い・決断）。大げさにしない",
+        "  4. 退場: どの台詞とどの効果音で終わるか（先に固定する）",
+        f"- 時間配分: 0〜{intro / 60:.0f} 分 入店・着席・注文（あいさつと天気はここで終える）→ "
+        f"{intro / 60:.0f}〜{turn / 60:.0f} 分 本題（山場は 1 回）→ "
+        f"{turn / 60:.0f}〜{outro / 60:.0f} 分 余韻 → "
+        f"{outro / 60:.0f}〜{span / 60:.0f} 分 退場（新しい話題を出さない）",
+        "- 天気・寒さ・温かさは冒頭の 1 往復まで。そのあとは具体的な出来事（用事・人・"
+        "予定・小さな失敗）を話す。「寒い→息が白い→襟を立てる」のような言い換えを続けない。",
+        "- 「お会計にしよう」「そろそろ帰ろう」は枠の最後（92% 以降）に一度だけ。"
+        "それより前に言ったら、そのあとは退場の動作だけを書く。",
+    ]
+    if phone:
+        lines.append(
+            "- この枠は電話。相手はこの店に居ない。退場は「歩きながら→鍵→自宅のドア」で終える。"
+        )
+    return "\n".join(lines)
+
+
+def relationship_hint(cast_size: int, phone: bool = False) -> str:
+    """関係と「今日この話をする理由」の作り方（型と温度差）を指示する。"""
+    lines = [
+        "【関係と「今日話す理由」】",
+        "- 「友達」で終わらせない。関係（元同僚／姉と弟／先輩と後輩／幼なじみ／常連とマスター）と"
+        "呼び方を決め、枠内で変えない。関係は会話の中で自然に分かるようにする（説明しない）。",
+        "- 二人のあいだに温度差を 1 つ作る（片方だけ知っている・言い出せない・誤解している・"
+        "言ったことを後悔している）。全員が同じことを知っている状態から始めない。",
+        "- 今日この店に来た用事を 1 つ決め、枠の途中で必ず進める（告げる・渡す・聞く・謝る）。"
+        "最後まで引っぱらない。",
+    ]
+    if cast_size >= 2:
+        lines.append(
+            "- 片方が聞き役に固定されないよう、話す量を入れ替える（相手の話に乗る行を必ず入れる）。"
+        )
+    if cast_size >= 3:
+        lines.append(
+            "- 3 人以上は「二人の話＋同席者」の形にする。同席者は茶化す・はやし立てる・話をずらす役で、"
+            "全員が同じ方向に同意しない。",
+        )
+    lines.append(
+        "- cast に居ない人物（マスター・店員・電話の相手・家族）は speaker_id を持てないので台詞を書かない。"
+        '気配は se の label で表す（例: label: "マスターがカップを拭く音"）。'
+    )
+    if phone:
+        lines.append(
+            "- 電話の相手の声は書けない。相手の返事は、こちらが「うん」「……」「え、いつ？」と"
+            "受ける形で見せる（相手の台詞を地の文にしない）。"
+        )
+    return "\n".join(lines)
+
+
+def rhythm_hint() -> str:
+    """会話の「呼吸」（長さの差・相槌の種類・言い換えの禁止・間）を指示する。"""
+    return "\n".join(
+        [
+            "【会話の呼吸（単調にしない）】",
+            "- 1 往復の長さを不揃いにする（長い説明 → 短い相槌 → 「……」→ また長い）。"
+            "同じくらいの長さの台詞を 3 回続けない。",
+            "- 相槌を毎回同じにしない。受け流し（へえ／ふーん）・聞き返し（え、いつ？）・"
+            "ズラし（それより、さっきの）・言いよどみ（いや、まあ、その）・沈黙（「……」）を混ぜる。"
+            "同じ相槌を 3 回続けない。",
+            "- 相手の言葉を受けて、少しズレた反応を返す（「もらい物」→「先輩が『もらい物』って言うの、"
+            "珍しいなって」）。噛み合いすぎた相槌は台本っぽく聞こえる。",
+            "- 感想の言い換えを続けない。次の台詞には新しい情報か感情の変化を必ず 1 つ入れる。",
+            "- 「間」は無音ではなく、記号だけの行（「……」）か効果音で作る。1 枠に 3 回以上。",
+        ]
+    )
+
+
+def sfx_hint(phone: bool = False) -> str:
+    """効果音の置き方（動作に紐づける・鳴ったら反応する・退場の音で終える）。"""
+    lines = [
+        "【効果音の置き方（唐突にしない）】",
+        "- 効果音は動作に紐づける（置く・めくる・立つ・歩く・ドア）。思いつきで置かない。",
+        "- 効果音を置いたら、直後の 1〜2 行で誰かが反応する（「今の、常連さんかな」"
+        "「あ、すみません」）。反応させたくないなら、その効果音を置かない。",
+        "- 入店の効果音（door_open / door_bell）は「客が増えた」という情報。"
+        "会話の腰を折る一言を一度入れる。",
+        f"- 退場の効果音（{' → '.join(EXIT_SFX)}）を置いたら、そのあとに新しい話題を出さない。",
+        "- 同じ効果音を短い間に連続で置かない（金属音の連打は耳につく）。",
+    ]
+    if phone:
+        lines += [
+            "- この枠は電話（屋外）。屋内の効果音（" + ", ".join(INDOOR_SFX) + "）は使わない。",
+            "- 使えるのは footsteps / door_open（自宅のドア）/ door_bell / phone_vibrate。"
+            "風・信号待ち・鍵の気配は se の label で補う（専用の音は無い）。",
+        ]
+    return "\n".join(lines)
+
+
+def rotation_hint(recent: list[dict]) -> str:
+    """直近の枠（空気感）と使い回しやすい話題を渡し、同じ切り口を避けさせる。
+
+    `recent` は /internal/next-slot-config が返す直近 3 枠の sceneNote（新しい順）。
+    API が返さない（古い API・ローカル実行）場合は空リストで呼ぶ。
+    """
+    scenes = [
+        (str(item.get("slot") or ""), str(item.get("sceneNote") or "").strip())
+        for item in recent
+        if isinstance(item, dict) and str(item.get("sceneNote") or "").strip()
+    ]
+    lines = ["【直近の枠と重ならないようにする】"]
+    if scenes:
+        lines.append("- 直近の枠（新しい順）:")
+        for slot, note in scenes[:3]:
+            lines.append(f"  - {slot}: {note}")
+        lines.append(
+            "- 直近と同じ関係・同じ組み合わせ・同じ話の切り口を繰り返さない"
+            "（別の客が別の用事で来ている、という前提で書く）。"
+        )
+    lines.append(
+        "- 使い回しが目立つ話題: "
+        + "／".join(REPEATED_TOPIC_TERMS)
+        + f"。使うなら枠内で {REPEATED_TOPIC_MAX_LINES} 行まで、かつ役割を変える"
+        "（雑談 → 伏線／思い出／関係性の話）。"
+    )
+    lines.append("- この枠で新しい話題の種を最低 1 つ入れる（【話題の種】から選ぶ）。")
+    return "\n".join(lines)
+
+
 def build_prompt(
     config: dict, include_timeline: bool = True, duration: float | None = None
 ) -> str:
@@ -794,6 +986,11 @@ def build_prompt(
 
     sections = [prompt]
 
+    # 構成・関係・呼吸（試聴レビューの 3 つの根: 終わりが決まらない／関係が無い／
+    # リズムが一定）。台詞より先に構造を決めさせるため、キャスト・文体の直後に置く。
+    span_sec = duration if duration else to_float(config.get("durationSec"), 3600.0)
+    phone_slot = is_phone_slot(config)
+
     if cast_lines:
         sections.append(
             "【登場人物】\n"
@@ -806,12 +1003,18 @@ def build_prompt(
         )
     if style:
         sections.append(f"【文体ルール】\n{style}")
+    sections.append(plan_hint(span_sec, phone_slot))
+    sections.append(relationship_hint(len(cast), phone_slot))
+    sections.append(rhythm_hint())
     if topics:
         sections.append(f"【話題の種（この中から選ぶ・全部使わなくてよい）】\n{topics}")
     # 季節感（月・行事）。話題の種と並べて早い段階で効かせる。
     season_block = season_hint(season)
     if season_block:
         sections.append(season_block)
+    # 直近の枠（API が返す sceneNote）と重ならないようにする（話題の使い回し対策）。
+    recent = config.get("recent")
+    sections.append(rotation_hint(recent if isinstance(recent, list) else []))
     # 枠プラン（slot_plans）による差し込み。台本指定があればお題より優先する。
     if script_text:
         sections.append(
@@ -830,6 +1033,8 @@ def build_prompt(
         sections.append(theme_block)
     if ng_words:
         sections.append(f"【禁止（セリフ・sceneNote に含めない）】\n{ng_words}")
+    # 効果音のルールはキー一覧の直前に置く（どの音を・どこに・鳴ったら何をする）。
+    sections.append(sfx_hint(phone_slot))
     if sound_keys:
         sections.append(f"【効果音キー（se[].sound はこの中からのみ）】\n{', '.join(sound_keys)}")
     if example:
@@ -840,9 +1045,7 @@ def build_prompt(
     if notes:
         sections.append("【注意】\n" + "\n".join(f"- {note}" for note in notes))
     if include_timeline:
-        sections.append(
-            timeline_hint(duration if duration else to_float(config.get("durationSec"), 3600.0))
-        )
+        sections.append(timeline_hint(span_sec))
     sections.append(SYSTEM_HINTS)
     return "\n\n".join(sections)
 
@@ -1170,6 +1373,51 @@ def estimate_speech_sec(lines: list[dict], voices: dict[str, dict] | None = None
     return sum(estimate_line_sec(line, voices) for line in lines)
 
 
+def _remap_se_along(
+    se: list[dict],
+    lines: list[dict],
+    laid: list[dict],
+    lengths: list[float],
+    duration: float,
+) -> list[dict]:
+    """効果音を「何行目の後ろで鳴ったか」だけ保って置き直す（lay_out_timeline 用）。
+
+    `lay_out_timeline` は lines[].t をすべて書き換えるが、se[].t を元のまま残すと
+    台詞との対応が崩れ、効果音が文脈と無関係な位置で鳴る（「効果音が唐突」の一因）。
+    ここでは元の並びで「何行目の後ろか」を数え、置き直したあとの同じ行間へ移す。
+    行間の終わり（次の台詞の直前）へ寄せるので、鳴った直後の行が反応として続く。
+    """
+    if not se or not laid or duration <= 0:
+        return se
+    old_times = [to_float(line.get("t"), 0.0) for line in lines]
+    out: list[dict] = []
+    used: list[float] = []
+    for item in sorted(se, key=lambda entry: to_float(entry.get("t"), 0.0)):
+        entry = dict(item)
+        t = to_float(item.get("t"), 0.0)
+        before = sum(1 for old in old_times if old <= t)  # 何行目の後ろで鳴ったか
+        if before <= 0:
+            pos = laid[0]["t"] - 2.0
+        elif before >= len(laid):
+            pos = laid[-1]["t"] + lengths[-1] + 1.0
+        else:
+            gap_start = laid[before - 1]["t"] + lengths[before - 1]
+            gap_end = laid[before]["t"]
+            gap = max(0.0, gap_end - gap_start)
+            # 「鳴った直後に誰かが反応する」形にしたいので、次の台詞の直前へ寄せる。
+            pos = gap_end - min(1.5, gap * 0.4) if gap > 0 else gap_end
+        # 同じ行間へ複数入るときは少しずつ後ろへずらす（重ねて鳴らさない）
+        for previous in used:
+            if abs(pos - previous) < 0.4:
+                pos = previous + 0.6
+        pos = round(max(0.0, min(pos, duration)), 2)
+        used.append(pos)
+        entry["t"] = pos
+        out.append(entry)
+    out.sort(key=lambda entry: to_float(entry.get("t"), 0.0))
+    return out
+
+
 def lay_out_timeline(
     lines: list[dict],
     se: list[dict],
@@ -1182,7 +1430,8 @@ def lay_out_timeline(
     モデルは「11 行喋って 277 秒黙る」山を作る（実測 2026-12-07T06:00 は 1 時間に
     9 個）。ここでは発話長を推定して全行を枠へ並べ直し、**行間の無音を上限
     `max_gap` に収める**。余った時間は短い間へ均等に配り、足りなければ詰める。
-    会話の往復（細かい間合い）はそのまま残る。
+    会話の往復（細かい間合い）はそのまま残る。効果音は行の並びに追従させる
+    （`_remap_se_along`。se を元の t のまま残すと台詞と無関係な位置で鳴る）。
 
     戻り値は (lines, se, 置き直した後の最長の無音)。
     """
@@ -1228,7 +1477,7 @@ def lay_out_timeline(
         if index < len(gaps):
             worst = max(worst, gaps[index])
             cursor += lengths[index] + gaps[index]
-    return out, se, worst
+    return out, _remap_se_along(se, lines, out, lengths, span), worst
 
 
 def audit_speech(
@@ -1440,6 +1689,7 @@ def validate_meta_file(
     strict: bool = False,
     min_lines: int | None = None,
     cast_gender: str | None = None,
+    phone: bool = False,
 ) -> None:
     cmd = [sys.executable, str(VALIDATE_SCRIPT), "--meta", str(meta_path)]
     if ng_words:
@@ -1448,11 +1698,19 @@ def validate_meta_file(
         cmd += ["--min-lines", str(int(min_lines))]
     if cast_gender:
         cmd += ["--cast-gender", cast_gender]
+    if phone:
+        cmd.append("--phone")
     if strict:
         cmd.append("--strict")
     result = subprocess.run(
         cmd, capture_output=True, text=True, encoding="utf-8", errors="replace"
     )
+    # 警告の本文はセリフを含むので出さない。件数だけ残して傾向を見る。
+    warnings = sum(
+        1 for line in (result.stdout or "").splitlines() if line.strip().startswith("[WARN]")
+    )
+    if warnings:
+        print(f"[INFO] validate warnings={warnings}（内容はセリフを含むため出しません）")
     if result.returncode != 0:
         # 出力にはセリフが含まれうるので、内容はログに出さない
         raise GenerateError(
@@ -1848,6 +2106,7 @@ def resolve_meta(
     min_lines, _max_lines = density_target(duration)
     cast_gender = cast_gender_arg(config)
     voices = voice_map(config)
+    phone_slot = is_phone_slot(config)
 
     def write_and_validate(meta: dict) -> dict:
         meta_path.write_text(
@@ -1859,6 +2118,7 @@ def resolve_meta(
             strict=args.strict_validate,
             min_lines=min_lines,
             cast_gender=cast_gender,
+            phone=phone_slot,
         )
         return meta
 

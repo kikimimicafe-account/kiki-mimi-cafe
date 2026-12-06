@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from generate import (  # noqa: E402  （scripts/ を import パスに足してから読む）
     COVERAGE_MIN_RATIO,
+    INDOOR_SFX,
     LINE_CHARS_MAX,
     LINE_CHARS_MIN,
     LINE_GAP_TARGET_SEC,
@@ -40,9 +41,15 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     effective_chars,
     estimate_line_sec,
     estimate_speech_sec,
+    is_phone_slot,
     lay_out_timeline,
     merge_chunks,
+    plan_hint,
+    relationship_hint,
     retime_timeline,
+    rhythm_hint,
+    rotation_hint,
+    sfx_hint,
     speed_is_slow,
     timeline_hint,
 )
@@ -260,6 +267,73 @@ def main() -> int:
         True,
     )
     check("462 行なら最後まで喋る", dense_laid[-1]["t"] > 3500.0, True)
+
+    # 14. 効果音も行と一緒に置き直す（鳴った直後に反応できる位置へ）
+    #     lay_out_timeline は lines[].t を全部書き換えるので、se[].t を残すと
+    #     台詞と無関係な位置で鳴る（「効果音が唐突」の一因）。
+    lines = [
+        {"t": 0.0, "speaker_id": "a", "text": "あ" * 20},
+        {"t": 6.0, "speaker_id": "a", "text": "い" * 20},
+        {"t": 12.0, "speaker_id": "a", "text": "う" * 20},
+    ]
+    se = [
+        {"t": 0.2, "sound": "cup_put"},
+        {"t": 7.0, "sound": "page_turn"},
+        {"t": 9.9, "sound": "door_open"},
+    ]
+    laid_lines, laid_se, _worst = lay_out_timeline(lines, se, 60.0, {"a": {"speedScale": 1.0}})
+    check(
+        "効果音の順序は保つ",
+        [item["sound"] for item in laid_se],
+        ["cup_put", "page_turn", "door_open"],
+    )
+    check("効果音は枠内", all(0.0 <= item["t"] <= 60.0 for item in laid_se), True)
+    check(
+        "効果音は担当の行の手前へ",
+        [item["t"] < line["t"] for item, line in zip(laid_se, [laid_lines[1], laid_lines[2], laid_lines[2]])],
+        [True, True, True],
+    )
+    check("効果音は重ならない", len({item["t"] for item in laid_se}), 3)
+    check("se の入力は変更しない", [item["t"] for item in se], [0.2, 7.0, 9.9])
+    check("se が空なら空で返す", lay_out_timeline(lines, [], 60.0, {"a": {"speedScale": 1.0}})[1], [])
+
+    # 15. プロンプトの構成ルール（試聴レビュー: 逆算構成・関係・呼吸・効果音）
+    design = plan_hint(3600.0, False)
+    check(
+        "4行メモ（関係・きっかけ・山場・退場）",
+        all(word in design for word in ("関係", "きっかけ", "山場", "退場")),
+        True,
+    )
+    check("時間配分に退場を明示", "分 退場（新しい話題を出さない）" in design, True)
+    relation = relationship_hint(2, False)
+    check("関係の温度差", "温度差" in relation, True)
+    check("cast に居ない人物の台詞を禁じる", "speaker_id を持てない" in relation, True)
+    check("相槌の種類を列挙", "聞き返し" in rhythm_hint(), True)
+    check("効果音は反応させる", "直後の 1〜2 行で誰かが反応" in sfx_hint(False), True)
+    check("電話枠は屋内SEを禁止", all(key in sfx_hint(True) for key in INDOOR_SFX), True)
+    check(
+        "直近の枠をプロンプトに載せる",
+        "2026-12-06T21:00: 夜の店内" in rotation_hint([{"slot": "2026-12-06T21:00", "sceneNote": "夜の店内"}]),
+        True,
+    )
+    check(
+        "直近が空でも話題のルールは出す",
+        "使い回しが目立つ話題" in rotation_hint([]),
+        True,
+    )
+    # 1人枠＝原則は電話（相手が cast に居ない）。「常連」等があれば店内扱い。
+    single = [{"id": "young_man", "name": "若い男性", "roleHint": "一人電話向き"}]
+    check("1人枠は電話", is_phone_slot({"cast": single, "config": {}}), True)
+    check(
+        "1人枠（常連）は店内",
+        is_phone_slot({"cast": single, "config": {"theme": "常連がマスターに話しかける"}}),
+        False,
+    )
+    check(
+        "2人枠は電話ではない",
+        is_phone_slot({"cast": single + [{"id": "plain_woman", "name": "女性"}], "config": {}}),
+        False,
+    )
 
     if FAILED:
         print(f"\n{FAILED} 件の失敗")

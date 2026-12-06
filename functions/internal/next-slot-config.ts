@@ -52,6 +52,17 @@ interface TtsSettings {
   channels: number;
 }
 
+interface RecentSceneRow {
+  slot: string;
+  scene_note: string | null;
+}
+
+/** 生成側へ渡す「直近の枠の空気感」（台本本文は渡さない） */
+interface RecentScene {
+  slot: string;
+  sceneNote: string | null;
+}
+
 const DEFAULT_TTS: TtsSettings = { format: 'mp3', bitrateKbps: 64, channels: 1 };
 
 export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
@@ -151,6 +162,21 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       .bind(slot)
       .first<{ cast_ids: string }>();
 
+    // 直近の枠の空気感（sceneNote だけ）。生成側は「同じ関係・同じ話の切り口を
+    // 繰り返さない」ための材料に使う。台本本文・プロンプトは返さない。
+    // テーブル未作成や一時障害でも生成を止めない（空で続行する）。
+    let recent: RecentScene[] = [];
+    try {
+      const rows = await env.DB.prepare(
+        "SELECT slot, scene_note FROM slot_scripts WHERE slot < ? AND COALESCE(scene_note, '') <> '' ORDER BY slot DESC LIMIT 3"
+      )
+        .bind(slot)
+        .all<RecentSceneRow>();
+      recent = (rows.results ?? []).map((row) => ({ slot: row.slot, sceneNote: row.scene_note }));
+    } catch {
+      recent = [];
+    }
+
     const characters = await env.DB.prepare(
       'SELECT id, display_name, gender, age_group, role_hint, attribute_hint, voicevox_speaker_id, voicevox_style_id, ' +
         'voicevox_credit_name, speed_scale, intonation_scale, volume_scale, persona_prompt ' +
@@ -188,6 +214,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       maintenance: false,
       // 枠プラン（テーマ／台本）。休止は上で早期 return 済みなのでここでは null か theme/script。
       plan: plan ? serializePlan(plan) : null,
+      // 直近 3 枠の sceneNote（新しい順）。生成側は重複回避にだけ使う。
+      recent,
       sponsor: sponsor
         ? { mp3Key: sponsor.r2_mp3_key, jsonKey: sponsor.r2_json_key, prLabel: sponsor.pr_label }
         : null,
