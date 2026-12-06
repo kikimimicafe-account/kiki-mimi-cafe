@@ -65,6 +65,11 @@ except ImportError:  # pragma: no cover - 依存関係の案内は main() で出
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VALIDATE_SCRIPT = REPO_ROOT / "scripts" / "validate_meta.py"
 
+# Cloudflare の Browser Integrity Check（BIC）は既定の UA `Python-urllib/3.x` を
+# 403（error code: 1010）で遮断する。遮断されると 403 が返り、以前はそれを
+# 「INTERNAL_TOKEN 不一致」と誤って報告していた。必ず識別可能な UA を送る。
+USER_AGENT = "kikimimi-pipeline/1.0 (+https://github.com/kikimimicafe-account/kiki-mimi-cafe)"
+
 DEFAULT_SAMPLE_RATE = 24000
 CHUNK_SECONDS = 30
 TARGET_PEAK = 0.95
@@ -144,6 +149,8 @@ def http_request(
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(url, data=data, method=method)
+    # 既定 UA は Cloudflare に 403 で弾かれるため必ず上書きする（headers で更に上書き可）
+    request.add_header("user-agent", USER_AGENT)
     if data is not None:
         request.add_header("content-type", "application/json; charset=utf-8")
     for key, value in (headers or {}).items():
@@ -366,9 +373,58 @@ class InternalApi:
                 timeout=timeout,
             )
         except ApiError as err:
-            if err.status in (401, 403):
+            if err.status == 401:
                 raise GenerateError("unauthorized", "INTERNAL_TOKEN が一致しません") from None
+            if err.status == 403:
+                # Cloudflare の BIC / WAF / Bot Fight Mode による遮断。
+                # トークンとは無関係なので unauthorized と混ぜない。
+                raise GenerateError(
+                    "edge_blocked",
+                    "Cloudflare が 403 で遮断しました（"
+                    + (err.detail or "body なし")
+                    + "）。User-Agent / Browser Integrity Check / WAF ルールを確認してください",
+                ) from None
             raise GenerateError(f"api_{endpoint}_{err.status}", err.detail) from None
+
+
+def self_check(args: argparse.Namespace) -> int:
+    """本番 API との疎通だけを確認する（生成はしない）。
+
+    `generate.py` と同じ http_request / 同じ UA で叩くので、失敗の原因を
+    「トークン不一致（401）」と「Cloudflare の遮断（403）」に切り分けられる。
+    `/internal/save-script` は 認証 → ボディ検証 の順なので、空ボディで
+    4xx（invalid_slot）が返れば「認証は通った」と判定できる（DB 書き込みなし）。
+    """
+    print(f"[INFO] self-check ua={USER_AGENT}")
+    try:
+        site = args.site_base_url or require_env("SITE_BASE_URL")
+        token = require_env("INTERNAL_TOKEN")
+    except GenerateError as err:
+        print(f"[ERROR] self-check status=failed code={err.code} detail={err.detail}")
+        return 1
+    print(f"[INFO] self-check site={site} token_len={len(token)}")
+
+    api = InternalApi(site, token)
+    try:
+        api.post("save-script", {}, timeout=30.0)
+    except GenerateError as err:
+        if err.code == "unauthorized":
+            print(
+                "[ERROR] self-check status=failed code=unauthorized "
+                "detail=INTERNAL_TOKEN が本番（Pages の環境変数）と一致しません"
+            )
+            return 1
+        if err.code == "edge_blocked":
+            print(f"[ERROR] self-check status=failed code=edge_blocked detail={err.detail}")
+            return 1
+        # 認証は通っている（ボディ検証で 4xx）＝疎通 OK
+        if err.code.startswith("api_save-script_4"):
+            print(f"[OK] self-check 認証成功（アプリが 4xx を返しました: {err.code}）")
+            return 0
+        print(f"[ERROR] self-check status=failed code={err.code} detail={err.detail}")
+        return 1
+    print("[OK] self-check 認証成功（アプリが 2xx を返しました）")
+    return 0
 
 
 def fetch_config(api: InternalApi, slot: str | None) -> dict:
@@ -900,6 +956,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--from-meta", help="Gemini を使わず、この meta JSON から音声を作る（ローカル検証用）"
     )
     parser.add_argument("--site-base-url", help="SITE_BASE_URL を上書き（既定: .env の値）")
+    parser.add_argument(
+        "--self-check",
+        action="store_true",
+        help="本番 API との疎通（INTERNAL_TOKEN・UA 遮断）だけを確認する。生成しない",
+    )
     parser.add_argument("--voicevox-url", help="VOICEVOX ENGINE の URL（既定: VOICEVOX_ENGINE_URL）")
     parser.add_argument("--model", help="Gemini モデル（既定: GEMINI_MODEL）")
     parser.add_argument("--local-r2", action="store_true", help="wrangler r2 object put --local")
@@ -971,6 +1032,9 @@ def resolve_meta(args: argparse.Namespace, config: dict, work: Path) -> tuple[di
 def main(argv: list[str] | None = None) -> int:
     load_dotenv(REPO_ROOT / ".env")
     args = parse_args(list(argv) if argv is not None else sys.argv[1:])
+
+    if args.self_check:
+        return self_check(args)
 
     api: InternalApi | None = None
     slot: str | None = args.slot
