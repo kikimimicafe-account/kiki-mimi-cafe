@@ -76,6 +76,8 @@ TARGET_PEAK = 0.95
 MIN_GAP_SEC = 0.05
 MAX_TEXT_LEN = 400
 META_MAX_BYTES = 512 * 1024
+# 最後のセリフが枠のこの割合より前なら「冒頭に固まっている」とみなして再配置する
+MIN_COVERAGE_RATIO = 0.55
 
 
 # =========================================================
@@ -485,6 +487,30 @@ GEMINI_MODEL_FALLBACKS = (
 SYSTEM_HINTS = "出力は JSON オブジェクト1つだけ。前後に説明文・見出し・コードフェンスを付けない。"
 
 
+def timeline_hint(duration: float) -> str:
+    """`t` を枠全体へ散らす指示（モデルが冒頭に固めるのを防ぐ）。
+
+    実測: gemini-3.5-flash-lite は 1 時間枠に対して 25 行を t=12〜135 秒へ
+    固めて返すことがあり、そのまま 3600 秒へ引き伸ばすと残り 57 分が無音になる。
+    契約メモだけでは効かないため、プロンプト側でも秒数の置き方を明示する。
+    """
+    duration = max(60.0, float(duration))
+    minutes = duration / 60.0
+    low = max(6, int(round(minutes * 0.8)))
+    high = max(low + 4, int(round(minutes * 1.6)))
+    marks = [round(duration * ratio) for ratio in (0.25, 0.5, 0.75)]
+    return (
+        "【タイムコード（最重要）】\n"
+        f"- lines[].t と se[].t は枠の先頭からの絶対秒（0〜{duration:.0f}）。0 秒から始めない。\n"
+        f"- 会話は枠全体に散らす。最初の行は 5〜60 秒、最後の行は {duration * 0.85:.0f}〜{duration:.0f} 秒に置く。\n"
+        f"- 小話を 3〜4 本に分け、枠を時間で区切って配置する（目安: 0〜{marks[0]} / "
+        f"{marks[0]}〜{marks[1]} / {marks[1]}〜{marks[2]} / {marks[2]}〜{duration:.0f} 秒）。\n"
+        f"- 行数の目安は {duration:.0f} 秒あたり {low}〜{high} 行。前半に固めない。\n"
+        f"- se も枠全体に散らし、1 本の小話に 2〜5 個ずつ置く。\n"
+        "- 枠の終盤（最後の 10%）にも一言か効果音を置き、無音で終わらせない。"
+    )
+
+
 def build_prompt(config: dict) -> str:
     """basePrompt のプレースホルダを差し込み、キャストと出力契約を足す。"""
     prompt_config = config.get("config") or {}
@@ -566,6 +592,7 @@ def build_prompt(config: dict) -> str:
         )
     if notes:
         sections.append("【注意】\n" + "\n".join(f"- {note}" for note in notes))
+    sections.append(timeline_hint(to_float(config.get("durationSec"), 3600.0)))
     sections.append(SYSTEM_HINTS)
     return "\n\n".join(sections)
 
@@ -745,6 +772,41 @@ def load_meta_file(path: Path) -> dict:
     return raw
 
 
+def spread_timeline(
+    lines: list[dict], se: list[dict], duration: float
+) -> tuple[list[dict], list[dict], float]:
+    """会話が枠の前半に固まったとき、相対リズムを保ったまま枠全体へ再配置する。
+
+    プロンプトで散らすよう指示しても、モデルが 1 時間枠に対して数十秒へ固めた
+    回答を返すことがある。そのまま 3600 秒へ引き伸ばすと残りが無音になるため、
+    最後の行が枠の 55% より前なら、先頭の余白と末尾の余白を残して線形に伸ばす。
+    戻り値の scale が 0 以外なら「再配置した」ことを意味する。
+    """
+    if not lines or duration <= 0:
+        return lines, se, 0.0
+
+    last = float(lines[-1].get("t") or 0.0)
+    if last >= duration * MIN_COVERAGE_RATIO:
+        return lines, se, 0.0
+
+    first = float(lines[0].get("t") or 0.0)
+    head = min(45.0, duration * 0.02)
+    tail = min(90.0, duration * 0.03)
+    target = max(duration - tail, head + 1.0)
+    # 先頭の行は head に、最後の行は target に来るよう線形に伸ばす
+    scale = max(0.0, target - head) / max(last - first, 1.0)
+
+    def remap(value: object) -> float:
+        offset = max(0.0, to_float(value, 0.0) - first)
+        return round(min(duration, head + offset * scale), 2)
+
+    for line in lines:
+        line["t"] = remap(line.get("t"))
+    for item in se:
+        item["t"] = remap(item.get("t"))
+    return lines, se, scale
+
+
 def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -> dict:
     """cast / attributes / lines / se を契約の形へ整える（厳密判定は validate_meta.py）。"""
     cast = [m for m in (config.get("cast") or []) if isinstance(m, dict) and m.get("id")]
@@ -809,6 +871,14 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
                 entry["label"] = label.strip()[:60]
             se.append(entry)
     se.sort(key=lambda item: item["t"])
+
+    lines, se, spread_scale = spread_timeline(lines, se, duration)
+    if spread_scale:
+        print(
+            f"[WARN] 会話が枠の前半に偏っていたため t を枠全体へ再配置しました "
+            f"lines={len(lines)} se={len(se)} scale={spread_scale:.2f} "
+            f"last_t={lines[-1]['t'] if lines else 0}"
+        )
 
     scene_note = raw.get("sceneNote")
     scene_note = (

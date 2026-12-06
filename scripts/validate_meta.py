@@ -173,6 +173,14 @@ def main() -> int:
                     f"lines[{index}] の属性（{line_attribute.strip()}）が枠の attributes（{expected}）と違います"
                 )
 
+    # --- 時間の散らばり（冒頭に固まると枠の大半が無音になる）----------------
+    if lines and duration > 0:
+        last_t = max(as_number(line.get("t"), 0) for line in lines if isinstance(line, dict))
+        if last_t < duration * 0.5:
+            warnings.append(
+                f"会話が枠の前半に偏っています（最後の行 t={last_t:.0f} / 枠 {duration:.0f} 秒）"
+            )
+
     # --- se -----------------------------------------------------------
     sound_keys = set(args.sound_keys or []) or load_sound_keys()
     se = meta.get("se")
