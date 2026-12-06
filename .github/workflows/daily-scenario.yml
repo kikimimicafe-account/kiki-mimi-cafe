@@ -7,9 +7,10 @@ name: Daily scenario report
 # 台本は /internal/slot-script（D1 slot_scripts）から読む。API は台本本文と
 # 話者パラメータしか返さないため、プロンプト・人格・NG ワードは含まれない。
 #
-# ※ リポジトリを PUBLIC にする場合、workflow_dispatch の成果物（artifact）は
-#    閲覧者がダウンロードできる（= 台本が公開される）。非公開の間は共同作業者のみ。
-#    公開したくない場合は成果物を使わず Discord だけにする（schedule は Discord のみ）。
+# ※ このリポジトリは PUBLIC のため、workflow_dispatch の成果物（artifact）は
+#    GitHub にログインしていれば誰でもダウンロードできる（= 台本が公開される）。
+#    台本は配信サイトの字幕 API でも配信しているので機密ではないが、残したくない場合は
+#    成果物を使わず Discord だけにする（schedule は Discord のみ）。
 #    セリフ全文を Actions のログには出さない（対策済み）。
 
 on:
