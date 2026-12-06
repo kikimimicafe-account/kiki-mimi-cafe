@@ -728,11 +728,14 @@ def season_hint(season: dict) -> str:
     return "\n".join(lines)
 
 
-def build_prompt(config: dict, include_timeline: bool = True) -> str:
+def build_prompt(
+    config: dict, include_timeline: bool = True, duration: float | None = None
+) -> str:
     """basePrompt のプレースホルダを差し込み、キャストと出力契約を足す。
 
     `include_timeline=False` は分割生成（`chunk_windows`）のとき。範囲ごとの
     `t` の指示は `generate_raw_meta` が範囲を渡して足すので、枠全体の指示は入れない。
+    `duration` は `--max-seconds` で短く作るときに、枠の長さの指示を合わせるため。
     """
     prompt_config = config.get("config") or {}
     base = (prompt_config.get("basePrompt") or "").strip()
@@ -825,7 +828,9 @@ def build_prompt(config: dict, include_timeline: bool = True) -> str:
     if notes:
         sections.append("【注意】\n" + "\n".join(f"- {note}" for note in notes))
     if include_timeline:
-        sections.append(timeline_hint(to_float(config.get("durationSec"), 3600.0)))
+        sections.append(
+            timeline_hint(duration if duration else to_float(config.get("durationSec"), 3600.0))
+        )
     sections.append(SYSTEM_HINTS)
     return "\n\n".join(sections)
 
@@ -1857,7 +1862,7 @@ def resolve_meta(
     )
     print(f"[INFO] gemini model={model}")
     windows = chunk_windows(duration)
-    prompt = build_prompt(config, include_timeline=len(windows) <= 1)
+    prompt = build_prompt(config, include_timeline=len(windows) <= 1, duration=duration)
     if len(windows) > 1:
         print(f"[INFO] gemini chunks={len(windows)}（{duration / 60:.0f} 分を分割生成）")
 
