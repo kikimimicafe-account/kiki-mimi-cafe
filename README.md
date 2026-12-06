@@ -142,7 +142,7 @@ npm run dev     # http://localhost:8788
 | --- | --- | --- |
 | `SITE_BASE_URL` | （必須） | 例 `https://kikimimi.pages.dev`。`/internal/*` の呼び出し先 |
 | `VOICEVOX_ENGINE_URL` | `http://127.0.0.1:50021` | VOICEVOX ENGINE の接続先。既定はジョブ内サービスコンテナ（＝GitHub のランナー上で起動）。常時起動のサーバーに置く場合はその URL を設定（下記「VOICEVOX ENGINE の置き場所」） |
-| `GEMINI_MODEL` | `gemini-2.5-flash` | 使用モデル |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | 使用モデル。404（提供終了）の場合は `gemini-flash-lite-latest` 等へ自動フォールバック |
 | `R2_BUCKET` | `kikimimi-media` | アップロード先バケット名 |
 
 - 生成バッチは `.github/workflows/hourly-generate.yml`（毎時35分 UTC / `workflow_dispatch` で任意枠も可）。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` あり）。

@@ -420,10 +420,35 @@ def self_check(args: argparse.Namespace) -> int:
         # 認証は通っている（ボディ検証で 4xx）＝疎通 OK
         if err.code.startswith("api_save-script_4"):
             print(f"[OK] self-check 認証成功（アプリが 4xx を返しました: {err.code}）")
-            return 0
+            return self_check_gemini(args)
         print(f"[ERROR] self-check status=failed code={err.code} detail={err.detail}")
         return 1
     print("[OK] self-check 認証成功（アプリが 2xx を返しました）")
+    return self_check_gemini(args)
+
+
+def self_check_gemini(args: argparse.Namespace) -> int:
+    """GEMINI_API_KEY / GEMINI_MODEL の疎通を確認する（生成より前に落とす）。
+
+    モデルは Google 側の都合で予告なく 404 になるため、一覧を取得して
+    使えるモデルへ自動フォールバックし、実際に 8 トークンだけ生成して確かめる。
+    """
+    api_key = env("GEMINI_API_KEY")
+    if not api_key:
+        print("[WARN] self-check GEMINI_API_KEY 未設定のため Gemini はスキップします")
+        return 0
+    requested = args.model or env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+    try:
+        model, version = probe_gemini_model(requested, api_key)
+    except GenerateError as err:
+        print(f"[ERROR] self-check status=failed code={err.code} detail={err.detail[:300]}")
+        print(
+            "[INFO] self-check 利用可能モデル: "
+            + (", ".join(list_gemini_models(api_key)[:15]) or "(取得できません)")
+        )
+        return 1
+    print(f"[INFO] self-check gemini requested={requested} resolved={model}")
+    print(f"[OK] self-check Gemini 疎通成功（model={model} modelVersion={version}）")
     return 0
 
 
@@ -440,6 +465,17 @@ def fetch_config(api: InternalApi, slot: str | None) -> dict:
 # =========================================================
 
 GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
+
+# 既定モデル。`gemini-2.5-flash` は 2026 年に新規ユーザー向け提供を終了し、
+# generateContent が 404（"no longer available to new users"）を返すようになった。
+# Google の案内どおり lite 系を使い、廃止時は自動フォールバックで救う。
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+# 要求モデルが 404 になったとき順に試すエイリアス（"latest" は常に現行版を指す）
+GEMINI_MODEL_FALLBACKS = (
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-latest",
+)
 
 SYSTEM_HINTS = "出力は JSON オブジェクト1つだけ。前後に説明文・見出し・コードフェンスを付けない。"
 
@@ -551,7 +587,8 @@ def call_gemini(prompt: str, model: str, api_key: str, retries: int = 3) -> dict
                 raise GenerateError("gemini_unauthorized", "GEMINI_API_KEY が拒否されました") from None
             if err.status == 404:
                 raise GenerateError(
-                    "gemini_model_not_found", f"GEMINI_MODEL={model} が見つかりません"
+                    "gemini_model_not_found",
+                    f"GEMINI_MODEL={model} が見つかりません（{err.detail[:200]}）",
                 ) from None
             if err.status not in (429, 500, 502, 503, 504) or attempt == retries:
                 raise GenerateError(f"gemini_http_{err.status}", err.detail) from None
@@ -565,6 +602,88 @@ def call_gemini(prompt: str, model: str, api_key: str, retries: int = 3) -> dict
     if not text:
         raise GenerateError("gemini_empty", "応答が空でした")
     return parse_json_object(text)
+
+
+def list_gemini_models(api_key: str) -> list[str]:
+    """このキーで generateContent できるモデル名の一覧。取得失敗時は [] で素通し。"""
+    try:
+        data = http_json(
+            f"{GEMINI_ENDPOINT}?pageSize=200",
+            method="GET",
+            headers={"x-goog-api-key": api_key},
+            timeout=60.0,
+        )
+    except GenerateError:
+        return []
+    names: list[str] = []
+    for item in data.get("models") or []:
+        if not isinstance(item, dict):
+            continue
+        if "generateContent" not in (item.get("supportedGenerationMethods") or []):
+            continue
+        name = str(item.get("name") or "").replace("models/", "")
+        if name:
+            names.append(name)
+    return names
+
+
+def probe_gemini_model(requested: str, api_key: str) -> tuple[str, str]:
+    """実際に 8 トークン生成して「使えるモデル」を確定し、(モデル名, modelVersion) を返す。
+
+    ListModels は新規ユーザーに閉じたモデル（例: gemini-2.5-flash）も一覧に残すため、
+    一覧ではなく generateContent の 404 を最終判断に使う。404 の場合は
+    GEMINI_MODEL_FALLBACKS を順に試し、通ったものへ自動で切り替える。
+    """
+    try:
+        return requested, ping_gemini(requested, api_key)
+    except GenerateError as err:
+        if err.code != "gemini_model_not_found":
+            raise
+        first_error = err
+    for candidate in GEMINI_MODEL_FALLBACKS:
+        if candidate == requested:
+            continue
+        try:
+            version = ping_gemini(candidate, api_key)
+        except GenerateError as err:
+            if err.code == "gemini_model_not_found":
+                continue
+            raise
+        print(
+            f"[WARN] GEMINI_MODEL={requested} は提供終了（404）。{candidate} を使用します"
+        )
+        return candidate, version
+    raise first_error
+
+
+def ping_gemini(model: str, api_key: str) -> str:
+    """最小リクエスト（8 トークン）でモデルの疎通を確認し modelVersion を返す。"""
+    url = f"{GEMINI_ENDPOINT}/{urllib.parse.quote(model)}:generateContent"
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+        "generationConfig": {"maxOutputTokens": 8},
+    }
+    try:
+        data = http_json(
+            url,
+            method="POST",
+            payload=payload,
+            headers={"x-goog-api-key": api_key},
+            timeout=90.0,
+        )
+    except ApiError as err:
+        if err.status in (401, 403):
+            raise GenerateError(
+                "gemini_unauthorized", f"GEMINI_API_KEY が拒否されました（{err.detail[:120]}）"
+            ) from None
+        if err.status == 404:
+            raise GenerateError(
+                "gemini_model_not_found",
+                f"GEMINI_MODEL={model} が見つかりません（{err.detail[:200]}）",
+            ) from None
+        raise GenerateError(f"gemini_http_{err.status}", err.detail) from None
+    return str(data.get("modelVersion") or model)
+
 
 
 def extract_gemini_text(data: dict) -> str:
@@ -1005,7 +1124,10 @@ def resolve_meta(args: argparse.Namespace, config: dict, work: Path) -> tuple[di
         return write_and_validate(meta), "manual"
 
     api_key = require_env("GEMINI_API_KEY")
-    model = args.model or env("GEMINI_MODEL", "gemini-2.5-flash")
+    model, _version = probe_gemini_model(
+        args.model or env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL), api_key
+    )
+    print(f"[INFO] gemini model={model}")
     prompt = build_prompt(config)
 
     last_error: GenerateError | None = None

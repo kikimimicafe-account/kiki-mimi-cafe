@@ -107,11 +107,13 @@ jobs:
       # 「INTERNAL_TOKEN 不一致（401）」と「Cloudflare の遮断（403 / error 1010、
       # 既定 UA Python-urllib が BIC に弾かれる）」を VOICEVOX 起動待ち（約 50 秒）
       # より前に切り分ける。DB への書き込みは発生しない。
-      - name: 本番 API 疎通チェック（認証・UA）
+      - name: 本番 API 疎通チェック（認証・UA・Gemini）
         if: env.SKIP_GENERATE != '1'
         env:
           SITE_BASE_URL: ${{ vars.SITE_BASE_URL || secrets.SITE_BASE_URL }}
           INTERNAL_TOKEN: ${{ secrets.INTERNAL_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
         run: |
           python scripts/generate.py --self-check
 
@@ -137,7 +139,7 @@ jobs:
           INTERNAL_TOKEN: ${{ secrets.INTERNAL_TOKEN }}
           VOICEVOX_ENGINE_URL: ${{ vars.VOICEVOX_ENGINE_URL || 'http://127.0.0.1:50021' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           R2_BUCKET: ${{ vars.R2_BUCKET || 'kikimimi-media' }}
