@@ -36,6 +36,7 @@ kikimimi/
 │   ├── generate.py             # 1枠の生成（Gemini → VOICEVOX → R2/D1）。--rebuild で音声復元
 │   ├── gen_pages.py            # about / terms / privacy / disclaimer の生成
 │   ├── check_clock.mjs         # 画面の時計が JST 固定か（端末 TZ 非依存か）を検証＝npm run check:clock
+│   ├── check_timeline.py       # 実測長での t 引き直し（重なり解消）を検証＝npm run check:timeline
 │   ├── r2_lifecycle.py         # R2 の自動削除ルール（容量対策）の確認・適用
 │   ├── normalize_sfx.py        # se/ の生素材を public/sounds/ 用に正規化
 │   └── validate_meta.py        # meta/{slot}.json の契約チェック（NG ワード・属性・効果音キー）
@@ -66,6 +67,7 @@ npm run sfx:normalize -- --only cup_put chair_pull
 ```bash
 python scripts/validate_meta.py --meta .tmp/meta.json --ng-words-file seed/ng_words.json
 python scripts/validate_meta.py --meta .tmp/meta.json --ng-words "差別,ヘイト,死ね" --strict
+python scripts/validate_meta.py --meta .tmp/meta.json --min-lines 78   # 1時間枠の行数下限を警告
 ```
 
 終了コードは 0（OK）/ 1（契約違反）/ 2（入力エラー）。有効な効果音キーは

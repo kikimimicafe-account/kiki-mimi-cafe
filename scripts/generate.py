@@ -81,9 +81,12 @@ USER_AGENT = "kikimimi-pipeline/1.0 (+https://github.com/kikimimicafe-account/ki
 DEFAULT_SAMPLE_RATE = 24000
 CHUNK_SECONDS = 30
 TARGET_PEAK = 0.95
-MIN_GAP_SEC = 0.05
 MAX_TEXT_LEN = 400
 META_MAX_BYTES = 512 * 1024
+# 実測した発話長で t を引き直すときの、行間の最小無音（息継ぎ）と効果音の余白
+RETIME_MIN_GAP_SEC = 0.35
+RETIME_SE_CLEARANCE_SEC = 0.45
+RETIME_EPS_SEC = 0.05
 # 最後のセリフが枠のこの割合より前なら「冒頭に固まっている」とみなして再配置する
 MIN_COVERAGE_RATIO = 0.55
 # --rebuild（台本からの音声復元）で使う書き出し設定（通常生成の既定と同じ）
@@ -500,6 +503,19 @@ GEMINI_MODEL_FALLBACKS = (
 SYSTEM_HINTS = "出力は JSON オブジェクト1つだけ。前後に説明文・見出し・コードフェンスを付けない。"
 
 
+def density_target(duration: float) -> tuple[int, int]:
+    """枠の長さから、確保したい行数（下限・上限）を出す。
+
+    実測: 60 分枠に対して 25 行しか返らないことがあり、その場合は
+    `spread_timeline` が 90〜217 秒間隔まで引き伸ばすため「ほぼ無音」に聞こえる。
+    1 行は 20〜40 文字・発話 3〜7 秒なので、行数がそのまま会話の密度になる。
+    """
+    minutes = max(1.0, float(duration) / 60.0)
+    low = max(4, int(round(minutes * 1.3)))
+    high = max(low + 10, int(round(minutes * 2.3)))
+    return low, high
+
+
 def timeline_hint(duration: float) -> str:
     """`t` を枠全体へ散らす指示（モデルが冒頭に固めるのを防ぐ）。
 
@@ -509,8 +525,8 @@ def timeline_hint(duration: float) -> str:
     """
     duration = max(60.0, float(duration))
     minutes = duration / 60.0
-    low = max(6, int(round(minutes * 0.8)))
-    high = max(low + 4, int(round(minutes * 1.6)))
+    low, high = density_target(duration)
+    spacing = max(10, int(round(duration / max(low, 1))))
     marks = [round(duration * ratio) for ratio in (0.25, 0.5, 0.75)]
     return (
         "【タイムコード（最重要）】\n"
@@ -518,7 +534,9 @@ def timeline_hint(duration: float) -> str:
         f"- 会話は枠全体に散らす。最初の行は 5〜60 秒、最後の行は {duration * 0.85:.0f}〜{duration:.0f} 秒に置く。\n"
         f"- 小話を 3〜4 本に分け、枠を時間で区切って配置する（目安: 0〜{marks[0]} / "
         f"{marks[0]}〜{marks[1]} / {marks[1]}〜{marks[2]} / {marks[2]}〜{duration:.0f} 秒）。\n"
-        f"- 行数の目安は {duration:.0f} 秒あたり {low}〜{high} 行。前半に固めない。\n"
+        f"- 行数は必ず {low} 行以上（{high} 行程度まで）。{low} 行未満だと枠の大半が無音になる。\n"
+        f"- 1 行は 20〜40 文字。{spacing} 秒に 1 行の間隔で置き、ため息・相槌・独り言も 1 行として数える。\n"
+        f"- 前半に固めない。{int(minutes)} 分ぶんの会話量を最後まで均等に置く。\n"
         f"- se も枠全体に散らし、1 本の小話に 2〜5 個ずつ置く。\n"
         "- 枠の終盤（最後の 10%）にも一言か効果音を置き、無音で終わらせない。"
     )
@@ -859,6 +877,71 @@ def spread_timeline(
     return lines, se, scale
 
 
+def retime_timeline(
+    lines: list[dict],
+    se: list[dict],
+    durations: dict[int, float],
+    duration: float,
+    min_gap: float = RETIME_MIN_GAP_SEC,
+) -> tuple[list[dict], list[dict], int, int]:
+    """実測した発話長で lines[].t / se[].t を引き直す。
+
+    モデルが返す `t` は「だいたいこの辺で話す」程度の精度で、直前の行がまだ話して
+    いる最中に次の行が始まることがある（声が重なると聞き取りづらく、字幕も濁る）。
+    ここでは合成した WAV の実サンプル数から発話長を測り、「前の行の終わり +
+    min_gap 秒」を下限に `t` を押し出す。効果音もセリフの区間を避けて前後に寄せる。
+
+    戻り値は (lines, se, 動かした件数, 枠に収まらず重なった行数)。
+    入力の dict は変更しない。
+    """
+    span = float(duration) if duration and duration > 0 else 3600.0
+    out_lines: list[dict] = []
+    moved = 0
+    overlapped = 0
+    cursor = 0.0
+
+    for index, line in enumerate(lines):
+        original = to_float(line.get("t"), 0.0)
+        length = max(0.0, float(durations.get(index, 0.0)))
+        gap = min_gap if out_lines else 0.0
+        start = max(original, cursor + gap)
+        if length > 0 and start + length > span:
+            # 枠の終わりを超える行は、収まる位置まで戻す（枠外より重なりを選ぶ）
+            start = max(0.0, span - length)
+            if start < cursor + gap - RETIME_EPS_SEC:
+                overlapped += 1
+        start = round(start, 2)
+        if abs(start - original) > RETIME_EPS_SEC:
+            moved += 1
+        item = dict(line)
+        item["t"] = start
+        out_lines.append(item)
+        cursor = start + length
+
+    out_se: list[dict] = []
+    for item in se:
+        entry = dict(item)
+        start_t = to_float(entry.get("t"), 0.0)
+        previous_end = 0.0
+        for index, line in enumerate(out_lines):
+            line_start = to_float(line.get("t"), 0.0)
+            line_end = line_start + max(0.0, float(durations.get(index, 0.0)))
+            if line_end <= line_start:
+                continue
+            if line_start - RETIME_SE_CLEARANCE_SEC <= start_t <= line_end + RETIME_SE_CLEARANCE_SEC:
+                before = line_start - RETIME_SE_CLEARANCE_SEC
+                # 直前の行とぶつからないなら手前へ、詰まっていれば直後へ寄せる
+                start_t = before if before >= previous_end + 0.1 else line_end + RETIME_SE_CLEARANCE_SEC
+                moved += 1
+                break
+            previous_end = line_end
+        entry["t"] = round(max(0.0, min(start_t, span)), 2)
+        out_se.append(entry)
+    out_se.sort(key=lambda item: to_float(item.get("t"), 0.0))
+
+    return out_lines, out_se, moved, overlapped
+
+
 def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -> dict:
     """cast / attributes / lines / se を契約の形へ整える（厳密判定は validate_meta.py）。"""
     cast = [m for m in (config.get("cast") or []) if isinstance(m, dict) and m.get("id")]
@@ -952,10 +1035,14 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
 # =========================================================
 
 
-def validate_meta_file(meta_path: Path, ng_words: str | None, strict: bool = False) -> None:
+def validate_meta_file(
+    meta_path: Path, ng_words: str | None, strict: bool = False, min_lines: int | None = None
+) -> None:
     cmd = [sys.executable, str(VALIDATE_SCRIPT), "--meta", str(meta_path)]
     if ng_words:
         cmd += ["--ng-words", ng_words]
+    if min_lines:
+        cmd += ["--min-lines", str(int(min_lines))]
     if strict:
         cmd.append("--strict")
     result = subprocess.run(
@@ -1262,12 +1349,14 @@ def resolve_meta(args: argparse.Namespace, config: dict, work: Path) -> tuple[di
     # slot_scripts.source に残す生成元（差し込み枠は後から監査できるようにする）
     plan_kind = str((config.get("plan") or {}).get("kind") or "")
     generated_source = "theme" if plan_kind == "theme" else "script" if plan_kind == "script" else "llm"
+    duration = to_float(args.max_seconds, 0.0) or to_float(config.get("durationSec"), 3600.0)
+    min_lines, _max_lines = density_target(duration)
 
     def write_and_validate(meta: dict) -> dict:
         meta_path.write_text(
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
         )
-        validate_meta_file(meta_path, ng_words, strict=args.strict_validate)
+        validate_meta_file(meta_path, ng_words, strict=args.strict_validate, min_lines=min_lines)
         return meta
 
     if args.from_meta:
@@ -1282,12 +1371,14 @@ def resolve_meta(args: argparse.Namespace, config: dict, work: Path) -> tuple[di
     prompt = build_prompt(config)
 
     last_error: GenerateError | None = None
-    for attempt in range(1, max(1, args.llm_attempts) + 1):
+    attempts = max(1, args.llm_attempts)
+    dense_hint = ""
+    for attempt in range(1, attempts + 1):
         try:
             meta = normalize_meta(
-                call_gemini(prompt, model, api_key), config, args.max_seconds
+                call_gemini(prompt + dense_hint, model, api_key), config, args.max_seconds
             )
-            return write_and_validate(meta), generated_source
+            meta = write_and_validate(meta)
         except GenerateError as err:
             if err.code in (
                 "gemini_unauthorized",
@@ -1297,8 +1388,31 @@ def resolve_meta(args: argparse.Namespace, config: dict, work: Path) -> tuple[di
             ):
                 raise
             last_error = err
-            if attempt < max(1, args.llm_attempts):
+            if attempt < attempts:
                 time.sleep(3 * attempt)
+            continue
+
+        # 行数が足りない枠は「無音だらけ」になるため、指示を強めて 1 度だけ作り直す
+        count = len(meta.get("lines") or [])
+        if count >= min_lines:
+            return meta, generated_source
+        print(
+            f"[WARN] 行数が不足しています lines={count} < {min_lines}"
+            f"（{attempt}/{attempts} 回目）"
+        )
+        dense_hint = (
+            "\n\n【再指示（前回の出力は行数不足）】\n"
+            f"- 前回は {count} 行でした。{min_lines} 行以上に増やすこと。\n"
+            "- 行を短く刻み、相槌・ため息・独り言・情景のつぶやきも 1 行として数える。\n"
+            "- 同じ話題を引き延ばしてよい。1 行 20〜30 文字で数を稼ぐのではなく、"
+            "会話の往復（相手の返事）を必ず入れる。\n"
+            "- t は 0〜枠の終端へ均等に置き直す。"
+        )
+        if attempt < attempts:
+            time.sleep(3 * attempt)
+        else:
+            print(f"[WARN] 行数不足のまま採用します lines={count}")
+            return meta, generated_source
     raise last_error or GenerateError("gemini_failed")
 
 
@@ -1361,8 +1475,39 @@ def rebuild_from_archive(args: argparse.Namespace, api: "InternalApi") -> int:
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         list(pool.map(synth, range(total_lines)))
 
+    # 実測した発話長で t を引き直す（台本の t と音声の位置を一致させる）
+    samples_by_index = {
+        index: wav_to_mono_int16(wavs[index], sample_rate) for index in range(total_lines)
+    }
+    durations = {
+        index: samples.size / float(sample_rate) for index, samples in samples_by_index.items()
+    }
+    retimed_lines, retimed_se, moved, overlapped = retime_timeline(
+        lines,
+        list(meta.get("se") or []),
+        durations,
+        float(meta.get("durationSec") or data.get("durationSec") or 0.0),
+    )
+    if overlapped:
+        print(
+            f"[WARN] slot={slot} stage=retime overlapped={overlapped}"
+            "（枠の終端が詰まりすぎています）"
+        )
+    if moved:
+        meta = {**meta, "lines": retimed_lines, "se": retimed_se}
+        lines = retimed_lines
+        # 復元後の音声と字幕がずれないよう、台本も直した t で保存し直す（冪等）
+        resave = api.post(
+            "save-script",
+            {"slot": slot, "source": str(data.get("source") or "retime"), "meta": meta},
+            timeout=120.0,
+        )
+        if resave.get("ok") is False:
+            raise GenerateError("save_script_failed", str(resave.get("error") or ""))
+        print(f"[INFO] slot={slot} stage=retime moved={moved} lines={len(lines)}")
+
     clips = [
-        (float(line.get("t") or 0.0), wav_to_mono_int16(wavs[index], sample_rate))
+        (float(line.get("t") or 0.0), samples_by_index[index])
         for index, line in enumerate(lines)
     ]
     last_end = max(
@@ -1552,8 +1697,45 @@ def main(argv: list[str] | None = None) -> int:
         with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
             list(pool.map(synth, range(total_lines)))
 
+        # 実測した発話長で t を引き直す（重なった声・字幕のズレをここで解消する）
+        samples_by_index = {
+            index: wav_to_mono_int16(wavs[index], sample_rate) for index in range(total_lines)
+        }
+        durations = {
+            index: samples.size / float(sample_rate) for index, samples in samples_by_index.items()
+        }
+        retimed_lines, retimed_se, moved, overlapped = retime_timeline(
+            lines,
+            list(meta.get("se") or []),
+            durations,
+            float(meta.get("durationSec") or 0.0),
+        )
+        if overlapped:
+            print(
+                f"[WARN] slot={slot} stage=retime overlapped={overlapped}"
+                "（枠の終端が詰まりすぎています）"
+            )
+        if moved:
+            meta = {**meta, "lines": retimed_lines, "se": retimed_se}
+            lines = retimed_lines
+            # 音声と字幕の基準を一致させるため、台本も直した t で保存し直す（冪等）
+            resave = api.post(
+                "save-script", {"slot": slot, "source": source, "meta": meta}, timeout=120.0
+            )
+            if resave.get("ok") is False:
+                raise GenerateError("save_script_failed", str(resave.get("error") or ""))
+            # 作業ディレクトリ・--meta-out の控えも最新化（--keep-work で中身を確認できるように）
+            retimed_json = json.dumps(meta, ensure_ascii=False, indent=2)
+            (work / "meta.json").write_text(retimed_json, encoding="utf-8")
+            if args.meta_out:
+                Path(args.meta_out).write_text(retimed_json, encoding="utf-8")
+            print(
+                f"[INFO] slot={slot} stage=retime moved={moved} lines={len(lines)} "
+                f"se={len(retimed_se)}"
+            )
+
         clips = [
-            (float(line.get("t") or 0.0), wav_to_mono_int16(wavs[index], sample_rate))
+            (float(line.get("t") or 0.0), samples_by_index[index])
             for index, line in enumerate(lines)
         ]
         last_end = max(

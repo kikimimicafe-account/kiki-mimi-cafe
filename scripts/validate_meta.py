@@ -29,6 +29,9 @@ DEFAULT_DURATION_SEC = 3600
 SCENE_NOTE_LIMITS = (10, 80)  # これより短い/長いと脚注として不自然
 SCENE_NOTE_IDEAL = (20, 60)
 SFX_IDEAL = (10, 20)
+# 1 行の長さ（短すぎると相槌だけになり、長すぎると VOICEVOX が間延びする）
+LINE_TEXT_LIMITS = (2, 120)
+LINE_TEXT_IDEAL = (6, 45)
 
 
 def load_sound_keys() -> set[str]:
@@ -87,6 +90,7 @@ def main() -> int:
     parser.add_argument("--ng-words", help="NG ワード（JSON 配列 or カンマ区切り）")
     parser.add_argument("--ng-words-file", help="NG ワードのファイル（JSON 配列 or 1行1語）")
     parser.add_argument("--sound-keys", nargs="*", help="有効な効果音キー（未指定なら audio-engine.js から読む）")
+    parser.add_argument("--min-lines", type=int, help="この行数を下回ったら警告する（枠の長さに応じて生成側が渡す）")
     parser.add_argument("--strict", action="store_true", help="警告もエラーとして扱う（CI 用）")
     args = parser.parse_args()
 
@@ -160,6 +164,15 @@ def main() -> int:
             errors.append(f"lines[{index}] の text が空です")
         else:
             texts.append(text)
+            length = len(text.strip())
+            if not LINE_TEXT_LIMITS[0] <= length <= LINE_TEXT_LIMITS[1]:
+                warnings.append(
+                    f"lines[{index}] が {length} 文字（{LINE_TEXT_LIMITS[0]}〜{LINE_TEXT_LIMITS[1]} 文字に収めたい）"
+                )
+            elif not LINE_TEXT_IDEAL[0] <= length <= LINE_TEXT_IDEAL[1]:
+                warnings.append(
+                    f"lines[{index}] が {length} 文字。{LINE_TEXT_IDEAL[0]}〜{LINE_TEXT_IDEAL[1]} 文字が目安"
+                )
         if not 0 <= t <= duration:
             errors.append(f"lines[{index}] の t（{t}）が枠外です（0〜{duration:.0f} 秒）")
         elif t < previous_t:
@@ -180,6 +193,12 @@ def main() -> int:
             warnings.append(
                 f"会話が枠の前半に偏っています（最後の行 t={last_t:.0f} / 枠 {duration:.0f} 秒）"
             )
+
+    # --- 行数（少ないと t を引き伸ばされて「ほぼ無音」の枠になる）------------
+    if lines and args.min_lines and len(lines) < args.min_lines:
+        warnings.append(
+            f"行数が {len(lines)} 行（{duration:.0f} 秒の枠は {args.min_lines} 行以上にしたい）"
+        )
 
     # --- se -----------------------------------------------------------
     sound_keys = set(args.sound_keys or []) or load_sound_keys()

@@ -23,6 +23,13 @@
   // 疑似ライブ字幕の進行を確認する間隔（setTimeout 連鎖ではなく時刻比較で進める）
   const TICK_INTERVAL_MS = 200;
 
+  // 会話トラックの再生位置と字幕のズレがこれを超えたら、字幕の基準を音声へ寄せ直す
+  // （入店演出・シーク待ち・読み込み待ちで生じたズレを放置すると、以降ずっとずれる）
+  const AUDIO_DRIFT_TOLERANCE_MS = 900;
+
+  // 大きく遅れたイベントを飛ばす猶予（効果音の連打を避けつつ、同時刻の行は落とさない）
+  const CATCHUP_GRACE_MS = 600;
+
   // 再生中も /api/current を見直す間隔（メンテナンス・休止・枠切り替えの検知）
   // E2E 検証では window.__KIKI_RECHECK_MS__ で短縮できる
   const RECHECK_INTERVAL_MS =
@@ -60,8 +67,15 @@
     paused: false,
     currentIndex: 0,
     events: [],
-    nextDueAt: 0,
-    remainingMs: 0,
+    // 字幕の進行位置（ミリ秒）。posMarkAt 時点の経過を posMs に持ち、そこからの実時間を足す
+    posMs: 0,
+    posMarkAt: 0,
+    // events[i] が「字幕の開始から何ミリ秒後か」の累積（delayMs の和）
+    baseMs: [],
+    // 会話トラックのシーク位置（`/api/current` の startOffsetSec）。meta の t と音声位置をつなぐ基準
+    audioBaseSec: null,
+    // 冒頭の sceneNote を出している間は、音声との突き合わせを行わない
+    holdUntil: 0,
     tickId: null,
     refreshId: null,
     recheckId: null,
@@ -687,10 +701,52 @@
     }
   }
 
+  /**
+   * events[i] の予定時刻（字幕の開始からのミリ秒）を積み上げる。
+   * delayMs は「直前のイベントからの相対値」なので、そのまま累積すれば絶対時刻になる。
+   */
+  function buildBaseMs(events) {
+    const baseMs = [];
+    let accumulated = 0;
+    for (const event of events) {
+      accumulated += Math.max(0, Number(event && event.delayMs) || 0);
+      baseMs.push(accumulated);
+    }
+    return baseMs;
+  }
+
+  /**
+   * 会話トラックの再生位置を「字幕の開始からの経過ミリ秒」で返す。
+   * 音声が進んでいない（自動再生ブロック・シーク待ち・読み込み待ち・停止中）ときは null。
+   *
+   * meta の t は音声ファイル内の絶対秒なので、`currentTime - startOffsetSec` が
+   * そのまま events の累積 delayMs と対応する。壁時計だけで進めると、入店演出や
+   * シーク待ちのぶんだけ字幕が先行／遅延したまま、そのズレが最後まで残る。
+   */
+  function audioSchedulePosMs() {
+    const el = audio && audio.dialogue;
+    const baseSec = state.audioBaseSec;
+    if (!el || baseSec === null || baseSec === undefined) return null;
+    if (state.paused || state.suspended) return null;
+    if (el.paused || el.seeking || el.readyState < 2) return null;
+    const posMs = (el.currentTime - baseSec) * 1000;
+    // シーク前（currentTime が 0 のまま）は基準に使わない
+    return posMs >= -250 ? posMs : null;
+  }
+
   function tick() {
     if (!state.seated || state.paused || state.suspended) return;
     if (!state.events || !state.events.length) return;
-    if (Date.now() < state.nextDueAt) return;
+
+    let posMs = state.posMs + (Date.now() - state.posMarkAt);
+
+    // 音声が進んでいるなら、その位置を正とする（冒頭の待ち時間で生じたズレもここで吸収）
+    const audioPosMs = Date.now() < state.holdUntil ? null : audioSchedulePosMs();
+    if (audioPosMs !== null && Math.abs(audioPosMs - posMs) > AUDIO_DRIFT_TOLERANCE_MS) {
+      posMs = audioPosMs;
+      state.posMs = audioPosMs;
+      state.posMarkAt = Date.now();
+    }
 
     // 枠のイベントを使い切った: 同じ会話を繰り返さず、枠が変わるのを静かに待つ
     if (state.currentIndex >= state.events.length) {
@@ -699,11 +755,18 @@
       return;
     }
 
-    renderSubtitleStage(state.events[state.currentIndex]);
+    // 取りこぼしたイベントは飛ばす（復帰時に効果音がまとめて鳴るのを防ぐ）
+    while (
+      state.currentIndex + 1 < state.events.length &&
+      state.baseMs[state.currentIndex + 1] <= posMs - CATCHUP_GRACE_MS
+    ) {
+      state.currentIndex += 1;
+    }
 
+    if (posMs < (state.baseMs[state.currentIndex] || 0)) return;
+
+    renderSubtitleStage(state.events[state.currentIndex]);
     state.currentIndex += 1;
-    const next = state.events[state.currentIndex];
-    state.nextDueAt = Date.now() + ((next && next.delayMs) || 0);
   }
 
   /**
@@ -717,37 +780,51 @@
     }
 
     state.events = events;
-    const index = Math.min(state.currentIndex, events.length - 1);
-    const first = events[index];
-    const waitMs = Math.max(0, ((first && first.delayMs) || 0) + (extraFirstDelay || 0));
+    state.baseMs = buildBaseMs(events);
+    state.currentIndex = Math.min(state.currentIndex, events.length - 1);
 
-    if (state.paused) {
-      state.remainingMs = waitMs;
-    } else {
-      state.nextDueAt = Date.now() + waitMs;
-    }
+    // meta の t は音声ファイル内の絶対秒。ここが字幕と音声をつなぐ基準になる
+    const offsetSec = Number(currentPayload && currentPayload.startOffsetSec);
+    state.audioBaseSec = Number.isFinite(offsetSec) && offsetSec > 0 ? offsetSec : 0;
+
+    // sceneNote は「最初のセリフが来るまで」を上限に出す（音声より字幕を遅らせない）
+    const firstDueMs = Math.max(0, state.baseMs[state.currentIndex] || 0);
+    const holdMs = Math.min(Math.max(0, Number(extraFirstDelay) || 0), firstDueMs);
+
+    state.posMs = -holdMs;
+    state.posMarkAt = Date.now();
+    state.holdUntil = holdMs > 0 ? Date.now() + holdMs : 0;
     startTicker();
   }
 
   function stopSchedule() {
     stopTicker();
     state.events = [];
-    state.nextDueAt = 0;
-    state.remainingMs = 0;
+    state.baseMs = [];
+    state.posMs = 0;
+    state.posMarkAt = 0;
+    state.holdUntil = 0;
   }
 
-  /** 字幕・音声の一時停止／再開（残り時間を保ったまま再開する） */
+  /** 字幕・音声の一時停止／再開（経過位置を保ったまま再開する） */
   function setPaused(paused) {
     if (!state.seated || state.suspended || state.paused === paused) return;
 
     state.paused = paused;
+    audio.setPaused(paused);
+
     if (paused) {
-      state.remainingMs = Math.max(0, state.nextDueAt - Date.now());
+      // 経過を確定してから止める（再開時は posMarkAt を今に置き直して続きから進める）
+      if (state.posMarkAt > 0) state.posMs += Date.now() - state.posMarkAt;
+      state.posMarkAt = Date.now();
     } else {
-      state.nextDueAt = Date.now() + state.remainingMs;
+      state.posMarkAt = Date.now();
+      state.holdUntil = 0;
+      // 再開時は音声の位置へ合わせ直す（停止中に読み込みが進んでいてもズレない）
+      const audioPosMs = audioSchedulePosMs();
+      if (audioPosMs !== null) state.posMs = audioPosMs;
     }
 
-    audio.setPaused(paused);
     updatePauseButton();
   }
 
