@@ -132,6 +132,10 @@ SITE_URL = "https://kikimimi.lifewarelab.com"
 LAB_URL = "https://lifewarelab.com/"
 # 利用規約に載せる連絡先（+ 付きアドレスでフィルタリングできるようにする）
 CONTACT_EMAIL = "info+kikimimi@lifewarelab.com"
+# Cloudflare の Email Address Obfuscation（Scrape Shield）は素のアドレスを
+# `[email protected]` に置き換えるため、`+` と `@` を実体参照で書く。
+# ブラウザは表示・mailto とも実アドレスに戻して扱う（難読化の対象から外れる）。
+CONTACT_EMAIL_HTML = CONTACT_EMAIL.replace("+", "&#43;").replace("@", "&#64;")
 
 
 def a(href, text, external=False, cls=INLINE_LINK):
@@ -468,7 +472,7 @@ terms_sections = [
         callout(
             "お問い合わせ・運営情報",
             p_sm("運営: " + a(LAB_URL, "LifeWareLab", external=True)),
-            p_sm("お問い合わせ: " + a(f"mailto:{CONTACT_EMAIL}", CONTACT_EMAIL) + " までご連絡ください。"),
+            p_sm("お問い合わせ: " + a(f"mailto:{CONTACT_EMAIL_HTML}", CONTACT_EMAIL_HTML) + " までご連絡ください。"),
             note("内容によっては回答までお時間をいただく場合があります。"),
         ),
     ),
