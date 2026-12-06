@@ -18,6 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from generate import (  # noqa: E402  （scripts/ を import パスに足してから読む）
     COVERAGE_MIN_RATIO,
+    LINE_INTERVAL_MAX_SEC,
+    LINE_INTERVAL_MIN_SEC,
     LONG_GAP_WARN_SEC,
     RETIME_MIN_GAP_SEC,
     RETIME_SE_CLEARANCE_SEC,
@@ -29,9 +31,14 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     TAIL_SILENCE_WARN_SEC,
     audit_speech,
     bump_voice_speeds,
+    chunk_hint,
+    chunk_windows,
     density_target,
     effective_chars,
+    estimate_line_sec,
     estimate_speech_sec,
+    lay_out_timeline,
+    merge_chunks,
     retime_timeline,
     speed_is_slow,
     timeline_hint,
@@ -87,9 +94,14 @@ def main() -> int:
     check("効果音も件数に数える", moved, 1)
     check("セリフは動かさない", out_lines[0]["t"], 0.0)
 
-    # 6. 行数密度（1 時間枠は 78〜138 行、10 分枠は 13〜23 行）
-    check("密度（60 分）", density_target(3600.0), (78, 138))
-    check("密度（10 分）", density_target(600.0), (13, 23))
+    # 6. 行数密度（「平均して何秒に 1 行か」から逆算。60 分枠は 360〜480 行）
+    check(
+        "密度（60 分）",
+        density_target(3600.0),
+        (int(3600 / LINE_INTERVAL_MAX_SEC), int(round(3600 / LINE_INTERVAL_MIN_SEC))),
+    )
+    check("密度（60 分）は 360〜480 行", density_target(3600.0), (360, 480))
+    check("密度（10 分）", density_target(600.0), (60, 80))
 
     # 7. 発話量の数え方（句読点・記号・空白は数えない）
     check("effective_chars", effective_chars("……ここ、静かでいいですね。"), 10)
@@ -163,17 +175,66 @@ def main() -> int:
     check("自動調整の狙いは下限より上", SPEECH_RATE_MIN_CPS < SPEECH_RATE_TARGET_CPS, True)
     check("末尾の無音もしきい値を超えたら警告対象", audit["tail_silence"] > TAIL_SILENCE_WARN_SEC, True)
 
-    # 11. タイムコードの指示（無音の上限・小話の本数・最後の行の位置）が入っている
+    # 11. タイムコードの指示（連続した会話・無音の上限・行数）が入っている
     hint = timeline_hint(3600.0)
-    check("最初の行は 5〜40 秒", "最初の行は 5〜40 秒" in hint, True)
+    check("会話を途切れさせない指示", "会話はずっと続いているように置く" in hint, True)
+    check("行間の無音の上限を秒数で指定", f"長くても {LONG_GAP_WARN_SEC:.0f} 秒まで" in hint, True)
+    check("行数の下限（60 分 -> 360 行）", "行数は必ず 360 行以上" in hint, True)
+    check("1 行の長さを短く指定", "1 行は 15〜35 文字" in hint, True)
+    check("最後まで喋らせる", f"最後の行は {3600 - max(10, round(3600 * 0.02)):.0f}〜3600 秒に置く" in hint, True)
+    # 分割生成では「その範囲だけ」を作らせる
+    part = timeline_hint(3600.0, 900.0, 1800.0)
+    check("範囲を絶対秒で指定", "t は 900〜1800 秒に置く" in part, True)
+    check("範囲外は作らせない", "この範囲の外は作らない" in part, True)
+    check("範囲ぶんの行数（15 分 -> 90 行）", "行数は必ず 90 行以上" in part, True)
+
+    # 12. 分割生成（長い枠は 15 分ずつに分ける）
     check(
-        "最後の行は残り 3 分以内",
-        f"{3600 - max(60.0, min(180.0, 3600 * 0.05)):.0f}〜3600 秒に置く" in hint,
-        True,
+        "分割（60 分 -> 4 範囲）",
+        chunk_windows(3600.0),
+        [(0.0, 900.0), (900.0, 1800.0), (1800.0, 2700.0), (2700.0, 3600.0)],
     )
-    check("無音の上限を秒数で指定", f"{LONG_GAP_WARN_SEC:.0f} 秒を超える間を空けない" in hint, True)
-    check("小話の本数を指定（60 分 -> 20 本）", "小話を 20 本前後に分け" in hint, True)
-    check("行数の下限を維持", "行数は必ず 78 行以上" in hint, True)
+    check("分割（30 分 -> 2 範囲）", chunk_windows(1800.0), [(0.0, 900.0), (900.0, 1800.0)])
+    check("分割（10 分 -> 1 範囲）", chunk_windows(600.0), [(0.0, 600.0)])
+    check("担当範囲の指示", "全 4 範囲中の 2/4" in chunk_hint(2, 4, 900.0, 1800.0), True)
+    parts = [
+        {
+            "sceneNote": "昼の店内",
+            "cast": ["a", "b"],
+            "attributes": {"a": "若い男性", "b": "店員"},
+            "lines": [
+                {"t": 3.0, "speaker_id": "a", "text": "あ"},
+                {"t": 9.0, "speaker_id": "b", "text": "い"},
+            ],
+            "se": [{"t": 5.0, "sound": "cup_put"}],
+        },
+        # 2 本目が範囲内の相対秒（0 始まり）で返ってきた場合
+        {"lines": [{"t": 5.0, "speaker_id": "a", "text": "う"}]},
+    ]
+    merged = merge_chunks(parts, [(0.0, 900.0), (900.0, 1800.0)])
+    check("分割の行数", len(merged["lines"]), 3)
+    check("相対秒を絶対秒へ直す", merged["lines"][2]["t"], 905.0)
+    check("場面は 1 本目から引き継ぐ", merged["sceneNote"], "昼の店内")
+    check("cast / attributes を引き継ぐ", [merged["cast"], merged["attributes"]["b"]], [["a", "b"], "店員"])
+
+    # 13. 行間の無音を詰める（喋る→数分黙る山を残さない）
+    bursty = []
+    for burst_index in range(10):
+        base = burst_index * 350.0
+        for index in range(36):
+            bursty.append({"t": base + index * 5.0, "speaker_id": "a", "text": "あ" * 24})
+    voices = {"a": {"speedScale": 1.0}}
+    laid, _se, worst = lay_out_timeline(bursty, [], 3600.0, voices)
+    check("山を崩して無音を上限以内に", worst <= LONG_GAP_WARN_SEC, True)
+    check("最後の行は枠の終わり近く", laid[-1]["t"] > 3500.0, True)
+    check("行の順序は保つ", [line["text"] for line in laid] == [line["text"] for line in bursty], True)
+    check("先頭の行は 10 秒以内", laid[0]["t"] <= 10.0, True)
+    # 行数が足りない枠は「上限いっぱいまで」しか詰められない（末尾に残る）
+    sparse = [{"t": float(index * 100), "speaker_id": "a", "text": "あ" * 24} for index in range(30)]
+    _laid, _se2, sparse_worst = lay_out_timeline(sparse, [], 3600.0, voices)
+    check("行数不足なら間は上限まで", sparse_worst <= 3600.0 / 29 + 1.0, True)
+    check("1 行だけなら先頭に置く", lay_out_timeline([{"t": 5.0, "text": "あ"}], [], 3600.0)[0][0]["t"], 10.0)
+    check("発話長の推定（24 文字）", round(estimate_line_sec({"text": "あ" * 24}, voices), 2), round(24 / SPEECH_RATE_EST_CPS, 2))
 
     if FAILED:
         print(f"\n{FAILED} 件の失敗")

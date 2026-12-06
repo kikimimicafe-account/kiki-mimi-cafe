@@ -54,6 +54,7 @@ import datetime
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -106,10 +107,20 @@ SPEED_SCALE_MAX = 1.32  # 自動調整の上限（それ以上は早口に聞こ
 SPEED_STEP_MAX = 1.25  # 1 回の調整で上げる倍率の上限
 # 発話量が枠に対して少なすぎる（無音だらけ）判定。60 分枠で 5 分未満が目安
 COVERAGE_MIN_RATIO = 0.08
-# これより長い無音は「間延び」として警告する（小話の切れ目としては許容）
-LONG_GAP_WARN_SEC = 150.0
-# 枠の終わりがこれより長く無音だと「最後が途切れて聞こえる」ので警告する
-TAIL_SILENCE_WARN_SEC = 240.0
+# --- 会話の「間」の設計 ---------------------------------------------------
+# 実測（2026-12-07T06:00）: 行間の中央値は 7 秒なのに、1 時間に 9 個の
+# 「150 秒超の無音（最長 277 秒）」があった。「11 行喋って 4〜5 分黙る」山を
+# 10 個作っていたためで、体感は「会話が途切れる」。行数ではなく
+# 「平均して何秒に 1 行か」で密度を決め、間の上限を切って連続させる。
+LINE_INTERVAL_MAX_SEC = 10.0  # これより疎だと無言が目立つ（行数の下限になる）
+LINE_INTERVAL_MIN_SEC = 7.5  # これより密だと息継ぎが消える（行数の上限になる）
+# これを超える無言は「詰め直す」うえで警告する（60 分枠で 360 行なら 1 行 10 秒）
+LONG_GAP_WARN_SEC = 30.0
+# 枠の終わりがこれより長く無音だと「最後が途切れて聞こえる」
+TAIL_SILENCE_WARN_SEC = 60.0
+# 長い枠を 1 回の生成で作らせると山になるため、この分数ずつに分けて作る。
+CHUNK_MINUTES = 15.0
+CHUNK_MAX = 6
 # --rebuild（台本からの音声復元）で使う書き出し設定（通常生成の既定と同じ）
 REBUILD_BITRATE_KBPS = 64
 REBUILD_CHANNELS = 1
@@ -527,55 +538,163 @@ SYSTEM_HINTS = "出力は JSON オブジェクト1つだけ。前後に説明文
 def density_target(duration: float) -> tuple[int, int]:
     """枠の長さから、確保したい行数（下限・上限）を出す。
 
-    実測: 60 分枠に対して 25 行しか返らないことがあり、その場合は
-    `spread_timeline` が 90〜217 秒間隔まで引き伸ばすため「ほぼ無音」に聞こえる。
-    1 行は 20〜40 文字・発話 3〜7 秒なので、行数がそのまま会話の密度になる。
+    「何秒に 1 行か」から逆算する（60 分枠で 360〜480 行）。
+    以前は 1.3 行/分（60 分で 78 行）だったが、実測では 133 行でも
+    「11 行喋って 4〜5 分黙る」山になり、体感は無言の連続だった。
+    行数がそのまま会話の密度になるので、行ではなく秒で指定する。
     """
-    minutes = max(1.0, float(duration) / 60.0)
-    low = max(4, int(round(minutes * 1.3)))
-    high = max(low + 10, int(round(minutes * 2.3)))
+    duration = max(60.0, float(duration))
+    low = max(4, int(math.ceil(duration / LINE_INTERVAL_MAX_SEC)))
+    high = max(low + 10, int(round(duration / LINE_INTERVAL_MIN_SEC)))
     return low, high
 
 
-def timeline_hint(duration: float) -> str:
-    """`t` を枠全体へ散らす指示（モデルが冒頭に固めるのを防ぐ）。
+def timeline_hint(duration: float, start: float = 0.0, end: float | None = None) -> str:
+    """`t` の置き方の指示（「喋る→数分黙る」山を作らせない）。
 
-    実測: gemini-3.5-flash-lite は 1 時間枠に対して 25 行を t=12〜135 秒へ
-    固めて返すことがあり、そのまま 3600 秒へ引き伸ばすと残り 57 分が無音になる。
-    契約メモだけでは効かないため、プロンプト側でも秒数の置き方を明示する。
-
-    さらに 133 行を「11 行 + 277 秒の無音」の 10 山に分けて返すことがあり（実測
-    2026-12-07T06:00）、無音の上限と小話の本数を秒数で指定する（山が大きいと
-    どう置いても 4 分以上の間が空くため、本数を増やして間を割る）。
+    実測: gemini-3.5-flash-lite は 1 時間枠に対して
+      - 25 行を t=12〜135 秒へ固める（残り 57 分が無音）
+      - 133 行を「11 行 + 277 秒の無音」の 10 山に分ける
+    といった返し方をする。小話の本数や「均等に」では直らず、**行数（秒/行）と
+    無音の上限を秒数で指定**する必要があった。長い枠は `chunk_windows` で
+    15 分ずつに分けて作らせ、この関数は範囲指定（start/end）も受ける。
     """
     duration = max(60.0, float(duration))
-    minutes = duration / 60.0
-    low, high = density_target(duration)
-    marks = [round(duration * ratio) for ratio in (0.25, 0.5, 0.75)]
-    # 1 本の小話が長すぎると、その間の無音が LONG_GAP_WARN_SEC を超える。
-    # 3 分に 1 本を目安にすると 60 分枠で 20 本（1 本 4〜7 行）になり、間が 150 秒前後に収まる。
-    talks = max(6, int(round(minutes / 3)))
-    per_low = max(4, low // talks)
-    per_high = max(per_low + 2, high // talks)
-    tail = max(60.0, min(180.0, duration * 0.05))
-    return (
-        "【タイムコード（最重要）】\n"
-        f"- lines[].t と se[].t は枠の先頭からの絶対秒（0〜{duration:.0f}）。0 秒から始めない。\n"
-        f"- 会話は枠全体に散らす。最初の行は 5〜40 秒、最後の行は "
-        f"{max(duration * 0.85, duration - tail):.0f}〜{duration:.0f} 秒に置く。\n"
-        f"- 小話を {talks} 本前後に分け、1 本は {per_low}〜{per_high} 行にする。"
-        f" 目安: 0〜{marks[0]} / {marks[0]}〜{marks[1]} / {marks[1]}〜{marks[2]} / "
-        f"{marks[2]}〜{duration:.0f} 秒。\n"
-        f"- 小話と小話の間（無音）は 60〜{LONG_GAP_WARN_SEC:.0f} 秒。"
-        f"{LONG_GAP_WARN_SEC:.0f} 秒を超える間を空けない（長い無音は「止まって聞こえる」）。\n"
-        f"- 行数は必ず {low} 行以上（{high} 行程度まで）。{low} 行未満だと枠の大半が無音になる。\n"
-        f"- 1 行は 20〜40 文字。小話の中は 5〜10 秒に 1 行のテンポで会話を続け、"
-        "ため息・相槌・独り言も 1 行として数える。\n"
-        f"- 前半に固めない。{int(minutes)} 分ぶんの会話量を最後まで均等に置く。\n"
-        "- se も枠全体に散らし、1 本の小話に 2〜3 個まで。同じ効果音を続けて置かない"
-        "（金属音の連打は耳につく）。\n"
-        f"- 枠の終盤（最後の {tail:.0f} 秒）にも一言か効果音を置き、無音で終わらせない。"
-    )
+    start = max(0.0, min(float(start), duration))
+    end = duration if end is None else max(start + 60.0, min(float(end), duration))
+    span = max(60.0, end - start)
+    low, high = density_target(span)
+    lead = max(3, min(15, int(round(span * 0.01))))
+    tail = max(10, int(round(span * 0.02)))
+    lines = [
+        "【タイムコード（最重要）】",
+        f"- lines[].t と se[].t は枠の先頭からの絶対秒。t は {start:.0f}〜{end:.0f} 秒に置く。",
+        "- 会話はずっと続いているように置く。数分の無言を作らない"
+        "（長い無言は「放送が止まった」ように聞こえる）。",
+        f"- 行数は必ず {low} 行以上（{high} 行程度まで）。{span / max(low, 1):.1f} 秒に 1 行の計算になる。",
+        "- 1 行は 15〜35 文字（発話 2〜6 秒）。行と行の間は 0.5〜4 秒、"
+        f"長くても {LONG_GAP_WARN_SEC:.0f} 秒までにする。",
+        "- 「間」は無音で取らず、相槌・短い呟き・効果音・「……」だけの行で埋める。",
+        f"- 最初の行は {start + lead:.0f} 秒前後、最後の行は {end - tail:.0f}〜{end:.0f} 秒に置く"
+        "（終わりまで喋っている状態にする）。",
+        "- 話題は 3〜5 分ごとに切り替えてよいが、切り替えでも長く黙らない。",
+        "- 同じ話題を引き延ばしてよい。会話の往復（相手の返事・相槌）を必ず入れる。",
+        "- se は枠全体に散らし、同じ効果音を続けて置かない（金属音の連打は耳につく）。",
+    ]
+    if start > 0 or end < duration:
+        lines.insert(
+            2,
+            f"- 今回は枠の一部（{start:.0f}〜{end:.0f} 秒 / {span / 60:.1f} 分）だけを作る。"
+            "この範囲の外は作らない（他の範囲は別に作る）。",
+        )
+    return "\n".join(lines)
+
+
+def chunk_windows(duration: float) -> list[tuple[float, float]]:
+    """枠を `CHUNK_MINUTES` ずつに分けた時間枠の一覧を返す。
+
+    1 回の生成で 1 時間ぶんを作らせると「喋る→数分黙る」山になるため、
+    15 分ずつに分けて作らせ、あとで 1 本の台本にまとめる（60 分枠で 4 分割）。
+    """
+    duration = max(60.0, float(duration))
+    count = max(1, min(CHUNK_MAX, int(round(duration / 60.0 / CHUNK_MINUTES))))
+    step = duration / count
+    windows = [(round(i * step, 2), round((i + 1) * step, 2)) for i in range(count)]
+    windows[-1] = (windows[-1][0], round(duration, 2))
+    return windows
+
+
+def chunk_hint(index: int, total: int, start: float, end: float) -> str:
+    """分割生成の「何本目か・前後のつながり」を指示する。"""
+    head = [
+        "【この範囲の担当】",
+        f"- 全 {total} 範囲中の {index}/{total}。{start:.0f}〜{end:.0f} 秒だけを作る。",
+        "- 同じ店・同じ登場人物の会話の続きとして書く（毎回あいさつから始め直さない）。",
+        "- 話題は前の範囲から自然につなぎ、新しい小話を 2〜3 本入れる。",
+        "- sceneNote と cast / attributes は枠で統一する（登場人物を増やさない）。",
+    ]
+    if index <= 1:
+        head.append("- この範囲が枠の冒頭。店内の空気が伝わる短い情景から始める。")
+    if index >= total:
+        head.append("- この範囲が枠の最後。終わりまで会話を続け、余韻の一言で締める。")
+    return "\n".join(head)
+
+
+def merge_chunks(parts: list[dict], windows: list[tuple[float, float]]) -> dict:
+    """分割生成した範囲をつないで 1 つの台本にする（t は絶対秒に揃える）。"""
+    lines: list[dict] = []
+    se: list[dict] = []
+    scene = ""
+    cast: list = []
+    attributes: dict = {}
+    for raw, (start, end) in zip(parts, windows):
+        if not isinstance(raw, dict):
+            continue
+        if not scene and isinstance(raw.get("sceneNote"), str):
+            scene = raw["sceneNote"]
+        if not cast and isinstance(raw.get("cast"), list):
+            cast = list(raw["cast"])
+        if not attributes and isinstance(raw.get("attributes"), dict):
+            attributes = dict(raw["attributes"])
+        chunk_lines = [item for item in (raw.get("lines") or []) if isinstance(item, dict)]
+        # 範囲内の相対秒（0 始まり）で返ってきた場合は絶対秒へ直す
+        span = end - start
+        times = [to_float(item.get("t"), 0.0) for item in chunk_lines]
+        relative = bool(times) and start > 0 and max(times) <= span + 1.0 and min(times) < start
+        for item, t in zip(chunk_lines, times):
+            entry = dict(item)
+            entry["t"] = round(start + t, 2) if relative else t
+            lines.append(entry)
+        for item in raw.get("se") or []:
+            if isinstance(item, dict):
+                se.append(dict(item))
+    return {
+        "sceneNote": scene,
+        "cast": cast,
+        "attributes": attributes,
+        "lines": lines,
+        "se": se,
+    }
+
+
+def generate_raw_meta(
+    prompt: str,
+    model: str,
+    api_key: str,
+    duration: float,
+    extra_hint: str = "",
+) -> dict:
+    """meta（JSON）を作る。長い枠は 15 分ずつに分けて生成してまとめる。
+
+    1 つの範囲の生成が失敗したら、山を作らないよう 1 回でまとめて作り直す
+    （その場合でも `lay_out_timeline` が間を詰める）。
+    """
+    windows = chunk_windows(duration)
+    if len(windows) <= 1:
+        return call_gemini(prompt + extra_hint, model, api_key)
+
+    parts: list[dict] = []
+    for index, (start, end) in enumerate(windows, 1):
+        part_prompt = (
+            prompt
+            + "\n\n"
+            + timeline_hint(duration, start, end)
+            + "\n\n"
+            + chunk_hint(index, len(windows), start, end)
+            + extra_hint
+        )
+        try:
+            parts.append(call_gemini(part_prompt, model, api_key))
+        except GenerateError as err:
+            if err.code in ("gemini_unauthorized", "gemini_model_not_found"):
+                raise
+            print(
+                f"[WARN] gemini chunk={index}/{len(windows)} 失敗（{err.code}）。"
+                "1 回の生成へ切り替えます"
+            )
+            return call_gemini(prompt + extra_hint, model, api_key)
+        print(f"[INFO] gemini chunk={index}/{len(windows)} t={start:.0f}-{end:.0f} OK")
+    return merge_chunks(parts, windows)
 
 
 def season_hint(season: dict) -> str:
@@ -609,8 +728,12 @@ def season_hint(season: dict) -> str:
     return "\n".join(lines)
 
 
-def build_prompt(config: dict) -> str:
-    """basePrompt のプレースホルダを差し込み、キャストと出力契約を足す。"""
+def build_prompt(config: dict, include_timeline: bool = True) -> str:
+    """basePrompt のプレースホルダを差し込み、キャストと出力契約を足す。
+
+    `include_timeline=False` は分割生成（`chunk_windows`）のとき。範囲ごとの
+    `t` の指示は `generate_raw_meta` が範囲を渡して足すので、枠全体の指示は入れない。
+    """
     prompt_config = config.get("config") or {}
     base = (prompt_config.get("basePrompt") or "").strip()
     if not base:
@@ -701,7 +824,8 @@ def build_prompt(config: dict) -> str:
         )
     if notes:
         sections.append("【注意】\n" + "\n".join(f"- {note}" for note in notes))
-    sections.append(timeline_hint(to_float(config.get("durationSec"), 3600.0)))
+    if include_timeline:
+        sections.append(timeline_hint(to_float(config.get("durationSec"), 3600.0)))
     sections.append(SYSTEM_HINTS)
     return "\n\n".join(sections)
 
@@ -1014,19 +1138,81 @@ def cast_gender_arg(config: dict) -> str:
     return ",".join(pairs)
 
 
+def estimate_line_sec(line: dict, voices: dict[str, dict] | None = None) -> float:
+    """1 行の発話秒を見積もる（`t` を置き直すときに使う）。"""
+    voice = (voices or {}).get(str(line.get("speaker_id"))) or {}
+    speed = to_float(voice.get("speedScale"), 1.0) or 1.0
+    return max(0.5, effective_chars(line.get("text")) / (SPEECH_RATE_EST_CPS * speed))
+
+
 def estimate_speech_sec(lines: list[dict], voices: dict[str, dict] | None = None) -> float:
     """台本の文字数から発話量を見積もる（TTS 前に「無音だらけ」を弾くため）。
 
-    実測 5.24 文字/秒（speedScale=1.0）を基準に、キャストごとの speedScale で補正する。
+    実測 6.4 文字/秒（speedScale≒1.0）を基準に、キャストごとの speedScale で補正する。
     誤差は 1 割程度なので、境界の判断（枠の 8% 未満か）にだけ使う。
     """
-    voices = voices or {}
-    total = 0.0
-    for line in lines:
-        voice = voices.get(str(line.get("speaker_id"))) or {}
-        speed = to_float(voice.get("speedScale"), 1.0) or 1.0
-        total += effective_chars(line.get("text")) / (SPEECH_RATE_EST_CPS * speed)
-    return total
+    return sum(estimate_line_sec(line, voices) for line in lines)
+
+
+def lay_out_timeline(
+    lines: list[dict],
+    se: list[dict],
+    duration: float,
+    voices: dict[str, dict] | None = None,
+    max_gap: float = LONG_GAP_WARN_SEC,
+) -> tuple[list[dict], list[dict], float]:
+    """行間の無音が長くなりすぎないように `t` を置き直す（TTS の前）。
+
+    モデルは「11 行喋って 277 秒黙る」山を作る（実測 2026-12-07T06:00 は 1 時間に
+    9 個）。ここでは発話長を推定して全行を枠へ並べ直し、**行間の無音を上限
+    `max_gap` に収める**。余った時間は短い間へ均等に配り、足りなければ詰める。
+    会話の往復（細かい間合い）はそのまま残る。
+
+    戻り値は (lines, se, 置き直した後の最長の無音)。
+    """
+    if not lines or duration <= 0:
+        return lines, se, 0.0
+    span = float(duration)
+    lead = min(10.0, span * 0.005)
+    tail = min(30.0, span * 0.01)
+    # 推定誤差（実測との差 1 割）で末尾がはみ出さないよう 8% 長めに見る
+    lengths = [estimate_line_sec(line, voices) * 1.08 for line in lines]
+    budget = max(0.0, span - lead - tail - sum(lengths))
+
+    gaps = [max(RETIME_MIN_GAP_SEC, to_float(b, 0.0) - to_float(a, 0.0) - length)
+            for a, b, length in zip(lines, lines[1:], lengths)]
+    if gaps:
+        # 1) 枠いっぱいに使うよう、まず比率を合わせる（山が残っていても総量は枠に合わせる）
+        total_gap = sum(gaps)
+        scale = budget / total_gap if total_gap > 0 else 0.0
+        gaps = [max(RETIME_MIN_GAP_SEC, gap * scale) for gap in gaps]
+        # 2) 上限を超える間を切り、切った分をまだ余っている間へ配り直す
+        cap = max(max_gap, budget / max(1, len(gaps)))
+        gaps = [min(gap, cap) for gap in gaps]
+        deficit = budget - sum(gaps)
+        for _ in range(8):
+            if deficit <= 1e-6:
+                break
+            room = [i for i, gap in enumerate(gaps) if gap < cap - 1e-6]
+            if not room:
+                break
+            share = deficit / len(room)
+            for i in room:
+                add = min(share, cap - gaps[i])
+                gaps[i] += add
+                deficit -= add
+
+    out: list[dict] = []
+    cursor = lead
+    worst = 0.0
+    for index, line in enumerate(lines):
+        item = dict(line)
+        item["t"] = round(cursor, 2)
+        out.append(item)
+        if index < len(gaps):
+            worst = max(worst, gaps[index])
+            cursor += lengths[index] + gaps[index]
+    return out, se, worst
 
 
 def audit_speech(
@@ -1202,6 +1388,14 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
             f"[WARN] 会話が枠の前半に偏っていたため t を枠全体へ再配置しました "
             f"lines={len(lines)} se={len(se)} scale={spread_scale:.2f} "
             f"last_t={lines[-1]['t'] if lines else 0}"
+        )
+
+    # 行間の無音が長すぎる（＝喋る→数分黙る山）なら、間を詰めて連続させる。
+    lines, se, worst_gap = lay_out_timeline(lines, se, duration, voice_map(config))
+    if worst_gap > LONG_GAP_WARN_SEC:
+        print(
+            f"[INFO] 行間の無音を詰め直しました lines={len(lines)} "
+            f"longest_gap={worst_gap:.0f}s（行数が足りないと間は詰めきれません）"
         )
 
     scene_note = raw.get("sceneNote")
@@ -1662,7 +1856,10 @@ def resolve_meta(
         args.model or env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL), api_key
     )
     print(f"[INFO] gemini model={model}")
-    prompt = build_prompt(config)
+    windows = chunk_windows(duration)
+    prompt = build_prompt(config, include_timeline=len(windows) <= 1)
+    if len(windows) > 1:
+        print(f"[INFO] gemini chunks={len(windows)}（{duration / 60:.0f} 分を分割生成）")
 
     last_error: GenerateError | None = None
     attempts = max(1, args.llm_attempts)
@@ -1670,7 +1867,9 @@ def resolve_meta(
     for attempt in range(1, attempts + 1):
         try:
             meta = normalize_meta(
-                call_gemini(prompt + dense_hint, model, api_key), config, args.max_seconds
+                generate_raw_meta(prompt, model, api_key, duration, dense_hint),
+                config,
+                args.max_seconds,
             )
             meta = write_and_validate(meta)
         except GenerateError as err:
@@ -1702,10 +1901,11 @@ def resolve_meta(
             "\n\n【再指示（前回の出力は行数・会話量が不足）】\n"
             f"- 前回は {count} 行・推定 {est_coverage * 100:.1f}% でした。"
             f"{min_lines} 行以上に増やすこと。\n"
-            "- 行を短く刻み、相槌・ため息・独り言・情景のつぶやきも 1 行として数える。\n"
-            "- 同じ話題を引き延ばしてよい。1 行 20〜30 文字で数を稼ぐのではなく、"
-            "会話の往復（相手の返事）を必ず入れる。\n"
-            "- t は 0〜枠の終端へ均等に置き直す。"
+            "- 1 行を短く刻み（15〜30 文字）、相槌・ため息・独り言・情景のつぶやきも 1 行として数える。\n"
+            f"- 行と行の間は 0.5〜4 秒。{LONG_GAP_WARN_SEC:.0f} 秒を超える無言を作らない"
+            "（数分の無言は「放送が止まった」ように聞こえる）。\n"
+            "- 同じ話題を引き延ばしてよい。会話の往復（相手の返事）を必ず入れ、"
+            "t は最初から最後まで均等に置く。"
         )
         if attempt < attempts:
             time.sleep(3 * attempt)
