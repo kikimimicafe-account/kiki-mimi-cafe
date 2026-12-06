@@ -1,14 +1,22 @@
 /* =========================================================
  * 過剰アクセス対策（アプリ側レート制限）
  * ---------------------------------------------------------
- * Cloudflare 無料枠の WAF レート制限は「1 ルール・パス単位」なので、
- * Functions 側で経路ごとの上限を二重にかける（L3 防御）。
+ * Cloudflare 無料枠の WAF レート制限は「1 ルール」で、**期間は 10 秒固定**
+ * （リクエスト数だけ変更できる）。そこで Functions 側で経路ごとの上限を
+ * 二重にかけ、**どの経路でもアプリ側の 429 が先に返る**ように値を決める（L3 防御）。
  *
  * ・KV / Durable Objects を使わないため追加課金なし
  *   カウントは isolate 内メモリ（固定ウィンドウ）。isolate 再起動でリセット。
  * ・静的アセット（.js / .css / 画像 / フォント / map）は数えない
- *   → WAF ルールの除外条件（`not (path contains ".js" or ...)`）と揃える
+ *   → WAF ルールの除外条件（パス前方一致）と揃える
  * ・上限に当たったら 429 + `Retry-After` を返す（キャッシュ禁止）
+ *
+ * 依存関係（重要）:
+ *   すべての limit は **WAF のしきい値（既定 60 req / 10 秒）より小さい**こと。
+ *   アプリのカウンタは分単位の固定ウィンドウなので、1 分の上限 L に達した
+ *   クライアントは「分の頭から L+1 回目」で 429 になる。L+1 <= WAF しきい値
+ *   なら、10 秒以内に連打してもアプリ側の JSON 429（Retry-After 付き）が
+ *   必ず先に返り、プレイヤーは配信を止めずに待てる。
  * ========================================================= */
 
 export interface RatePolicy {
@@ -37,8 +45,9 @@ export interface RateVerdict {
 const ROUTE_POLICIES: Array<{ scope: string; pattern: RegExp; policy: RatePolicy }> = [
   // 生成バッチ専用。正規の呼び出しは 1 枠あたり数回なので、総当たりは即座に止める
   { scope: 'internal', pattern: /^\/internal\//, policy: { limit: 30, windowMs: 5 * 60_000 } },
-  // 音声・メタ配信。シークすると Range が増えるため 1 秒 1 回まで許す
-  { scope: 'media', pattern: /^\/api\/media\//, policy: { limit: 60, windowMs: 60_000 } },
+  // 音声・メタ配信。通常は 1 枠 1 回（Range シークで数回）なので 40 回/分で十分。
+  // WAF しきい値（60/10 秒）より小さくして、必ずアプリ側の 429 を先に返す。
+  { scope: 'media', pattern: /^\/api\/media\//, policy: { limit: 40, windowMs: 60_000 } },
   // 公開 API。プレイヤーは 60 秒ごとに 1 回だけ呼ぶ
   { scope: 'api', pattern: /^\/api\//, policy: { limit: 40, windowMs: 60_000 } },
 ];
