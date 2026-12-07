@@ -7,12 +7,14 @@ Cloudflare Pages の静的アセットは既定で
 「期限内なら再検証せずキャッシュを使ってよい」という意味なので、**デプロイ直後でも
 ブラウザは最大 4 時間ぶん古い JS を使い続ける**。一方 HTML は `max-age=0` で毎回
 取り直されるため、「HTML は新しいのに JS だけ古い」という混ざった画面が出る。
+さらに JS はゾーンの Browser Cache TTL（4 時間）が下限になり、`public/_headers` で
+`max-age=0` を指定しても 4 時間は残る（2026-12 に実測）。
 
 実際にこれで「隣のテーブルはヘッダー直下へ移ったのに、字幕の履歴だけ以前の
 下詰め（底から積み上がる）のまま」という食い違いが起きた。そこで参照 URL に
-内容ハッシュを入れ、JS が変わったら必ず別 URL として取り直させる。あわせて
-`public/_headers` で `/js/*` を `max-age=0, must-revalidate` にしておく（次回以降の
-デプロイでも古い JS を掴まない）。
+内容ハッシュを入れ、JS が変わったら必ず別 URL として取り直させる（`?v=` が
+キャッシュを外す唯一の確実な手段）。`public/_headers` の `/js/*` は、その前提で
+長めの `max-age` を明示しておく。
 
 使い方::
 
@@ -38,8 +40,8 @@ HEADERS = PUBLIC / "_headers"
 # src="./js/app.js" / src="./js/app.js?v=0123abcd" のどちらも拾う
 SRC_RE = re.compile(r'src="\./(js/[A-Za-z0-9_.-]+\.js)(?:\?v=[0-9a-f]{8})?"')
 
-# 期待する /js/* のキャッシュ指定（`_headers` に書く値）
-JS_CACHE_CONTROL = "public, max-age=0, must-revalidate"
+# `/js/*` に求めるキャッシュ指定（長め＝URL が内容ハッシュで変わる前提）
+JS_CACHE_REQUIRED = "max-age="
 
 
 def file_version(path: Path) -> str:
@@ -86,7 +88,11 @@ def stamp_dir(base: Path = PUBLIC) -> list[Path]:
 
 
 def headers_policy_ok(text: str) -> bool:
-    """`public/_headers` の `/js/*` ブロックが `max-age=0` を返しているか。"""
+    """`public/_headers` の `/js/*` ブロックが `Cache-Control: ... max-age=...` を明示しているか。
+
+    `?v=` で URL が変わる前提なので、値そのもの（長さ）は問わない。指定が無いと
+    「何時間残るのか」が読めなくなるため、明示されていることだけを固定する。
+    """
     in_block = False
     for raw in text.replace("\r\n", "\n").split("\n"):
         line = raw.strip()
@@ -96,7 +102,7 @@ def headers_policy_ok(text: str) -> bool:
             continue
         if in_block and line.lower().startswith("cache-control:"):
             value = line.split(":", 1)[1].strip().lower()
-            return "max-age=0" in value and "must-revalidate" in value
+            return JS_CACHE_REQUIRED in value
     return False
 
 
@@ -116,11 +122,11 @@ def main(argv: list[str] | None = None) -> int:
         for path in stale:
             print(f"[NG] ?v= が古い: {path.relative_to(ROOT)}（npm run assets:stamp で更新）")
         if not policy_ok:
-            print(f"[NG] public/_headers の /js/* を `Cache-Control: {JS_CACHE_CONTROL}` にする")
+            print("[NG] public/_headers の /js/* に `Cache-Control: public, max-age=...` を明示する")
         if missing or stale or not policy_ok:
             return 1
         print(
-            f"[OK] JS 参照は内容ハッシュ付き（?v=）／/js/* は {JS_CACHE_CONTROL}"
+            "[OK] JS 参照は内容ハッシュ付き（?v=）／/js/* の Cache-Control も明示されている"
             "（デプロイ直後に古い JS を掴まない）"
         )
         return 0
@@ -143,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     if not changed:
         print("nothing to stamp")
     if not policy_ok:
-        print(f"[NG] public/_headers の /js/* を `Cache-Control: {JS_CACHE_CONTROL}` にする", file=sys.stderr)
+        print("[NG] public/_headers の /js/* に `Cache-Control: public, max-age=...` を明示する", file=sys.stderr)
         return 1
     return 0
 

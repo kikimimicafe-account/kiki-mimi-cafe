@@ -498,11 +498,15 @@ npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote 
 `max-age=0` で毎回取り直されるため、「HTML は新しいのに JS だけ古い」画面が起きます。
 
 実際にこれで「隣のテーブルはヘッダー直下へ移ったのに、字幕の履歴だけ以前の
-底上げ（下から積み上がる）表示のまま」という食い違いが出ました。対策は 2 つです。
+底上げ（下から積み上がる）表示のまま」という食い違いが出ました。さらに JS は
+ゾーンの **Browser Cache TTL（4 時間）が下限**になり、`public/_headers` で
+`max-age=0` を書いても 4 時間はブラウザに残ります（2026-12 に実測）。つまり
+ヘッダだけで「常に最新」にはできないため、**参照 URL を変える**のが対策です。
 
-- `public/_headers` で `/js/*` を `Cache-Control: public, max-age=0, must-revalidate` にする
 - `scripts/asset_versions.py` が `public/*.html` の `./js/*.js` 参照に
   `?v=<内容ハッシュ8桁>` を付ける（JS が変われば URL も変わる＝必ず取り直される）
+- `public/_headers` の `/js/*` はその前提で長めの `max-age`（24 時間）を明示する
+  （URL が内容で変わるので、長く持たせても古い JS を掴まない）
 
 `?v=` は `npm run pages:build`（`gen_pages.py` の最後）と `npm run pages:deploy:*` でも
 自動で更新されます。JS を直したら手元で 1 回走らせ、`?v=` の差分も一緒にコミットします。
@@ -924,7 +928,7 @@ npm run icons:build   # = node scripts/build_icons.mjs（sharp を使用）
   <link rel="manifest" href="/site.webmanifest">
   <meta name="theme-color" content="#18120D">
   ```
-- キャッシュは `public/_headers` で指定（`/favicon.ico`・`/apple-touch-icon.png`・`/img/*` は 24 時間、`/site.webmanifest` は 1 時間＋`application/manifest+json`、`/js/*` は `max-age=0, must-revalidate`＝毎回再検証）
+- キャッシュは `public/_headers` で指定（`/favicon.ico`・`/apple-touch-icon.png`・`/img/*` は 24 時間、`/site.webmanifest` は 1 時間＋`application/manifest+json`、`/js/*` は 24 時間＝URL に内容ハッシュが付く前提）
 - JS は参照 URL に内容ハッシュ（`?v=…`）を付ける（`npm run assets:stamp` / `gen_pages.py` / デプロイ時に自動更新）。理由は「画面の JS のキャッシュ（`?v=` を付ける理由）」を参照
 - アイコンを差し替えるときは元ファイルを置き換えて `npm run icons:build` → `git status` で `public/` の生成物を確認 → コミット（生成物もリポジトリに含めます）
 

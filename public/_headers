@@ -3,9 +3,9 @@
 # ------------------------------------------------------------
 # * 効果音・画像は内容が変わらない前提でキャッシュを長めに取る
 # * 指定の無いファイルは Pages 既定の `max-age=14400, must-revalidate`（4時間）に
-#   なる。つまり **JS も 4 時間そのまま使われる**ため、デプロイ直後に
-#   「HTML は新しいのに JS だけ古い」画面が起きる。JS は毎回再検証させ、
-#   参照 URL 側にも内容ハッシュ（`?v=…` / `npm run assets:stamp`）を付ける
+#   なる。JS も 4 時間そのまま使われるため、デプロイ直後に「HTML は新しいのに
+#   JS だけ古い」画面が起きる。JS は参照 URL に内容ハッシュ（`?v=…` /
+#   `npm run assets:stamp`）を付けて、URL ごと変えることで取り直させる
 # * noindex はホスト判定つきで functions/_middleware.ts が担当
 # ============================================================
 
@@ -15,9 +15,13 @@
 /sounds/*
   Cache-Control: public, max-age=86400
 
-# 画面の挙動を持つ JS は常に最新を取り直す（4 時間のキャッシュを掴ませない）
+# 画面の挙動を持つ JS も、参照 URL に内容ハッシュ（?v=…）が付くので
+# 長めにキャッシュしてよい（JS が変われば URL も変わる）。
+# なお Cloudflare の Browser Cache TTL（4 時間）が下限になるため、ここで
+# max-age=0 にしても 4 時間はブラウザに残る＝古い JS を防ぐ仕組みは `?v=`
+# （scripts/asset_versions.py）側で担保する。
 /js/*
-  Cache-Control: public, max-age=0, must-revalidate
+  Cache-Control: public, max-age=86400
 
 /favicon.ico
   Cache-Control: public, max-age=86400
