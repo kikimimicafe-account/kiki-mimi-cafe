@@ -9,9 +9,14 @@ se/ の Pixabay 素材を public/sounds/ 配信用に正規化する。
   * ループ素材（loop）: 指定区間だけを切り出し、1.5 秒フェード付きで
     44.1kHz mono 64kbps MP3 にする。
   * 再エンコードのみ（reexport）: 既存の配信ファイルを軽いビットレートへ落とす。
+  * 入店SE（entrance）: 先頭の無音を残したまま（入店シーケンスのタイミングを
+    変えない）、`PRE_FILTERS` の音色補正だけを通して 96kbps MP3 にする。
 
-既存の入店3点（door-open / door-bell / door-close）は入店シーケンスの
-タイミング調整済みのため、このスクリプトでは触らない。
+入店3点のうち door-open / door-close はタイミング調整済みのため触らない。
+door-bell は 2026-12 の試聴で「ドアベルのあとにキーンという高音が残る」との
+指摘があり、**素材の純音（5.9kHz / 9.0kHz / 11.5kHz）が刺さる**ため、
+1 オクターブ弱ピッチを下げて高域を落とした版をこのスクリプトで作る
+（`PRE_FILTERS["door_bell"]`。詳細は public/sounds/CREDITS.md）。
 
 使い方
     python scripts/normalize_sfx.py              # 未生成＋--force 以外をすべて変換
@@ -58,11 +63,31 @@ TRACKS = [
     # どちらも短く小さい音なので、他の店内SEより 2dB 控えめ（-22 LUFS）に揃える。
     ("cloth_rustle", "Cloth shift.mp3", "cloth-rustle.mp3", "oneshot", 2.0, 0.0, -22.0),
     ("cloth_fall", "Cloth Fall.mp3", "cloth-fall.mp3", "oneshot", 2.0, 0.0, -22.0),
+    # 入店ベル。素材は「電子チャイム」で、エネルギーがほぼ全部 2kHz 以上・
+    # 5.9kHz の純音が 1 秒以上持続する（試聴で「キーンと残る」との指摘）。
+    # ピッチを約 1 オクターブ弱下げ（5.9kHz → 2.5kHz 付近）、4kHz で切って
+    # 耳に刺さる帯を落とす。先頭無音は残す（入店 0.4 秒のタイミングを変えない）。
+    ("door_bell", "door-bell.mp3", "door-bell.mp3", "entrance", None, 0.0, -20.0),
     ("rain_ambience", "dragon-studio-relaxing-rain-444802.mp3", "rain-ambience.mp3", "loop", 60.0, 60.0, -30.0),
     ("cafe_ambience", "environmenat-cafe.mp3", "cafe-ambience.mp3", "reexport", 60.7, 0.0, None),
 ]
 
-BITRATE = {"oneshot": "96k", "loop": "64k", "reexport": "64k"}
+# 音色補正（ラウドネス測定より前に通す。`entrance` のみ）。
+# ffmpeg のフィルタ名はこのファイル内でしか使わないので、根拠を 1 行ずつ残す。
+PRE_FILTERS = {
+    # rubberband=pitch=0.42 … 約 -15 半音。5.9kHz → 2.49kHz / 9.0kHz → 3.79kHz
+    # highshelf=f=3500:g=-4 … 下げたあとに残る 3.8kHz の倍音を少し抑える
+    # lowpass=f=4000 … 6kHz 以上の成分（11.5kHz のアタック）を落とす
+    # aformat=mono … ステレオ素材を先にモノラルへ落とす（書き出しと同じ信号で
+    #                ラウドネスを測る。あとで -ac 1 すると 3dB 低く出る）
+    "door_bell": (
+        "rubberband=pitch=0.42,highshelf=f=3500:g=-4,lowpass=f=4000,"
+        "aformat=channel_layouts=mono"
+    ),
+}
+
+BITRATE = {"oneshot": "96k", "loop": "64k", "reexport": "64k", "entrance": "96k"}
+
 TRIM_HEAD = "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.02"
 # MP3 エンコード後のピーク超過（0.5〜1dB 程度）を見込んだマージン
 PEAK_CEILING_DB = -3.0
@@ -79,19 +104,25 @@ def run(cmd: list[str], dry_run: bool) -> str:
     return result.stderr
 
 
-def measure(src: Path, start: float, seconds: float | None, trim: bool = False) -> tuple[float, float]:
+def measure(
+    src: Path, start: float, seconds: float | None, trim: bool = False, pre: str = ""
+) -> tuple[float, float]:
     """素材のラウドネス（LUFS）と True Peak（dBTP）を測る。
 
     短い効果音は無音部分の有無でゲーティングが変わり値がぶれるため、
     本番と同じ `silenceremove` を通した状態で測る（trim=True）。
+    `pre` を渡すと音色補正を通したあとの値になる（補正後の音量で揃える）。
     """
     cmd = ["ffmpeg", "-hide_banner", "-nostats", "-vn"]
     if start:
         cmd += ["-ss", f"{start:.2f}"]
     if seconds:
         cmd += ["-t", f"{seconds:.2f}"]
-    chain = f"{TRIM_HEAD},loudnorm=print_format=json" if trim else "loudnorm=print_format=json"
+    chain_parts = [part for part in (pre, TRIM_HEAD if trim else "") if part]
+    chain_parts.append("loudnorm=print_format=json")
+    chain = ",".join(chain_parts)
     cmd += ["-i", str(src), "-af", chain, "-f", "null", "-"]
+
 
     result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     text = result.stderr
@@ -103,9 +134,12 @@ def measure(src: Path, start: float, seconds: float | None, trim: bool = False) 
     return float(payload["input_i"]), float(payload["input_tp"])
 
 
-def build_filters(mode: str, gain_db: float, seconds: float | None) -> str:
+def build_filters(mode: str, gain_db: float, seconds: float | None, pre: str = "") -> str:
     if mode == "oneshot":
         chain = [TRIM_HEAD, f"volume={gain_db:.2f}dB", "aresample=44100"]
+    elif mode == "entrance":
+        # 入店SEは先頭無音を残す（入店シーケンスの 0.4 秒タイミングを変えない）。
+        chain = [f"volume={gain_db:.2f}dB", "aresample=44100"]
     elif mode == "loop":
         fade_out_at = max(0.0, (seconds or 60.0) - 1.5)
         chain = [
@@ -116,7 +150,10 @@ def build_filters(mode: str, gain_db: float, seconds: float | None) -> str:
         ]
     else:  # reexport（音量はそのまま）
         chain = ["aresample=44100"]
+    if pre:
+        chain.insert(0, pre)
     return ",".join(chain)
+
 
 
 def probe(path: Path) -> str:
@@ -162,8 +199,9 @@ def main() -> int:
             continue
 
         gain_db = 0.0
+        pre = PRE_FILTERS.get(key, "")
         if mode != "reexport":
-            lufs, tp = measure(src, start, seconds, trim=(mode == "oneshot"))
+            lufs, tp = measure(src, start, seconds, trim=(mode == "oneshot"), pre=pre)
             if not math.isfinite(lufs) or not math.isfinite(tp):
                 print(f"[skip] 無音に近いため測定不可: se/{source}")
                 continue
@@ -180,7 +218,7 @@ def main() -> int:
             cmd += ["-t", f"{seconds:.2f}"]
         cmd += [
             "-i", str(src),
-            "-af", build_filters(mode, gain_db, seconds),
+            "-af", build_filters(mode, gain_db, seconds, pre),
             "-ac", "1",
             "-ar", "44100",
             "-c:a", "libmp3lame",
@@ -188,6 +226,7 @@ def main() -> int:
             "-map_metadata", "-1",
             str(dst),
         ]
+
         run(cmd, args.dry_run)
         if args.dry_run:
             continue
