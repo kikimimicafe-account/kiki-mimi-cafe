@@ -49,9 +49,9 @@ def main() -> int:
     check("empty error summary", generate.summarize_validate_errors([]), "")
 
     # 行数・発話量の判定
-    check("dense boundary", generate.is_meta_dense(462, 0.09, 462), True)
-    check("dense short", generate.is_meta_dense(461, 0.50, 462), False)
-    check("dense quiet", generate.is_meta_dense(500, 0.079, 462), False)
+    check("dense boundary", generate.is_meta_dense(600, 0.09, 600), True)
+    check("dense short", generate.is_meta_dense(599, 0.50, 600), False)
+    check("dense quiet", generate.is_meta_dense(650, 0.079, 600), False)
 
     # 検証を通った meta の選び方（行数→発話量）
     check("best first", generate.is_better_candidate(None, 10, 0.10), True)
@@ -104,8 +104,8 @@ def main() -> int:
 
     # 15 分あたりの下限（60 分枠の 1/4 が「ほぼ無音」にならない）
     low, high = generate.density_target(900)
-    check("chunk floor", low, 116)
-    check("chunk ceiling", high, 129)
+    check("chunk floor", low, 150)
+    check("chunk ceiling", high, 170)
 
     # 行数が足りない範囲だけを再生成する（全体を作り直さない）
     original_call = generate.call_gemini
@@ -113,7 +113,7 @@ def main() -> int:
 
     def fake_call(prompt: str, model: str, api_key: str) -> dict:
         calls.append(prompt)
-        count = 120 if "【この範囲の行数が不足】" in prompt else 5
+        count = 150 if "【この範囲の行数が不足】" in prompt else 5
         return {
             "sceneNote": "お昼のカフェ",
             "cast": ["calm_woman"],
@@ -131,11 +131,11 @@ def main() -> int:
     finally:
         generate.call_gemini = original_call  # type: ignore[assignment]
     check("chunk retry calls", len(calls), 8)
-    check("chunk retry merged lines", len(raw["lines"]), 480)
+    check("chunk retry merged lines", len(raw["lines"]), 600)
     check(
         "chunk retry keeps absolute times",
         (raw["lines"][0]["t"], raw["lines"][-1]["t"]),
-        (0.0, 2819.0),
+        (0.0, 2849.0),
     )
 
     # 1 範囲が JSON エラーでも、成功した範囲を捨てずにその範囲だけ作り直す
@@ -152,7 +152,7 @@ def main() -> int:
             "attributes": {"calm_woman": "落ち着いた女性"},
             "lines": [
                 {"t": index, "speaker_id": "calm_woman", "text": "……。"}
-                for index in range(120)
+                for index in range(150)
             ],
             "se": [],
         }
@@ -162,7 +162,7 @@ def main() -> int:
         raw = generate.generate_raw_meta("prompt", "model", "key", 3600)
     finally:
         generate.call_gemini = original_call  # type: ignore[assignment]
-    check("chunk failure keeps others", len(raw["lines"]), 480)
+    check("chunk failure keeps others", len(raw["lines"]), 600)
     check("chunk failure retries only one", len(calls), 5)
     check(
         "chunk failure retry prompt",
