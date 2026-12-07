@@ -87,8 +87,30 @@
     Number(window.__KIKI_RECHECK_MS__) > 0 ? Number(window.__KIKI_RECHECK_MS__) : 5 * 60 * 1000;
 
   // 入店演出（2.8 秒）の裏で枠情報を取り直すときの上限。
-  // 間に合わなければ入店前に持っていた枠情報で始める（字幕を遅らせない）。
+  // 間に合わなければ入店前に持っていた枠情報で次の枠を始める（字幕を遅らせない）。
   const ENTRANCE_REFRESH_TIMEOUT_MS = 2500;
+
+  // 入店前画面で「停止中」の告知を見ている間の見直し間隔。
+  // 席を立たされた来店者は開店を待っているので、5 分ではなく短く見る
+  // （E2E 検証では window.__KIKI_NOTICE_POLL_MS__ /
+  //   window.__KIKI_RECHECK_MS__ で短縮できる）。
+  const NOTICE_POLL_MS =
+    Number(window.__KIKI_NOTICE_POLL_MS__) > 0
+      ? Number(window.__KIKI_NOTICE_POLL_MS__)
+      : Number(window.__KIKI_RECHECK_MS__) > 0
+        ? Number(window.__KIKI_RECHECK_MS__)
+        : 15 * 1000;
+
+  // 告知（アラート）の見出しとアイコン。closed=入店を断られた / interrupted=停止で
+  // 席を立たされた / opened=開店した（自動で消える）
+  const ALERT_HEADINGS = {
+    closed: 'ただいまはご入店いただけません',
+    interrupted: 'お席のご案内を中断しました',
+    opened: 'ただいま開店しました',
+  };
+  const ALERT_ICONS = { closed: 'info', interrupted: 'logout', opened: 'check_circle' };
+  // 「開店しました」のアラートを出しておく時間（席に着けば消える）
+  const ALERT_HIDE_MS = 10 * 1000;
 
   // 会話音声が実際に置かれているかを確かめる猶予（audio-engine.js の
   // DIALOGUE_PROBE_TIMEOUT_MS と同じ考え方）。`status: 'live'` でも音声がまだ
@@ -154,7 +176,11 @@
     recheckId: null,
     // 入店前画面で停止・再開の告知を見直すタイマー
     entranceWatchId: null,
-    // メンテナンス・休止で配信を止めている間は true（再開時に true → false）
+    // 「ただいまはご入店いただけません」のアラートを自動で消すタイマー
+    alertHideId: null,
+    // （旧）メンテナンス・休止で配信を止めている間 true。いまは停止時に席を立つので
+    // 常に false だが、`startStream` → `resumeAfterNotice` の経路（音声を確かめてから
+    // 入店演出を鳴らす）のために残している
     suspended: false,
     // 告知のカウントダウン（毎秒更新）のタイマー
     noticeTimerId: null,
@@ -223,8 +249,13 @@
   const elSeated = document.getElementById('state-seated');
   const btnTakeSeat = document.getElementById('btn-take-seat');
   const btnLeaveSeat = document.getElementById('btn-leave-seat');
-  // 入店前画面に出す「本日は臨時休業中です」（maintenance / paused のときだけ）
+  // 入店前画面に出す「本日は臨時休業中です」（maintenance / paused / pending のときだけ）
   const entranceNotice = document.getElementById('entrance-notice');
+  // 停止中に「席に着く」を押したとき／停止で席を立たされたときに出すアラート
+  const entranceAlert = document.getElementById('entrance-alert');
+  const entranceAlertTitle = document.getElementById('entrance-alert-title');
+  const entranceAlertBody = document.getElementById('entrance-alert-body');
+  const entranceAlertIcon = document.querySelector('[data-entrance-alert-icon]');
 
   const entranceToggleVoice = document.getElementById('entrance-toggle-voice');
   const entranceToggleAmbience = document.getElementById('entrance-toggle-ambience');
@@ -702,11 +733,84 @@
     if (!offline) {
       entranceNotice.textContent = '';
       entranceNotice.classList.add('hidden');
+      // 停止が明けた: 待っていた人には「開店しました」を出して席へ促す
+      if (isEntranceAlertVisible()) showEntranceAlert(payload, 'opened');
+      else hideEntranceAlert();
+      return;
+    }
+
+    // アラートを出している間は、同じ内容を 2 か所に出さない（アラート側だけ更新）
+    if (isEntranceAlertVisible()) {
+      entranceNotice.textContent = '';
+      entranceNotice.classList.add('hidden');
+      const kind = entranceAlert.dataset.alertKind === 'interrupted' ? 'interrupted' : 'closed';
+      showEntranceAlert(payload, kind);
       return;
     }
 
     renderNotice(entranceNotice, payload, 'entrance');
     entranceNotice.classList.remove('hidden');
+  }
+
+  // =========================================================
+  // 8.6 停止中のアラート（入店できない理由と再開予定）
+  // ---------------------------------------------------------
+  // 「席を立たずに無音になる」だけだと、店内に残ったまま何も起きない画面になる。
+  // 停止したら席を立ってもらい、入ろうとしたときはアラートで断る（再開予定つき）。
+  // =========================================================
+
+  /** アラートに出す内容を組み立てる（告知と同じ文面を再利用する） */
+  function showEntranceAlert(payload, kind) {
+    if (!entranceAlert) return;
+    stopAlertHideTimer();
+
+    const key = ALERT_HEADINGS[kind] ? kind : 'closed';
+    entranceAlert.dataset.alertKind = key;
+    if (entranceAlertTitle) entranceAlertTitle.textContent = ALERT_HEADINGS[key];
+    if (entranceAlertIcon) entranceAlertIcon.textContent = ALERT_ICONS[key];
+
+    if (entranceAlertBody) {
+      if (key === 'opened') {
+        // 開店: 時刻は出さず、入り方だけ伝える（10 秒で自動的に消す）
+        entranceAlertBody.textContent = 'どうぞお席へ。下の「席に着く」からお入りください。';
+        stopNoticeCountdown();
+        state.alertHideId = setTimeout(() => hideEntranceAlert(), ALERT_HIDE_MS);
+      } else {
+        const plan = noticeTime ? noticeTime.resumePlan(payload, nowMs()) : null;
+        entranceAlertBody.innerHTML = noticeHtml(payload, plan, 'entrance');
+        startNoticeCountdown(noticeCountdownAtMs(plan));
+      }
+    }
+
+    entranceAlert.classList.remove('hidden');
+    // 押しても入れないことを伝える（出すたびに一度だけ小さく揺らす）
+    entranceAlert.classList.remove('animate-alert-nudge');
+    void entranceAlert.offsetWidth; // アニメーションをやり直すための再描画
+    entranceAlert.classList.add('animate-alert-nudge');
+    // ボタン下の常設告知と重ならないよう、アラートを出している間は隠す
+    if (entranceNotice) {
+      entranceNotice.textContent = '';
+      entranceNotice.classList.add('hidden');
+    }
+  }
+
+  function hideEntranceAlert() {
+    stopAlertHideTimer();
+    if (!entranceAlert) return;
+    entranceAlert.classList.add('hidden');
+    delete entranceAlert.dataset.alertKind;
+    if (entranceAlertBody) entranceAlertBody.innerHTML = '';
+  }
+
+  function isEntranceAlertVisible() {
+    return Boolean(entranceAlert) && !entranceAlert.classList.contains('hidden');
+  }
+
+  function stopAlertHideTimer() {
+    if (state.alertHideId) {
+      clearTimeout(state.alertHideId);
+      state.alertHideId = null;
+    }
   }
 
   function updatePrBanner(label) {
@@ -1380,25 +1484,43 @@
 
   // =========================================================
   // 8.7 入店前画面の見直し（停止中の告知と再開予定を最新にする）
-  //     着席前は音を出さないので、API は 5 分に 1 回だけ見る。
+  //     着席前は音を出さない。ふだんは 5 分に 1 回でよいが、停止中は
+  //     「開店したらすぐ入れる」ように NOTICE_POLL_MS（15 秒）で見る。
   // =========================================================
   function startEntranceWatch() {
     stopEntranceWatch();
-    state.entranceWatchId = setInterval(async () => {
+
+    const noticeShowing = () =>
+      Boolean(currentPayload) && NOTICE_STATUSES.includes(currentPayload.status);
+
+    const schedule = () => {
+      state.entranceWatchId = setTimeout(tick, noticeShowing() ? NOTICE_POLL_MS : RECHECK_INTERVAL_MS);
+    };
+
+    const tick = async () => {
+      state.entranceWatchId = null;
       if (state.seated) return;
       const payload = await fetchCurrentStream();
       if (state.seated) return;
       // 取得失敗（フォールバック）で本番の状態を上書きしない
-      if (payload.status === 'mock' && currentPayload.status !== 'mock') return;
-      if (noticeKey(payload) === noticeKey(currentPayload) && payload.slot === currentPayload.slot) return;
-      currentPayload = payload;
-      renderEntranceNotice(payload);
-    }, RECHECK_INTERVAL_MS);
+      if (payload.status === 'mock' && currentPayload.status !== 'mock') {
+        schedule();
+        return;
+      }
+      if (noticeKey(payload) !== noticeKey(currentPayload) || payload.slot !== currentPayload.slot) {
+        currentPayload = payload;
+        // 停止が明けたら告知を消し、待っていた人には「開店しました」を出す
+        renderEntranceNotice(payload);
+      }
+      schedule();
+    };
+
+    schedule();
   }
 
   function stopEntranceWatch() {
     if (state.entranceWatchId) {
-      clearInterval(state.entranceWatchId);
+      clearTimeout(state.entranceWatchId);
       state.entranceWatchId = null;
     }
   }
@@ -1446,22 +1568,35 @@
     }
   }
 
-  /** 配信を止めて、店内アナウンスへ切り替える（停止中は環境音も鳴らさない） */
+  /**
+   * 配信を止めて、入店前画面へ戻す（停止中は店内に残さない）。
+   *
+   * 2026-12: 停止しても席を保ったまま無音にしていたが、「音も字幕も止まったまま
+   * 店内に居る」状態になり、来店者は何が起きたのか分からなかった。停止した時点で
+   * 席を立ってもらい（締め出し）、入店前画面で再開予定を出し、入ろうとしたら
+   * アラートで断る（`takeSeat` / `showEntranceAlert`）。
+   */
   function suspendForNotice(payload) {
-    state.suspended = true;
     currentPayload = payload;
+
+    if (state.seated) {
+      returnToEntrance();
+      renderEntranceNotice(payload);
+      showEntranceAlert(payload, 'interrupted');
+      startEntranceWatch();
+      return;
+    }
+
+    // すでに入店前画面: 告知だけ更新する（アラートは入ろうとしたときに出す）
     renderEntranceNotice(payload);
-    stopSchedule();
-    stopStreamRefresh();
-    audio.silence(); // 環境音・会話をフェードアウトして停止
-    setMediaPlaybackState('paused');
-    showStreamNotice(payload);
-    scheduleStreamRefresh(payload.retryAfterSec * 1000);
+    startEntranceWatch();
   }
 
   /**
-   * メンテナンス・休止が明けたら、入店の演出から戻す（画面は着席のまま）。
+   * 停止が明けたら、入店の演出から戻す（席に着いたまま用の古い経路）。
    *
+   * いまは停止時に席を立ってもらうため、`resumeAfterNotice` は
+   * `startStream` から `state.suspended` のときだけ呼ばれる。
    * 音声がまだ置かれていない枠（API は live を返すが mp3 が 404）で入店演出だけを
    * 鳴らすと「ドアの音だけして会話が無い」状態になるため、**音声の読み込みを確かめて
    * から**演出を始める。読めないときは告知のまま次の確認を待つ（演出は鳴らさない）。
@@ -1506,6 +1641,16 @@
   // =========================================================
   function takeSeat() {
     if (state.seated) return;
+
+    // 停止中（停止・休止・準備中）は席に着かせない。
+    // アラートで「入れない理由」と再開予定を伝える（音も字幕も無い席に通さない）。
+    if (currentPayload && NOTICE_STATUSES.includes(currentPayload.status)) {
+      showEntranceAlert(currentPayload, 'closed');
+      renderRoster([], null);
+      return;
+    }
+
+    hideEntranceAlert();
 
     // iOS 対策: タップと同時に全音源をアンロックする
     audio.unlock();
@@ -1594,7 +1739,11 @@
     return Promise.race([fetchCurrentStream().catch(() => null), timeout]);
   }
 
-  function leaveSeat() {
+  /**
+   * 席を立って入店前画面へ戻す（音・字幕・メンバー欄・タイマーを片付ける）。
+   * 告知とアラートは呼び出し側で出す（手動の退席は告知なし、停止時は再開予定つき）。
+   */
+  function returnToEntrance() {
     state.seated = false;
     state.suspended = false;
     stopSchedule();
@@ -1617,6 +1766,12 @@
     if (prBanner) prBanner.classList.add('hidden');
     if (elSeated) elSeated.classList.add('hidden');
     if (elEntrance) elEntrance.classList.remove('hidden');
+  }
+
+  function leaveSeat() {
+    returnToEntrance();
+    // 自分で席を立ったときはアラートを消す（止められたわけではない）
+    hideEntranceAlert();
     // 退席後に入店前画面へ戻ったとき、休止中なら告知を出したままにする
     // （告知のカウントダウンは renderEntranceNotice が張り直す）
     renderEntranceNotice(currentPayload);

@@ -129,6 +129,27 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
     }
 
     /*
+     * 停止中のアラート（#entrance-alert）は、押しても入れないことを伝えるために
+     * 出すたびに一度だけ小さく揺れる。動きを減らす設定（prefers-reduced-motion）
+     * では揺らさない（枠と色だけで「入れない」ことは分かる）。
+     */
+    @keyframes alertNudge {
+      0%, 100% { transform: translateX(0); }
+      25% { transform: translateX(-3px); }
+      75% { transform: translateX(3px); }
+    }
+
+    #entrance-alert.animate-alert-nudge {
+      animation: alertNudge 260ms ease-in-out 2;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      #entrance-alert.animate-alert-nudge {
+        animation: none;
+      }
+    }
+
+    /*
      * 字幕の履歴は最新から下へ積み重ねるので、枠に収まらない古い行は下端で
      * フェードさせて切る（スロットを潰すと文字が半端に見切れてしまう）。
      * 2026-12: 20px で切ると最後の行が急に消えて見えたため、約 3 行ぶん（56px）を
@@ -339,8 +360,17 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
               <span class="material-symbols-outlined text-[20px]" aria-hidden="true">chair</span>
               <span data-design-text-token="label-lg">席に着く</span>
             </button>
-            <!-- 臨時休業・休止中の告知（/api/current が maintenance / paused のときだけ表示） -->
+            <!-- 臨時休業・休止中の告知（/api/current が maintenance / paused / pending のときだけ表示） -->
             <p id="entrance-notice" role="status" aria-live="polite" class="hidden mt-gutter-sm font-body text-body-sm text-outline italic text-balance text-center" data-design-text-token="body-sm"></p>
+            <!-- 停止中に「席に着く」を押したときのアラート（入店できない理由と再開予定を出す）。
+                 停止で席を立たされたときも同じ場所に出す。表示中は上の #entrance-notice を隠す。 -->
+            <div id="entrance-alert" role="alert" aria-live="assertive" class="hidden mt-gutter-sm px-gutter-md py-gutter-sm rounded-md border border-primary/40 bg-surface-container-high text-center">
+              <p class="flex items-center justify-center gap-gutter-xs font-label text-label-md text-primary" data-design-text-token="label-md">
+                <span class="material-symbols-outlined text-[18px]" aria-hidden="true" data-entrance-alert-icon>info</span>
+                <span id="entrance-alert-title">ただいまはご入店いただけません</span>
+              </p>
+              <div id="entrance-alert-body" class="mt-1 font-body text-body-sm text-outline text-balance" data-design-text-token="body-sm"></div>
+            </div>
           </div>
         </div>
 
@@ -530,6 +560,6 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
   <!-- 音響エンジン / 告知の時刻計算 / プレイヤーUI -->
   <script src="./js/audio-engine.js?v=5326312b"></script>
   <script src="./js/notice-time.js?v=d116190e"></script>
-  <script src="./js/app.js?v=691b57aa"></script>
+  <script src="./js/app.js?v=015d48cc"></script>
 
 </body></html>

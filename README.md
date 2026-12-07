@@ -892,8 +892,15 @@ npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO sys
 npx wrangler d1 execute kiki-mimi --remote --command "UPDATE system_configs SET config_value='false', updated_at=datetime('now') WHERE config_key='maintenance_mode'"
 ```
 
-- 再生中は 450ms のフェードで止まり、`maintenance_message` の一文へ切り替わる（エラー画面は出さない）。
-- **停止中は環境音も止める**: プレイヤーは `cafeAudio.silence()` で環境音・効果音・会話をすべてフェードアウトする（閉店中の店内にざわめきを残さない）。
+- 再生中は 450ms のフェードで止まり、**いったん席を立たされる**（店内に残したまま無音にはしない。エラー画面は出さない）。
+  入店前画面へ戻り、#entrance-alert に「お席のご案内を中断しました」＋店内アナウンス＋再開予定を出す。
+- **停止中は席に着けない（締め出し）**: 停止・休止・準備中に「席に着く」を押すと、店内へ通さず
+  アラートで断る（`ただいまはご入店いただけません` ＋ 次に開く時刻 ＋ 補足）。音も字幕も無い席に
+  通さないので、「入ったのに何も起きない」「ドアの音だけ鳴る」状態にならない。アラートは
+  `role="alert"` / `aria-live="assertive"`、表示中はボタン下の常設告知（`#entrance-notice`）を隠して
+  同じ文を 2 か所に出さない。停止が明けるとアラートは `ただいま開店しました` に変わり（10 秒で自動的に消える）、
+  「席に着く」で入店できる。
+- **停止中は環境音も止める**: 席を立つので `cafeAudio.leave()` で環境音・効果音・会話をすべてフェードアウトする（閉店中の店内にざわめきを残さない）。
 - **再開告知**: 準備中・停止中は 1 行目に店内アナウンス（`message` か既定の一文）、
   2 行目に **次に開く時刻**（例: `次の配信予定: 2026年12月7日 20時00分（あと 12 分）`。
   残り時間は時刻が確定しているときだけ）、
@@ -923,8 +930,8 @@ npx wrangler d1 execute kiki-mimi --remote --command "UPDATE system_configs SET 
 - **残り時間はサーバ時刻基準**: `/api/current` の `serverNowMs` との差（`state.serverSkewMs`）を
   足して数えるので、端末の時計が数分ずれていても「あと何分」がずれない（1 秒ごとに更新）。
 - **入店前画面の順序**: 停止中に入店すると「* ただいま店内の準備をしております *」と次に開く時刻を
-  最初に表示し、「* 隣の席の気配に耳を澄ませています *」は挟まない。入店前画面も 5 分ごとに
-  見直し、開店したら告知は自動で消える。
+  最初に表示し、「* 隣の席の気配に耳を澄ませています *」は挟まない。入店前画面はふだん 5 分ごとに
+  見直し、**停止中（告知を出している間）は 15 秒ごと**に見直して開店を早く見つける（`NOTICE_POLL_MS`）。
 - **再開の準備（メンテナンス中の例外生成）**: `maintenance_until` があるとき、その時刻に**重なる枠**だけは生成バッチが生成を許可する（`next-slot-config` の `resumable` 判定＋ `scripts/should_skip_generation.py` が `/api/current` の `maintenanceUntil` を見て `SKIP_GENERATE` を決める）。これにより再開後の台本と音声が用意でき、`resumeLabel` を出せる。解除予定が無い（手動停止の）ときは従来どおり何も生成しない。
 - 生成バッチは開始直後の判定で終了し、Gemini / VOICEVOX / R2 を消費しない。
 - **期限つき停止（自動復旧）**: `maintenance_until`（ISO8601 UTC）を併記すると、その時刻を過ぎた時点で `/api/current` は通常配信へ自動で戻る（止めっぱなし防止）。

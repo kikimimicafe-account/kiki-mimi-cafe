@@ -10,6 +10,7 @@
  *     （端末 TZ に依存しない）
  *   - 告知の優先順位（resumeLabel → maintenanceUntil → nextSlot）
  *   - 画面（index.html / app.js）が生成待ち（pending）も告知に含める
+ *   - 停止中は席に着かせない（締め出し＋アラート。入店前画面は停止中だけ 15 秒ごとに見直す）
  *   - 消音中の帯が字幕の上に重なり、枠（高さ）を動かさない
  *
  *   npm run check:notice
@@ -207,6 +208,63 @@ check(
 check(
   '残り時間はサーバ時刻に合わせる',
   /function nowMs\(\) \{\s*\n\s*return Date\.now\(\) \+ state\.serverSkewMs;/.test(app)
+);
+
+// --- 5. 停止中は席に着かせない（締め出し＋アラート） ---
+// 画面を開いたまま停止 → 再開、のとき「店内に残ったまま無音」だと何が起きたか
+// 分からない。停止したら席を立ってもらい、入ろうとしたらアラートで断る。
+const alertTag = html.match(/<div id="entrance-alert"[^>]*>/)?.[0] || '';
+check('停止中のアラートを用意する（#entrance-alert）', Boolean(alertTag), alertTag);
+check(
+  'アラートは読み上げられる（role="alert" / aria-live="assertive"）',
+  /role="alert"/.test(alertTag) && /aria-live="assertive"/.test(alertTag),
+  alertTag
+);
+check('アラートは既定で隠す', /\bhidden\b/.test(alertTag), alertTag);
+check(
+  'アラートには見出しと本文の入れ物がある',
+  /id="entrance-alert-title"/.test(html) && /id="entrance-alert-body"/.test(html)
+);
+check(
+  '停止中の「席に着く」は通さない（アラートで断る）',
+  /if \(currentPayload && NOTICE_STATUSES\.includes\(currentPayload\.status\)\) \{\s*\n\s*showEntranceAlert\(currentPayload, 'closed'\);/.test(app),
+  (app.match(/function takeSeat[\s\S]{0,420}/) || [''])[0].replace(/\s+/g, ' ')
+);
+check(
+  '停止したら席を立たせる（returnToEntrance → 中断のアラート）',
+  /function suspendForNotice\(payload\) \{[\s\S]{0,260}if \(state\.seated\) \{\s*\n\s*returnToEntrance\(\);[\s\S]{0,240}showEntranceAlert\(payload, 'interrupted'\);/.test(app)
+);
+check(
+  '停止中も席を保つ（state.suspended = true）経路は残さない',
+  !/state\.suspended = true;/.test(app)
+);
+check(
+  '席を立つ処理は共通化する（手動の退席と締め出しで同じ後片付け）',
+  /function returnToEntrance\(\)/.test(app) &&
+    /function leaveSeat\(\) \{\s*\n\s*returnToEntrance\(\);/.test(app)
+);
+check(
+  '開店したらアラートを「開店しました」に切り替える',
+  /if \(isEntranceAlertVisible\(\)\) showEntranceAlert\(payload, 'opened'\);/.test(app)
+);
+check(
+  '停止中は開店を早く見つける（NOTICE_POLL_MS = 15 秒）',
+  /const NOTICE_POLL_MS =[\s\S]{0,260}15 \* 1000;/.test(app),
+  (app.match(/const NOTICE_POLL_MS[\s\S]{0,240}/) || [''])[0].replace(/\s+/g, ' ')
+);
+check(
+  '入店前画面の見直しは停止中だけ短い間隔にする',
+  /noticeShowing\(\) \? NOTICE_POLL_MS : RECHECK_INTERVAL_MS/.test(app)
+);
+check(
+  'アラートの本文は告知と同じ組み立て（noticeHtml）を使う',
+  /entranceAlertBody\.innerHTML = noticeHtml\(payload, plan, 'entrance'\);/.test(app)
+);
+check(
+  'アラートは出すたびに小さく揺れる（動きを減らす設定では止める）',
+  /#entrance-alert\.animate-alert-nudge \{/.test(html) &&
+    /prefers-reduced-motion: reduce[\s\S]{0,160}animation: none;/.test(html) &&
+    /entranceAlert\.classList\.add\('animate-alert-nudge'\)/.test(app)
 );
 
 if (failed) {
