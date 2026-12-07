@@ -50,6 +50,11 @@
   // 間に合わなければ入店前に持っていた枠情報で始める（字幕を遅らせない）。
   const ENTRANCE_REFRESH_TIMEOUT_MS = 2500;
 
+  // 一時停止がこれを超えたら、再開時に「続きから」ではなく「いまの枠のライブ位置」へ戻す。
+  // R2 の音声は 1 日で自動削除され、枠も 1 時間で切り替わるため、長い停止のあとに
+  // 古い位置から鳴らすと「止めた場所の会話」と「いまの字幕」がずれる。
+  const PAUSE_RESYNC_AFTER_MS = 60 * 1000;
+
   /** 音を出してよい status（'mock' は /api/current 不通時のフォールバック） */
   const PLAYABLE_STATUSES = ['live', 'mock'];
 
@@ -80,6 +85,9 @@
     // 音量スライダーの折りたたみ（既定は閉じておき、必要な人だけ開く）
     volumePanelOpen: false,
     paused: false,
+    // 長い一時停止から戻すときの判定用（止めた時刻・止めた枠）
+    pausedAt: 0,
+    pausedSlot: null,
     currentIndex: 0,
     events: [],
     // 字幕の進行位置（ミリ秒）。posMarkAt 時点の経過を posMs に持ち、そこからの実時間を足す
@@ -197,6 +205,13 @@
   const IDLE_SUBTITLE = `
     <p class="font-body text-body-sm text-outline italic text-center" data-design-text-token="body-sm">
       * 隣の席の気配に耳を澄ませています *
+    </p>
+  `;
+
+  // 長い一時停止から戻したとき、取り直しの間だけ出す一文（固まって見えないように）
+  const RESYNC_SUBTITLE = `
+    <p class="font-body text-body-sm text-outline italic text-center py-gutter-sm" data-design-text-token="body-sm">
+      * いまの会話に追いついています *
     </p>
   `;
 
@@ -598,11 +613,24 @@
     const members = (cast || []).slice(0, MAX_ROSTER);
     if (!members.length) {
       rosterEl.innerHTML = '';
+      rosterEl.dataset.rosterKey = '';
       rosterSection.classList.add('hidden');
       rosterSection.classList.remove('flex');
       if (castCountLabel) castCountLabel.textContent = '';
       return;
     }
+
+    // 同じメンバー・同じ属性名・同じ話者なら描き直さない（字幕のたびの再描画と読み上げを防ぐ）
+    // 属性名は枠ごとに変わるため、id だけでなく name もキーに入れる。
+    const credits = currentPayload && Array.isArray(currentPayload.credits) ? currentPayload.credits.length : 0;
+    const rosterKey =
+      members.map((member) => `${member.id}:${member.name}`).join(',') +
+      '|' +
+      String(activeSpeakerId || '') +
+      '|' +
+      String(credits);
+    if (rosterEl.dataset.rosterKey === rosterKey) return;
+    rosterEl.dataset.rosterKey = rosterKey;
 
     rosterEl.innerHTML = members
       .map((member) => {
@@ -624,7 +652,6 @@
     rosterSection.classList.add('flex');
 
     // 「着席人数 / 全キャスト人数」— 分母は VOICEVOX クレジットの人数（名前は出さない）
-    const credits = currentPayload && Array.isArray(currentPayload.credits) ? currentPayload.credits.length : 0;
     const total = credits > members.length ? credits : members.length;
     if (castCountLabel) castCountLabel.textContent = `${members.length} / ${total} 名`;
   }
@@ -863,27 +890,86 @@
     state.lastTickAt = 0;
   }
 
+  /**
+   * 一時停止から戻すとき、続きからではなく「いまのライブ位置」へ合わせ直すか。
+   * - 停止が 60 秒以上（音声が削除されている・枠が変わっている可能性がある）
+   * - 停止した枠と、いまの枠が違う
+   * のどちらかなら true。
+   */
+  function shouldResyncAfterPause(pausedMs, pausedSlot, liveSlot) {
+    if (pausedMs >= PAUSE_RESYNC_AFTER_MS) return true;
+    return Boolean(pausedSlot) && Boolean(liveSlot) && pausedSlot !== liveSlot;
+  }
+
   /** 字幕・音声の一時停止／再開（経過位置を保ったまま再開する） */
   function setPaused(paused) {
     if (!state.seated || state.suspended || state.paused === paused) return;
 
-    state.paused = paused;
-    audio.setPaused(paused);
-
     if (paused) {
+      state.paused = true;
+      state.pausedAt = Date.now();
+      state.pausedSlot = currentPayload && currentPayload.slot ? currentPayload.slot : null;
+      audio.setPaused(true);
       // 経過を確定してから止める（再開時は posMarkAt を今に置き直して続きから進める）
       if (state.posMarkAt > 0) state.posMs += Date.now() - state.posMarkAt;
       state.posMarkAt = Date.now();
-    } else {
-      state.posMarkAt = Date.now();
-      state.holdUntil = 0;
-      state.lastTickAt = 0; // 再開直後は「間引きなし」として扱う（溜まった効果音を鳴らさない）
-      // 再開時は音声の位置へ合わせ直す（停止中に読み込みが進んでいてもズレない）
-      const audioPosMs = audioSchedulePosMs();
-      if (audioPosMs !== null) state.posMs = audioPosMs;
+      updatePauseButton();
+      return;
     }
 
+    const pausedMs = state.pausedAt ? Date.now() - state.pausedAt : 0;
+    const pausedSlot = state.pausedSlot;
+    const liveSlot = currentPayload && currentPayload.slot ? currentPayload.slot : null;
+    state.paused = false;
+    state.pausedAt = 0;
+    state.pausedSlot = null;
+    state.posMarkAt = Date.now();
+    state.holdUntil = 0;
+    state.lastTickAt = 0; // 再開直後は「間引きなし」として扱う（溜まった効果音を鳴らさない）
     updatePauseButton();
+
+    // 長い停止・枠またぎは、古い位置や削除済みの音声に戻らないよう取り直す
+    if (shouldResyncAfterPause(pausedMs, pausedSlot, liveSlot)) {
+      void resumeAtLiveEdge();
+      return;
+    }
+
+    audio.setPaused(false);
+    // 再開時は音声の位置へ合わせ直す（停止中に読み込みが進んでいてもズレない）
+    const audioPosMs = audioSchedulePosMs();
+    if (audioPosMs !== null) state.posMs = audioPosMs;
+  }
+
+  /**
+   * 長い一時停止のあと、いまの枠のライブ位置へ戻す。
+   * 停止中に枠が変わっていても、音声が削除されていても、ここで取り直せば同じ経路
+   * （startStream）に戻れる。取得に失敗したときはフォールバック（mock）で続ける。
+   */
+  async function resumeAtLiveEdge() {
+    // 止めた位置の音を鳴らさない（silence は state.paused も解除する）。
+    // ここで setPaused(false) を先に呼ぶと、古い位置の音が一瞬鳴ってしまう。
+    audio.silence(0);
+    if (subtitleCurrent) {
+      subtitleCurrent.dataset.hasContent = 'false';
+      subtitleCurrent.innerHTML = RESYNC_SUBTITLE;
+    }
+
+    const payload = await fetchCurrentStream();
+    if (!state.seated || state.paused || state.suspended) return;
+
+    if (!isPlayable(payload)) {
+      suspendForNotice(payload);
+      return;
+    }
+    if (!payload.events || !payload.events.length) {
+      currentPayload = payload;
+      renderEntranceNotice(payload);
+      renderRoster(payload.cast, null);
+      showPending();
+      scheduleStreamRefresh();
+      return;
+    }
+    startStream(payload);
   }
 
   function updatePauseButton() {
@@ -939,6 +1025,9 @@
     // 入店・枠切替時は「脚注 → その枠の空気感（sceneNote）→ 会話」の順に見せる
     const holdMs = renderSceneNote(payload.sceneNote) ? SCENE_NOTE_HOLD_MS : 0;
     startSchedule(payload.events, holdMs);
+    // 枠が変わると音声 URL が差し替わり、<audio> は止まった状態になる。
+    // 字幕の進行に合わせて、いまの位置から鳴らし直す（長い停止の再開も同じ経路）。
+    if (!state.paused) audio.resumeTracks(600);
   }
 
   function stopStreamRefresh() {
@@ -955,6 +1044,8 @@
     state.refreshId = setTimeout(async () => {
       state.refreshId = null;
       if (!state.seated) return;
+      // 一時停止中は枠を動かさない（再開時に resumeAtLiveEdge が取り直す）
+      if (state.paused) return;
       const payload = await fetchCurrentStream();
       if (!state.seated) return;
       if (isPlayable(payload) && !payload.events.length) scheduleStreamRefresh(wait);
@@ -971,6 +1062,8 @@
     state.refreshId = setTimeout(async () => {
       state.refreshId = null;
       if (!state.seated) return;
+      // 一時停止中は枠を動かさない（再開時に取り直す）
+      if (state.paused) return;
       const payload = await fetchCurrentStream();
       if (!state.seated) return;
 
@@ -1038,6 +1131,8 @@
 
   async function recheckNow() {
     if (!state.seated) return;
+    // 一時停止中は何も進めない（枠・メンテナンスの変化は再開時に取り直す）
+    if (state.paused) return;
     const previous = currentPayload;
     const payload = await fetchCurrentStream();
     if (!state.seated) return;
@@ -1078,6 +1173,8 @@
   function suspendForNotice(payload) {
     state.suspended = true;
     state.paused = false;
+    state.pausedAt = 0;
+    state.pausedSlot = null;
     currentPayload = payload;
     renderEntranceNotice(payload);
     stopSchedule();
@@ -1117,6 +1214,8 @@
     state.currentIndex = 0;
     state.history = [];
     state.paused = false;
+    state.pausedAt = 0;
+    state.pausedSlot = null;
     state.suspended = false;
     setPauseEnabled(true);
     stopEntranceWatch();
@@ -1188,6 +1287,8 @@
   function leaveSeat() {
     state.seated = false;
     state.paused = false;
+    state.pausedAt = 0;
+    state.pausedSlot = null;
     state.suspended = false;
     stopSchedule();
     stopStreamRefresh();

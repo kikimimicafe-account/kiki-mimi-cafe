@@ -37,14 +37,18 @@ kikimimi/
 │   ├── gen_pages.py            # about / terms / privacy / disclaimer の生成
 │   ├── check_audio_recovery.mjs  # メディアエラーからの復旧（位置復元・リトライ上限）＝npm run check:audio
 │   ├── check_clock.mjs           # 画面の時計が JST 固定か（端末 TZ 非依存か）を検証＝npm run check:clock
+│   ├── check_layout.mjs          # 字幕と「隣のテーブル」の位置（点灯と現在行を近づける）＝npm run check:layout
 │   ├── check_media_headers.mjs   # /api/media のヘッダ契約（音声に 304 を返さない）＝npm run check:media
+│   ├── check_pause.mjs           # 一時停止／再開（60秒以上・枠またぎでライブ位置へ戻す）＝npm run check:pause
+│   ├── check_scenario_quality.py # 読み辞書・季節語・sceneNote 類似度のセルフテスト＝npm run check:quality
 │   ├── check_sfx_map.mjs         # 効果音のキー・音源・生成契約・プロンプトの一致＝npm run check:sfxmap
 │   ├── check_sfx_playback.mjs    # 合成キー（coffee_brew）・旧キー・アンロック競合・途中入店のシーク＝npm run check:sfx
 │   ├── check_schedule.mjs        # 字幕・効果音の進行（背面タブでの取りこぼし）＝npm run check:schedule
 │   ├── check_timeline.py         # 実測長での t 引き直し・速さ/会話量の判定を検証＝npm run check:timeline
+│   ├── scenario_quality.py       # 読み辞書・季節語・sceneNote の重複判定（generate/validate で共有）
 │   ├── r2_lifecycle.py         # R2 の自動削除ルール（容量対策）の確認・適用
 │   ├── normalize_sfx.py        # se/ の生素材を public/sounds/ 用に正規化
-│   └── validate_meta.py        # meta/{slot}.json の契約チェック（NG ワード・属性・効果音キー）
+│   └── validate_meta.py        # meta/{slot}.json の契約チェック（NG ワード・属性・効果音キー・季節/電話）
 ├── wrangler.toml.example       # Pages 設定テンプレート（実体の wrangler.toml は .env から生成・Git 管理外）
 └── .env.example                # ローカル/生成バッチ用の環境変数テンプレート
 ```
@@ -80,6 +84,37 @@ npm run sfx:normalize -- --only cup_put chair_pull
 | 途中入店・再入店で字幕と音声がずれる／効果音が突然鳴る | 同じ枠の音声を「読み込み済み」と判断してシークし直さず、字幕の基準（`startOffsetSec`）だけが進んでいた（席を立っていた時間・開店待ちの時間・休止明けのぶん） | `setDialogueSource()` は同じ URL でも基準が 1 秒以上進んでいればシークし直す（`DIALOGUE_RESYNC_TOLERANCE_SEC`）。入店時は入店演出の裏で `/api/current` を取り直してから字幕を始める（`npm run check:sfx`） |
 | 特定の効果音がいつまでも出てこない | シナリオが同じ音（`cup_put` 等）に偏っている | プロンプトで動作音の分散を指示し、`validate_meta.py` が偏り・密度・背景の淹れる音の有無を警告 |
 
+## 一時停止・再開の扱い
+
+「一時停止」は全トラックを止め、字幕の進行も止めます。戻し方は停止した長さで変わります。
+
+| 停止の長さ | 再開の動き |
+|---|---|
+| 60 秒未満（同じ枠） | 止めた位置からそのまま再開（音声も同じ位置） |
+| 60 秒以上、または枠が変わった | `/api/current` を取り直し、**いまの枠のライブ位置**へ戻す（`* いまの会話に追いついています *` を一瞬表示） |
+| 停止中にメンテナンス・休止へ入った | 再開時に告知へ切り替える（エラー画面は出さない） |
+
+- R2 の音声は 1 日で自動削除されますが、長い停止から戻すときは音声を取り直すため、
+  「消えた音声を鳴らそうとして止まる」ことがありません。
+- 停止中は `/api/current` の定期見直し（枠切り替え・メンテナンス検知）も止めます。
+  再開時にまとめて取り直すので、止めている間に字幕だけが進むことはありません。
+- 枠が切り替わって音声 URL が変わったときは、`audio.resumeTracks()` で現在位置から
+  鳴らし直します（`<audio>` は `src` の差し替えだけでは再生が始まらないため）。
+- 挙動は `npm run check:pause` で固定しています。
+
+### 字幕と音声のどちらを基準にするか
+
+**音声を基準にします**（字幕が音声に合わせる）。字幕の表示位置を基準に音声をシークすると、
+読み込み待ち・バッファリングのたびに音声が飛び、会話が途切れて聞こえます。現在は
+
+- 音声が鳴っている間: `currentTime - startOffsetSec` を字幕の位置として使う（200ms ごと）
+- 音声が無い・読み込み前・一時停止中: 壁時計（`posMs`）で進める
+- 音声との差が 900ms を超えたら、字幕の基準を音声へ寄せ直す（`AUDIO_DRIFT_TOLERANCE_MS`）
+
+という順で、**音声が使えるときは音声が正**、使えないときだけ時計で補います。
+字幕を先に進めて音声を後から合わせる方式にすると、外部要因（回線・端末の負荷）で
+音が飛ぶたびに会話が不自然に切れるため、採用していません。
+
 ## シナリオ JSON の検証
 
 生成した `meta/{slot}.json` は、配信前に `scripts/validate_meta.py` で機械チェックできます
@@ -103,6 +138,9 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
 |---|---|
 | 退場の効果音のあとにセリフ | `chair_pull` / `door_open` / `door_close` が枠の終盤（85% 以降）に鳴ったあと会話が続く |
 | 1人（電話）に屋内SE | `--phone` のとき `cup_put` / `page_turn` / `chair_pull` など屋外で鳴らない音が入っている |
+| 1人（電話）の通話手がかり不足 | `--phone` のとき冒頭 10 行に「もしもし」「電話」などが無い（独り言に聞こえる） |
+| sceneNote が定番の言い回し | 「静かなカフェ」「温かい飲み物」「冬の朝」「年の瀬」「ぼんやり」「穏やかな」「窓際」が入っている |
+| 季節語が多すぎる | 1 時間あたり 50 語超、または「温かい飲み物」が 4 行以上（季節を話題の主役にしない） |
 | 効果音がセリフから離れている | 鳴った前後 8 秒にセリフが無い（「鳴ったら誰かが反応する」形にする。背景の `coffee_brew` は対象外） |
 | 効果音の密度 | 1 時間あたり 20〜60 個の範囲外（少ないと「静かすぎる」、多いと耳につく） |
 | 効果音の偏り | 同じ音が SE 全体の 35% 超（`cup_put` ばかり等） |
@@ -110,7 +148,11 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
 | 相槌が3回続く | 「うん」「はい」などだけの行が 3 連続（単調に聞こえる） |
 | 「……」が足りない | 記号だけの行（間）が 3 行未満 |
 | 「お会計」が早い | 会計・退場の宣言が枠の 90% より前にある |
-| 話題の使い回し | `充電` / `積読` / `肉まん` / `おでん` が 1 枠で 3 行以上（`--repeat-topics` で変更可） |
+| 話題の使い回し | `充電` / `積読` / `肉まん` / `おでん` / `歩幅` / `コンビニ` が 1 枠で 3 行以上（`--repeat-topics` で変更可） |
+
+生成側（`scripts/generate.py`）はこれに加えて、直近 12 枠の `sceneNote` と似すぎているとき
+（文字 2-gram の類似度 0.62 以上）に `[WARN] scene_note similar=...` を出します
+（本文はログに出さず、件数・類似度だけ）。
 
 ## シナリオの構成ルール（プロンプト側）
 
@@ -121,21 +163,50 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
   時間配分は 0〜8% 入店 / 8〜75% 本題 / 75〜92% 余韻 / 92〜100% 退場。
 - **【関係と「今日話す理由」】** 関係と呼び方を固定し、二人のあいだに温度差を 1 つ作る。
   `cast` に居ない人物（マスター・電話の相手）は `speaker_id` を持てないので台詞を書かせず、
-  気配は `se[].label` で表させる。
+  気配は `se[].label` で表させる。1人枠は**電話**として書き、冒頭 3 行以内に「もしもし」を入れる。
 - **【会話の呼吸】** 台詞の長さを不揃いにし、相槌の種類を混ぜ、感想の言い換えを禁じる。
   「間」は「……」の行か効果音で作る。
+- **【時期を問わない話題の種】** 季節の種だけに寄らないよう、時期を問わない話題を 20 個渡し、
+  「15 分ごとの小話の半分以上はここから」と指示する（D1 実測で 16 枠中 13 枠に
+  `充電` / `コンビニ` / `マフラー` / `コート` / `歩幅` が出ていた）。
+- **【季節感】** 季節は**背景**として 2 つまで（窓の外・服装・飲み物）。季節の話題は
+  15 分に 1 回まで、`sceneNote` に季節語を入れなくてよい。冬の「温かい飲み物」などに
+  話題が寄ると `[WARN] season_terms=.../h` を出す。
 - **【効果音の置き方】** 動作に紐づける／鳴った直後に反応する／退場の音のあとに新話題を出さない。
   動作の音は偏らせず（`cup_put` ばかりにしない）、背景でマスターがコーヒーを淹れている音は
   `coffee_brew`（ミル → エスプレッソの合成キー）を 1 時間に 3〜6 回、鳴ったことに誰も触れさせない。
   1人（電話）の枠では屋内の音を禁止し、足音・ドア・通知音に限定する。
-- **【直近の枠と重ならないようにする】** `/internal/next-slot-config` が返す直近 3 枠の
+- **【直近の枠と重ならないようにする】** `/internal/next-slot-config` が返す直近 12 枠の
   `sceneNote`（`recent`）を渡し、同じ関係・同じ切り口の繰り返しを避けさせる。
+  「静かなカフェで」「温かい飲み物を片手に」「冬の朝」「年の瀬」「ぼんやり」「穏やかな」
+  「窓際」は `sceneNote` で使わせない（D1 実測で 16 枠中 9〜10 枠に出ていた）。
   台本本文やプロンプトは返しません（配信済みの `sceneNote` と同じ粒度だけ）。
 
 効果音の位置は生成後にも補正します。`lay_out_timeline()` は行間の無音を詰めるために
 `lines[].t` を置き直しますが、そのとき `se[].t` も「何行目の後ろで鳴ったか」を保って
 移します（`_remap_se_along()`。以前は se が元のままで、台詞と無関係な位置で鳴っていました）。
 
+
+## VOICEVOX の読み間違い（読み辞書）
+
+漢字の読み違い（「珈琲」「焙煎」「淹れる」など）は、**字幕の文字をひらがなにせず**、
+TTS へ渡す文字だけを置き換えて直します。字幕・台本（`meta`）は漢字のままです。
+
+- 既定の辞書は `scripts/scenario_quality.py` の `DEFAULT_READINGS`（約100語。
+  店・コーヒー・季節・日常の読み違いやすい語）。値はカタカナ（ひらがなも自動変換）。
+- 運用中に足したいときは D1 `system_configs.tts_readings` に JSON を入れます
+  （既定より優先。1 文字キー・カタカナ以外の値は無視＝誤爆防止）。
+
+```bash
+npx wrangler d1 execute kiki-mimi --remote --command \
+  "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('tts_readings','{\"珈琲\":\"コーヒー\",\"焙煎\":\"バイセン\",\"淹れる\":\"イレル\"}',datetime('now'))"
+```
+
+- 置換は**長い語から 1 回だけ**（`珈琲店` → `コーヒーテン` が `珈琲` より優先、連鎖しない）。
+- `--rebuild`（音声の復元）でも同じ辞書を使います（`/internal/slot-script` が
+  `tts_readings` を返す）。
+- 辞書を変えると TTS のキャッシュキーも変わるため、古い音声は再利用されません。
+- セルフテストは `npm run check:quality`。
 
 ## しゃべる速さ・会話量の点検
 
@@ -189,6 +260,9 @@ Chrome は `net::ERR_HTTP2_PROTOCOL_ERROR` で再生を止めます（2026-12 �
 ```bash
 npm run check:media          # 配信ヘッダの契約（音声に 304 を返さない）＝CI でも実行
 npm run check:audio          # メディアエラーからの復旧（位置復元・リトライ上限）
+npm run check:layout         # 字幕と「隣のテーブル」の位置（点灯と現在行を近づける）
+npm run check:pause          # 一時停止／再開（60秒以上・枠またぎでライブ位置へ戻す）
+npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote の重複
 ```
 
 > デプロイ直後は、ブラウザや CDN が以前の `ETag` を掴んでいる間だけ同じ症状が
@@ -416,6 +490,28 @@ npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO slo
 - 一字一句固定したい告知だけ `kind='script'` ＋ `script_text`。
 - **前枠の生成（毎時35分）までに登録**する。done 済みの枠は再生成されない。
 - 取り消しは `UPDATE slot_plans SET is_active=0, updated_at=datetime('now') WHERE target_slot='...'`。
+
+### 4) 1人枠（電話）を出す・出さない
+
+```bash
+# 出さない（2人以上に固定。既定は 'phone' = 1人枠は電話として出す）
+npx wrangler d1 execute kiki-mimi --remote --command \
+  "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('solo_mode','off',datetime('now'))"
+
+# 電話の1人枠に戻す（行を消す）
+npx wrangler d1 execute kiki-mimi --remote --command \
+  "DELETE FROM system_configs WHERE config_key='solo_mode'"
+```
+
+- 1人枠は相手が `cast` に居ないため、**電話**として書かせます（冒頭 3 行以内に「もしもし」）。
+  独り言の枠は `validate_meta.py --phone` が警告します。
+- カウンターでマスターと話している形にしたい場合は、マスターを `characters` に足して
+  2 人枠にしてください（マスターの声だけ字幕だけ、という片側発話は台本の契約外）。
+
+### 5) VOICEVOX の読みを直す
+
+`system_configs.tts_readings` に JSON を入れます（既定辞書は `scripts/scenario_quality.py`）。
+詳細は「VOICEVOX の読み間違い（読み辞書）」を参照してください。
 
 案件枠（`sponsor_schedules` の固定 MP3）と重なった場合は案件が優先される。詳細は `docs/OVERVIEW.md` §6.3・§7.4。
 

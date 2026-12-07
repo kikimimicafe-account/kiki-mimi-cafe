@@ -28,6 +28,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE_PATH = ROOT / "public" / "js" / "audio-engine.js"
 
+# 季節語・定番の言い回し・使い回しの話題は generate.py と同じ定義を使う
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scenario_quality import (  # noqa: E402
+    REPEATED_TOPIC_TERMS,
+    SEASON_PHRASE,
+    SEASON_PHRASE_LINES_MAX,
+    SEASON_TERMS,
+    SEASON_TERMS_PER_HOUR_MAX,
+    repeated_scene_phrases,
+    season_term_count,
+)
+
 DEFAULT_DURATION_SEC = 3600
 SCENE_NOTE_LIMITS = (10, 80)  # これより短い/長いと脚注として不自然
 SCENE_NOTE_IDEAL = (20, 60)
@@ -66,6 +78,8 @@ INDOOR_SFX = (
     "chair_pull",
     "door_close",
 )
+# 1 人（電話）の枠で、通話だと分かる手がかり（冒頭 10 行に必要）
+PHONE_STRONG_CUES = ("もしもし", "電話", "受話器", "通話", "留守番電話")
 # 背景の作業音（マスターがコーヒーを淹れている）。鳴ったことに誰も反応しなくてよい。
 # scripts/generate.py の BACKGROUND_SFX と同じ定義。
 BACKGROUND_SFX = ("coffee_brew",)
@@ -104,8 +118,8 @@ MIN_PAUSES = 3
 # 「帰る宣言」が早すぎないか（枠のこの割合より前に出たら警告）
 EXIT_ANNOUNCE_TERMS = ("お会計", "帰りましょう", "帰ろうか", "そろそろ行こう", "出ようか", "帰ります")
 EXIT_ANNOUNCE_RATIO = 0.9
-# 使い回しが目立つ話題（1 枠でこの行数を超えたら警告）
-REPEATED_TOPIC_TERMS = ("充電", "積読", "肉まん", "おでん")
+# 使い回しが目立つ話題（1 枠でこの行数を超えたら警告）。
+# 語の一覧は scripts/scenario_quality.py と共有する（generate.py も同じ語を使う）。
 REPEATED_TOPIC_MAX_LINES = 2
 
 
@@ -193,7 +207,7 @@ def main() -> int:
     parser.add_argument(
         "--phone",
         action="store_true",
-        help="1人（電話）の枠として見る。屋内の効果音（cup_put 等）が入っていたら警告する",
+        help="1人（電話）の枠として見る。屋内の効果音（cup_put 等）と通話の手がかり不足を警告する",
     )
     parser.add_argument(
         "--repeat-topics",
@@ -227,6 +241,22 @@ def main() -> int:
             errors.append(f"sceneNote の長さが {length} 文字（{low}〜{high} 文字に収める）")
         elif not SCENE_NOTE_IDEAL[0] <= length <= SCENE_NOTE_IDEAL[1]:
             warnings.append(f"sceneNote が {length} 文字。{SCENE_NOTE_IDEAL[0]}〜{SCENE_NOTE_IDEAL[1]} 文字が目安")
+
+        # 定番の書き出し（D1 実測で「温かい飲み物」10/16 枠・「静かなカフェ」9/16 枠）
+        phrases = repeated_scene_phrases(scene_note)
+        if phrases:
+            warnings.append(
+                "sceneNote に定番の言い回しがあります（" + "／".join(phrases)
+                + "）。関係・用事・場所の変化で書く"
+            )
+        # 季節を sceneNote の主役にしない（3 語以上で警告）
+        season_words = [term for term in SEASON_TERMS if term in scene_note]
+        if len(season_words) >= 3:
+            warnings.append(
+                "sceneNote に季節語が " + str(len(season_words)) + " 語あります（"
+                + "／".join(season_words)
+                + "）。sceneNote は関係と用事で書く"
+            )
 
     # --- cast / attributes（枠内で属性を固定する）------------------------
     cast = meta.get("cast")
@@ -413,6 +443,15 @@ def main() -> int:
                 + "）。足音・ドア・通知音だけにする"
             )
 
+        # 通話の手がかりが冒頭にあるか（無いと「独り言」に聞こえる）。
+        # D1 実測では 3 つの 1 人枠のうち 2 つが「もしもし」無しの独り言だった。
+        opening = [str(line.get("text") or "") for line in lines if isinstance(line, dict)][:10]
+        if not any(cue in text for cue in PHONE_STRONG_CUES for text in opening):
+            warnings.append(
+                "1人（電話）の枠なのに、冒頭 10 行に「もしもし」「電話」など通話の手がかりがありません"
+                "（独り言に聞こえる）"
+            )
+
     # 鳴った直後に誰も反応していない効果音
     if line_times:
         last_line_t = max(line_times)
@@ -437,6 +476,22 @@ def main() -> int:
 
     # --- 会話の呼吸（相槌の連続・「間」の数）------------------------------
     line_texts = [str(line.get("text") or "") for line in lines if isinstance(line, dict)]
+
+    # 季節の話題に寄っていないか（D1 実測の上位は 90 語/時を超えていた）
+    if line_texts and duration > 0:
+        season_per_hour = season_term_count("\n".join(line_texts)) * 3600.0 / duration
+        if season_per_hour > SEASON_TERMS_PER_HOUR_MAX:
+            warnings.append(
+                f"季節語が 1 時間あたり {season_per_hour:.0f} 語（目安 {SEASON_TERMS_PER_HOUR_MAX} 以下）。"
+                "季節は背景に留め、時期を問わない話題を混ぜる"
+            )
+        phrase_lines = sum(1 for text in line_texts if SEASON_PHRASE in text)
+        if phrase_lines > SEASON_PHRASE_LINES_MAX:
+            warnings.append(
+                f"「{SEASON_PHRASE}」が {phrase_lines} 行（{SEASON_PHRASE_LINES_MAX} 行まで）。"
+                "飲み物の言い回しを変える"
+            )
+
     run_term = ""
     run_len = 0
     for text in line_texts:

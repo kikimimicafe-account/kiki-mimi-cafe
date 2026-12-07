@@ -2,6 +2,8 @@
  * キャスト選出（客の入れ替わり・ダブリ回避）
  * ---------------------------------------------------------
  * 人数の重み: 2人 50% / 3人 25% / 1人 15% / 4人 10%
+ * 1人枠は「電話」として書く（相手が cast に居ないため）。D1 の
+ * `system_configs.solo_mode='off'` で 1 人枠を出さない（2 人以上に固定）。
  * 直前一枠のキャストは原則除外。人数が足りない場合のみ
  * 前回キャストから補充し「友達が入れ替わって合流した」扱いにする。
  * ========================================================= */
@@ -21,14 +23,21 @@ export interface CastSelection {
   reusedIds: string[];
 }
 
-export function pickCastSize(random: () => number = Math.random): number {
-  const roll = random();
+/**
+ * 人数を抽選する。
+ * @param random 0〜1 の乱数（テスト用に差し替え可能）
+ * @param allowSolo false なら 1 人枠を除外し、残りの重みで正規化して抽選する
+ */
+export function pickCastSize(random: () => number = Math.random, allowSolo = true): number {
+  const weights = allowSolo ? SIZE_WEIGHTS : SIZE_WEIGHTS.filter((entry) => entry.size >= 2);
+  const total = weights.reduce((sum, entry) => sum + entry.weight, 0) || 1;
+  const roll = random() * total;
   let cumulative = 0;
-  for (const entry of SIZE_WEIGHTS) {
+  for (const entry of weights) {
     cumulative += entry.weight;
     if (roll < cumulative) return entry.size;
   }
-  return SIZE_WEIGHTS[0].size;
+  return weights[0].size;
 }
 
 export function selectCast(

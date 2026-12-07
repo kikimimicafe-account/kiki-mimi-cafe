@@ -74,6 +74,11 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
     const castIds = parseIdList(row.cast_ids).slice(0, MAX_CAST);
     const voices = await loadVoices(env, castIds);
     const meta = parseJson<Record<string, unknown>>(row.meta_json) ?? {};
+    // 読みの上書き（D1 tts_readings）。--rebuild でも元の音声と同じ読みにする。
+    const readingsRow = await env.DB.prepare(
+      "SELECT config_value FROM system_configs WHERE config_key = 'tts_readings'"
+    ).first<{ config_value: string }>();
+    const readings = parseJson<Record<string, string>>(readingsRow?.config_value ?? null);
 
     return jsonResponse(
       {
@@ -89,6 +94,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
         meta,
         // speaker_id → VOICEVOX パラメータ（再合成用）
         voices,
+        // TTS の読みの上書き（未設定なら null）
+        readings,
       },
       200,
       { 'cache-control': NO_STORE }

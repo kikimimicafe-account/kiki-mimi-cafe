@@ -43,6 +43,11 @@ INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VAL
   ('ng_words',         '（禁止語・禁止話題を JSON 配列でここに）', datetime('now')),
   ('topic_seeds',      '（話題の種を JSON 配列でここに。旧 seasonal_topics も読める）', datetime('now')),
   ('tts_settings',     '{"format":"mp3","bitrateKbps":64,"channels":1}', datetime('now')),
+  -- VOICEVOX の読みの上書き（任意）。TTS に渡す文字だけを置換し、字幕は漢字のまま。
+  -- 例: {"珈琲":"コーヒー","焙煎":"バイセン"}（既定辞書は scripts/scenario_quality.py）
+  ('tts_readings',     '{}', datetime('now')),
+  -- 1人枠の扱い（任意）。'phone'（既定）は電話として出す。'off' で2人以上に固定。
+  ('solo_mode',        'phone', datetime('now')),
   -- 環境音。空なら既定の cafe-ambience、'rain-ambience.mp3' で雨音に切り替え（任意）
   ('ambience_key',     '', datetime('now')),
   -- 配信の緊急停止スイッチ（'true' で /api/current が maintenance を返し、生成バッチも止まる）

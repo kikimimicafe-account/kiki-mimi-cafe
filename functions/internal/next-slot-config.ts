@@ -168,7 +168,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
     let recent: RecentScene[] = [];
     try {
       const rows = await env.DB.prepare(
-        "SELECT slot, scene_note FROM slot_scripts WHERE slot < ? AND COALESCE(scene_note, '') <> '' ORDER BY slot DESC LIMIT 3"
+        "SELECT slot, scene_note FROM slot_scripts WHERE slot < ? AND COALESCE(scene_note, '') <> '' ORDER BY slot DESC LIMIT 12"
       )
         .bind(slot)
         .all<RecentSceneRow>();
@@ -186,10 +186,15 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
     const configs = await env.DB.prepare('SELECT config_key, config_value FROM system_configs').all<ConfigRow>();
     const configMap = new Map((configs.results ?? []).map((row) => [row.config_key, row.config_value]));
 
+    // 1 人枠を「電話」として出すか、出さないか（'off' で 2 人以上に固定）。
+    // 既定は 'phone'（D1 実測で独り言の枠が分かりにくかったため、電話の形を強制する）。
+    const soloMode = (configMap.get('solo_mode') ?? 'phone').trim().toLowerCase();
+    const allowSolo = soloMode !== 'off';
+
     const pool = characters.results ?? [];
     const selection: CastSelection = sponsor
       ? { cast: [], reusedIds: [] }
-      : selectCast(pool, pickCastSize(), parseIdList(previous?.cast_ids));
+      : selectCast(pool, pickCastSize(Math.random, allowSolo), parseIdList(previous?.cast_ids));
 
     const tts = parseTts(configMap.get('tts_settings'));
     const isSponsor = Boolean(sponsor);
@@ -214,7 +219,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       maintenance: false,
       // 枠プラン（テーマ／台本）。休止は上で早期 return 済みなのでここでは null か theme/script。
       plan: plan ? serializePlan(plan) : null,
-      // 直近 3 枠の sceneNote（新しい順）。生成側は重複回避にだけ使う。
+      // 直近 12 枠の sceneNote（新しい順）。生成側は重複回避にだけ使う。
       recent,
       sponsor: sponsor
         ? { mp3Key: sponsor.r2_mp3_key, jsonKey: sponsor.r2_json_key, prLabel: sponsor.pr_label }
@@ -251,6 +256,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
             ngWords: configMap.get('ng_words') ?? null,
             // 旧キー（seasonal_topics）も読めるようにしておく
             topicSeeds: configMap.get('topic_seeds') ?? configMap.get('seasonal_topics') ?? null,
+            // VOICEVOX の読みの上書き（TTS へ渡す文字だけ。字幕は漢字のまま）
+            readings: parseReadings(configMap.get('tts_readings')),
             // 枠プラン（テーマ／台本の差し込み）。無ければ null。
             theme: plan?.kind === 'theme' ? plan.theme ?? null : null,
             brief: plan?.kind === 'theme' ? plan.brief ?? null : null,
@@ -308,6 +315,40 @@ function parseTts(raw: string | undefined): TtsSettings {
   }
 }
 
+const READINGS_LIMIT = 500;
+const KATAKANA_PATTERN = /^[ァ-ヶー・]+$/;
+
+/**
+ * VOICEVOX の読みの上書き（D1 `system_configs.tts_readings`）。
+ *
+ * `{"珈琲":"コーヒー","焙煎":"バイセン"}` の形。字幕は漢字のまま、TTS に渡す
+ * 文字だけを置き換える。1 文字キー・カタカナ以外の値は捨てる（誤爆防止）。
+ * 既定辞書は scripts/scenario_quality.py が持つ（ここは上書きだけを返す）。
+ */
+function parseReadings(raw: string | null | undefined): Record<string, string> | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const readings: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (Object.keys(readings).length >= READINGS_LIMIT) break;
+      const word = String(key ?? '').trim();
+      if (word.length < 2) continue;
+      if (typeof value !== 'string') continue;
+      // ひらがなはカタカナへ寄せる（運用側が読みを書きやすいように）
+      const reading = value
+        .trim()
+        .replace(/[\u3041-\u3096]/g, (char) => String.fromCharCode(char.charCodeAt(0) + 0x60));
+      if (!reading || !KATAKANA_PATTERN.test(reading)) continue;
+      readings[word] = reading;
+    }
+    return Object.keys(readings).length ? readings : null;
+  } catch {
+    return null;
+  }
+}
+
 /** public/js/audio-engine.js の SFX_FILES と一致（未定義の sound は無音スキップ） */
 
 /** 生成スクリプトとフロントの共通契約（meta/{slot}.json） */
@@ -330,9 +371,11 @@ function buildMetaContract(
     'se は 1 時間あたり 20〜60 個。会話の合間（行間の短い無音）に置き、同じ効果音を短時間に連続で置かない。',
     '客の動作音（cup_put / page_turn / typing / ice_glass など）は偏らせず、場面に合えば 1 枠で 1 回は使う。背景の淹れる音は coffee_brew を 1 時間に 3〜6 回、鳴ったことに誰も触れなくてよい。',
     '構成は 1 時間を通して会話が続く形（話題は 3〜5 分ごとに切り替える）。各話題にプチオチ（着地・余韻）を置き、大逆転や強いギャグは使わない。数分の無言を作らない。',
-    '1人（電話）の枠は相手の返答待ちの間を入れ、オチは「勘違いに気づいて照れる」等の穏やかな着地か、オチなしの余韻で終える。',
+    '1人（電話）の枠は冒頭 3 行以内に「もしもし」を入れ、相手の返答待ちの間を入れる。オチは「勘違いに気づいて照れる」等の穏やかな着地か、オチなしの余韻で終える。',
     '次の枠が案件（nextIsSponsor = true）の場合は、枠の後半から心穏やかなトーンにして余韻で締める。',
-    `季節感（${season.label}・${season.month}月）を必ずにじませる。窓の外の景色・服装・飲み物・話題の少なくとも2つに、季節の手がかり（${season.note}）を入れる。`,
+    `季節感（${season.label}・${season.month}月）は背景として 2 つまで（窓の外・服装・飲み物）。季節の話題は 15 分に 1 回までにし、残りは時期を問わない話題にする。`,
+    '「寒い」「温かい飲み物」「マフラー」を会話の中心にしない。天気・気温の話は冒頭の 1 往復まで。',
+    'sceneNote は「静かなカフェで」「温かい飲み物を片手に」「冬の朝」「年の瀬」「ぼんやり」「穏やかな」「窓際」を使わず、関係・用事・場所の変化で書く（直近の枠と書き出しを変える）。',
     '季節や気温を説明口調で語らない。作中の年月日・西暦は明示しない（「今年の冬は…」程度の言い回しにとどめる）。',
   ];
   if (season.event) {

@@ -78,6 +78,22 @@ except ImportError:  # pragma: no cover - 依存関係の案内は main() で出
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VALIDATE_SCRIPT = REPO_ROOT / "scripts" / "validate_meta.py"
 
+# 読み辞書・季節語・sceneNote の判定は validate_meta.py と共有する
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み込む)
+    EVERGREEN_TOPICS,
+    REPEATED_TOPIC_TERMS,
+    SCENE_NOTE_SIMILARITY_MAX,
+    SEASON_PHRASE,
+    SEASON_PHRASE_LINES_MAX,
+    SEASON_TERMS_PER_HOUR_MAX,
+    apply_readings,
+    merge_readings,
+    most_similar_scene_note,
+    repeated_scene_phrases,
+    season_term_count,
+)
+
 # Cloudflare の Browser Integrity Check（BIC）は既定の UA `Python-urllib/3.x` を
 # 403（error code: 1010）で遮断する。遮断されると 403 が返り、以前はそれを
 # 「INTERNAL_TOKEN 不一致」と誤って報告していた。必ず識別可能な UA を送る。
@@ -181,7 +197,7 @@ ACTION_SFX = (
 # 役割やお題にこの語があれば「店内の独り言」として扱う（屋内 SE を許可）。
 PHONE_INDOOR_HINTS = ("常連", "マスター", "店内", "独り言", "ひとりごと")
 # 使い回しが目立つ話題（実際の出力で繰り返されたもの）。1 枠での行数に上限を置く。
-REPEATED_TOPIC_TERMS = ("充電", "積読", "肉まん", "おでん")
+# 語の一覧は scripts/scenario_quality.py と共有する（validate_meta.py も同じ語を見る）。
 REPEATED_TOPIC_MAX_LINES = 2
 # --rebuild（台本からの音声復元）で使う書き出し設定（通常生成の既定と同じ）
 REBUILD_BITRATE_KBPS = 64
@@ -777,17 +793,38 @@ def season_hint(season: dict) -> str:
     if not label and not note:
         return ""
 
-    lines = ["【季節感（必ずにじませる）】"]
+    lines = ["【季節感（背景としてにじませる・話題の主役にしない）】"]
     head = f"- いまは{month}月（{label}）。" if month else f"- いまは{label}。"
-    lines.append(head + "窓の外の景色・服装・飲み物・話題の少なくとも2つに季節を入れる。")
+    lines.append(head + "季節は次の 2 つまで（窓の外の景色／服装／飲み物）。全部を毎回入れない。")
     if note:
         lines.append(f"- 季節の手がかり: {note}")
     if event:
         detail = f"（{event_note}）" if event_note else ""
-        lines.append(f"- この時期の行事: {event}{detail}。自然に触れてよいが、説明・解説はしない。")
+        lines.append(
+            f"- この時期の行事: {event}{detail}。触れるのは枠内で 1 回まで。説明・解説はしない。"
+        )
     else:
         lines.append("- 特定の行事には触れない（季節の空気だけをにじませる）。")
+    lines.append(
+        "- 季節の話題は 15 分に 1 回まで。残りは時期を問わない話題"
+        "（【時期を問わない話題の種】）から選ぶ。"
+    )
+    lines.append(
+        "- 「寒い」「温かい飲み物」「マフラー」を会話の中心にしない。天気・気温の話は冒頭の 1 往復まで。"
+    )
+    lines.append("- sceneNote に季節語を入れなくてよい（関係・用事・場所の変化で書く）。")
     lines.append("- 季節や気温を説明口調で語らない。作中の年月日・西暦は明示しない。")
+    return "\n".join(lines)
+
+
+def evergreen_hint() -> str:
+    """時期を問わない話題の種（季節の種だけに寄らないため）。"""
+    lines = [
+        "【時期を問わない話題の種（半分以上はここから選ぶ）】",
+        "- 季節の話ばかりにしない。15 分ごとの新しい小話 2〜3 本のうち、"
+        "半分以上はこの中から選ぶ（全部使わなくてよい）。",
+    ]
+    lines.extend(f"  - {topic}" for topic in EVERGREEN_TOPICS)
     return "\n".join(lines)
 
 
@@ -850,6 +887,7 @@ def plan_hint(duration: float, phone: bool = False) -> str:
     if phone:
         lines.append(
             "- この枠は電話。相手はこの店に居ない。退場は「歩きながら→鍵→自宅のドア」で終える。"
+            "sceneNote は「誰と電話しているか」が分かる 1 文にする。"
         )
     return "\n".join(lines)
 
@@ -882,6 +920,14 @@ def relationship_hint(cast_size: int, phone: bool = False) -> str:
         lines.append(
             "- 電話の相手の声は書けない。相手の返事は、こちらが「うん」「……」「え、いつ？」と"
             "受ける形で見せる（相手の台詞を地の文にしない）。"
+        )
+        lines.append(
+            "- 冒頭 3 行以内に「もしもし」を入れる（電話の枠だと分かるように）。"
+            "以降も 8〜12 行に 1 回は「……うん」「そっか」「え、」で相手の返事を受け、"
+            "独り言を延々と続けない。"
+        )
+        lines.append(
+            "- 相手が誰か（名前・関係）は呼び方で示す。sceneNote にも電話中と分かる情報を入れる。"
         )
     return "\n".join(lines)
 
@@ -939,8 +985,11 @@ def sfx_hint(phone: bool = False, span: float = 3600.0) -> str:
 def rotation_hint(recent: list[dict]) -> str:
     """直近の枠（空気感）と使い回しやすい話題を渡し、同じ切り口を避けさせる。
 
-    `recent` は /internal/next-slot-config が返す直近 3 枠の sceneNote（新しい順）。
+    `recent` は /internal/next-slot-config が返す直近 12 枠の sceneNote（新しい順）。
     API が返さない（古い API・ローカル実行）場合は空リストで呼ぶ。
+    D1 実測（2026-12-06〜07 の 16 枠）では「温かい飲み物」10 枠・「静かなカフェ」
+    9 枠・「冬」10 枠で、sceneNote がテンプレ化していた。直近を広く見せたうえで、
+    書き出しの言い回し自体を禁じる。
     """
     scenes = [
         (str(item.get("slot") or ""), str(item.get("sceneNote") or "").strip())
@@ -949,12 +998,17 @@ def rotation_hint(recent: list[dict]) -> str:
     ]
     lines = ["【直近の枠と重ならないようにする】"]
     if scenes:
-        lines.append("- 直近の枠（新しい順）:")
-        for slot, note in scenes[:3]:
+        lines.append("- 直近の枠（新しい順・抜粋）:")
+        for slot, note in scenes[:8]:
             lines.append(f"  - {slot}: {note}")
         lines.append(
             "- 直近と同じ関係・同じ組み合わせ・同じ話の切り口を繰り返さない"
             "（別の客が別の用事で来ている、という前提で書く）。"
+        )
+        lines.append(
+            "- sceneNote の書き出しを真似ない（「静かなカフェで」「温かい飲み物を片手に」"
+            "「冬の朝」「年の瀬」「ぼんやり」「穏やかな」「窓際」は使わない）。"
+            "場所・時間帯・客の用事のどれかを、直近と変える。"
         )
     lines.append(
         "- 使い回しが目立つ話題: "
@@ -962,8 +1016,49 @@ def rotation_hint(recent: list[dict]) -> str:
         + f"。使うなら枠内で {REPEATED_TOPIC_MAX_LINES} 行まで、かつ役割を変える"
         "（雑談 → 伏線／思い出／関係性の話）。"
     )
-    lines.append("- この枠で新しい話題の種を最低 1 つ入れる（【話題の種】から選ぶ）。")
+    lines.append(
+        "- 話題の種は毎枠すべてを使わない。1 枠で選ぶのは 4〜6 個までにし、"
+        "半分以上は【時期を問わない話題の種】から選ぶ。"
+    )
     return "\n".join(lines)
+
+
+def warn_scenario_quality(meta: dict, config: dict) -> None:
+    """生成後の偏り（sceneNote のテンプレ化・季節語の寄り）を件数だけで知らせる。
+
+    セリフ本文はログに出さない方針のため、件数と類似度だけを出す。
+    生成自体は止めない（プロンプトで直し、必要なら人間が枠を見直す）。
+    """
+    note = str(meta.get("sceneNote") or "")
+    phrases = repeated_scene_phrases(note)
+    if phrases:
+        print(f"[WARN] scene_note template={len(phrases)}（定番の言い回しが残っています）")
+
+    recent = config.get("recent")
+    recent_notes = [
+        str(item.get("sceneNote") or "")
+        for item in (recent if isinstance(recent, list) else [])
+        if isinstance(item, dict)
+    ]
+    similarity, _ = most_similar_scene_note(note, recent_notes)
+    if similarity >= SCENE_NOTE_SIMILARITY_MAX:
+        print(f"[WARN] scene_note similar={similarity:.2f}（直近の枠と似ています）")
+
+    lines = [line for line in (meta.get("lines") or []) if isinstance(line, dict)]
+    body = "\n".join(str(line.get("text") or "") for line in lines)
+    hours = max(1.0, to_float(meta.get("durationSec"), 3600.0) / 3600.0)
+    per_hour = season_term_count(body) / hours
+    if per_hour > SEASON_TERMS_PER_HOUR_MAX:
+        print(
+            f"[WARN] season_terms={per_hour:.0f}/h > {SEASON_TERMS_PER_HOUR_MAX}"
+            "（季節の話題に寄っています）"
+        )
+    phrase_lines = sum(1 for line in lines if SEASON_PHRASE in str(line.get("text") or ""))
+    if phrase_lines > SEASON_PHRASE_LINES_MAX:
+        print(
+            f"[WARN] season_phrase_lines={phrase_lines} > {SEASON_PHRASE_LINES_MAX}"
+            "（飲み物の言い回しが繰り返されています）"
+        )
 
 
 def build_prompt(
@@ -1041,7 +1136,9 @@ def build_prompt(
     sections.append(relationship_hint(len(cast), phone_slot))
     sections.append(rhythm_hint())
     if topics:
-        sections.append(f"【話題の種（この中から選ぶ・全部使わなくてよい）】\n{topics}")
+        sections.append(f"【話題の種（この中から 4〜6 個まで・全部使わない）】\n{topics}")
+    # 季節の種だけに寄らないよう、時期を問わない話題を同じ重みで置く。
+    sections.append(evergreen_hint())
     # 季節感（月・行事）。話題の種と並べて早い段階で効かせる。
     season_block = season_hint(season)
     if season_block:
@@ -1770,9 +1867,19 @@ def ensure_engine(engine_url: str, timeout_sec: float = 120.0) -> None:
 
 
 def synth_line(
-    engine_url: str, text: str, voice: dict, sample_rate: int, cache_dir: Path
+    engine_url: str,
+    text: str,
+    voice: dict,
+    sample_rate: int,
+    cache_dir: Path,
+    readings: dict[str, str] | None = None,
 ) -> bytes:
-    """1行ぶんの WAV を返す（同じ入力はキャッシュを使う）。"""
+    """1行ぶんの WAV を返す（同じ入力はキャッシュを使う）。
+
+    `readings` は TTS へ渡す文字だけを置き換える（字幕・台本は漢字のまま）。
+    読みを直すとキャッシュキーも変わるため、古い音声は使われない。
+    """
+    text = apply_readings(str(text or ""), readings)
     speaker = int(to_float(voice.get("speakerId"), 0))
     speed = to_float(voice.get("speedScale"), 1.0) or 1.0
     intonation = to_float(voice.get("intonationScale"), 1.0)
@@ -1843,6 +1950,7 @@ def synth_all(
     work: Path,
     slot: str,
     workers: int,
+    readings: dict[str, str] | None = None,
 ) -> dict[int, bytes]:
     """全行を TTS する（同じ入力はキャッシュ。進捗だけログに出す）。"""
     total = len(lines)
@@ -1858,6 +1966,7 @@ def synth_all(
             voices.get(str(line.get("speaker_id"))) or {},
             sample_rate,
             work / "tts",
+            readings,
         )
         with lock:
             progress["done"] += 1
@@ -1881,13 +1990,14 @@ def prepare_audio(
     workers: int,
     duration: float,
     speed_fix: bool = True,
+    readings: dict[str, str] | None = None,
 ) -> tuple[dict[int, "np.ndarray"], dict[int, float], dict, dict[str, dict]]:
     """TTS → 速さの検査 →（遅ければ speedScale を上げて TTS だけやり直す）。
 
     戻り値は (サンプル, 実測長, 検査結果, 調整後の voices)。
     Gemini は呼ばないので、この工程は何度やり直してもクォータを消費しない。
     """
-    wavs = synth_all(engine, lines, voices, sample_rate, work, slot, workers)
+    wavs = synth_all(engine, lines, voices, sample_rate, work, slot, workers, readings)
     samples = {index: wav_to_mono_int16(wavs[index], sample_rate) for index in sorted(wavs)}
     durations = {index: item.size / float(sample_rate) for index, item in samples.items()}
     audit = audit_speech(lines, durations, duration, voices)
@@ -1902,7 +2012,7 @@ def prepare_audio(
                 f" → speedScale x{factor:.2f} で TTS をやり直します"
             )
             voices = bumped
-            wavs = synth_all(engine, lines, voices, sample_rate, work, slot, workers)
+            wavs = synth_all(engine, lines, voices, sample_rate, work, slot, workers, readings)
             samples = {index: wav_to_mono_int16(wavs[index], sample_rate) for index in sorted(wavs)}
             durations = {index: item.size / float(sample_rate) for index, item in samples.items()}
             audit = audit_speech(lines, durations, duration, voices)
@@ -2262,6 +2372,8 @@ def rebuild_from_archive(args: argparse.Namespace, api: "InternalApi") -> int:
 
     # 実測した発話長で t を引き直す（台本の t と音声の位置を一致させる）。
     # 復元は「元の音声に合わせる」ため、速さの自動調整はしない（--no-speed-fix 相当）。
+    # 読み辞書は D1 の上書き（slot-script が返す）＋既定。復元でも同じ読みになる。
+    readings = merge_readings(data.get("readings"))
     duration_span = float(meta.get("durationSec") or data.get("durationSec") or 0.0)
     samples_by_index, durations, _audit, _voices = prepare_audio(
         engine=engine,
@@ -2273,6 +2385,7 @@ def rebuild_from_archive(args: argparse.Namespace, api: "InternalApi") -> int:
         workers=args.workers,
         duration=duration_span,
         speed_fix=False,
+        readings=readings,
     )
     retimed_lines, retimed_se, moved, overlapped = retime_timeline(
         lines,
@@ -2450,6 +2563,8 @@ def main(argv: list[str] | None = None) -> int:
             return saved
 
         meta, source = resolve_meta(args, config, work)
+        # 生成後の偏り（sceneNote のテンプレ化・季節語の寄り）を件数だけで記録する
+        warn_scenario_quality(meta, config)
         write_meta_copies(meta)
         save = save_script(meta, source)
         meta_key = str(save.get("metaKey") or delivery.get("metaKey") or f"meta/{slot}.json")
@@ -2475,6 +2590,11 @@ def main(argv: list[str] | None = None) -> int:
 
         ensure_engine(engine)
         voices = voice_map(config)
+        # 読みの上書き（D1 `tts_readings`）＋既定辞書。TTS へ渡す文字だけに効く。
+        raw_readings = (config.get("config") or {}).get("readings")
+        readings = merge_readings(raw_readings)
+        if raw_readings:
+            print(f"[INFO] slot={slot} stage=tts readings={len(readings)}")
         duration_span = float(meta.get("durationSec") or 0.0)
         min_lines, _max_lines = density_target(duration_span or 3600.0)
 
@@ -2493,6 +2613,7 @@ def main(argv: list[str] | None = None) -> int:
                 workers=args.workers,
                 duration=duration_span,
                 speed_fix=not args.no_speed_fix,
+                readings=readings,
             )
             if not (
                 args.retake_on_audio

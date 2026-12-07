@@ -212,6 +212,33 @@ const callsWhenOff = espresso.playCalls;
 check('環境音OFFでは効果音を鳴らさない', engine.playSfx('coffee_grinder') === false && espresso.playCalls === callsWhenOff);
 engine.state.ambienceEnabled = true;
 
+// 10. 枠の切り替え・長い停止の再開: URL 差し替え後に鳴らし直す
+{
+  engine.state.seated = true;
+  engine.state.paused = false;
+  engine.state.voiceEnabled = true;
+  engine.state.ambienceEnabled = true;
+
+  const dialogue = engine.dialogue;
+  const ambience = engine.ambience;
+  engine.setDialogueSource('/audio/2026-12-07T10:00.mp3', 10);
+  dialogue.readyState = 1;
+  dialogue.paused = true;
+  ambience.paused = true;
+
+  const dialogueBefore = dialogue.playCalls;
+  const ambienceBefore = ambience.playCalls;
+  engine.resumeTracks(600);
+  check('resumeTracks は会話を鳴らし直す', dialogue.playCalls === dialogueBefore + 1, `playCalls=${dialogue.playCalls}`);
+  check('resumeTracks は環境音も鳴らし直す', ambience.playCalls === ambienceBefore + 1, `playCalls=${ambience.playCalls}`);
+
+  engine.setPaused(true);
+  const dialoguePaused = dialogue.playCalls;
+  engine.resumeTracks(600);
+  check('一時停止中は resumeTracks で鳴らさない', dialogue.playCalls === dialoguePaused, `playCalls=${dialogue.playCalls}`);
+  engine.setPaused(false);
+}
+
 console.warn = realWarn;
 console.log(failed === 0 ? '\nALL OK' : `\nFAILED ${failed}`);
 process.exit(failed === 0 ? 0 : 1);

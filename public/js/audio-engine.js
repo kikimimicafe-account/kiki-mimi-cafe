@@ -526,6 +526,19 @@
       if (this.state.ambienceEnabled) this._startAmbience(600);
     }
 
+    /**
+     * 会話・環境音を現在位置から鳴らし直す。
+     * 枠の切り替え（音声 URL の差し替え）や長い一時停止の再開で使う。
+     * `setDialogueSource()` は URL を差し替えるだけで再生は始めないため、
+     * 差し替え後にこれを呼ばないと「字幕だけ進んで音が止まる」。
+     */
+    resumeTracks(fadeMs) {
+      if (!this.state.seated || this.state.paused || !this._entranceDone) return;
+      const fade = Number.isFinite(fadeMs) ? Math.max(0, fadeMs) : 600;
+      if (this.state.voiceEnabled) this._startDialogue(fade);
+      if (this.state.ambienceEnabled) this._startAmbience(fade);
+    }
+
     /** 「席を立つ」— 再生中のすべてをフェードアウトして停止する */
     leave() {
       this._clearTimers();
