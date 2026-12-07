@@ -20,6 +20,7 @@
     "check:layout": "node scripts/check_layout.mjs",
     "check:pause": "node scripts/check_pause.mjs",
     "check:quality": "python scripts/check_scenario_quality.py",
+    "check:generate": "python scripts/check_generate_resilience.py",
     "check:timeline": "python scripts/check_timeline.py",
     "sfx:normalize": "python scripts/normalize_sfx.py",
     "r2:lifecycle": "python scripts/r2_lifecycle.py --check",

@@ -129,13 +129,16 @@ jobs:
           python-version: '3.12'
 
       - name: Python 構文チェック
-        run: python -m py_compile scripts/normalize_sfx.py scripts/validate_meta.py scripts/generate.py scripts/check_timeline.py scripts/check_scenario_quality.py scripts/scenario_quality.py scripts/scenario_report.py scripts/sync_wrangler.py scripts/gen_pages.py scripts/r2_lifecycle.py scripts/should_skip_generation.py
+        run: python -m py_compile scripts/normalize_sfx.py scripts/validate_meta.py scripts/generate.py scripts/check_timeline.py scripts/check_scenario_quality.py scripts/check_generate_resilience.py scripts/scenario_quality.py scripts/scenario_report.py scripts/sync_wrangler.py scripts/gen_pages.py scripts/r2_lifecycle.py scripts/should_skip_generation.py
 
       - name: タイムライン（実測長での t 引き直し）のセルフテスト
         run: python scripts/check_timeline.py
 
       - name: 読み辞書・季節語・sceneNote 類似度のセルフテスト
         run: python scripts/check_scenario_quality.py
+
+      - name: 生成の再試行・契約エラー要約のセルフテスト
+        run: python scripts/check_generate_resilience.py
 
       - name: シナリオレポート（日次取得）のセルフテスト
         run: python scripts/scenario_report.py --self-test

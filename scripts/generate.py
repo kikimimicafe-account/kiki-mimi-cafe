@@ -763,7 +763,7 @@ def generate_raw_meta(
             + extra_hint
         )
         try:
-            parts.append(call_gemini(part_prompt, model, api_key))
+            raw = call_gemini(part_prompt, model, api_key)
         except GenerateError as err:
             if err.code in ("gemini_unauthorized", "gemini_model_not_found"):
                 raise
@@ -772,6 +772,38 @@ def generate_raw_meta(
                 "1 回の生成へ切り替えます"
             )
             return call_gemini(prompt + extra_hint, model, api_key)
+
+        # 範囲ごとの行数が足りないまま merge すると、全体では「ほぼ無音」になる。
+        # 全体を作り直す前に、その範囲だけ 1 回だけ増やし直す（Gemini 呼び出しを節約）。
+        floor, _ceiling = density_target(end - start)
+        count = len([item for item in (raw.get("lines") or []) if isinstance(item, dict)])
+        if count < floor:
+            retry_prompt = (
+                part_prompt
+                + "\n\n【この範囲の行数が不足】\n"
+                + f"- 前回は {count} 行でした。{floor} 行以上（{_ceiling} 行程度まで）に増やす。\n"
+                + f"- t は {start:.0f}〜{end:.0f} 秒の範囲に置き、cast / attributes は変えない。\n"
+                + "- 相槌・短い呟き・「……」だけの行で間を埋め、数分の無言を作らない。\n"
+                + "- 話題を引き延ばしてよい。会話の往復（相手の返事）を必ず入れる。"
+            )
+            try:
+                retried = call_gemini(retry_prompt, model, api_key)
+                retried_count = len(
+                    [item for item in (retried.get("lines") or []) if isinstance(item, dict)]
+                )
+                if retried_count > count:
+                    raw = retried
+                    count = retried_count
+            except GenerateError as err:
+                print(
+                    f"[WARN] gemini chunk={index}/{len(windows)} の行数不足の再生成に失敗"
+                    f"（{err.code}）。前回の {count} 行を使います"
+                )
+            print(
+                f"[INFO] gemini chunk={index}/{len(windows)} lines={count}/{floor}"
+                f"（再生成: {'不足のまま' if count < floor else '解消'}）"
+            )
+        parts.append(raw)
         print(f"[INFO] gemini chunk={index}/{len(windows)} t={start:.0f}-{end:.0f} OK")
     return merge_chunks(parts, windows)
 
@@ -1814,6 +1846,38 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
 # =========================================================
 
 
+def summarize_validate_errors(messages: list[str]) -> str:
+    """validate_meta.py の [ERROR] を、本文を含まない種類別の件数に要約する。"""
+    categories: dict[str, int] = {}
+    for message in messages:
+        if message.startswith("lines["):
+            key = "line"
+        elif message.startswith("se["):
+            key = "sfx"
+        elif message.startswith("cast") or message.startswith("attributes"):
+            key = "cast"
+        elif message.startswith("sceneNote"):
+            key = "scene"
+        elif message.startswith("NG ワード"):
+            key = "ng"
+        else:
+            key = "other"
+        categories[key] = categories.get(key, 0) + 1
+    return ",".join(f"{key}:{value}" for key, value in sorted(categories.items()))
+
+
+def is_meta_dense(count: int, coverage: float, min_lines: int) -> bool:
+    """行数と推定発話量が、無音だらけにならない水準か。"""
+    return count >= min_lines and coverage >= COVERAGE_MIN_RATIO
+
+
+def is_better_candidate(
+    best: tuple[dict, int, float] | None, count: int, coverage: float
+) -> bool:
+    """検証を通った meta のうち、行数→発話量の順で厚い方を選ぶ。"""
+    return best is None or (count, coverage) > (best[1], best[2])
+
+
 def validate_meta_file(
     meta_path: Path,
     ng_words: str | None,
@@ -1836,12 +1900,15 @@ def validate_meta_file(
     result = subprocess.run(
         cmd, capture_output=True, text=True, encoding="utf-8", errors="replace"
     )
-    # 警告の本文はセリフを含むので出さない。件数だけ残して傾向を見る。
-    warnings = sum(
-        1 for line in (result.stdout or "").splitlines() if line.strip().startswith("[WARN]")
-    )
+    # 警告・エラーの本文はセリフを含むので出さない。件数と種類だけ残して傾向を見る。
+    output_lines = [line.strip() for line in (result.stdout or "").splitlines()]
+    warnings = sum(1 for line in output_lines if line.startswith("[WARN]"))
+    errors = [line[len("[ERROR]") :].strip() for line in output_lines if line.startswith("[ERROR]")]
     if warnings:
         print(f"[INFO] validate warnings={warnings}（内容はセリフを含むため出しません）")
+    if errors:
+        # どの契約で落ちたかだけを残す（属性名・効果音名などの本文は出さない）。
+        print(f"[INFO] validate errors={len(errors)} categories={summarize_validate_errors(errors)}")
     if result.returncode != 0:
         # 出力にはセリフが含まれうるので、内容はログに出さない
         raise GenerateError(
@@ -2283,6 +2350,9 @@ def resolve_meta(
     last_error: GenerateError | None = None
     attempts = max(1, args.llm_attempts)
     dense_hint = extra_hint
+    # 検証は通ったが行数・会話量が足りない meta。次の試行が契約エラーで落ちても、
+    # 「無音の枠」よりは「薄いが成立している枠」を配信する（D1 の 11:00 失敗対策）。
+    best_valid: tuple[dict, int, float] | None = None
     for attempt in range(1, attempts + 1):
         try:
             meta = normalize_meta(
@@ -2309,7 +2379,9 @@ def resolve_meta(
         lines = list(meta.get("lines") or [])
         count = len(lines)
         est_coverage = estimate_speech_sec(lines, voices) / max(1.0, duration)
-        if count >= min_lines and est_coverage >= COVERAGE_MIN_RATIO:
+        if is_better_candidate(best_valid, count, est_coverage):
+            best_valid = (meta, count, est_coverage)
+        if is_meta_dense(count, est_coverage, min_lines):
             return meta, generated_source
         print(
             f"[WARN] 会話量が不足しています lines={count}/{min_lines}"
@@ -2324,13 +2396,22 @@ def resolve_meta(
             f"- 行と行の間は 0.5〜4 秒。{LONG_GAP_WARN_SEC:.0f} 秒を超える無言を作らない"
             "（数分の無言は「放送が止まった」ように聞こえる）。\n"
             "- 同じ話題を引き延ばしてよい。会話の往復（相手の返事）を必ず入れ、"
-            "t は最初から最後まで均等に置く。"
+            "t は最初から最後まで均等に置く。\n"
+            "- 行数を増やすときも契約は変えない: cast の speaker_id と attributes は固定、"
+            "t は 0〜3600 秒、se はプロンプトにある有効なキーだけを使う。"
         )
         if attempt < attempts:
             time.sleep(3 * attempt)
-        else:
-            print(f"[WARN] 行数不足のまま採用します lines={count}")
-            return meta, generated_source
+
+    if best_valid is not None:
+        # 最後の試行が契約エラーでも、検証を通った最も厚い meta を採用する。
+        meta, count, est_coverage = best_valid
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(
+            f"[WARN] 会話量が不足したまま採用します lines={count}"
+            f" est_coverage={est_coverage * 100:.1f}%"
+        )
+        return meta, generated_source
     raise last_error or GenerateError("gemini_failed")
 
 
