@@ -1,0 +1,178 @@
+#!/usr/bin/env node
+/* =========================================================
+ * 停止・準備中の告知（次に開く時刻）のセルフテスト
+ * ---------------------------------------------------------
+ * 「* ただいま店内の準備をしております *」だけだと、いつ戻ればよいか
+ * 分からない。プレイヤーは告知に **次に開く時刻** を出す。
+ *
+ * ここでは次を固定する。
+ *   - public/js/notice-time.js の時刻表記・resumePlan が JST 固定で正しい
+ *     （端末 TZ に依存しない）
+ *   - 告知の優先順位（resumeLabel → maintenanceUntil → nextSlot）
+ *   - 画面（index.html / app.js）が生成待ち（pending）も告知に含める
+ *   - 消音中の帯が字幕の上に重なり、枠（高さ）を動かさない
+ *
+ *   npm run check:notice
+ * ========================================================= */
+
+import fs from 'node:fs';
+
+// notice-time.js は window に生える（ブラウザと同じ形で読み込む）
+globalThis.window = globalThis;
+await import('../public/js/notice-time.js');
+const N = globalThis.cafeNoticeTime;
+
+let failed = 0;
+function check(label, ok, detail) {
+  if (ok) {
+    console.log(`[OK] ${label}`);
+  } else {
+    failed += 1;
+    console.log(`[NG] ${label}${detail === undefined ? '' : ` — ${detail}`}`);
+  }
+}
+const eq = (label, actual, expected) =>
+  check(label, actual === expected, `actual=${JSON.stringify(actual)} expected=${JSON.stringify(expected)}`);
+
+// --- 1. 時刻表記（JST 固定） ---
+const slot = '2026-12-07T19:00';
+const slotStart = Date.UTC(2026, 11, 7, 10, 0); // 2026-12-07 19:00 JST
+
+eq('slotStartMs は枠の開始時刻（JST）', N.slotStartMs(slot), slotStart);
+eq('読めない枠は 0', N.slotStartMs('2026-12-07 19:00'), 0);
+eq('jstSlotLabel', N.jstSlotLabel(slot), '2026年12月7日 19時00分');
+eq('jstSlotLabel（読めない枠は空）', N.jstSlotLabel('n/a'), '');
+eq('jstDateTimeLabel', N.jstDateTimeLabel(Date.UTC(2026, 11, 7, 10, 5)), '2026年12月7日 19時05分');
+eq('jstDateTimeLabel（日付跨ぎ）', N.jstDateTimeLabel(Date.UTC(2026, 11, 7, 15, 30)), '2026年12月8日 00時30分');
+
+// --- 2. 残り時間の表記 ---
+eq('カウントダウン（分）', N.countdownLabel(12 * 60 * 1000), 'あと 12 分');
+eq('カウントダウン（時間）', N.countdownLabel(61 * 60 * 1000), 'あと 1 時間 1 分');
+eq('カウントダウン（ちょうど1時間）', N.countdownLabel(60 * 60 * 1000), 'あと 1 時間');
+eq('カウントダウン（まもなく）', N.countdownLabel(5 * 1000), 'まもなく開店します');
+eq('カウントダウン（過ぎた）', N.countdownLabel(-1000), 'まもなく開店します');
+
+
+// --- 3. 告知の 2 行目（resumePlan） ---
+const nowPending = Date.UTC(2026, 11, 7, 9, 5); // 18:05 JST（19:00 の枠はまだ準備中）
+
+const confirmed = N.resumePlan(
+  {
+    status: 'maintenance',
+    resumeLabel: '2026年12月7日 19時00分より営業を再開いたします',
+    resumeAt: slot,
+  },
+  nowPending
+);
+eq(
+  '用意済みの枠（resumeLabel）をそのまま使う',
+  confirmed && confirmed.label,
+  '2026年12月7日 19時00分より営業を再開いたします'
+);
+eq('用意済みの枠は「確定」', confirmed && confirmed.confirmed, true);
+eq('カウントダウンの基準は枠の開始', confirmed && confirmed.atMs, slotStart);
+
+const untilPlan = N.resumePlan(
+  { status: 'maintenance', maintenanceUntil: '2026-12-07T10:15:00Z' },
+  nowPending
+);
+eq(
+  '解除予定（maintenanceUntil）を分単位で出す',
+  untilPlan && untilPlan.label,
+  '2026年12月7日 19時15分に再開を予定しています'
+);
+eq('解除予定の基準時刻', untilPlan && untilPlan.atMs, Date.UTC(2026, 11, 7, 10, 15));
+
+const pending = N.resumePlan({ status: 'pending', nextSlot: slot, message: null }, nowPending);
+eq('生成待ち（pending）は次の枠を出す', pending && pending.label, '次の配信予定: 2026年12月7日 19時00分');
+eq('生成待ちのカウントダウン基準', pending && pending.atMs, slotStart);
+check(
+  '生成待ちは「準備ができ次第、自動で開店」と補足する',
+  Boolean(pending && /準備ができ次第/.test(pending.note) && /自動で開店/.test(pending.note)),
+  pending && pending.note
+);
+
+const paused = N.resumePlan({ status: 'paused', nextSlot: slot }, nowPending);
+eq('枠休止（paused）も次の枠を出す', paused && paused.label, '次の配信予定: 2026年12月7日 19時00分');
+
+const manual = N.resumePlan({ status: 'maintenance' }, nowPending);
+eq('手動停止は「分かり次第」と伝える', manual && manual.label, '再開日時は分かり次第、この画面でお知らせします');
+eq('手動停止はカウントダウンを出さない', manual && manual.atMs, 0);
+
+const expiredUntil = N.resumePlan(
+  { status: 'maintenance', maintenanceUntil: '2026-12-07T09:00:00Z', nextSlot: slot },
+  nowPending
+);
+eq(
+  '解除予定が過ぎていれば次の枠へ落とす',
+  expiredUntil && expiredUntil.label,
+  '次の配信予定: 2026年12月7日 19時00分'
+);
+
+const pastSlot = N.resumePlan({ status: 'pending', nextSlot: slot }, slotStart + 60 * 1000);
+eq('次の枠も過ぎていれば出さない', pastSlot, null);
+eq('payload が無ければ null', N.resumePlan(null, nowPending), null);
+
+// --- 4. 画面（index.html）と app.js の結線 ---
+const html = fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const app = fs.readFileSync(new URL('../public/js/app.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+
+check(
+  'notice-time.js を app.js より先に読み込む',
+  html.indexOf('js/notice-time.js') > 0 && html.indexOf('js/notice-time.js') < html.indexOf('js/app.js')
+);
+
+const mainOpen = html.indexOf('<main ');
+const mainClose = html.indexOf('</main>', mainOpen);
+const bannerAt = html.indexOf('id="mute-banner"');
+check(
+  '消音中の帯は字幕（main）の中にある',
+  bannerAt > mainOpen && bannerAt < mainClose,
+  `main=${mainOpen} banner=${bannerAt} close=${mainClose}`
+);
+
+const bannerTag = html.match(/<div id="mute-banner"[^>]*>/)?.[0] || '';
+check('消音中の帯は既定で隠す', /\bhidden\b/.test(bannerTag), bannerTag);
+check(
+  '消音中の帯は高さを持たない（絶対配置で字幕の枠を動かさない）',
+  /\babsolute\b/.test(bannerTag) && /\binset-x-0\b/.test(bannerTag) && /\btop-0\b/.test(bannerTag),
+  bannerTag
+);
+check(
+  '消音中の帯からも音を戻せる',
+  /id="mute-banner-btn"/.test(html) && /muteBannerBtn\.addEventListener\('click', \(\) => setMuted\(false\)\)/.test(app)
+);
+
+check(
+  '生成待ち（pending）も告知に含める',
+  /const NOTICE_STATUSES = \['maintenance', 'paused', 'pending'\];/.test(app)
+);
+check(
+  '入店前画面も同じ告知（次に開く時刻）を出す',
+  /renderNotice\(entranceNotice, payload, 'entrance'\)/.test(app)
+);
+check(
+  '告知の 2 行目は notice-time の resumePlan で決める',
+  /noticeTime\.resumePlan\(payload, nowMs\(\)\)/.test(app)
+);
+check(
+  '告知の 2 行目に印を付ける（data-resume-notice）',
+  /data-resume-notice="true"/.test(app) && /data-notice-countdown/.test(app)
+);
+check(
+  'API の nextSlot / maintenanceUntil / serverNowMs を保持する',
+  /nextSlot: typeof payload\.nextSlot === 'string'/.test(app) &&
+    /maintenanceUntil:/.test(app) &&
+    /serverNowMs: Number\(payload\.serverNowMs\) > 0/.test(app)
+);
+check(
+  '残り時間はサーバ時刻に合わせる',
+  /function nowMs\(\) \{\s*\n\s*return Date\.now\(\) \+ state\.serverSkewMs;/.test(app)
+);
+
+if (failed) {
+  console.error(`\n${failed} 件の NG`);
+  process.exit(1);
+}
+console.log('\nnotice checks passed');
+

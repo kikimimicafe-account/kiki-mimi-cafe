@@ -306,7 +306,16 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
         <!-- 5 スロット固定（履歴 4 + 現在行）。履歴は等分、現在行はその 2.5 倍（最低 120px）で
              17px のセリフが 3 行まで入る。行数・行の長さ、履歴の件数でスロットの高さは
              変わらないので、100svh の枠が伸び縮みしない。 -->
-        <main class="flex-1 min-h-[340px] px-gutter-lg py-gutter-md overflow-hidden" aria-live="polite">
+        <main class="relative flex-1 min-h-[340px] px-gutter-lg py-gutter-md overflow-hidden" aria-live="polite">
+          <!-- 消音中の帯（ミュート中だけ字幕の一番上に重ねる。押すと音が戻る）
+               高さを持たない絶対配置にして、出し入れで字幕の枠が動かないようにする -->
+          <div id="mute-banner" class="hidden absolute inset-x-0 top-0 z-10 px-gutter-lg pt-gutter-md">
+            <button id="mute-banner-btn" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="w-full inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-sm border border-primary bg-primary text-on-primary font-label text-label-md transition-colors duration-state-change ease-state-change hover:bg-secondary active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">volume_off</span>
+              <span data-design-text-token="label-md">消音中です ・ タップで音を出します</span>
+            </button>
+          </div>
+
           <div id="subtitle-stage" class="h-full min-h-0 grid grid-rows-[repeat(4,minmax(0,1fr))_minmax(120px,2.5fr)] gap-gutter-xs">
             <!-- Faded Stream History (previous utterances / SFX)。JS が常に 4 スロットを描く
                  （上＝古い / 下＝新しい）。空きスロットも高さを保つので行が動かない -->
@@ -380,7 +389,7 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
           <!-- Action Row: ミュート / 席を立つ -->
           <div class="grid grid-cols-2 gap-gutter-sm">
             <button id="btn-mute-stream" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" aria-pressed="false" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-sm rounded-md bg-surface-container-high text-on-surface border border-outline-variant/60 font-label text-label-md transition-colors duration-state-change ease-state-change hover:bg-surface-container-highest active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
-              <span id="mute-icon" class="material-symbols-outlined text-[18px]" aria-hidden="true">volume_off</span>
+              <span id="mute-icon" class="material-symbols-outlined text-[18px]" aria-hidden="true">volume_up</span>
               <span id="mute-label" data-design-text-token="label-md">ミュート</span>
             </button>
 
@@ -411,8 +420,9 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
     </div>
   </div>
 
-  <!-- 音響エンジン / プレイヤーUI -->
+  <!-- 音響エンジン / 告知の時刻計算 / プレイヤーUI -->
   <script src="./js/audio-engine.js"></script>
+  <script src="./js/notice-time.js"></script>
   <script src="./js/app.js"></script>
 
 </body></html>

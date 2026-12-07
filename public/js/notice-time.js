@@ -1,0 +1,145 @@
+/* =========================================================
+ * KIKI-MIMI — 停止・準備中の告知に出す「次に開く時刻」（notice-time.js）
+ * ---------------------------------------------------------
+ * 「* ただいま店内の準備をしております *」だけでは、いつ戻ればよいか
+ * 分からない。プレイヤーは停止・準備中の告知に **次に開く時刻** と
+ * 残り時間を出す。
+ *
+ * ここは DOM を触らない純粋関数だけを置き、app.js から使う
+ * （scripts/check_notice.mjs が node から直接読み込んで検証する）。
+ * JST は夏時間が無いので +9h 固定（functions/_lib/time.ts と同じ表記）。
+ * ========================================================= */
+(function (global) {
+  'use strict';
+
+  const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+  /** 枠（`YYYY-MM-DDTHH:00`）の形式。functions/_lib/time.ts と同じ */
+  const SLOT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):00$/;
+
+  const pad2 = (value) => String(value).padStart(2, '0');
+
+  /**
+   * 枠（`YYYY-MM-DDTHH:00`）→ 枠の開始時刻（epoch ms）。
+   * 読めない値は 0（呼び出し側は「時刻が分からない」として扱う）。
+   */
+  function slotStartMs(slot) {
+    const matched = SLOT_PATTERN.exec(String(slot == null ? '' : slot));
+    if (!matched) return 0;
+    const [, year, month, day, hour] = matched;
+    return Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour)) - JST_OFFSET_MS;
+  }
+
+  /** 枠 → 「2026年12月7日 19時00分」（JST）。読めなければ空文字 */
+  function jstSlotLabel(slot) {
+    const matched = SLOT_PATTERN.exec(String(slot == null ? '' : slot));
+    if (!matched) return '';
+    const [, year, month, day, hour] = matched;
+    return `${Number(year)}年${Number(month)}月${Number(day)}日 ${pad2(Number(hour))}時00分`;
+  }
+
+  /** 任意の瞬間（epoch ms）→ 「2026年12月7日 19時05分」（JST） */
+  function jstDateTimeLabel(ms) {
+    const value = Number(ms);
+    if (!Number.isFinite(value) || value <= 0) return '';
+    const jst = new Date(value + JST_OFFSET_MS);
+    return [
+      jst.getUTCFullYear(),
+      '年',
+      jst.getUTCMonth() + 1,
+      '月',
+      jst.getUTCDate(),
+      '日 ',
+      pad2(jst.getUTCHours()),
+      '時',
+      pad2(jst.getUTCMinutes()),
+      '分',
+    ].join('');
+  }
+
+  /**
+   * 残り時間 → 「あと 12 分」表記。
+   * 30 秒を切ったら「まもなく開店します」（0 未満も同じ）。
+   */
+  function countdownLabel(remainingMs) {
+    const sec = Math.max(0, Math.round(Number(remainingMs) / 1000));
+    if (sec <= 30) return 'まもなく開店します';
+    const totalMin = Math.ceil(sec / 60);
+    if (totalMin < 60) return `あと ${totalMin} 分`;
+    const hours = Math.floor(totalMin / 60);
+    const minutes = totalMin % 60;
+    return minutes ? `あと ${hours} 時間 ${minutes} 分` : `あと ${hours} 時間`;
+  }
+
+  /**
+   * 停止・準備中の告知に出す「次に開く時刻」を決める。
+   *
+   *   1. API の resumeLabel（台本と音声が用意できた枠）→ そのまま使う（確定）
+   *   2. メンテナンスの解除予定（maintenanceUntil）→ その時刻
+   *   3. 生成待ち（pending）・枠休止（paused）→ 次の枠（nextSlot）の頭
+   *   4. 手動停止（maintenanceUntil なし）→ 時刻は出さず「分かり次第」と伝える
+   *
+   * @param payload /api/current のレスポンス（status / message / resumeAt /
+   *                resumeLabel / maintenanceUntil / nextSlot）
+   * @param nowMs 現在時刻（サーバ時刻に合わせた値）
+   * @returns {{label:string, atMs:number, confirmed:boolean, note:string}|null}
+   *          告知に出す 2 行目。出せないときは null
+   */
+  function resumePlan(payload, nowMs) {
+    if (!payload || typeof payload !== 'object') return null;
+    const now = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Number(nowMs) : Date.now();
+
+    // 1) 用意済みの枠が決まっている（API が「営業を再開いたします」を返した）
+    if (typeof payload.resumeLabel === 'string' && payload.resumeLabel.trim()) {
+      return {
+        label: payload.resumeLabel.trim(),
+        atMs: slotStartMs(payload.resumeAt),
+        confirmed: true,
+        note: 'このままお待ちください（自動で開店します）',
+      };
+    }
+
+    // 2) 自動停止の解除予定（分単位で告知できる）
+    const untilMs = payload.maintenanceUntil ? Date.parse(payload.maintenanceUntil) : Number.NaN;
+    if (payload.status === 'maintenance' && Number.isFinite(untilMs) && untilMs > now) {
+      return {
+        label: `${jstDateTimeLabel(untilMs)}に再開を予定しています`,
+        atMs: untilMs,
+        confirmed: false,
+        note: '準備ができ次第、自動で開店します',
+      };
+    }
+
+    // 3) 生成待ち（この枠の台本・音声がまだ無い）／枠休止（rest）→ 次の枠の頭
+    const nextStartMs = slotStartMs(payload.nextSlot);
+    if (nextStartMs > now) {
+      return {
+        label: `次の配信予定: ${jstSlotLabel(payload.nextSlot)}`,
+        atMs: nextStartMs,
+        confirmed: false,
+        note: '準備ができ次第、自動で開店します',
+      };
+    }
+
+    // 4) 手動停止など、再開の目処が立っていない
+    if (payload.status === 'maintenance') {
+      return {
+        label: '再開日時は分かり次第、この画面でお知らせします',
+        atMs: 0,
+        confirmed: false,
+        note: '',
+      };
+    }
+
+    return null;
+  }
+
+  global.cafeNoticeTime = {
+    JST_OFFSET_MS,
+    slotStartMs,
+    jstSlotLabel,
+    jstDateTimeLabel,
+    countdownLabel,
+    resumePlan,
+  };
+})(typeof window !== 'undefined' ? window : globalThis);

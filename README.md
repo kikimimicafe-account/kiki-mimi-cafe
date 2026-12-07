@@ -19,6 +19,7 @@ kikimimi/
 ├── public/                     # プレイヤー（静的配信）
 │   ├── index.html
 │   ├── js/audio-engine.js      # 入店演出・3トラック制御
+│   ├── js/notice-time.js       # 準備中・停止中の告知（次に開く時刻・カウントダウン）の純関数
 │   ├── js/app.js               # 状態遷移・字幕・設定
 │   └── sounds/                 # 効果音素材（出典は CREDITS.md）
 ├── functions/
@@ -39,7 +40,8 @@ kikimimi/
 │   ├── check_clock.mjs           # 画面の時計が JST 固定か（端末 TZ 非依存か）を検証＝npm run check:clock
 │   ├── check_layout.mjs          # 字幕と「隣のテーブル」の位置（点灯と現在行を近づける）＝npm run check:layout
 │   ├── check_media_headers.mjs   # /api/media のヘッダ契約（音声に 304 を返さない）＝npm run check:media
-│   ├── check_mute.mjs            # ミュート／解除（音量だけ 0・再生は止めない）＝npm run check:mute
+│   ├── check_mute.mjs            # ミュート／解除（音量だけ 0・再生は止めない・消音中の見せ方）＝npm run check:mute
+│   ├── check_notice.mjs          # 準備中・停止中の告知（次に開く時刻・カウントダウン）＝npm run check:notice
 │   ├── check_scenario_quality.py # 読み辞書・季節語・sceneNote 類似度のセルフテスト＝npm run check:quality
 │   ├── audit_readings.py         # VOICEVOX のモーラと読み辞書を照合し誤読候補を出す＝npm run check:readings / ユーザー辞書の書き出し＝npm run readings:export
 │   ├── check_sfx_map.mjs         # 効果音のキー・音源・生成契約・プロンプトの一致＝npm run check:sfxmap
@@ -105,6 +107,22 @@ npm run sfx:normalize -- --only cup_put chair_pull
 - 長い離席・休止明けで音声が古い位置のままになる問題は、入店時に `/api/current` を
   取り直して `setDialogueSource()` がシークし直すことで防いでいます。
 - 挙動は `npm run check:mute` で固定しています。
+
+### ミュート中だと分かる見せ方
+
+「音が出ない＝壊れた」と受け取られないよう、消音中は **3 か所** で示します。
+
+| 場所 | 消音していないとき | 消音中 |
+|---|---|---|
+| ミュートボタン | `volume_up` ＋「ミュート」（地の色） | `volume_off` ＋「音を出す」（ブランド色で塗りつぶし） |
+| 字幕の一番上（帯） | 出さない | 「消音中です ・ タップで音を出します」（帯自体も押せる） |
+| 音量の要約 | `会話音声 80% ・ 環境音・効果音 30%` | `消音中 ・ 音が出ません`（ブランド色） |
+
+- 帯は `#mute-banner`（`absolute` ＋ `top-0`）。**高さを持たない**ので、出し入れで
+  字幕の枠（`#subtitle-stage` の 5 スロット）が動きません。
+- 帯を出すのは「着席中かつ音が出せる（休止中はミュートボタンが無効）とき」だけです。
+- 読み上げ名も状態で変えます（`aria-pressed` ＋ `aria-label`＝「音を出す（現在は消音中）」）。
+- 見せ方は `npm run check:mute` で固定しています。
 
 ### 字幕の行数と高さ（画面が伸び縮みしない理由）
 
@@ -450,6 +468,7 @@ npm run check:media          # 配信ヘッダの契約（音声に 304 を返�
 npm run check:audio          # メディアエラーからの復旧（位置復元・リトライ上限）
 npm run check:layout         # 字幕と「隣のテーブル」の位置（点灯と現在行を近づける）
 npm run check:mute           # ミュート／解除（音量だけ 0・再生は止めない）
+npm run check:notice         # 準備中・停止中の告知（次に開く時刻・カウントダウン）
 npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote の重複
 ```
 
@@ -691,8 +710,23 @@ npx wrangler d1 execute kiki-mimi --remote --command "UPDATE system_configs SET 
 
 - 再生中は 450ms のフェードで止まり、`maintenance_message` の一文へ切り替わる（エラー画面は出さない）。
 - **停止中は環境音も止める**: プレイヤーは `cafeAudio.silence()` で環境音・効果音・会話をすべてフェードアウトする（閉店中の店内にざわめきを残さない）。
-- **再開告知**: 再開後の枠の台本と音声が用意済みなら、`/api/current` が `resumeLabel`（例: `2026年12月6日 19時00分より営業を再開いたします`）を返し、プレイヤーは準備中の一文の下に 2 行目として表示する。`maintenance_until` があり、その時刻を含む枠が `done` なら分単位（`18時42分より…`）で出す。
-- **入店前画面の順序**: 停止中に入店すると「* ただいま店内の準備をしております *」を最初に表示し、「* 隣の席の気配に耳を澄ませています *」は挟まない。
+- **再開告知**: 準備中・停止中は 1 行目に店内アナウンス（`message` か既定の一文）、
+  2 行目に **次に開く時刻＋残り時間**（例: `次の配信予定: 2026年12月7日 20時00分（あと 12 分）`）、
+  3 行目に補足（`準備ができ次第、自動で開店します`）を出す。2 行目は次の順で決める
+  （`public/js/notice-time.js` の `resumePlan`）。
+  1. `resumeLabel`（台本と音声が用意済みの枠。API が返す。例 `2026年12月6日 19時00分より営業を再開いたします`）
+  2. `maintenanceUntil`（自動停止の解除予定。分単位。例 `2026年12月8日 17時15分に再開を予定しています`）
+  3. `nextSlot`（生成待ち・枠休止のときの「次の枠」。例 `次の配信予定: 2026年12月7日 20時00分`）
+  4. どれも無い手動停止は「再開日時は分かり次第、この画面でお知らせします」
+- **生成が失敗した枠（`status: "pending"`）も告知に含める**: その枠の台本・音声が無い＝
+  開店できていない状態なので、「* ただいま店内の準備をしております *」に次の枠の時刻を添える
+  （`NOTICE_STATUSES` に `pending` を含む）。生成バッチの取りこぼしで 1 時間空いても、
+  来店者は「いつ戻ればよいか」が分かる。
+- **残り時間はサーバ時刻基準**: `/api/current` の `serverNowMs` との差（`state.serverSkewMs`）を
+  足して数えるので、端末の時計が数分ずれていても「あと何分」がずれない（1 秒ごとに更新）。
+- **入店前画面の順序**: 停止中に入店すると「* ただいま店内の準備をしております *」と次に開く時刻を
+  最初に表示し、「* 隣の席の気配に耳を澄ませています *」は挟まない。入店前画面も 5 分ごとに
+  見直し、開店したら告知は自動で消える。
 - **再開の準備（メンテナンス中の例外生成）**: `maintenance_until` があるとき、その時刻に**重なる枠**だけは生成バッチが生成を許可する（`next-slot-config` の `resumable` 判定＋ `scripts/should_skip_generation.py` が `/api/current` の `maintenanceUntil` を見て `SKIP_GENERATE` を決める）。これにより再開後の台本と音声が用意でき、`resumeLabel` を出せる。解除予定が無い（手動停止の）ときは従来どおり何も生成しない。
 - 生成バッチは開始直後の判定で終了し、Gemini / VOICEVOX / R2 を消費しない。
 - **期限つき停止（自動復旧）**: `maintenance_until`（ISO8601 UTC）を併記すると、その時刻を過ぎた時点で `/api/current` は通常配信へ自動で戻る（止めっぱなし防止）。

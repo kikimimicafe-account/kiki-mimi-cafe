@@ -8,6 +8,8 @@
   'use strict';
 
   const audio = window.cafeAudio;
+  // 告知（停止・準備中）に出す「次に開く時刻」の計算（public/js/notice-time.js）
+  const noticeTime = window.cafeNoticeTime;
   const PREFS_KEY = 'kikimimi.prefs.v1';
   // 端末内設定の形式。音量の既定値を変えたときに、古い既定値だけを移行するために使う。
   const PREFS_VERSION = 2;
@@ -66,6 +68,13 @@
   // メンテナンス・休止のときに出す一文（API の message が無い場合の控え）
   const DEFAULT_OFFLINE_MESSAGE = '* ただいま店内の準備をしております *';
 
+  /**
+   * 告知（準備中・休止）を出す status。
+   * `pending` は「この枠の台本と音声がまだ無い」＝開店できていない状態なので、
+   * 次の枠の時刻を添えて案内する（生成が失敗した時間帯もここに入る）。
+   */
+  const NOTICE_STATUSES = ['maintenance', 'paused', 'pending'];
+
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 
   /** 生成テキストを字幕へ差し込む前に必ず通す（R2 の JSON 由来なので素で入れない） */
@@ -111,6 +120,10 @@
     entranceWatchId: null,
     // メンテナンス・休止で配信を止めている間は true（再開時に true → false）
     suspended: false,
+    // 告知のカウントダウン（毎秒更新）のタイマー
+    noticeTimerId: null,
+    // 端末の時計とサーバ時刻のズレ（ms）。告知の残り時間をサーバ基準で出すために使う
+    serverSkewMs: 0,
     // 字幕は「現在項目 + 履歴 4 件」の 5 スロット固定。履歴は innerHTML ではなく
     // イベント（名前・本文）で持ち、小さめの専用マークアップで描く。
     history: [],
@@ -207,6 +220,9 @@
   const btnMuteStream = document.getElementById('btn-mute-stream');
   const muteIcon = document.getElementById('mute-icon');
   const muteLabel = document.getElementById('mute-label');
+  // 消音中だけ字幕の上に出す帯（押すと音が戻る）
+  const muteBanner = document.getElementById('mute-banner');
+  const muteBannerBtn = document.getElementById('mute-banner-btn');
 
   const IDLE_SUBTITLE = `
     <p class="font-body text-body-sm text-outline italic text-center" data-design-text-token="body-sm">
@@ -278,6 +294,15 @@
     if (liveClock) liveClock.textContent = jstClockLabel(Date.now());
   }
 
+  /**
+   * サーバ時刻に合わせた現在時刻（epoch ms）。
+   * 端末の時計が数分ずれていても、告知の残り時間（あと何分で開店）が
+   * ずれないよう、/api/current の serverNowMs との差を足して使う。
+   */
+  function nowMs() {
+    return Date.now() + state.serverSkewMs;
+  }
+
   /** 分の変わり目に合わせて次回更新を予約する（最大 1 分のズレを防ぐ） */
   function scheduleClockTick() {
     updateClock();
@@ -339,8 +364,11 @@
     const voice = state.voiceEnabled ? `${state.voiceVolume}%` : 'オフ';
     const ambience = state.ambienceEnabled ? `${state.ambienceVolume}%` : 'オフ';
     volumeSummary.textContent = state.muted
-      ? `ミュート中 ・ 会話音声 ${voice} ・ 環境音・効果音 ${ambience}`
+      ? '消音中 ・ 音が出ません'
       : `会話音声 ${voice} ・ 環境音・効果音 ${ambience}`;
+    // 消音中は要約の色も変える（文字だけだと見落とす）
+    volumeSummary.classList.toggle('text-primary', Boolean(state.muted));
+    volumeSummary.classList.toggle('text-outline', !state.muted);
   }
 
   /**
@@ -475,10 +503,17 @@
       if (!payload || typeof payload !== 'object') throw new Error('invalid payload');
 
       const status = typeof payload.status === 'string' ? payload.status : '';
-      return {
+      const normalized = {
         status: PLAYABLE_STATUSES.includes(status) || status === 'maintenance' || status === 'paused' ? status : 'pending',
         channel: payload.channel || 'cafe-mary',
         slot: payload.slot || null,
+        // 告知に出す「次の枠」（API は停止中も返す）
+        nextSlot: typeof payload.nextSlot === 'string' && payload.nextSlot ? payload.nextSlot : null,
+        // 告知のカウントダウンをサーバ基準で出すための現在時刻（epoch ms）
+        serverNowMs: Number(payload.serverNowMs) > 0 ? Number(payload.serverNowMs) : 0,
+        // 自動停止の解除予定（ISO8601 UTC）。手動停止・休止枠は null
+        maintenanceUntil:
+          typeof payload.maintenanceUntil === 'string' && payload.maintenanceUntil ? payload.maintenanceUntil : null,
         audioUrl: payload.audioUrl || null,
         ambienceUrl: payload.ambienceUrl || null,
         startOffsetSec: Number(payload.startOffsetSec) > 0 ? Number(payload.startOffsetSec) : 0,
@@ -499,6 +534,10 @@
         credits: Array.isArray(payload.credits) ? payload.credits.filter((name) => typeof name === 'string') : [],
         events: normalizeEvents(payload.events),
       };
+
+      // 端末の時計とのズレを記録する（告知のカウントダウンをサーバ基準にする）
+      state.serverSkewMs = normalized.serverNowMs > 0 ? normalized.serverNowMs - Date.now() : 0;
+      return normalized;
     } catch (err) {
       console.warn('[kiki-mimi] /api/current を取得できませんでした。フォールバックで再生します:', err.message);
       return MOCK_STREAM_PAYLOAD;
@@ -514,22 +553,80 @@
     </p>
   `;
 
-  /** メンテナンス・休止中に出す一文（世界観を壊さない「お店の都合のお休み」） */
-  function noticeHtml(payload) {
+  /**
+   * 告知（準備中・休止）の HTML。
+   * 1 行目: 店内アナウンス / 2 行目: 次に開く時刻＋残り時間 / 3 行目: 補足。
+   *
+   * 2 行目は `notice-time.js` の resumePlan（resumeLabel → maintenanceUntil →
+   * nextSlot の順）で決める。「準備中」だけだと、いつ戻ればよいか分からない。
+   *
+   * @param payload /api/current のレスポンス
+   * @param plan resumePlan の結果（null なら 1 行目だけ）
+   * @param variant 'stage'（着席中の字幕）| 'entrance'（入店前の小さな告知）
+   */
+  function noticeHtml(payload, plan, variant) {
     const message = (payload && payload.message) || DEFAULT_OFFLINE_MESSAGE;
-    const resume = payload && payload.resumeLabel ? String(payload.resumeLabel) : '';
-    // 再開予定は 2 行目（台本と音声が用意できた枠があるときだけ API が返す）
-    const resumeHtml = resume
+    const entrance = variant === 'entrance';
+
+    const messageHtml = entrance
+      ? escapeHtml(message)
+      : `
+      <p class="font-body text-body-sm text-outline italic text-center" data-design-text-token="body-sm">
+        ${escapeHtml(message)}
+      </p>`;
+
+    if (!plan) return messageHtml;
+
+    const countdown = plan.atMs > 0 ? `<span class="ml-1 font-mono text-mono-sm text-outline/80 whitespace-nowrap" data-notice-countdown></span>` : '';
+    const resumeClass = entrance
+      ? 'block mt-gutter-xs font-mono text-mono-sm text-primary'
+      : 'font-body text-label-md text-primary text-center mt-gutter-xs';
+    const resumeTag = entrance ? 'span' : 'p';
+    const resumeHtml = `
+      <${resumeTag} class="${resumeClass}" data-design-text-token="${entrance ? 'mono-sm' : 'label-md'}" data-resume-notice="true">
+        ${escapeHtml(plan.label)}${countdown}
+      </${resumeTag}>`;
+    const noteHtml = plan.note
       ? `
-      <p class="font-body text-label-sm text-outline/80 text-center mt-gutter-xs" data-design-text-token="label-sm" data-resume-notice="true">
-        ${escapeHtml(resume)}
-      </p>`
+      <${resumeTag} class="${entrance ? 'block mt-1 font-body text-label-sm text-outline/70' : 'font-body text-label-sm text-outline/70 text-center mt-1'}" data-design-text-token="label-sm" data-resume-note="true">
+        ${escapeHtml(plan.note)}
+      </${resumeTag}>`
       : '';
-    return `
-    <p class="font-body text-body-sm text-outline italic text-center" data-design-text-token="body-sm">
-      ${escapeHtml(message)}
-    </p>${resumeHtml}
-  `;
+
+    return `${messageHtml}${resumeHtml}${noteHtml}`;
+  }
+
+  /** 告知のカウントダウン（data-notice-countdown）を毎秒描き直す */
+  function startNoticeCountdown(atMs) {
+    stopNoticeCountdown();
+    const target = Number(atMs);
+    if (!(target > 0)) return;
+
+    const paint = () => {
+      const remaining = target - nowMs();
+      const text = `（${noticeTime.countdownLabel(remaining)}）`;
+      document.querySelectorAll('[data-notice-countdown]').forEach((node) => {
+        node.textContent = text;
+      });
+    };
+    paint();
+    state.noticeTimerId = window.setInterval(paint, 1000);
+  }
+
+  function stopNoticeCountdown() {
+    if (state.noticeTimerId) {
+      clearInterval(state.noticeTimerId);
+      state.noticeTimerId = null;
+    }
+  }
+
+  /** 告知を描き直す（カウントダウンも同時に開始する） */
+  function renderNotice(el, payload, variant) {
+    if (!el) return;
+    const plan = noticeTime ? noticeTime.resumePlan(payload, nowMs()) : null;
+    el.dataset.hasContent = 'false';
+    el.innerHTML = noticeHtml(payload, plan, variant);
+    startNoticeCountdown(plan ? plan.atMs : 0);
   }
 
   /** 音を出してよい状態か（'mock' は /api/current 不通時のフォールバック） */
@@ -538,29 +635,21 @@
   }
 
   /**
-   * 入店前画面にも「ただいま店内の準備をしております」と再開予定を出す。
-   * status が maintenance / paused のときだけ、API の message / resumeLabel を見せる。
+   * 入店前画面にも「ただいま店内の準備をしております」と次に開く時刻を出す。
+   * status が maintenance / paused / pending のとき、API の message と
+   * resumeLabel（無ければ次の枠）を見せる。
    * （「隣の席の気配に耳を澄ませています」より先に準備中の一文を出す）
    */
   function renderEntranceNotice(payload) {
     if (!entranceNotice) return;
-    const offline =
-      Boolean(payload) && (payload.status === 'maintenance' || payload.status === 'paused');
-    const message = offline ? payload.message || DEFAULT_OFFLINE_MESSAGE : '';
-    const resume = offline && payload.resumeLabel ? String(payload.resumeLabel) : '';
-
-    if (!message && !resume) {
+    const offline = Boolean(payload) && NOTICE_STATUSES.includes(payload.status);
+    if (!offline) {
       entranceNotice.textContent = '';
       entranceNotice.classList.add('hidden');
       return;
     }
 
-    entranceNotice.innerHTML = [
-      message ? escapeHtml(message) : '',
-      resume
-        ? `<span class="block mt-gutter-xs font-mono text-mono-sm text-outline/80" data-resume-notice="true">${escapeHtml(resume)}</span>`
-        : '',
-    ].join('');
+    renderNotice(entranceNotice, payload, 'entrance');
     entranceNotice.classList.remove('hidden');
   }
 
@@ -583,6 +672,7 @@
 
   function showPending() {
     stopSchedule();
+    stopNoticeCountdown();
     clearHistory();
     if (subtitleCurrent) {
       subtitleCurrent.dataset.hasContent = 'false';
@@ -593,17 +683,15 @@
   }
 
   /**
-   * メンテナンス・休止中: 会話を止めて、店内アナウンスだけを見せる。
-   * 1 行目が「* ただいま店内の準備をしております *」、2 行目が再開予定。
+   * メンテナンス・休止・準備中: 会話を止めて、店内アナウンスだけを見せる。
+   * 1 行目が「* ただいま店内の準備をしております *」、2 行目が次に開く時刻
+   * （カウントダウンつき）、3 行目が補足。
    * ミュートボタンは音が無いため無効化する（席を立つは常に可能）。
    */
   function showStreamNotice(payload) {
     stopSchedule();
     clearHistory();
-    if (subtitleCurrent) {
-      subtitleCurrent.dataset.hasContent = 'false';
-      subtitleCurrent.innerHTML = noticeHtml(payload);
-    }
+    renderNotice(subtitleCurrent, payload, 'stage');
     renderRoster([], null);
     updatePrBanner(null);
     setMuteEnabled(false);
@@ -614,6 +702,7 @@
   function setMuteEnabled(enabled) {
     if (!btnMuteStream) return;
     btnMuteStream.disabled = !enabled;
+    updateMuteBanner();
   }
 
   /** 最初の会話に居るメンバー（途中入店でも人数を合わせる） */
@@ -975,12 +1064,42 @@
     savePrefs();
   }
 
+  /**
+   * ミュートボタンの見た目（アイコン・文言・色）と、消音中の帯を切り替える。
+   *
+   * 消音中は「なぜ音が出ないのか」が分かるように、
+   *   1. ボタンを地の色からブランド色の塗りつぶしへ変える（押すと音が戻る）
+   *   2. 字幕の一番上に「消音中です」の帯を出す（帯自体も押せる）
+   *   3. 音量の要約にも「消音中」を出す
+   * の 3 か所で示す。
+   */
   function updateMuteButton() {
-    if (muteIcon) muteIcon.textContent = state.muted ? 'volume_up' : 'volume_off';
-    if (muteLabel) muteLabel.textContent = state.muted ? 'ミュート解除' : 'ミュート';
-    if (btnMuteStream) btnMuteStream.setAttribute('aria-pressed', String(state.muted));
-    // 音量パネルを閉じているときの要約にも「ミュート中」を出す
+    const muted = Boolean(state.muted);
+    if (muteIcon) muteIcon.textContent = muted ? 'volume_off' : 'volume_up';
+    if (muteLabel) muteLabel.textContent = muted ? '音を出す' : 'ミュート';
+    if (btnMuteStream) {
+      btnMuteStream.setAttribute('aria-pressed', String(muted));
+      btnMuteStream.setAttribute('aria-label', muted ? '音を出す（現在は消音中）' : 'ミュートする（音を消す）');
+      btnMuteStream.classList.toggle('bg-primary', muted);
+      btnMuteStream.classList.toggle('text-on-primary', muted);
+      btnMuteStream.classList.toggle('border-primary', muted);
+      btnMuteStream.classList.toggle('hover:bg-secondary', muted);
+      btnMuteStream.classList.toggle('bg-surface-container-high', !muted);
+      btnMuteStream.classList.toggle('text-on-surface', !muted);
+      btnMuteStream.classList.toggle('hover:bg-surface-container-highest', !muted);
+      btnMuteStream.classList.toggle('border-outline-variant/60', !muted);
+    }
+    updateMuteBanner();
+    // 音量パネルを閉じているときの要約にも「消音中」を出す
     updateVolumeSummary();
+  }
+
+  /** 消音中の帯は「着席中かつ音が出せる（休止中でない）とき」だけ出す */
+  function updateMuteBanner() {
+    if (!muteBanner) return;
+    const available = Boolean(btnMuteStream) && !btnMuteStream.disabled;
+    const show = Boolean(state.muted) && state.seated && available;
+    muteBanner.classList.toggle('hidden', !show);
   }
 
   // =========================================================
@@ -1010,6 +1129,7 @@
     state.currentIndex = 0;
     state.suspended = false;
     clearHistory();
+    stopNoticeCountdown();
     if (subtitleCurrent) subtitleCurrent.dataset.hasContent = 'false';
     setMuteEnabled(true);
     updateMuteButton();
@@ -1099,10 +1219,10 @@
     }
   }
 
-  /** 停止中のアナウンス内容を比較するためのキー */
+  /** 停止中のアナウンス内容を比較するためのキー（次の枠も含める） */
   function noticeKey(payload) {
     if (!payload) return '';
-    return `${payload.status || ''}|${payload.message || ''}|${payload.resumeLabel || ''}`;
+    return `${payload.status || ''}|${payload.message || ''}|${payload.resumeLabel || ''}|${payload.nextSlot || ''}|${payload.maintenanceUntil || ''}`;
   }
 
   // =========================================================
@@ -1214,11 +1334,16 @@
     startRecheck();
 
     // UI は先に着席画面へ切り替える。
-    // 停止中は最初から「* ただいま店内の準備をしております *」を出し、
+    // 停止中は最初から「* ただいま店内の準備をしております *」と次に開く時刻を出し、
     // 「* 隣の席の気配に耳を澄ませています *」は挟まない（順序の逆転を防ぐ）。
     if (subtitleCurrent) {
-      subtitleCurrent.dataset.hasContent = 'false';
-      subtitleCurrent.innerHTML = playable ? IDLE_SUBTITLE : noticeHtml(currentPayload);
+      if (playable) {
+        subtitleCurrent.dataset.hasContent = 'false';
+        subtitleCurrent.innerHTML = IDLE_SUBTITLE;
+        stopNoticeCountdown();
+      } else {
+        renderNotice(subtitleCurrent, currentPayload, 'stage');
+      }
     }
     if (prBanner) prBanner.classList.add('hidden');
     if (elEntrance) elEntrance.classList.add('hidden');
@@ -1286,6 +1411,7 @@
     stopSchedule();
     stopStreamRefresh();
     stopRecheck();
+    stopNoticeCountdown();
     setMuteEnabled(false);
     audio.leave(); // 環境音・会話をフェードアウトして停止
 
@@ -1301,6 +1427,7 @@
     if (elSeated) elSeated.classList.add('hidden');
     if (elEntrance) elEntrance.classList.remove('hidden');
     // 退席後に入店前画面へ戻ったとき、休止中なら告知を出したままにする
+    // （告知のカウントダウンは renderEntranceNotice が張り直す）
     renderEntranceNotice(currentPayload);
     startEntranceWatch();
   }
@@ -1309,6 +1436,8 @@
   if (btnLeaveSeat) btnLeaveSeat.addEventListener('click', leaveSeat);
   // 一時停止ではなくミュート。ライブ配信を止めずに音だけ消す（字幕は進み続ける）
   if (btnMuteStream) btnMuteStream.addEventListener('click', () => setMuted(!state.muted));
+  // 消音中の帯もタップで音を戻せる（ミュートボタンを探さなくてよい）
+  if (muteBannerBtn) muteBannerBtn.addEventListener('click', () => setMuted(false));
 
   // =========================================================
   // 10. 初期化

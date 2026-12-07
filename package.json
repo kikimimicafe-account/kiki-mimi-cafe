@@ -19,6 +19,7 @@
     "check:media": "node scripts/check_media_headers.mjs",
     "check:layout": "node scripts/check_layout.mjs",
     "check:mute": "node scripts/check_mute.mjs",
+    "check:notice": "node scripts/check_notice.mjs",
     "check:quality": "python scripts/check_scenario_quality.py",
     "check:readings": "python scripts/audit_readings.py --self-test",
     "readings:export": "python scripts/audit_readings.py --export-dict",

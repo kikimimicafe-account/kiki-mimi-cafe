@@ -125,7 +125,34 @@ check(
 );
 check(
   'ミュートボタンは文言とアイコンを切り替える',
-  /volume_up' : 'volume_off'/.test(app) && /ミュート解除' : 'ミュート'/.test(app)
+  /muted \? 'volume_off' : 'volume_up'/.test(app) && /muted \? '音を出す' : 'ミュート'/.test(app)
+);
+// 消音中は「なぜ音が出ないか」が分かるように、ボタンの色・字幕上の帯・音量の要約で示す
+check(
+  '消音中はボタンを塗りつぶす',
+  /btnMuteStream\.classList\.toggle\('bg-primary', muted\)/.test(app) &&
+    /btnMuteStream\.classList\.toggle\('text-on-primary', muted\)/.test(app)
+);
+check(
+  '消音中は字幕の上に帯を出す',
+  /id="mute-banner"[\s\S]{0,1500}消音中です/.test(html)
+);
+check(
+  '帯は着席中・音が出せるときだけ出す',
+  /const show = Boolean\(state\.muted\) && state\.seated && available;/.test(app) &&
+    /muteBanner\.classList\.toggle\('hidden', !show\)/.test(app)
+);
+check(
+  '帯を押しても音が戻る',
+  /muteBannerBtn\.addEventListener\('click', \(\) => setMuted\(false\)\)/.test(app)
+);
+check(
+  '音量の要約にも「消音中」を出す',
+  /'消音中 ・ 音が出ません'/.test(app)
+);
+check(
+  'ボタンの読み上げ名も状態で変える',
+  /'音を出す（現在は消音中）' : 'ミュートする（音を消す）'/.test(app)
 );
 
 // --- 2. エンジン：ミュートしても再生を止めない ---
