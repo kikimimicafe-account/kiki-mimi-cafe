@@ -408,9 +408,13 @@ python scripts/generate.py --retake-on-audio        # 実測でも足りなけ�
   は `[WARN]` で知らせます。無音は台本の置き方の問題なので、台本側で直します。
   いまは **「平均して 5.3〜6.0 秒に 1 行（行間は平均 3 秒）」** を狙って 60 分枠で
   **600〜679 行** を要求し（1 行は 18〜38 文字）、
-  1 時間を **15 分ずつ 4 回に分けて生成**（`chunk_windows()`）、生成後に
+  1 時間を **「本編 + ショートエピソード」に分けて生成**（`episode_plan()`）、生成後に
   `lay_out_timeline()` が行間の無音を上限まで詰めます（実測 2026-12-07T06:00 の
   133 行に適用して、最長の無音 274 秒 → 23 秒・末尾 540 秒 → 31 秒）。
+  並びは 60 分枠で「本編 12〜13 分 × 4 本 + 5 分のショート × 2 本」で、ショートの
+  差し込み位置は枠ごとにランダム（`episode_plan(duration, slot)`）。本編は続き物と
+  して書かせ、範囲の境目で会話を締めさせません（締め → 無言 → やり直しが
+  「ループ」に聞こえていたため）。`--no-episodes` を付けると従来の 15 分等分割です。
   行間は行数だけで決まるため、間を詰めたいときは `LINE_INTERVAL_MAX_SEC` /
   `LINE_INTERVAL_MIN_SEC` を下げます（2026-12-06 に 10/7.5 秒 → 7.8/7.0 秒、
   2026-12-07 に「声と声の間が 7 秒近い」との指摘で 6.0/5.3 秒へ変更）。
@@ -552,7 +556,7 @@ npm run dev     # http://localhost:8788
 | --- | --- | --- |
 | `SITE_BASE_URL` | （必須） | 例 `https://kikimimi.pages.dev`。`/internal/*` の呼び出し先 |
 | `VOICEVOX_ENGINE_URL` | `http://127.0.0.1:50021` | VOICEVOX ENGINE の接続先。既定はジョブ内サービスコンテナ（＝GitHub のランナー上で起動）。常時起動のサーバーに置く場合はその URL を設定（下記「VOICEVOX ENGINE の置き場所」） |
-| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | 使用モデル。404（提供終了）の場合は `gemini-flash-lite-latest` 等へ自動フォールバック |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | 使用モデル。404（提供終了）・503（高需要 = `UNAVAILABLE`）・429 の場合は `gemini-3.1-flash-lite` → `gemini-flash-lite-latest` 等へ自動フォールバック（生成中も切替） |
 | `R2_BUCKET` | `kikimimi-media` | アップロード先バケット名 |
 
 - 生成バッチは `.github/workflows/hourly-generate.yml`（毎時10分 UTC・25分は取りこぼし再試行 / `workflow_dispatch` で任意枠も可）。`ffmpeg` はジョブ内で自動インストールし、`--self-check` が VOICEVOX 起動前に ffmpeg・認証・UA・Gemini をまとめて検証します。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` あり）。

@@ -18,6 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from generate import (  # noqa: E402  （scripts/ を import パスに足してから読む）
     COVERAGE_MIN_RATIO,
+    EPISODE_SHORT_MAX_SEC,
+    EPISODE_SHORT_MIN_SEC,
     INDOOR_SFX,
     LINE_CHARS_MAX,
     LINE_CHARS_MIN,
@@ -44,6 +46,8 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     clean_dialogue_lines,
     density_target,
     effective_chars,
+    episode_hint,
+    episode_plan,
     estimate_line_sec,
     estimate_speech_sec,
     is_phone_slot,
@@ -241,6 +245,89 @@ def main() -> int:
     check("場面は 1 本目から引き継ぐ", merged["sceneNote"], "昼の店内")
     check("cast / attributes を引き継ぐ", [merged["cast"], merged["attributes"]["b"]], [["a", "b"], "店員"])
 
+    # 12.5 1 時間 = 本編 + ショートエピソード（差し込み位置は枠ごとにランダム）
+    # 15 分ずつの等分割だと、各範囲の終わりでモデルが会話を締め（「それでは」
+    # 「お疲れ様」）、締め → 無言 → 別の会話のやり直しが 1 時間に何度も起きて
+    # 「ループ」に聞こえていた。本編は続き物として書き、端数はショートで埋める。
+    plan = episode_plan(3600.0, "2026-12-07T15:00")
+    kinds = [segment[2] for segment in plan]
+    check("本編 + ショートで埋める（60 分）", kinds.count("short"), 2)
+    check("先頭は本編", kinds[0], "major")
+    check("最後は本編（退店で締める）", kinds[-1], "major")
+    check("隙間なく 0〜3600 を覆う", [plan[0][0], plan[-1][1]], [0.0, 3600.0])
+    check(
+        "範囲は連続（重なり・隙間なし）",
+        all(abs(plan[index][1] - plan[index + 1][0]) < 0.02 for index in range(len(plan) - 1)),
+        True,
+    )
+    check(
+        "ショートは本編に挟まれる",
+        all(
+            0 < index < len(plan) - 1
+            and kinds[index - 1] == "major"
+            and kinds[index + 1] == "major"
+            for index, kind in enumerate(kinds)
+            if kind == "short"
+        ),
+        True,
+    )
+    check(
+        "ショートの長さ",
+        all(
+            EPISODE_SHORT_MIN_SEC - 0.01 <= segment[1] - segment[0] <= EPISODE_SHORT_MAX_SEC + 0.01
+            for segment in plan
+            if segment[2] == "short"
+        ),
+        True,
+    )
+    check(
+        "本編は 15 分以内",
+        all(segment[1] - segment[0] <= 900.0 + 0.01 for segment in plan if segment[2] == "major"),
+        True,
+    )
+    check("同じ枠なら同じ並び", episode_plan(3600.0, "2026-12-07T15:00"), plan)
+    check(
+        "枠が違えば並びも変わる",
+        len(
+            {
+                tuple(segment[:2] for segment in episode_plan(3600.0, f"2026-12-0{day}T15:00"))
+                for day in range(1, 8)
+            }
+        )
+        > 1,
+        True,
+    )
+    check(
+        "30 分未満は分割しない",
+        [(segment[2], segment[0], segment[1]) for segment in episode_plan(1200.0, "x")],
+        [("major", 0.0, 1200.0)],
+    )
+    check("ショート 0 本も作れる", {segment[2] for segment in episode_plan(3600.0, "x", 0)}, {"major"})
+    check(
+        "範囲ごとの行数の下限の合計が枠と釣り合う",
+        sum(density_target(segment[1] - segment[0])[0] for segment in plan)
+        >= density_target(3600.0)[0] - 5,
+        True,
+    )
+    # 担当指示: ショートは独立した小話として書かせ、前後を締めさせない
+    short_hint = episode_hint("short", 1, 2, 1500.0, 1800.0, segments_total=6, position=3)
+    check("ショートの指示（独立した小話）", "ショートエピソード" in short_hint, True)
+    check("ショートの指示（範囲を絶対秒で）", "1500〜1800 秒" in short_hint, True)
+    check("ショートの指示（締めさせない）", "締めの挨拶で終わらせない" in short_hint, True)
+    check("ショートの指示（席を立たせない）", "席を立たない" in short_hint, True)
+    major_hint = episode_hint(
+        "major", 2, 4, 750.0, 1500.0, "「じゃあ、それで」", segments_total=6, position=2
+    )
+    check("本編の指示（続き物）", "同じ会話の続き" in major_hint, True)
+    check("本編の指示（境目で締めない）", "この範囲の終わりで会話を締めない" in major_hint, True)
+    check("本編の指示（直前の範囲の最後を渡す）", "「じゃあ、それで」" in major_hint, True)
+    check(
+        "最後の範囲は退店で締める",
+        "最後に一度だけ退店"
+        in episode_hint("major", 4, 4, 2850.0, 3600.0, segments_total=6, position=6, is_last=True),
+        True,
+    )
+
     # 13. 行間の無音を詰める（喋る→数分黙る山を残さない）
     bursty = []
     for burst_index in range(10):
@@ -253,6 +340,16 @@ def main() -> int:
     check("最後の行は枠の終わり近く", laid[-1]["t"] > 3500.0, True)
     check("行の順序は保つ", [line["text"] for line in laid] == [line["text"] for line in bursty], True)
     check("先頭の行は 10 秒以内", laid[0]["t"] <= 10.0, True)
+    # 本編 + ショートの並びに分けても、境目に無音の山は残らない
+    dense = []
+    for segment in plan:
+        low, _high = density_target(segment[1] - segment[0])
+        for step in range(low):
+            dense.append(
+                {"t": segment[0] + 2.0 + step * 5.0, "speaker_id": "a", "text": "あ" * 24}
+            )
+    _laid6, _se6, worst6 = lay_out_timeline(dense, [], 3600.0, voices)
+    check("本編 + ショートの境目にも山を残さない", worst6 <= LONG_GAP_WARN_SEC, True)
     # 行数が足りない枠は「上限いっぱいまで」しか詰められない（末尾に残る）
     sparse = [{"t": float(index * 100), "speaker_id": "a", "text": "あ" * 24} for index in range(30)]
     _laid, _se2, sparse_worst = lay_out_timeline(sparse, [], 3600.0, voices)

@@ -56,6 +56,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -167,6 +168,12 @@ LINE_GAP_MIN_SEC = 2.6
 # 間隔の上限を 6.0 秒（60 分枠で 600 行が下限）へ詰め、無音を平均 3 秒前後に保つ。
 LINE_INTERVAL_MAX_SEC = 6.0  # これより疎だと無言が目立つ（60 分枠で 600 行が下限）
 LINE_INTERVAL_MIN_SEC = 5.3  # これより密だと息継ぎが消える（60 分枠で 679 行が上限）
+# 「配信はするが、ほぼ無音」の線引き。行数が目安（`density_target` の下限）の
+# この割合を下回ったら、通知とログで「薄い」と明示する。
+# 2026-12-07 の夜間、117 行・28 行の枠が「生成完了」とだけ通知されて配信された
+# （推定 coverage 2〜20%。聞こえ方はほぼ無音）。無音よりは薄い台本を優先する
+# 設計（D1 の 11:00 失敗対策）は変えず、気づけるようにだけする。
+THIN_SCRIPT_RATIO = 0.5
 # 1 つの会話に同時に居る人数の上限（UI の「隣のテーブル」も 4 名まで）
 MAX_PRESENT = 4
 # これを超える無言は「詰め直す」うえで警告する（60 分枠で 600 行なら 1 行 6.0 秒）
@@ -176,6 +183,21 @@ TAIL_SILENCE_WARN_SEC = 60.0
 # 長い枠を 1 回の生成で作らせると山になるため、この分数ずつに分けて作る。
 CHUNK_MINUTES = 15.0
 CHUNK_MAX = 6
+
+# 1 時間 = 「本編（メジャーエピソード）」+「ショートエピソード」で埋める（2026-12）。
+# 15 分ずつ等分すると、各範囲の終わりでモデルが会話を締めてしまい
+# （「それでは」「お疲れ様」「またね」）、締め → 無言 → 別の会話のやり直し、が
+# 1 時間に何度も起きて「同じことの繰り返し（ループ）」に聞こえていた。
+#   ① 本編は 1 本の続きとして書かせ、範囲の境目で締めさせない
+#   ② 端数の時間は 5 分の「ショートエピソード」で埋める
+#   ③ ショートの差し込み位置は枠ごとにランダム（毎回同じ並びにしない）
+EPISODE_SHORT_SEC = 300.0  # ショートエピソード 1 本の目安（5 分）
+EPISODE_SHORT_MIN_SEC = 240.0
+EPISODE_SHORT_MAX_SEC = 360.0
+EPISODE_SHORT_SHARE = 0.18  # 枠のうちショートが占める割合（60 分で 5 分 × 2 本ほど）
+EPISODE_MAJOR_MAX_SEC = CHUNK_MINUTES * 60.0  # 本編 1 回の上限（15 分）
+EPISODE_MIN_DURATION = 1800.0  # これ未満は分割しない（1 回で作る）
+
 # --- 台本の構成（逆算）と効果音の役割 -------------------------------------
 # 退場の合図になる効果音。これを置いたあとに新しい話題を足させない
 # （validate_meta.py も同じ定義で「退場の音のあとにセリフがある」を警告する）。
@@ -468,18 +490,31 @@ def describe_cast(config: dict, meta: dict) -> str:
 def notify_topic_created(
     config: dict, meta: dict, save: dict, slot: str, dry_run: bool = False
 ) -> None:
-    """生成された場面・話題を Discord へ記録する（秘匿情報は送らない）"""
+    """生成された場面・話題を Discord へ記録する（秘匿情報は送らない）
+
+    行数が目安（`density_target`）の `THIN_SCRIPT_RATIO` 未満の枠は「⚠️ 薄い」と
+    明示する。以前は 28 行の枠でも「生成完了」とだけ出ていて、ほぼ無音の枠が
+    配信されたことに通知からは気づけなかった（2026-12-07 の夜間）。
+    """
     scene = str(meta.get("sceneNote") or "").replace("\n", " ").strip() or "(場面の記録なし)"
     lines = save.get("lineCount")
     sfx = save.get("sfxCount")
     plan_kind = str((config.get("plan") or {}).get("kind") or "")
     source = {"theme": "theme", "script": "script"}.get(plan_kind, "llm")
     suffix = " (dry-run)" if dry_run else ""
+    duration = to_float(meta.get("durationSec"), 0.0) or to_float(
+        config.get("durationSec"), 3600.0
+    )
+    floor, ceiling = density_target(duration)
+    thin = is_thin_script(lines, duration)
+    head = "⚠️ **KIKI-MIMI 生成完了（薄い）**" if thin else "☕ **KIKI-MIMI 生成完了**"
     message = (
-        f"☕ **KIKI-MIMI 生成完了**{suffix} (`{slot}`)\n"
+        f"{head}{suffix} (`{slot}`)\n"
         f"・場面/トピック: {scene}\n"
         f"・出演: {describe_cast(config, meta)}\n"
-        f"・構成: {lines}行 / SFX {sfx} / 生成元: {source}"
+        f"・構成: {lines}行 / SFX {sfx} / 生成元: {source}\n"
+        f"・目安: {floor}〜{ceiling} 行"
+        + ("（聞こえ方はほぼ無音。作り直しを検討してください）" if thin else "")
     )
     notify_topic(message)
 
@@ -511,6 +546,10 @@ def build_alert_message(
         f"・理由: {reason}",
         f"・code: {err.code}",
     ]
+    # 代替モデルまで全滅したときだけ、試したモデル名を添える（秘匿情報は含まれない）。
+    # 1 モデルの 503 で止まったのか、全モデルで駄目だったのかを通知だけで切り分ける。
+    if err.detail.startswith("全モデルで失敗"):
+        lines.append(f"・詳細: {err.detail.splitlines()[0][:200]}")
     if kind in labels:
         if stopped:
             lines.append(f"・自動停止: 臨時休業へ切り替え（解除予定 {to_jst_label(until)}）")
@@ -642,12 +681,51 @@ GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
 # generateContent が 404（"no longer available to new users"）を返すようになった。
 # Google の案内どおり lite 系を使い、廃止時は自動フォールバックで救う。
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
-# 要求モデルが 404 になったとき順に試すエイリアス（"latest" は常に現行版を指す）
+# 要求モデルが使えないときに順に試す候補。
+#   404: 提供終了（例: gemini-2.5-flash は新規ユーザー向け提供を終了）
+#   503: 高需要（"This model is currently experiencing high demand" = UNAVAILABLE）
+# 2026-12-07T22:00 は 3.5-flash-lite の 503 UNAVAILABLE で枠が丸ごと落ちたため、
+# まず 3.1 系（別のキャパシティ）へ逃がし、それでも駄目なら "latest" エイリアス、
+# 最後に lite でない flash へ回す。GEMINI_MODEL_FALLBACKS 環境変数（カンマ区切り）で
+# 上書きできる（デプロイせずに候補を差し替えたいとき用）。
 GEMINI_MODEL_FALLBACKS = (
-    "gemini-flash-lite-latest",
+    "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
     "gemini-flash-latest",
 )
+
+# 「そのモデルでは今さばけない」＝別モデルなら通る可能性があるコード。
+# 429 はモデル単位のレート制限、5xx（503 UNAVAILABLE 等）は高需要。
+# 401/403（キー不正）と 400（リクエスト不正）は切り替えても直らないので含めない。
+GEMINI_SWITCHABLE_CODES = (
+    "gemini_model_not_found",
+    "gemini_http_429",
+    "gemini_http_500",
+    "gemini_http_502",
+    "gemini_http_503",
+    "gemini_http_504",
+)
+
+# プロセス内で「実際に通ったモデル」を覚える（要求モデル → 使用モデル）。
+# 1 枠は分割生成で 5〜7 回 Gemini を呼ぶため、毎回 503 を踏み直さないようにする。
+_MODEL_SWITCHES: dict[str, str] = {}
+
+
+def gemini_model_chain(requested: str) -> tuple[str, ...]:
+    """要求モデル＋代替モデルの並び（重複なし・要求モデルが先頭）。
+
+    `GEMINI_MODEL_FALLBACKS` 環境変数があればそれを使う（カンマ区切り）。
+    空要素・重複は落とし、要求モデルが空なら既定モデルを使う。
+    """
+    extra = [
+        name.strip() for name in env("GEMINI_MODEL_FALLBACKS").split(",") if name.strip()
+    ]
+    ordered: list[str] = []
+    for name in [requested or DEFAULT_GEMINI_MODEL, *(extra or GEMINI_MODEL_FALLBACKS)]:
+        if name and name not in ordered:
+            ordered.append(name)
+    return tuple(ordered)
 
 SYSTEM_HINTS = "出力は JSON オブジェクト1つだけ。前後に説明文・見出し・コードフェンスを付けない。"
 
@@ -673,8 +751,8 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
       - 25 行を t=12〜135 秒へ固める（残り 57 分が無音）
       - 133 行を「11 行 + 277 秒の無音」の 10 山に分ける
     といった返し方をする。小話の本数や「均等に」では直らず、**行数（秒/行）と
-    無音の上限を秒数で指定**する必要があった。長い枠は `chunk_windows` で
-    15 分ずつに分けて作らせ、この関数は範囲指定（start/end）も受ける。
+    無音の上限を秒数で指定**する必要があった。長い枠は `episode_plan` で
+    「本編 + ショートエピソード」に分けて作らせ、この関数は範囲指定（start/end）も受ける。
     """
     duration = max(60.0, float(duration))
     start = max(0.0, min(float(start), duration))
@@ -712,10 +790,11 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
 
 
 def chunk_windows(duration: float) -> list[tuple[float, float]]:
-    """枠を `CHUNK_MINUTES` ずつに分けた時間枠の一覧を返す。
+    """枠を `CHUNK_MINUTES` ずつに分けた時間枠の一覧を返す（`--no-episodes` 用）。
 
-    1 回の生成で 1 時間ぶんを作らせると「喋る→数分黙る」山になるため、
-    15 分ずつに分けて作らせ、あとで 1 本の台本にまとめる（60 分枠で 4 分割）。
+    1 回の生成で 1 時間ぶんを作らせると「喋る→数分黙る」山になるため分けて作らせ、
+    あとで 1 本の台本にまとめる（60 分枠で 4 分割）。既定は `episode_plan` の
+    「本編 + ショートエピソード」で、こちらは従来の等分割へ戻すときだけ使う。
     """
     duration = max(60.0, float(duration))
     count = max(1, min(CHUNK_MAX, int(round(duration / 60.0 / CHUNK_MINUTES))))
@@ -725,25 +804,123 @@ def chunk_windows(duration: float) -> list[tuple[float, float]]:
     return windows
 
 
-def chunk_hint(
-    index: int, total: int, start: float, end: float, previous_tail: str = ""
+def episode_plan(
+    duration: float, seed: str = "", short_count: int | None = None
+) -> list[tuple[float, float, str, int, int]]:
+    """枠を「本編 + ショートエピソード」の並びへ分ける。
+
+    戻り値は `[(start, end, kind, index, total), ...]`（時刻順・隙間なし）。
+    `kind` は `"major"`（本編。続き物として書く）か `"short"`（独立した小話）。
+
+    並べ方は**枠（seed）ごとに決まる**（同じ枠を作り直しても同じ並び）。
+    ショートは本編と本編の**あいだ**にだけ差し込み、枠の先頭と最後には置かない
+    （最後は退店で締めるため。先頭は店内の空気を見せるため）。
+
+    例（60 分・ショート 5 分 × 2 本）:
+        本編 0-750 / 本編 750-1500 / ショート 1500-1800 /
+        本編 1800-2550 / ショート 2550-2850 / 本編 2850-3600
+    """
+    span = max(60.0, float(duration))
+    if span < EPISODE_MIN_DURATION:
+        return [(0.0, round(span, 2), "major", 1, 1)]
+
+    # `hash()` はプロセスごとに変わるので、安定した種を作る
+    digest = hashlib.sha256(f"episode:{seed}:{int(span)}".encode("utf-8")).hexdigest()
+    rng = random.Random(int(digest[:12], 16))
+
+    want = (
+        int(short_count)
+        if short_count is not None
+        else max(1, int(round(span * EPISODE_SHORT_SHARE / EPISODE_SHORT_SEC)))
+    )
+    want = max(0, want)
+    short_len = round(rng.uniform(EPISODE_SHORT_MIN_SEC, EPISODE_SHORT_MAX_SEC), 2)
+    # ショートで埋めすぎない（枠の 35% まで）。本編が 1 本も残らない並びにしない
+    want = min(want, max(1, int(span * 0.35 // short_len)))
+    short_len = min(short_len, max(EPISODE_SHORT_MIN_SEC, span * 0.35 / max(want, 1)))
+
+    major_total = span - want * short_len
+    major_count = max(1, int(math.ceil(major_total / EPISODE_MAJOR_MAX_SEC)))
+    major_len = major_total / major_count
+
+    # ショートを差し込む「本編の間」をランダムに選ぶ（端＝先頭・最後には置かない）
+    per_gap = [0] * max(1, major_count - 1)
+    gaps = list(range(len(per_gap)))
+    if want and gaps:
+        picks = rng.sample(gaps, k=min(want, len(gaps)))
+        for gap_index in picks:
+            per_gap[gap_index] += 1
+        for _ in range(want - len(picks)):
+            per_gap[rng.choice(gaps)] += 1
+
+    plan: list[tuple[float, float, str, int, int]] = []
+    cursor = 0.0
+    short_index = 0
+    for major_index in range(1, major_count + 1):
+        end = cursor + major_len
+        plan.append((round(cursor, 2), round(end, 2), "major", major_index, major_count))
+        cursor = end
+        if major_index <= len(per_gap):
+            for _ in range(per_gap[major_index - 1]):
+                short_index += 1
+                end = cursor + short_len
+                plan.append((round(cursor, 2), round(end, 2), "short", short_index, want))
+                cursor = end
+
+    # 端数の丸めは最後の本編へ寄せる（枠の終わり = 退店のタイミングを動かさない）
+    last = plan[-1]
+    plan[-1] = (last[0], round(span, 2), last[2], last[3], last[4])
+    return plan
+
+
+def episode_hint(
+    kind: str,
+    index: int,
+    total: int,
+    start: float,
+    end: float,
+    previous_tail: str = "",
+    segments_total: int = 1,
+    position: int = 1,
+    is_last: bool = False,
 ) -> str:
     """分割生成の「何本目か・前後のつながり」を指示する。
 
     15 分ごとに場面を完結させると「全員退店 → 同じ組が再入店」になる
     （実測 2026-12-07T11:00 は t=935 で退店、t=994 から再開）。範囲の境目でも
     席を立たせず、会話の途中として次へ渡す。
+
+    さらに 2026-12 からは、枠を「本編」と「ショートエピソード」に分けている
+    （`episode_plan`）。**ショートは独立した小話**として書き、前後を締めない。
     """
+    span = max(0.0, end - start)
+    label = "本編" if kind == "major" else "ショートエピソード"
     head = [
         "【この範囲の担当】",
-        f"- 全 {total} 範囲中の {index}/{total}。{start:.0f}〜{end:.0f} 秒だけを作る。",
-        "- 同じ店・同じ席・同じ会話の続きとして書く（毎回あいさつから始め直さない）。",
-        "- 話題は前の範囲から自然につなぎ、新しい小話を 2〜3 本入れる。",
-        "- この範囲の終わりで退店させない。会話を続けたまま次の範囲へ渡す。",
-        "- 退店（door_open / door_close）は枠の最後の 1 回だけ。途中で全員を店の外へ出さない。"
-        "出て行った組を次の範囲で席に戻さない（戻すと「退店したのに話している」になる）。",
-        "- 店の外・歩きながら・帰り道の描写は書かない（聞き手は店内の席にいる）。",
-        "- 話題の切り替えで席を立たせない。「……そういえば」で続ける。",
+        f"- 全 {segments_total} 範囲中の {position}/{segments_total}（{label} {index}/{total}）。"
+        f"{start:.0f}〜{end:.0f} 秒だけを作る。",
+    ]
+    if kind == "short":
+        head += [
+            f"- 約 {span / 60:.0f} 分の**ショートエピソード**。前後とは切り離した小さな話題を"
+            "1 つだけ書く（本編の続きにしない）。",
+            "- 始まりは店内の空気や今の話題の余韻から自然に入り、終わりは短く余韻を残して本編へ戻す。",
+            "- 締めの挨拶で終わらせない（「それでは」「おやすみ」「またね」「お疲れ様」「また今度」を"
+            "最後の行にしない）。最後の行も会話の途中でよい。",
+            "- この範囲の終わりに数秒でも無言を作らない（最後の行は範囲の終わり 10 秒前まで）。",
+            "- 席を立たない・退店しない（door_open / door_close を置かない）。店の外へ出ない。",
+        ]
+    else:
+        head += [
+            "- 同じ店・同じ席・同じ会話の続きとして書く（毎回あいさつから始め直さない）。",
+            "- 話題は前の範囲から自然につなぎ、新しい小話を 2〜3 本入れる。",
+            "- この範囲の終わりで会話を締めない（「それでは」「お疲れ様」「またね」で区切らない）。"
+            "締めは枠の最後の 1 回だけ。",
+            "- 退店（door_open / door_close）は枠の最後の 1 回だけ。途中で全員を店の外へ出さない。"
+            "出て行った組を次の範囲で席に戻さない（戻すと「退店したのに話している」になる）。",
+            "- ショートエピソードを挟んだ前後でも、席も話題も続いたまま戻る（挟まった小話は忘れてよい）。",
+        ]
+    head += [
         "- sceneNote と cast / attributes は枠で統一する。人数は固定しないが、cast 候補は増やさない。",
     ]
     if previous_tail:
@@ -751,13 +928,35 @@ def chunk_hint(
             "- 直前の範囲の最後（この続きから書く。同じ人物・同じ話題の途中として扱う）:"
         )
         head.append(f"  {previous_tail}")
-    if index <= 1:
+    if kind == "major" and index <= 1 and start <= 0.01:
         head.append("- この範囲が枠の冒頭。店内の空気が伝わる短い情景から始める。")
-    if index >= total:
+    if is_last:
         head.append(
             "- この範囲が枠の最後。終わりまで会話を続け、最後に一度だけ退店して余韻で締める。"
         )
     return "\n".join(head)
+
+
+def chunk_hint(
+    index: int, total: int, start: float, end: float, previous_tail: str = ""
+) -> str:
+    """（旧）等分割の担当指示。`--no-episodes` のときの並びに使う。
+
+    戻り値は本編（`episode_hint("major", ...)`）と同じ文面。
+    """
+    return episode_hint(
+        "major",
+        index,
+        total,
+        start,
+        end,
+        previous_tail,
+        segments_total=total,
+        position=index,
+        is_last=index >= total,
+    )
+
+
 
 
 def chunk_tail(raw: object, limit: int = 3) -> str:
@@ -774,14 +973,19 @@ def chunk_tail(raw: object, limit: int = 3) -> str:
     return " / ".join(tail)
 
 
-def merge_chunks(parts: list[dict], windows: list[tuple[float, float]]) -> dict:
-    """分割生成した範囲をつないで 1 つの台本にする（t は絶対秒に揃える）。"""
+def merge_chunks(parts: list[dict], windows: list[tuple]) -> dict:
+    """分割生成した範囲をつないで 1 つの台本にする（t は絶対秒に揃える）。
+
+    `windows` は `(start, end)` でも `episode_plan()` の `(start, end, kind, ...)` でもよい
+    （先頭 2 つだけを使う）。
+    """
     lines: list[dict] = []
     se: list[dict] = []
     scene = ""
     cast: list = []
     attributes: dict = {}
-    for raw, (start, end) in zip(parts, windows):
+    for raw, window in zip(parts, windows):
+        start, end = float(window[0]), float(window[1])
         if not isinstance(raw, dict):
             continue
         if not scene and isinstance(raw.get("sceneNote"), str):
@@ -823,37 +1027,87 @@ def generate_raw_meta(
     api_key: str,
     duration: float,
     extra_hint: str = "",
+    plan: list[tuple] | None = None,
 ) -> dict:
-    """meta（JSON）を作る。長い枠は 15 分ずつに分けて生成してまとめる。
+    """meta（JSON）を作る。長い枠は範囲ごとに分けて生成してまとめる。
+
+    `plan` は `episode_plan()` の並び（`(start, end, kind, index, total)`）。
+    省略時は 15 分ずつの等分割にフォールバックする（テスト・単発の生成）。
 
     1 つの範囲の生成が失敗したら、山を作らないよう 1 回でまとめて作り直す
     （その場合でも `lay_out_timeline` が間を詰める）。
     """
-    windows = chunk_windows(duration)
-    if len(windows) <= 1:
-        return call_gemini(prompt + extra_hint, model, api_key)
+    segments: list[tuple] = (
+        list(plan)
+        if plan
+        else [
+            (start, end, "major", index, 1)
+            for index, (start, end) in enumerate(chunk_windows(duration), 1)
+        ]
+    )
+    total_segments = len(segments)
+    if total_segments <= 1:
+        # 分割しない枠（30 分未満）。枠全体の `t` の指示は build_prompt が入れている。
+        return call_gemini_any(prompt + extra_hint, model, api_key)[0]
+
+    shorts = sum(1 for segment in segments if len(segment) > 2 and segment[2] == "short")
+    if shorts:
+        print(
+            f"[INFO] gemini plan={total_segments}（本編 {total_segments - shorts}"
+            f" + ショート {shorts}）"
+        )
+
+    def hint_for(offset: int, previous_tail: str, previous_kind: str) -> str:
+        start, end = segments[offset][0], segments[offset][1]
+        if len(segments[offset]) > 2:
+            kind = str(segments[offset][2])
+            kind_index, kind_total = segments[offset][3], segments[offset][4]
+        else:
+            kind, kind_index, kind_total = "major", offset + 1, total_segments
+        # 直前が本編で、ここも本編のときだけ「続き」の手がかりを渡す
+        # （ショートは独立した小話なので、前の会話を引きずらせない）
+        tail = previous_tail if (kind == "major" and previous_kind == "major") else ""
+        return episode_hint(
+            kind,
+            kind_index,
+            kind_total,
+            start,
+            end,
+            tail,
+            segments_total=total_segments,
+            position=offset + 1,
+            is_last=offset + 1 == total_segments,
+        )
 
     parts: list[dict | None] = []
     previous_tail = ""
-    for index, (start, end) in enumerate(windows, 1):
+    previous_kind = ""
+    for offset, segment in enumerate(segments):
+        index = offset + 1
+        start, end = segment[0], segment[1]
+        kind = str(segment[2]) if len(segment) > 2 else "major"
+        label = (
+            f"chunk={index}/{total_segments}"
+            if kind == "major" or len(segment) <= 4
+            else f"short={segment[3]}/{segment[4]} pos={index}/{total_segments}"
+        )
         part_prompt = (
             prompt
             + "\n\n"
             + timeline_hint(duration, start, end)
             + "\n\n"
-            + chunk_hint(index, len(windows), start, end, previous_tail)
+            + hint_for(offset, previous_tail, previous_kind)
             + extra_hint
         )
         try:
-            raw = call_gemini(part_prompt, model, api_key)
+            raw, model = call_gemini_any(part_prompt, model, api_key)
         except GenerateError as err:
             if err.code in ("gemini_unauthorized", "gemini_model_not_found"):
                 raise
             # 1 範囲の失敗で、成功した他の範囲まで捨てない（1 回の生成は行数が
             # 28 行まで落ちることがあり、かえって無音の枠になる）。
             print(
-                f"[WARN] gemini chunk={index}/{len(windows)} 失敗（{err.code}）。"
-                "この範囲だけ後で作り直します"
+                f"[WARN] gemini {label} 失敗（{err.code}）。この範囲だけ後で作り直します"
             )
             parts.append(None)
             continue
@@ -872,7 +1126,7 @@ def generate_raw_meta(
                 + "- 話題を引き延ばしてよい。会話の往復（相手の返事）を必ず入れる。"
             )
             try:
-                retried = call_gemini(retry_prompt, model, api_key)
+                retried, model = call_gemini_any(retry_prompt, model, api_key)
                 retried_count = len(
                     [item for item in (retried.get("lines") or []) if isinstance(item, dict)]
                 )
@@ -881,16 +1135,17 @@ def generate_raw_meta(
                     count = retried_count
             except GenerateError as err:
                 print(
-                    f"[WARN] gemini chunk={index}/{len(windows)} の行数不足の再生成に失敗"
+                    f"[WARN] gemini {label} の行数不足の再生成に失敗"
                     f"（{err.code}）。前回の {count} 行を使います"
                 )
             print(
-                f"[INFO] gemini chunk={index}/{len(windows)} lines={count}/{floor}"
+                f"[INFO] gemini {label} lines={count}/{floor}"
                 f"（再生成: {'不足のまま' if count < floor else '解消'}）"
             )
         parts.append(raw)
         previous_tail = chunk_tail(raw)
-        print(f"[INFO] gemini chunk={index}/{len(windows)} t={start:.0f}-{end:.0f} OK")
+        previous_kind = kind
+        print(f"[INFO] gemini {label} t={start:.0f}-{end:.0f} OK")
 
     # 失敗した範囲だけを、成功した範囲を保ったまま 1 回ずつ作り直す。
     if any(part is None for part in parts):
@@ -898,13 +1153,13 @@ def generate_raw_meta(
             if part is not None:
                 continue
             index = offset + 1
-            start, end = windows[offset]
+            start, end = segments[offset][0], segments[offset][1]
             retry_prompt = (
                 prompt
                 + "\n\n"
                 + timeline_hint(duration, start, end)
                 + "\n\n"
-                + chunk_hint(index, len(windows), start, end, previous_tail)
+                + hint_for(offset, previous_tail, previous_kind)
                 + extra_hint
                 + "\n\n【JSON の再指示】\n"
                 + "- 前回の応答は JSON として読めませんでした。説明やコードフェンスを付けず、"
@@ -912,13 +1167,13 @@ def generate_raw_meta(
                 + f"- lines は {density_target(end - start)[0]} 行以上。t は {start:.0f}〜{end:.0f} 秒。"
             )
             try:
-                parts[offset] = call_gemini(retry_prompt, model, api_key)
-                print(f"[INFO] gemini chunk={index}/{len(windows)} 再生成 OK")
+                parts[offset], model = call_gemini_any(retry_prompt, model, api_key)
+                print(f"[INFO] gemini chunk={index}/{total_segments} 再生成 OK")
             except GenerateError as err:
                 if err.code in ("gemini_unauthorized", "gemini_model_not_found"):
                     raise
                 print(
-                    f"[WARN] gemini chunk={index}/{len(windows)} の再生成に失敗（{err.code}）。"
+                    f"[WARN] gemini chunk={index}/{total_segments} の再生成に失敗（{err.code}）。"
                     "この範囲は空のまま続けます"
                 )
                 parts[offset] = {"lines": [], "se": []}
@@ -926,8 +1181,8 @@ def generate_raw_meta(
     if not any(part and (part.get("lines") or part.get("se")) for part in parts):
         # 全範囲が失敗したときだけ、従来どおり 1 回の生成へ切り替える。
         print("[WARN] 全範囲の生成に失敗したため、1 回の生成へ切り替えます")
-        return call_gemini(prompt + extra_hint, model, api_key)
-    return merge_chunks([part or {} for part in parts], windows)
+        return call_gemini_any(prompt + extra_hint, model, api_key)[0]
+    return merge_chunks([part or {} for part in parts], segments)
 
 
 def season_hint(season: dict) -> str:
@@ -1324,7 +1579,7 @@ def build_prompt(
 ) -> str:
     """basePrompt のプレースホルダを差し込み、キャストと出力契約を足す。
 
-    `include_timeline=False` は分割生成（`chunk_windows`）のとき。範囲ごとの
+    `include_timeline=False` は分割生成（`episode_plan`）のとき。範囲ごとの
     `t` の指示は `generate_raw_meta` が範囲を渡して足すので、枠全体の指示は入れない。
     `duration` は `--max-seconds` で短く作るときに、枠の長さの指示を合わせるため。
     """
@@ -1505,6 +1760,45 @@ def call_gemini(prompt: str, model: str, api_key: str, retries: int = 3) -> dict
     raise last_error or GenerateError("gemini_failed")
 
 
+def call_gemini_any(
+    prompt: str, model: str, api_key: str, retries: int = 3
+) -> tuple[dict, str]:
+    """`model` で駄目なら代替モデルへ切り替えて生成し、(結果, 実際に使ったモデル) を返す。
+
+    `call_gemini` は同じモデルを 3 回まで再試行するが、503 UNAVAILABLE（高需要）や
+    モデル単位の 429 は**待っても直らないことがある**。2026-12-07T22:00 の枠は
+    `gemini-3.5-flash-lite` の 503 が続いて丸ごと落ちた（同時刻に 3.1 系なら通った）。
+    切り替えた結果は `_MODEL_SWITCHES` に覚え、同じプロセスの以後の呼び出し
+    （分割生成の残り・校正パス）でも同じモデルを使う。
+    401/403（キー不正）・JSON 不正などモデル起因でない失敗は切り替えずに投げる。
+    """
+    origin = model
+    preferred = _MODEL_SWITCHES.get(model, model)
+    chain = gemini_model_chain(preferred)
+    last_error: GenerateError | None = None
+    for candidate in chain:
+        try:
+            data = call_gemini(prompt, candidate, api_key, retries)
+        except GenerateError as err:
+            if err.code not in GEMINI_SWITCHABLE_CODES:
+                raise
+            last_error = err
+            print(
+                f"[WARN] gemini model={candidate} 失敗（{err.code}）。"
+                "代替モデルを試します"
+            )
+            continue
+        if candidate != preferred:
+            _MODEL_SWITCHES[origin] = candidate
+            print(f"[WARN] gemini model={origin} → {candidate} に切り替えました")
+        return data, candidate
+    raise GenerateError(
+        last_error.code if last_error else "gemini_failed",
+        f"全モデルで失敗（{' / '.join(chain)}）"
+        f"{': ' + last_error.detail[:300] if last_error else ''}",
+    )
+
+
 def list_gemini_models(api_key: str) -> list[str]:
     """このキーで generateContent できるモデル名の一覧。取得失敗時は [] で素通し。"""
     try:
@@ -1532,58 +1826,93 @@ def probe_gemini_model(requested: str, api_key: str) -> tuple[str, str]:
     """実際に 8 トークン生成して「使えるモデル」を確定し、(モデル名, modelVersion) を返す。
 
     ListModels は新規ユーザーに閉じたモデル（例: gemini-2.5-flash）も一覧に残すため、
-    一覧ではなく generateContent の 404 を最終判断に使う。404 の場合は
-    GEMINI_MODEL_FALLBACKS を順に試し、通ったものへ自動で切り替える。
+    一覧ではなく generateContent の応答を最終判断に使う。404（提供終了）だけでなく
+    503（高需要 = UNAVAILABLE）・429（モデル単位のレート制限）でも
+    `GEMINI_MODEL_FALLBACKS` の次の候補へ回す。
+    2026-12-07T22:00 は `gemini-3.5-flash-lite` が 503 UNAVAILABLE で、
+    self-check の疎通確認だけ通って生成が全滅した（モデルを変えれば通る種類の障害）。
     """
-    try:
-        return requested, ping_gemini(requested, api_key)
-    except GenerateError as err:
-        if err.code != "gemini_model_not_found":
-            raise
-        first_error = err
-    for candidate in GEMINI_MODEL_FALLBACKS:
-        if candidate == requested:
-            continue
+    chain = gemini_model_chain(requested)
+    first_error: GenerateError | None = None
+    for candidate in chain:
         try:
             version = ping_gemini(candidate, api_key)
         except GenerateError as err:
-            if err.code == "gemini_model_not_found":
-                continue
-            raise
-        print(
-            f"[WARN] GEMINI_MODEL={requested} は提供終了（404）。{candidate} を使用します"
-        )
+            if err.code not in GEMINI_SWITCHABLE_CODES:
+                raise
+            first_error = first_error or err
+            print(f"[WARN] gemini model={candidate} は今は使えません（{err.code}）")
+            continue
+        if candidate != requested:
+            _MODEL_SWITCHES[requested] = candidate
+            print(
+                f"[WARN] GEMINI_MODEL={requested} の代わりに {candidate} を使用します"
+                f"（{first_error.code if first_error else 'unavailable'}）"
+            )
         return candidate, version
-    raise first_error
+    raise GenerateError(
+        first_error.code if first_error else "gemini_failed",
+        f"利用可能なモデルがありません（{' / '.join(chain)}）"
+        f"{': ' + first_error.detail[:300] if first_error else ''}",
+    )
 
 
-def ping_gemini(model: str, api_key: str) -> str:
-    """最小リクエスト（8 トークン）でモデルの疎通を確認し modelVersion を返す。"""
+def ping_gemini(model: str, api_key: str, retries: int = 3) -> str:
+    """最小リクエスト（8 トークン）でモデルの疎通を確認し modelVersion を返す。
+
+    ここは 1 枠の生成で必ず最初に通る「関所」なので、一時的な 5xx / 429 で枠を
+    丸ごと落とさないよう `call_gemini` と同じ範囲で再試行する。以前は 1 回で
+    諦めていたため、`--self-check` 直後に 503 が 1 回返るだけで
+    「gemini_http_503」で停止した（2026-12-07 の 22:00 枠）。
+    """
     url = f"{GEMINI_ENDPOINT}/{urllib.parse.quote(model)}:generateContent"
     payload = {
         "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
         "generationConfig": {"maxOutputTokens": 8},
     }
-    try:
-        data = http_json(
-            url,
-            method="POST",
-            payload=payload,
-            headers={"x-goog-api-key": api_key},
-            timeout=90.0,
-        )
-    except ApiError as err:
-        if err.status in (401, 403):
-            raise GenerateError(
-                "gemini_unauthorized", f"GEMINI_API_KEY が拒否されました（{err.detail[:120]}）"
-            ) from None
-        if err.status == 404:
-            raise GenerateError(
-                "gemini_model_not_found",
-                f"GEMINI_MODEL={model} が見つかりません（{err.detail[:200]}）",
-            ) from None
-        raise GenerateError(f"gemini_http_{err.status}", err.detail) from None
-    return str(data.get("modelVersion") or model)
+    last_error: GenerateError | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            data = http_json(
+                url,
+                method="POST",
+                payload=payload,
+                headers={"x-goog-api-key": api_key},
+                timeout=90.0,
+            )
+        except ApiError as err:
+            if err.status in (401, 403):
+                raise GenerateError(
+                    "gemini_unauthorized", f"GEMINI_API_KEY が拒否されました（{err.detail[:120]}）"
+                ) from None
+            if err.status == 404:
+                # モデル廃止は再試行しても直らない（probe_gemini_model が代替へ回す）
+                raise GenerateError(
+                    "gemini_model_not_found",
+                    f"GEMINI_MODEL={model} が見つかりません（{err.detail[:200]}）",
+                ) from None
+            last_error = GenerateError(f"gemini_http_{err.status}", err.detail)
+            if err.status not in (429, 500, 502, 503, 504) or attempt == retries:
+                raise last_error from None
+            print(
+                f"[WARN] gemini ping 失敗（{last_error.code}）。"
+                f"{5 * attempt} 秒後に再試行します（{attempt}/{retries}）"
+            )
+            time.sleep(5 * attempt)
+            continue
+        except GenerateError as err:
+            # ネットワーク断・JSON 不正も 1 回で諦めない
+            last_error = err
+            if attempt == retries:
+                raise
+            print(
+                f"[WARN] gemini ping 失敗（{err.code}）。"
+                f"{5 * attempt} 秒後に再試行します（{attempt}/{retries}）"
+            )
+            time.sleep(5 * attempt)
+            continue
+        return str(data.get("modelVersion") or model)
+    raise last_error or GenerateError("gemini_failed")
 
 
 def extract_gemini_text(data: dict) -> str:
@@ -2358,7 +2687,7 @@ def proofread_meta(
         + "\n".join(suspects)
     )
     try:
-        raw = call_gemini(prompt, model, api_key, retries=2)
+        raw, _model = call_gemini_any(prompt, model, api_key, retries=2)
     except GenerateError as err:
         if err.code in ("gemini_unauthorized", "gemini_model_not_found"):
             raise
@@ -2536,6 +2865,24 @@ def summarize_validate_errors(messages: list[str]) -> str:
 def is_meta_dense(count: int, coverage: float, min_lines: int) -> bool:
     """行数と推定発話量が、無音だらけにならない水準か。"""
     return count >= min_lines and coverage >= COVERAGE_MIN_RATIO
+
+
+def is_thin_script(count: object, duration: float) -> bool:
+    """行数が目安（`density_target` の下限）の `THIN_SCRIPT_RATIO` 未満か。
+
+    「ほぼ無音の枠」を通知・ログで明示するための判定（配信は止めない）。
+    60 分枠なら目安 600 行・しきい値 300 行。2026-12-07 の夜間に配信された
+    117 行・28 行の枠を拾う。件数が読めないときは False（誤検知しない）。
+    """
+    try:
+        lines = int(count)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    span = to_float(duration, 0.0)
+    if lines <= 0 or span <= 0:
+        return False
+    floor, _ceiling = density_target(span)
+    return lines < floor * THIN_SCRIPT_RATIO
 
 
 def is_better_candidate(
@@ -2963,6 +3310,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="誤字脱字の校正パス（Gemini を最大 1 回呼ぶ）を行わない",
     )
+    parser.add_argument(
+        "--short-episodes",
+        type=int,
+        help="1 枠に入れるショートエピソードの本数（既定: 枠の 2 割弱を 5 分で割った数。60 分で 2 本）",
+    )
+    parser.add_argument(
+        "--no-episodes",
+        action="store_true",
+        help="本編 + ショートの並びを使わず、従来どおり 15 分ずつの等分割で生成する",
+    )
     parser.add_argument("--strict-validate", action="store_true", help="警告も NG として扱う")
     parser.add_argument("--work-dir", help="作業ディレクトリ（既定: .tmp/generate/<slot>）")
     parser.add_argument("--keep-work", action="store_true", help="作業ディレクトリを残す")
@@ -3018,10 +3375,35 @@ def resolve_meta(
         args.model or env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL), api_key
     )
     print(f"[INFO] gemini model={model}")
-    windows = chunk_windows(duration)
-    prompt = build_prompt(config, include_timeline=len(windows) <= 1, duration=duration)
-    if len(windows) > 1:
-        print(f"[INFO] gemini chunks={len(windows)}（{duration / 60:.0f} 分を分割生成）")
+    # 枠を「本編 + ショートエピソード」の並びへ分ける（同じ枠なら毎回同じ並び）。
+    # --no-episodes のときは従来の 15 分等分割へ戻せるようにしておく。
+    if getattr(args, "no_episodes", False):
+        windows = chunk_windows(duration)
+        episode_list = [
+            (start, end, "major", index, len(windows))
+            for index, (start, end) in enumerate(windows, 1)
+        ]
+    else:
+        episode_list = episode_plan(
+            duration,
+            str(config.get("slot") or args.slot or ""),
+            getattr(args, "short_episodes", None),
+        )
+    prompt = build_prompt(config, include_timeline=len(episode_list) <= 1, duration=duration)
+    if len(episode_list) > 1:
+        short_total = sum(
+            1 for segment in episode_list if len(segment) > 2 and segment[2] == "short"
+        )
+        print(
+            f"[INFO] gemini episodes={len(episode_list)}"
+            f"（本編 {len(episode_list) - short_total} + ショート {short_total} /"
+            f" {duration / 60:.0f} 分）"
+        )
+        for segment in episode_list:
+            print(
+                f"[INFO]   {segment[2]:5s} {segment[0]:7.0f}-{segment[1]:7.0f}"
+                f"（{segment[3]}/{segment[4]}）"
+            )
 
     last_error: GenerateError | None = None
     attempts = max(1, args.llm_attempts)
@@ -3032,7 +3414,7 @@ def resolve_meta(
     for attempt in range(1, attempts + 1):
         try:
             meta = normalize_meta(
-                generate_raw_meta(prompt, model, api_key, duration, dense_hint),
+                generate_raw_meta(prompt, model, api_key, duration, dense_hint, episode_list),
                 config,
                 args.max_seconds,
             )
@@ -3324,6 +3706,14 @@ def main(argv: list[str] | None = None) -> int:
             return saved
 
         meta, source = resolve_meta(args, config, work)
+        # 行数が目安の半分未満（ほぼ無音）なら、通知だけでなく Actions のログにも残す
+        # （Discord を見落としても `status=thin` で検索できるようにする）。
+        meta_duration = to_float(meta.get("durationSec"), 0.0) or 3600.0
+        if is_thin_script(len(meta.get("lines") or []), meta_duration):
+            print(
+                f"[WARN] slot={slot} status=thin lines={len(meta.get('lines') or [])}"
+                f"（目安 {density_target(meta_duration)[0]} 行）。このまま配信します"
+            )
         # 生成後の偏り（sceneNote のテンプレ化・季節語の寄り）を件数だけで記録する
         warn_scenario_quality(meta, config)
         write_meta_copies(meta)

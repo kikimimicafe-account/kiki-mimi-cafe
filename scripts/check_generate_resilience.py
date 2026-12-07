@@ -111,7 +111,7 @@ def main() -> int:
     original_call = generate.call_gemini
     calls: list[str] = []
 
-    def fake_call(prompt: str, model: str, api_key: str) -> dict:
+    def fake_call(prompt: str, model: str, api_key: str, retries: int = 3) -> dict:
         calls.append(prompt)
         count = 150 if "【この範囲の行数が不足】" in prompt else 5
         return {
@@ -142,7 +142,7 @@ def main() -> int:
     original_call = generate.call_gemini
     calls = []
 
-    def flaky_call(prompt: str, model: str, api_key: str) -> dict:
+    def flaky_call(prompt: str, model: str, api_key: str, retries: int = 3) -> dict:
         calls.append(prompt)
         if "【JSON の再指示】" not in prompt and "全 4 範囲中の 2/4" in prompt:
             raise generate.GenerateError("gemini_invalid_json", "truncated")
@@ -189,6 +189,189 @@ def main() -> int:
         generate.http_json = original_http  # type: ignore[assignment]
         generate.time.sleep = original_sleep  # type: ignore[assignment]
     check("invalid json retried", parsed, {"lines": []})
+
+    # 疎通確認（ping）は一時的な 5xx で諦めない（2026-12-07T22:00 の 503 対策）。
+    # 以前は 1 回で落ちていたため、self-check 直後の 1 発で枠が止まった。
+    original_http = generate.http_json
+    original_sleep = generate.time.sleep
+    calls = []
+
+    def flaky_ping_http(*_args, **_kwargs) -> dict:
+        calls.append(1)
+        if len(calls) == 1:
+            raise generate.ApiError(503, "unavailable")
+        return {"modelVersion": "v1"}
+
+    try:
+        generate.http_json = flaky_ping_http  # type: ignore[assignment]
+        generate.time.sleep = lambda _seconds: None  # type: ignore[assignment]
+        version = generate.ping_gemini("model", "key")
+    finally:
+        generate.http_json = original_http  # type: ignore[assignment]
+        generate.time.sleep = original_sleep  # type: ignore[assignment]
+    check("ping retries 503", version, "v1")
+    check("ping retry calls", len(calls), 2)
+
+    # 404（モデル廃止）は再試行しても直らないので即座に候補へ回す
+    calls = []
+
+    def missing_ping_http(*_args, **_kwargs) -> dict:
+        calls.append(1)
+        raise generate.ApiError(404, "no longer available")
+
+    try:
+        generate.http_json = missing_ping_http  # type: ignore[assignment]
+        generate.ping_gemini("model", "key")
+        ping_code = "none"
+    except generate.GenerateError as err:
+        ping_code = err.code
+    finally:
+        generate.http_json = original_http  # type: ignore[assignment]
+    check("ping 404 not retried", ping_code, "gemini_model_not_found")
+    check("ping 404 calls", len(calls), 1)
+
+    # 高需要（503 UNAVAILABLE）でも代替モデルへ回る（2026-12-07T22:00 の対策）。
+    # self-check は通ったのに生成で落ちた＝モデル単位の障害なので、別モデルで救う。
+    env_backup = generate.os.environ.get("GEMINI_MODEL_FALLBACKS")
+    generate.os.environ["GEMINI_MODEL_FALLBACKS"] = "model-b, model-c, model-b"
+    try:
+        check(
+            "model chain",
+            generate.gemini_model_chain("model-a"),
+            ("model-a", "model-b", "model-c"),
+        )
+        generate._MODEL_SWITCHES.clear()
+        tried: list[str] = []
+
+        def high_demand_http(url: str, **_kwargs) -> dict:
+            tried.append(url)
+            if "/model-a:" in url:
+                raise generate.ApiError(503, "high demand")
+            return {"modelVersion": "v2"}
+
+        try:
+            generate.http_json = high_demand_http  # type: ignore[assignment]
+            generate.time.sleep = lambda _seconds: None  # type: ignore[assignment]
+            probed, probed_version = generate.probe_gemini_model("model-a", "key")
+            switches = dict(generate._MODEL_SWITCHES)
+        finally:
+            generate.http_json = original_http  # type: ignore[assignment]
+            generate.time.sleep = original_sleep  # type: ignore[assignment]
+        check("probe 503 falls back", (probed, probed_version), ("model-b", "v2"))
+        check("probe 503 retries first", len([url for url in tried if "/model-a:" in url]), 3)
+        check("probe records switch", switches.get("model-a"), "model-b")
+
+        # 生成中に 503 が続いた場合も切り替えて続行し、以後は切り替え先を優先する
+        generate._MODEL_SWITCHES.clear()
+        seen_models: list[str] = []
+
+        def switch_http(url: str, **_kwargs) -> dict:
+            name = url.split("/models/")[1].split(":")[0]
+            seen_models.append(name)
+            if name == "model-a":
+                raise generate.ApiError(503, "high demand")
+            return {"candidates": [{"content": {"parts": [{"text": '{"lines": []}'}]}}]}
+
+        try:
+            generate.http_json = switch_http  # type: ignore[assignment]
+            generate.time.sleep = lambda _seconds: None  # type: ignore[assignment]
+            _data, used = generate.call_gemini_any("prompt", "model-a", "key")
+            _data2, used_again = generate.call_gemini_any("prompt", "model-a", "key")
+        finally:
+            generate.http_json = original_http  # type: ignore[assignment]
+            generate.time.sleep = original_sleep  # type: ignore[assignment]
+        check("call 503 switches model", used, "model-b")
+        check("call 503 remembers switch", used_again, "model-b")
+        check("call 503 pings primary once", seen_models.count("model-a"), 3)
+
+        # キー不正（403）はモデルを変えても直らないので切り替えない（無駄打ちしない）
+        generate._MODEL_SWITCHES.clear()
+        unauthorized_calls: list[str] = []
+
+        def unauthorized_http(url: str, **_kwargs) -> dict:
+            unauthorized_calls.append(url)
+            raise generate.ApiError(403, "bad key")
+
+        try:
+            generate.http_json = unauthorized_http  # type: ignore[assignment]
+            generate.time.sleep = lambda _seconds: None  # type: ignore[assignment]
+            generate.call_gemini_any("prompt", "model-a", "key")
+            unauthorized_code = "none"
+        except generate.GenerateError as err:
+            unauthorized_code = err.code
+        finally:
+            generate.http_json = original_http  # type: ignore[assignment]
+            generate.time.sleep = original_sleep  # type: ignore[assignment]
+        check("call 403 does not switch", unauthorized_code, "gemini_unauthorized")
+        check("call 403 single request", len(unauthorized_calls), 1)
+
+        # 22:00 の再現: 3.5-flash-lite が 503 UNAVAILABLE でも、分割生成の全範囲を
+        # 代替モデルで作り切る（以前は 4 範囲すべてが落ちて枠ごと失敗した）。
+        generate._MODEL_SWITCHES.clear()
+        seen_models = []
+        body = (
+            '{"sceneNote": "静かな夜のカフェ", "cast": ["a"],'
+            ' "attributes": {"a": "常連"}, "lines": ['
+            + ",".join(
+                '{"t": %d, "speaker_id": "a", "text": "……。"}' % index
+                for index in range(150)
+            )
+            + "], \"se\": []}"
+        )
+
+        def demand_http(url: str, **_kwargs) -> dict:
+            name = url.split("/models/")[1].split(":")[0]
+            seen_models.append(name)
+            if name == "model-a":
+                raise generate.ApiError(503, "high demand")
+            return {"candidates": [{"content": {"parts": [{"text": body}]}}]}
+
+        try:
+            generate.http_json = demand_http  # type: ignore[assignment]
+            generate.time.sleep = lambda _seconds: None  # type: ignore[assignment]
+            recovered = generate.generate_raw_meta("prompt", "model-a", "key", 3600)
+        finally:
+            generate.http_json = original_http  # type: ignore[assignment]
+            generate.time.sleep = original_sleep  # type: ignore[assignment]
+        check("503 recovery keeps all chunks", len(recovered["lines"]), 600)
+        check("503 recovery hits primary", seen_models.count("model-a"), 3)
+        check("503 recovery uses fallback for rest", seen_models.count("model-b"), 4)
+    finally:
+        if env_backup is None:
+            generate.os.environ.pop("GEMINI_MODEL_FALLBACKS", None)
+        else:
+            generate.os.environ["GEMINI_MODEL_FALLBACKS"] = env_backup
+        generate._MODEL_SWITCHES.clear()
+
+    # 「ほぼ無音の枠」の判定（60 分枠の目安は 600 行、しきい値は 300 行）
+    check("thin 28 lines", generate.is_thin_script(28, 3600), True)
+    check("thin 117 lines", generate.is_thin_script(117, 3600), True)
+    check("thin 299 lines", generate.is_thin_script(299, 3600), True)
+    check("thin 346 lines", generate.is_thin_script(346, 3600), False)
+    check("thin 600 lines", generate.is_thin_script(600, 3600), False)
+    check("thin unknown count", generate.is_thin_script(None, 3600), False)
+    check("thin zero duration", generate.is_thin_script(28, 0), False)
+
+    # 全モデルが使えなかったことは通知から分かり、JSON の生テキストは出さない
+    alert = generate.build_alert_message(
+        "2026-12-07T22:00",
+        generate.GenerateError(
+            "gemini_http_503",
+            "全モデルで失敗（gemini-3.5-flash-lite / gemini-3.1-flash-lite）: 503 UNAVAILABLE",
+        ),
+        "error",
+        False,
+        "",
+    )
+    check("alert lists tried models", "gemini-3.1-flash-lite" in alert, True)
+    plain = generate.build_alert_message(
+        "2026-12-07T22:00",
+        generate.GenerateError("gemini_invalid_json", '{"lines": [truncated'),
+        "error",
+        False,
+        "",
+    )
+    check("alert hides raw json", "truncated" in plain, False)
 
     if failed:
         print(f"結果: NG（{failed} 件）")
