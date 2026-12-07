@@ -29,9 +29,12 @@
   // 空いた縦のスペースは古い行で埋める（行が増えれば下へ伸び、収まらなければ下端で切る）。
   const HISTORY_MAX_ROWS = 20;
   // 新しい行ほど濃く、下（古い）ほど薄い。行数が増えても下限の濃さは残す。
-  const HISTORY_OPACITY_TOP = 0.85;
-  const HISTORY_OPACITY_STEP = 0.14;
-  const HISTORY_OPACITY_FLOOR = 0.2;
+  // 2026-12: 1 行あたり 0.14 ずつ薄くしていたため、3 行目で早くも読めなくなっていた
+  // （「グラデーションが急すぎる」との指摘）。間隔を半分にし、下限も上げて
+  // 「古い行ほど静か」程度の緩やかな差にする。
+  const HISTORY_OPACITY_TOP = 0.88;
+  const HISTORY_OPACITY_STEP = 0.06;
+  const HISTORY_OPACITY_FLOOR = 0.34;
 
   // 隣のテーブルに同時着席できる最大人数（属性名チップの表示上限）
   const MAX_ROSTER = 4;
@@ -782,13 +785,16 @@
     if (entry.type === 'sfx') {
       return `<p class="font-body text-[13px] leading-[19px] text-outline italic text-center line-clamp-2">* ${escapeHtml(entry.text || '')} *</p>`;
     }
-    // 属性ラベル（話者名）と本文の境目が分かるよう、ラベルの直後を全角コロン「：」で
-    // 区切る（10px のラベルと 13px の本文が並ぶと、そのままだと一文に見えてしまう）。
-    // 区切りはラベル側に付けるので、本文が 2 行に折り返しても対応は崩れない。
-    const label = entry.speaker ? `${escapeHtml(entry.speaker)}：` : '';
-    return `<div class="flex items-baseline gap-gutter-xs">
-      <span class="font-label text-[10px] leading-[14px] text-outline tracking-wide shrink-0">${label}</span>
-      <p class="font-body text-[13px] leading-[19px] text-outline text-pretty line-clamp-2 min-w-0">${escapeHtml(entry.text || '')}</p>
+    // 役柄（話者名）とセリフは**行を分けて**描く。同じ行に並べると 10px の名前と
+    // 13px の本文がひと続きの文に見え、誰が話しているのか目で追えない（2026-12）。
+    // 名前は淡く・字間を空けて「属性ラベル」、本文は一段明るくして「セリフ」として読ませる。
+    // 名前は本文の外（上の行）に置くので、本文が 2 行に折り返しても対応はずれない。
+    const name = entry.speaker
+      ? `<span class="font-label text-[10px] leading-[14px] text-outline/70 tracking-[0.08em]">${escapeHtml(entry.speaker)}</span>`
+      : '';
+    return `<div class="flex flex-col gap-px">
+      ${name}
+      <p class="font-body text-[13px] leading-[19px] text-outline text-pretty line-clamp-2">${escapeHtml(entry.text || '')}</p>
     </div>`;
   }
 
@@ -1121,7 +1127,48 @@
   // =========================================================
   const REFRESH_INTERVAL_MS = 60000;
 
+  // 枠の終わり際の待ち方（2026-12）
+  // 最後のセリフを出し切ったあと 60 秒おきに見に行っていたため、枠の変わり目
+  // （毎時 00 分）で最大 1 分の「無言の間」ができていた。次の枠の開始時刻までは
+  // その時刻に合わせて待ち、越えたら 10 秒おきに取り直す（生成が遅れている枠でも
+  // 始まり次第すぐ入れる）。
+  const SLOT_WAIT_NEAR_MS = 5000; // 残りがこれ未満なら「枠の変わり目に居る」とみなす
+  const SLOT_WAIT_RETRY_MS = 10000; // 変わり目を越えたあとの取り直し間隔
+  const SLOT_WAIT_MAX_MS = 5 * 60 * 1000; // 1 回の待ちの上限（早く終わった枠でも 5 分おき）
+
+  /**
+   * 次の枠（毎時 00 分・JST）の開始時刻（epoch ms）。
+   * `/api/current` の `nextSlot` を優先し、無ければ端末時計から毎時 00 分を出す
+   * （サーバ時刻とのズレは `state.serverSkewMs` で補正済み）。
+   */
+  function nextSlotStartMs() {
+    const fromPayload =
+      window.cafeNoticeTime && currentPayload
+        ? window.cafeNoticeTime.slotStartMs(currentPayload.nextSlot)
+        : 0;
+    if (fromPayload > 0) return fromPayload;
+    const now = nowMs();
+    const jst = now + JST_OFFSET_MS;
+    return Math.floor(jst / 3600000) * 3600000 + 3600000 - JST_OFFSET_MS;
+  }
+
+  /** 枠の終わり際に、次の枠を取りに行くまでの待ち時間 */
+  function slotWaitDelayMs() {
+    const boundary = nextSlotStartMs();
+    if (!boundary) return REFRESH_INTERVAL_MS;
+    const remaining = boundary - nowMs();
+    // 変わり目に居る（または越えた）: 短い間隔で「次の枠ができたか」を見る
+    if (remaining <= SLOT_WAIT_NEAR_MS) return SLOT_WAIT_RETRY_MS;
+    // 変わり目ちょうどではなく、少し過ぎてから見る（サーバ側の切り替えを待つ）
+    return Math.min(remaining + 1500, SLOT_WAIT_MAX_MS);
+  }
+
   function startStream(payload) {
+    // 枠の巻き戻り（境界で古い枠の応答が後から届いた）は無視する。古い枠を掴み直すと
+    // 終わり際の会話をもう一度出し直して「ループ」に見える（slot は `YYYY-MM-DDTHH:00`
+    // の固定長なので、文字列比較がそのまま時刻順になる）。
+    if (state.scheduleSlot && payload.slot && payload.slot < state.scheduleSlot) return;
+
     currentPayload = payload;
     renderEntranceNotice(payload);
 
@@ -1204,9 +1251,13 @@
   /**
    * 枠のイベントを使い切ったあと、枠が変わる（または休止になる）まで静かに待つ。
    * 最後の字幕と環境音はそのまま残す。
+   *
+   * 待ち時間は「次の枠（毎時 00 分）まで」に合わせる（`slotWaitDelayMs`）。
+   * 以前は常に 60 秒おきだったため、枠の変わり目で最大 1 分の無言の間ができていた。
    */
-  function scheduleSlotWait() {
+  function scheduleSlotWait(delayMs) {
     stopStreamRefresh();
+    const wait = Number(delayMs) > 0 ? Number(delayMs) : slotWaitDelayMs();
     state.refreshId = setTimeout(async () => {
       state.refreshId = null;
       if (!state.seated) return;
@@ -1218,11 +1269,12 @@
         return;
       }
       if (!payload.slot || payload.slot === currentPayload.slot) {
+        // まだ次の枠が無い（生成待ち）: 変わり目を越えていれば 10 秒後、まだなら枠頭に合わせる
         scheduleSlotWait();
         return;
       }
       startStream(payload);
-    }, REFRESH_INTERVAL_MS);
+    }, wait);
   }
 
   // =========================================================

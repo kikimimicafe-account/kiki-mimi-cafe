@@ -172,17 +172,28 @@ if (/line-clamp-2/.test(appSource)) {
   ng('履歴の行数', 'historyHtml() で line-clamp-2 を付ける');
 }
 
-// 履歴の行は「属性ラベル（10px）：本文（13px）」。そのままだと一文に見えるため、
-// ラベルの直後を全角コロンで区切る（本文が折り返しても対応が崩れないようラベル側に付ける）。
+// 履歴の行は「属性ラベル（10px）」と「本文（13px）」を**行を分けて**描く（2026-12）。
+// 同じ行に並べると 10px の名前と 13px の本文がひと続きの文に見え、
+// 誰が話しているのか目で追えない（区切りの「：」を挟んでも足りなかった）。
 {
   const historyFn = appSource.match(/function historyHtml\(entry\) \{([\s\S]*?)\n {2}\}/)?.[1] || '';
-  if (/entry\.speaker[\s\S]{0,160}：/.test(historyFn)) {
-    ok('履歴の行は属性ラベルと本文を「：」で区切る');
+  if (/flex flex-col/.test(historyFn)) {
+    ok('履歴の行は属性ラベルと本文を縦に分けて描く');
   } else {
-    ng('履歴の区切り', 'historyHtml() で `${escapeHtml(entry.speaker)}：` のように全角コロンで区切る');
+    ng('履歴の区切り', 'historyHtml() は flex flex-col で名前と本文を別の行にする');
+  }
+  if (/entry\.speaker/.test(historyFn) && /text-\[10px\]/.test(historyFn)) {
+    ok('履歴の行は属性ラベル（10px）を持つ');
+  } else {
+    ng('履歴のラベル', 'historyHtml() で話者名を text-[10px] のラベルとして描く');
+  }
+  if (/：/.test(historyFn)) {
+    ng('履歴の区切り記号', 'ラベルと本文は行を分けるので「：」は付けない（付けると文が二重に区切られる）');
+  } else {
+    ok('履歴の行に「：」を挟まない（行を分けたので区切り記号は不要）');
   }
   if (/line-clamp-2[^`]*\$\{escapeHtml\(entry\.text/.test(historyFn)) {
-    ok('履歴の本文は折り返し2行まで（ラベルのコロンは本文の外）');
+    ok('履歴の本文は折り返し2行まで（ラベルは本文の外）');
   } else {
     ng('履歴の本文', 'historyHtml() は本文を line-clamp-2 の <p> に分けて描く');
   }

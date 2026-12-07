@@ -67,7 +67,10 @@ TRACKS = [
     # 5.9kHz の純音が 1 秒以上持続する（試聴で「キーンと残る」との指摘）。
     # ピッチを約 1 オクターブ弱下げ（5.9kHz → 2.5kHz 付近）、4kHz で切って
     # 耳に刺さる帯を落とす。先頭無音は残す（入店 0.4 秒のタイミングを変えない）。
-    ("door_bell", "door-bell.mp3", "door-bell.mp3", "entrance", None, 0.0, -20.0),
+    # 2026-12: ピッチを下げただけでは「カランカランのあとに高音が残る」ため、
+    # 下げたあとの純音（2.48kHz / 3.8kHz）をノッチで消し、余韻は 0.85 秒から
+    # 0.35 秒で畳む（`seconds=1.30` でその先を切る）。
+    ("door_bell", "door-bell.mp3", "door-bell.mp3", "entrance", 1.30, 0.0, -20.0),
     ("rain_ambience", "dragon-studio-relaxing-rain-444802.mp3", "rain-ambience.mp3", "loop", 60.0, 60.0, -30.0),
     ("cafe_ambience", "environmenat-cafe.mp3", "cafe-ambience.mp3", "reexport", 60.7, 0.0, None),
 ]
@@ -76,12 +79,23 @@ TRACKS = [
 # ffmpeg のフィルタ名はこのファイル内でしか使わないので、根拠を 1 行ずつ残す。
 PRE_FILTERS = {
     # rubberband=pitch=0.42 … 約 -15 半音。5.9kHz → 2.49kHz / 9.0kHz → 3.79kHz
-    # highshelf=f=3500:g=-4 … 下げたあとに残る 3.8kHz の倍音を少し抑える
-    # lowpass=f=4000 … 6kHz 以上の成分（11.5kHz のアタック）を落とす
+    # （`pitch` はテンポを変えないので、先頭無音＝0.4 秒の入店タイミングは動かない）
+    # equalizer=f=2480:width_type=o:width=0.8:g=-30 … 下げたあとに残る**純音**を消す。
+    #   素材の 5.9kHz は 1 秒以上持続するサイン波で、ピッチを下げても「キーン」が
+    #   残る（2026-12 の試聴）。中心 2480Hz・0.8 オクターブ幅（≒1.9〜3.3kHz）を落とす。
+    # equalizer=f=3800 … 9.0kHz（倍音）が下りてくる 3.8kHz も同じ理由で落とす
+    # lowpass=f=3000 / 3400（2 段）… 24dB/oct。1 段（12dB/oct）だと 4.5kHz の
+    #   「電子チャイムらしい」成分が残り、ベルのあとに高域が耳に残る
+    # afade=t=out … 0.85 秒から 0.35 秒かけて畳む（余韻の「キーン」を残さない）
     # aformat=mono … ステレオ素材を先にモノラルへ落とす（書き出しと同じ信号で
     #                ラウドネスを測る。あとで -ac 1 すると 3dB 低く出る）
     "door_bell": (
-        "rubberband=pitch=0.42,highshelf=f=3500:g=-4,lowpass=f=4000,"
+        "rubberband=pitch=0.42,"
+        "equalizer=f=2480:width_type=o:width=0.8:g=-30,"
+        "equalizer=f=3800:width_type=o:width=0.8:g=-14,"
+        "lowpass=f=3000:poles=2,"
+        "lowpass=f=3400:poles=2,"
+        "afade=t=out:st=0.85:d=0.35,"
         "aformat=channel_layouts=mono"
     ),
 }
