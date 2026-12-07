@@ -102,10 +102,14 @@ check(
   Boolean(pending && !/次の配信予定/.test(pending.label)),
   pending && pending.label
 );
+// 2026-12-08 07:00 の枠は「次の配信予定: 08時00分（あと 1 時間）」と出て 11 分で
+// 開いた。上限の時刻に残り時間を添えると「1 時間待つ」約束に見えるので出さない。
+eq('生成待ちは残り時間を出さない（上限なので）', pending && pending.atIsUpperBound, true);
 
 const paused = N.resumePlan({ status: 'paused', nextSlot: slot }, nowPending);
 eq('枠休止（paused）も次の枠を出す', paused && paused.label, '次の配信予定: 2026年12月7日 19時00分');
 eq('枠休止は「までに」にしない（休止枠は予定どおり明ける）', paused && paused.atMs, slotStart);
+eq('枠休止は残り時間を出す', Boolean(paused && !paused.atIsUpperBound), true);
 
 // 配信中でも音声がまだ無い枠（生成直後・R2 反映待ち）は、プレイヤーが「準備中」へ
 // 戻して 60 秒ごとに取り直す。同じ枠の音声が置かれれば告知より早く開くので「までに」。
@@ -115,6 +119,7 @@ eq(
   unreadyLive && unreadyLive.label,
   '2026年12月7日 19時00分までに開店します'
 );
+eq('音声がまだ無い（live）も残り時間を出さない', unreadyLive && unreadyLive.atIsUpperBound, true);
 
 const manual = N.resumePlan({ status: 'maintenance' }, nowPending);
 eq('手動停止は「分かり次第」と伝える', manual && manual.label, '再開日時は分かり次第、この画面でお知らせします');
@@ -180,6 +185,18 @@ check(
 check(
   '告知の 2 行目に印を付ける（data-resume-notice）',
   /data-resume-notice="true"/.test(app) && /data-notice-countdown/.test(app)
+);
+// 上限（〜までに開店します）には残り時間を添えない。添えると「あと 1 時間」＝
+// 1 時間待つ約束に見え、実際に 11 分で開いたときに告知と食い違う。
+check(
+  '残り時間は上限（atIsUpperBound）のとき出さない',
+  /function noticeCountdownAtMs\(plan\) \{\s*\n\s*if \(!plan \|\| plan\.atIsUpperBound\) return 0;/.test(app),
+  (app.match(/function noticeCountdownAtMs[\s\S]{0,140}/) || [''])[0].replace(/\s+/g, ' ')
+);
+check(
+  '告知とカウントダウンは同じ判定（noticeCountdownAtMs）を通す',
+  /startNoticeCountdown\(noticeCountdownAtMs\(plan\)\)/.test(app) &&
+    /const countdownAtMs = noticeCountdownAtMs\(plan\);/.test(app)
 );
 check(
   'API の nextSlot / maintenanceUntil / serverNowMs を保持する',

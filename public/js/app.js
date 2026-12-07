@@ -617,7 +617,8 @@
 
     if (!plan) return messageHtml;
 
-    const countdown = plan.atMs > 0 ? `<span class="ml-1 font-mono text-mono-sm text-outline/80 whitespace-nowrap" data-notice-countdown></span>` : '';
+    const countdownAtMs = noticeCountdownAtMs(plan);
+    const countdown = countdownAtMs > 0 ? `<span class="ml-1 font-mono text-mono-sm text-outline/80 whitespace-nowrap" data-notice-countdown></span>` : '';
     const resumeClass = entrance
       ? 'block mt-gutter-xs font-mono text-mono-sm text-primary'
       : 'font-body text-label-md text-primary text-center mt-gutter-xs';
@@ -634,6 +635,21 @@
       : '';
 
     return `${messageHtml}${resumeHtml}${noteHtml}`;
+  }
+
+  /**
+   * 告知の残り時間（あと 12 分）を出してよい基準時刻。出さないときは 0。
+   *
+   * 「2026年12月8日 08時00分までに開店します」は**上限**で、準備ができれば
+   * その時刻より早く開く（2026-12-08 07:00 の枠は「あと 1 時間」と出して
+   * 11 分で開いた）。上限に残り時間を添えると「1 時間待つ」約束に見えるので、
+   * `atIsUpperBound`（notice-time.js の resumePlan）が立っているときは伏せる。
+   * 2 行目の文言（〜までに開店します）と 3 行目の補足だけで足りる。
+   */
+  function noticeCountdownAtMs(plan) {
+    if (!plan || plan.atIsUpperBound) return 0;
+    const target = Number(plan.atMs);
+    return target > 0 ? target : 0;
   }
 
   /** 告知のカウントダウン（data-notice-countdown）を毎秒描き直す */
@@ -666,7 +682,7 @@
     const plan = noticeTime ? noticeTime.resumePlan(payload, nowMs()) : null;
     el.dataset.hasContent = 'false';
     el.innerHTML = noticeHtml(payload, plan, variant);
-    startNoticeCountdown(plan ? plan.atMs : 0);
+    startNoticeCountdown(noticeCountdownAtMs(plan));
   }
 
   /** 音を出してよい状態か（'mock' は /api/current 不通時のフォールバック） */

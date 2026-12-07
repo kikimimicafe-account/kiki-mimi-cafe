@@ -79,13 +79,17 @@
    *   3. 生成待ち（pending）・枠休止（paused）→ 次の枠（nextSlot）の頭
    *      pending だけは「その時刻までに開店します」（上限）と伝える。生成が
    *      この枠の途中で終われば、告知した時刻より**早く**開くため（§ 3 の説明）。
+   *      同じ理由で pending は残り時間を出さない（`atIsUpperBound`）。
    *   4. 手動停止（maintenanceUntil なし）→ 時刻は出さず「分かり次第」と伝える
    *
    * @param payload /api/current のレスポンス（status / message / resumeAt /
    *                resumeLabel / maintenanceUntil / nextSlot）
    * @param nowMs 現在時刻（サーバ時刻に合わせた値）
-   * @returns {{label:string, atMs:number, confirmed:boolean, note:string}|null}
-   *          告知に出す 2 行目。出せないときは null
+   * @returns {{label:string, atMs:number, confirmed:boolean, note:string,
+   *            atIsUpperBound?:boolean}|null}
+   *          告知に出す 2 行目。出せないときは null。
+   *          `atIsUpperBound` が true のとき atMs は「までに」の上限なので、
+   *          残り時間（あと 1 時間…）は出さない
    */
   function resumePlan(payload, nowMs) {
     if (!payload || typeof payload !== 'object') return null;
@@ -121,6 +125,8 @@
       // 早く開いたときに告知と食い違う（2026-12 の継続観察）。
       // `live` でも音声がまだ無い枠（生成直後・R2 反映待ち）は同じ扱いにする。
       // 休止枠（rest）は予定どおり明けるので「次の配信予定」と書く。
+      // 残り時間も同じ理由で出さない（「あと 1 時間」と出して 11 分で開いた、
+      // 2026-12-08 07:00 の枠）。`atIsUpperBound` を見た画面側が伏せる。
       const opensEarly = payload.status === 'pending' || payload.status === 'live';
       const label = opensEarly
         ? `${jstSlotLabel(payload.nextSlot)}までに開店します`
@@ -130,6 +136,7 @@
         atMs: nextStartMs,
         confirmed: false,
         note: '準備ができ次第、自動で開店します',
+        atIsUpperBound: opensEarly,
       };
     }
 
