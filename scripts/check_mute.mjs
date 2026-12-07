@@ -134,8 +134,13 @@ check(
     /btnMuteStream\.classList\.toggle\('text-on-primary', muted\)/.test(app)
 );
 check(
-  '消音中は字幕の上に帯を出す',
+  '消音中は字幕の帯を出す',
   /id="mute-banner"[\s\S]{0,1500}消音中です/.test(html)
+);
+// 最新のセリフは字幕の一番上に出るので、帯は下端に置く（上に重ねると最新行が隠れる）
+check(
+  '帯は字幕の下（最新のセリフを隠さない）',
+  /id="mute-banner" class="[^"]*\bbottom-0\b/.test(html) && !/id="mute-banner" class="[^"]*\btop-0\b/.test(html)
 );
 check(
   '帯は着席中・音が出せるときだけ出す',

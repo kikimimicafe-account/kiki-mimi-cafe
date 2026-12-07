@@ -22,12 +22,16 @@
   // 入店時に出す「その枠の空気感」1行（sceneNote）の表示時間
   const SCENE_NOTE_HOLD_MS = 6000;
 
-  // 字幕は「現在行 + 履歴 4 行」の 5 スロット固定（index.html の #subtitle-stage）。
-  // 行数や行の長さで高さが変わると、読んでいる途中で枠が伸び縮みして視線が外れる。
-  // 常に同じ高さの 5 行を描き、空きは空行のまま残す。
-  const HISTORY_SLOTS = 4;
-  // Tailwind の opacity スケールに依存せず、4 スロットぶんを上（古い）から指定する。
-  const HISTORY_OPACITY = [0.5, 0.65, 0.8, 0.95];
+  // 字幕は「最新の 1 行 + 履歴（枠に収まるだけ）」（index.html の #subtitle-stage）。
+  // 最新のセリフを一番上に置き、古い行ほど下へ積む（いちばん新しいものを目が先に拾う）。
+  // 行数や行の長さで高さが変わると、読んでいる途中で枠が伸び縮みして視線が外れるため、
+  // 枠（100svh）は absolute の字幕ステージで内容から切り離し、はみ出す古い行だけを切る。
+  // 空いた縦のスペースは古い行で埋める（行が増えれば下へ伸び、収まらなければ下端で切る）。
+  const HISTORY_MAX_ROWS = 20;
+  // 新しい行ほど濃く、下（古い）ほど薄い。行数が増えても下限の濃さは残す。
+  const HISTORY_OPACITY_TOP = 0.85;
+  const HISTORY_OPACITY_STEP = 0.14;
+  const HISTORY_OPACITY_FLOOR = 0.2;
 
   // 隣のテーブルに同時着席できる最大人数（属性名チップの表示上限）
   const MAX_ROSTER = 4;
@@ -109,6 +113,9 @@
     baseMs: [],
     // 会話トラックのシーク位置（`/api/current` の startOffsetSec）。meta の t と音声位置をつなぐ基準
     audioBaseSec: null,
+    // いま字幕を流している枠（`/api/current` の slot）。同じ枠をもう一度受け取ったときに
+    // 字幕を先頭から出し直さないための目印（終わり際の「ループ」対策）
+    scheduleSlot: null,
     // 冒頭の sceneNote を出している間は、音声との突き合わせを行わない
     holdUntil: 0,
     // 直前の tick 時刻。間隔が長い＝背面タブで間引かれた（効果音を遅れて鳴らしてよい）判定に使う
@@ -124,8 +131,9 @@
     noticeTimerId: null,
     // 端末の時計とサーバ時刻のズレ（ms）。告知の残り時間をサーバ基準で出すために使う
     serverSkewMs: 0,
-    // 字幕は「現在項目 + 履歴 4 件」の 5 スロット固定。履歴は innerHTML ではなく
-    // イベント（名前・本文）で持ち、小さめの専用マークアップで描く。
+    // 履歴は枠に収まるだけ（最大 HISTORY_MAX_ROWS 行）。最新の 1 行は
+    // #subtitle-current に出し、履歴はその下へ新しい順に積む。履歴は innerHTML
+    // ではなくイベント（名前・本文）で持ち、小さめの専用マークアップで描く。
     history: [],
     lastEvent: null,
   };
@@ -220,7 +228,7 @@
   const btnMuteStream = document.getElementById('btn-mute-stream');
   const muteIcon = document.getElementById('mute-icon');
   const muteLabel = document.getElementById('mute-label');
-  // 消音中だけ字幕の上に出す帯（押すと音が戻る）
+  // 消音中だけ字幕の下に出す帯（押すと音が戻る）。最新のセリフを隠さないよう下端に置く
   const muteBanner = document.getElementById('mute-banner');
   const muteBannerBtn = document.getElementById('mute-banner-btn');
 
@@ -767,8 +775,8 @@
   }
 
   /**
-   * 履歴 1 行分の HTML。現在行より小さく（13px）、最大 2 行に収める。
-   * スロットの高さは固定なので、長いセリフでも履歴から溢れて行が動くことはない。
+   * 履歴 1 行分の HTML。最新行より小さく（13px）、最大 2 行に収める。
+   * 行の高さは内容（最大 2 行 = 38px）で決まり、下へ積み上がっていく。
    */
   function historyHtml(entry) {
     if (entry.type === 'sfx') {
@@ -781,20 +789,21 @@
   }
 
   /**
-   * 履歴の 4 スロットを必ず描く（中身が無くても空行として残す）。
-   * スロットの高さは CSS の grid（1fr）で決まるので、行の長さに関係なく
-   * ステージの高さは変わらない＝枠が伸び縮みしない。
+   * 履歴を最新順に描く（**最新が一番上**、古い行ほど下へ積み重なる）。
+   * state.history は古い→新しい順に溜めているので反転して描く。
+   * 行は内容の高さ（13px・最大 2 行）で、スロットを潰さない（`shrink-0`）。
+   * 保持している行はすべて描き、枠に収まらない古い行は #subtitle-history の
+   * overflow-hidden と下端のフェードで切る（＝空いた高さいっぱいまで下へ伸びる）。
    */
   function renderHistory() {
     if (!subtitleHistory) return;
-    // 空きは上に寄せる（新しい行ほど下＝現在行のすぐ上）
-    const pad = Math.max(0, HISTORY_SLOTS - state.history.length);
-    subtitleHistory.innerHTML = Array.from({ length: HISTORY_SLOTS }, (_, idx) => {
-      const entry = state.history[idx - pad];
-      if (!entry) return '<div class="min-h-0" aria-hidden="true"></div>';
-      const opacity = HISTORY_OPACITY[Math.min(HISTORY_OPACITY.length - 1, idx)];
-      return `<div class="min-h-0 overflow-hidden flex flex-col justify-center transition-opacity duration-dialogue-fade pointer-events-none select-none" style="opacity:${opacity}">${historyHtml(entry)}</div>`;
-    }).join('');
+    const rows = state.history.slice().reverse();
+    subtitleHistory.innerHTML = rows
+      .map((entry, idx) => {
+        const opacity = Math.max(HISTORY_OPACITY_FLOOR, HISTORY_OPACITY_TOP - HISTORY_OPACITY_STEP * idx);
+        return `<div class="shrink-0 overflow-hidden flex flex-col justify-center transition-opacity duration-dialogue-fade pointer-events-none select-none" style="opacity:${opacity.toFixed(2)}">${historyHtml(entry)}</div>`;
+      })
+      .join('');
   }
 
   /** 履歴を空にする（休止・枠切り替え・退席時） */
@@ -804,7 +813,7 @@
     renderHistory();
   }
 
-  /** 表示中の行を履歴へ送る（最新4行・古い行ほど薄く） */
+  /** 表示中の行を履歴へ送る（新しい順の先頭＝最新行のすぐ下に入る。古い行ほど薄く） */
   function pushHistory() {
     if (!subtitleCurrent || !subtitleHistory) return;
     if (subtitleCurrent.dataset.hasContent !== 'true') return;
@@ -813,12 +822,12 @@
     if (!state.lastEvent) return;
 
     state.history.push(state.lastEvent);
-    if (state.history.length > HISTORY_SLOTS) state.history.shift();
+    if (state.history.length > HISTORY_MAX_ROWS) state.history.shift();
     renderHistory();
   }
 
   function renderSubtitleStage(event) {
-    // 表示中のセリフを履歴へ（空きも含めて常に 4 スロット＝計 5 行）
+    // 表示中のセリフを履歴へ（古い行ほど下へ積み、枠から溢れた行は下端で切る）
     pushHistory();
 
     // 案件枠のPR表記（イベント単位 → 枠単位の順で解決）
@@ -1047,6 +1056,7 @@
     state.posMarkAt = 0;
     state.holdUntil = 0;
     state.lastTickAt = 0;
+    state.scheduleSlot = null;
   }
 
   /**
@@ -1069,7 +1079,7 @@
    *
    * 消音中は「なぜ音が出ないのか」が分かるように、
    *   1. ボタンを地の色からブランド色の塗りつぶしへ変える（押すと音が戻る）
-   *   2. 字幕の一番上に「消音中です」の帯を出す（帯自体も押せる）
+   *   2. 字幕の一番下に「消音中です」の帯を出す（帯自体も押せる）
    *   3. 音量の要約にも「消音中」を出す
    * の 3 か所で示す。
    */
@@ -1126,6 +1136,16 @@
       return;
     }
 
+    // 同じ枠をもう一度受け取った（枠の境目で `/api/current` の取得が前後した、
+    // 待機中の取り直しが重なった等）。字幕を先頭から出し直すと「終わり際に字幕が
+    // ループする」ように見えるため、進行中の字幕はそのままにして音声だけ合わせ直す。
+    if (state.scheduleSlot && payload.slot === state.scheduleSlot && state.events.length) {
+      audio.setDialogueSource(payload.audioUrl, payload.startOffsetSec || 0);
+      audio.resumeTracks(600);
+      if (state.currentIndex < state.events.length) startTicker();
+      return;
+    }
+
     state.currentIndex = 0;
     state.suspended = false;
     clearHistory();
@@ -1149,6 +1169,7 @@
     stopStreamRefresh();
     // 入店・枠切替時は「脚注 → その枠の空気感（sceneNote）→ 会話」の順に見せる
     const holdMs = renderSceneNote(payload.sceneNote) ? SCENE_NOTE_HOLD_MS : 0;
+    state.scheduleSlot = payload.slot || null;
     startSchedule(payload.events, holdMs);
     // 枠が変わると音声 URL が差し替わり、<audio> は止まった状態になる。
     // 字幕の進行に合わせて、いまの位置から鳴らし直す。

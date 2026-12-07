@@ -117,5 +117,41 @@ const D = { type: 'dialogue' };
   else ng('tick の間引き判定', 'allowLateSfx を nextIndexAfterGap へ渡していない');
 }
 
+// 8. 同じ枠をもう一度受け取っても、字幕を作り直さない（枠の終わり際のループ防止）
+//    枠の境目では `/api/current` の取得が前後し、同じ slot の payload が
+//    古い `startOffsetSec` 付きで再び届くことがある。そのまま startSchedule を
+//    呼ぶと字幕が先頭へ戻り、会話が終わり際でループして聞こえる。
+{
+  const startAt = source.indexOf('function startStream(payload) {');
+  const resetAt = startAt < 0 ? -1 : source.indexOf('state.currentIndex = 0;', startAt);
+  const guardAt = startAt < 0 ? -1 : source.indexOf('state.scheduleSlot && payload.slot === state.scheduleSlot', startAt);
+  const guard = source.match(
+    /if \(state\.scheduleSlot && payload\.slot === state\.scheduleSlot && state\.events\.length\) \{([\s\S]*?)\n {4}\}/
+  );
+  if (startAt < 0 || guardAt < 0 || !guard) {
+    ng('同じ枠の再受信ガード', 'startStream に scheduleSlot の再受信ガードがない');
+  } else {
+    const body = guard[1];
+    if (guardAt < resetAt) ok('同じ枠の再受信ガードは字幕のリセットより前にある');
+    else ng('再受信ガードの位置', 'currentIndex を 0 に戻したあとでガードしている');
+    if (body.includes('setDialogueSource') && body.includes('return')) {
+      ok('同じ枠の再受信では音声だけ合わせ直す');
+    } else {
+      ng('再受信時の音声合わせ直し', 'setDialogueSource を呼ばずに return している');
+    }
+    if (!body.includes('startSchedule') && !body.includes('currentIndex = 0')) {
+      ok('同じ枠の再受信では字幕を作り直さない');
+    } else {
+      ng('再受信時の字幕', 'ガードの中で字幕を作り直している（ループの原因）');
+    }
+  }
+  // 枠が変わったらガードを解除する（次の枠を弾かない）
+  if (/function stopSchedule\(\) \{[\s\S]*?state\.scheduleSlot = null;/.test(source)) {
+    ok('枠が変わるとガードを解除する');
+  } else {
+    ng('ガードの解除', 'stopSchedule で scheduleSlot を null にしていない');
+  }
+}
+
 console.log(failed === 0 ? '\nALL OK' : `\nFAILED ${failed}`);
 process.exit(failed === 0 ? 0 : 1);

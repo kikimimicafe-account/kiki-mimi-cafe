@@ -133,9 +133,10 @@ check(
 
 const bannerTag = html.match(/<div id="mute-banner"[^>]*>/)?.[0] || '';
 check('消音中の帯は既定で隠す', /\bhidden\b/.test(bannerTag), bannerTag);
+// 最新のセリフは字幕の一番上に出るので、帯は下端（bottom-0）に置く。
 check(
-  '消音中の帯は高さを持たない（絶対配置で字幕の枠を動かさない）',
-  /\babsolute\b/.test(bannerTag) && /\binset-x-0\b/.test(bannerTag) && /\btop-0\b/.test(bannerTag),
+  '消音中の帯は高さを持たない（下端の絶対配置で字幕の枠を動かさない）',
+  /\babsolute\b/.test(bannerTag) && /\binset-x-0\b/.test(bannerTag) && /\bbottom-0\b/.test(bannerTag) && !/\btop-0\b/.test(bannerTag),
   bannerTag
 );
 check(

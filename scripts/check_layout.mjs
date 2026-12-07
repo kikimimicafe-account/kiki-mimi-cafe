@@ -1,16 +1,16 @@
 #!/usr/bin/env node
 /* =========================================================
- * 着席画面のレイアウト（会話ログ・「隣のテーブル」・フッター）のセルフテスト
+ * 着席画面のレイアウト（「隣のテーブル」・会話ログ・フッター）のセルフテスト
  * ---------------------------------------------------------
- * 会話ログは上方向へ伸ばして画面の上半分も使い、話している人の点灯
- * （#table-roster-section）は会話ログの下・音声コントロール（#seated-controls）の
- * 直上に固定する。roster を字幕の途中に挟むと「最新の会話の真上」に来て、
- * ログが分断されて読みにくくなるため。
+ * 「隣のテーブル」のメンバー欄（#table-roster-section）はヘッダーの直下に置く。
+ * 誰がそこに座っているかを先に示し、その下へ会話を流す（話し手の点灯と
+ * 最新のセリフが近いので、誰の発話かが目で追える）。
  *
- * 履歴が少ないときも画面上部を空けないよう、字幕は「現在行 + 履歴 4 行」の
- * 5 スロット固定（#subtitle-stage の grid。履歴 4 行は 1fr で等分、現在行は 2.5fr）にし、
- * 件数・行の長さで枠が伸び縮みしないようにする（100svh の枠を保つ）。
- * 音響はイヤホン基準の既定 30%（環境音・効果音）であることも固定する。
+ * 字幕は **最新行を一番上** に置き、古い行ほど下へ積み重ねる（#subtitle-stage は flex-col で
+ * 最新行（内容の高さ）＋履歴（内容の高さ・`shrink-0` の行を、枠に収まるだけ））。
+ * 字幕の枠は absolute で高さを持たないので、行数・行の長さで 100svh の枠が伸び縮みしない
+ * （スクロールしない）。枠に収まらない古い行は下端のフェードで切る（行を潰さない＝
+ * 文字が半端に見切れない）。音響はイヤホン基準の既定 30%（環境音・効果音）であることも固定する。
  *
  *   npm run check:layout
  * ========================================================= */
@@ -41,14 +41,15 @@ if (mainOpen < 0 || mainClose < 0) {
   const history = main.indexOf('id="subtitle-history"');
   const current = main.indexOf('id="subtitle-current"');
 
-  if (history >= 0 && current >= 0 && history < current) ok('履歴は現在行の上');
-  else ng('字幕ステージの順序', 'history < current の順にする');
+  if (history >= 0 && current >= 0 && current < history) ok('最新行は履歴の上（新しい順に下へ積む）');
+  else ng('字幕ステージの順序', 'current < history の順にする（最新のセリフを一番上）');
 
   const historyTag = main.match(/<div id="subtitle-history"[^>]*>/)?.[0] || '';
-  if (/\brow-span-4\b/.test(historyTag) && /\bgrid\b/.test(historyTag) && /\bgrid-rows-4\b/.test(historyTag)) {
-    ok('履歴は 4 スロット固定（grid 1fr・行の長さで高さが変わらない）');
+  // 履歴は「上＝新しい」順に内容の高さで積み重なる（枠を超えた古い行は切る）
+  if (/\bflex\b/.test(historyTag) && /\bflex-col\b/.test(historyTag) && /\bflex-1\b/.test(historyTag) && /\bmin-h-0\b/.test(historyTag)) {
+    ok('履歴は最新から下へ積み重ねる（flex-col + flex-1）');
   } else {
-    ng('履歴のスロット', '#subtitle-history は row-span-4 + grid grid-rows-4 にする');
+    ng('履歴の積み方', '#subtitle-history は flex flex-col flex-1 min-h-0 にする');
   }
   if (/\bmin-h-0\b/.test(historyTag) && /\boverflow-hidden\b/.test(historyTag)) {
     ok('履歴は溢れを切って高さを固定する');
@@ -60,50 +61,99 @@ if (mainOpen < 0 || mainClose < 0) {
   } else {
     ng('履歴の aria', '#subtitle-history は aria-hidden="true" にする（aria-live の二重読み上げ防止）');
   }
+  // 古い行は「潰さず」に切る（潰すと 1 行の途中で見切れて汚く見える）
+  if (/#subtitle-history\s*\{[^}]*mask-image/.test(html)) {
+    ok('枠に収まらない古い行は下端のフェードで切る');
+  } else {
+    ng('履歴の切れ方', '#subtitle-history に mask-image（下端フェード）を付ける');
+  }
 
   const currentTag = main.match(/<div id="subtitle-current"[^>]*>/)?.[0] || '';
-  if (/\brow-span-1\b/.test(currentTag) && /\bmin-h-0\b/.test(currentTag) && /\boverflow-hidden\b/.test(currentTag)) {
-    ok('現在行も固定スロット（内容で高さが変わらない）');
+  // 最新行は内容の高さ（潰さない）。長すぎるときだけ max-h-full で切る
+  if (/\bshrink-0\b/.test(currentTag) && /\bmax-h-full\b/.test(currentTag) && /\boverflow-hidden\b/.test(currentTag)) {
+    ok('最新行は内容の高さで潰さない（shrink-0 + max-h-full + overflow-hidden）');
   } else {
-    ng('現在行の高さ', '#subtitle-current は row-span-1 min-h-0 overflow-hidden にする');
+    ng('最新行の高さ', '#subtitle-current は shrink-0 max-h-full overflow-hidden にする');
   }
 
   const stageTag = main.match(/<div id="subtitle-stage"[^>]*>/)?.[0] || '';
+  // absolute にして親の高さに影響させない（flex アイテムのままだと内容の高さが
+  // 親の max-content になり、セリフが長いと画面（100svh）が伸びてスクロールが出る）
   if (
-    /\bgrid\b/.test(stageTag) &&
-    /grid-rows-\[repeat\(4,minmax\(0,1fr\)\)_minmax\(120px,2\.5fr\)\]/.test(stageTag) &&
-    /\bh-full\b/.test(stageTag)
+    /\babsolute\b/.test(stageTag) &&
+    /\bflex\b/.test(stageTag) &&
+    /\bflex-col\b/.test(stageTag) &&
+    /inset-x-gutter-lg/.test(stageTag) &&
+    /bottom-gutter-md/.test(stageTag)
   ) {
-    ok('字幕ステージは 5 スロット固定（履歴 4 等分 + 現在行 2.5 倍・最低 120px）');
+    ok('字幕ステージは absolute（高さを持たず、内容で画面が伸びない）');
   } else {
     ng(
-      '字幕ステージの行',
-      '#subtitle-stage に grid grid-rows-[repeat(4,minmax(0,1fr))_minmax(120px,2.5fr)] h-full を付ける'
+      '字幕ステージの置き方',
+      '#subtitle-stage は absolute inset-x-gutter-lg top-gutter-md bottom-gutter-md flex flex-col にする'
     );
   }
 }
 
-// フレーム自体が伸び縮みしないこと: main は高さを持ち、溢れを切る
+// フレーム自体が伸び縮みしないこと: main は高さを持ち、溢れを切る（絶対配置の基準）。
+// min-h は「潰れすぎない」ための床で、小さくしないと 320×568 のような小型端末
+// （PR バッジ + 4 人の混雑時）で合計が画面を超えてページにスクロールが出る。
 const mainTag = html.match(/<main class="([^"]*)"[^>]*aria-live="polite"/)?.[1] || '';
-if (/\boverflow-hidden\b/.test(mainTag) && /min-h-\[340px\]/.test(mainTag)) {
-  ok('字幕ステージの高さは内容に依存しない（min-h-340px + overflow-hidden）');
+if (/\boverflow-hidden\b/.test(mainTag) && /min-h-\[120px\]/.test(mainTag) && /\bflex-1\b/.test(mainTag)) {
+  ok('字幕の枠は内容に依存しない（flex-1 + min-h-120px + overflow-hidden）');
 } else {
-  ng('字幕ステージの高さ', '<main> に min-h-[340px] overflow-hidden を付ける');
+  ng('字幕の枠の高さ', '<main> は flex-1 min-h-[120px] overflow-hidden にする（小画面でスクロールを出さない）');
 }
 
-if (/const HISTORY_SLOTS = 4;/.test(appSource)) ok('字幕は現在行 + 履歴 4 行（計 5 行）を保持する');
-else ng('字幕履歴の上限', 'app.js の HISTORY_SLOTS を 4 にする');
-
-if (/\bHISTORY_LIMIT\b/.test(appSource)) {
-  ng('古い履歴上限の残骸', 'app.js に HISTORY_LIMIT を残さない（HISTORY_SLOTS に統一）');
+if (/\brelative\b/.test(mainTag)) {
+  ok('main は relative（字幕ステージの基準位置）');
 } else {
-  ok('履歴上限の定数は HISTORY_SLOTS に統一されている');
+  ng('main の位置指定', '<main> は relative にする（字幕ステージが absolute のため）');
 }
 
-if (/Array\.from\(\{ length: HISTORY_SLOTS \}/.test(appSource)) {
-  ok('履歴は空きも含めて常に 4 スロットを描く（行が動かない）');
+// 着席画面は高さを画面（100svh）に固定する。min-h だけだと字幕の内容で
+// セクションが伸び、ページにスクロールが出る。
+const seatedTag = html.match(/<section id="state-seated" class="([^"]*)"/)?.[1] || '';
+if (/h-\[100svh\]/.test(seatedTag)) {
+  ok('着席画面は 100svh に固定（内容でページが伸びない）');
 } else {
-  ng('履歴の描画', 'renderHistory() は Array.from({ length: HISTORY_SLOTS }) で 4 行を描く');
+  ng('着席画面の高さ', '#state-seated に h-[100svh]（デスクトップは sm:h-auto）を付ける');
+}
+
+// 履歴は「最新の 1 行＋枠に収まるだけ」。4 行固定に戻すと、縦に空いたスペースが
+// 使われないままになる（＝ユーザーの「スペースを最大限使う」要望に反する）。
+const historyMaxRows = Number(appSource.match(/const HISTORY_MAX_ROWS = (\d+);/)?.[1] || 0);
+if (historyMaxRows >= 8) ok(`字幕の履歴は枠に収まるだけ積む（HISTORY_MAX_ROWS=${historyMaxRows}）`);
+else ng('字幕履歴の上限', 'app.js の HISTORY_MAX_ROWS を 8 以上にする（4 行固定に戻さない）');
+
+// 表示は「最新が一番上」。state.history は古い→新しい順に溜めているので、描くときに反転する。
+if (/state\.history\.slice\(\)\.reverse\(\)/.test(appSource)) {
+  ok('履歴は最新を一番上に描く（新しい順に下へ積む）');
+} else {
+  ng('履歴の並び', 'renderHistory() は state.history.slice().reverse() で最新を先頭に描く');
+}
+
+// 保持している行を全部描く（固定スロットぶんだけ描くと、下が空いたままになる）
+if (/subtitleHistory\.innerHTML = rows\s*\.map\(/.test(appSource)) {
+  ok('履歴は保持している行を全部描く（＝空いた高さいっぱいまで下へ伸びる）');
+} else {
+  ng('履歴の描画', 'renderHistory() は rows.map(...) で保持している行をすべて描く');
+}
+
+// 濃さは「上（新しい）ほど濃く、下（古い）ほど薄い」＝単調減少（下限つき）。
+const opacityTop = Number(appSource.match(/const HISTORY_OPACITY_TOP = ([\d.]+);/)?.[1] || 0);
+const opacityStep = Number(appSource.match(/const HISTORY_OPACITY_STEP = ([\d.]+);/)?.[1] || 0);
+const opacityFloor = Number(appSource.match(/const HISTORY_OPACITY_FLOOR = ([\d.]+);/)?.[1] || 0);
+if (opacityTop > 0 && opacityStep > 0 && opacityFloor > 0 && opacityTop > opacityFloor) {
+  ok('履歴の濃さは上（新しい）ほど濃い（下限つきの単調減少）');
+} else {
+  ng('履歴の濃さ', 'HISTORY_OPACITY_TOP / _STEP / _FLOOR を置き、下へ行くほど薄く（下限あり）にする');
+}
+
+if (/\bHISTORY_SLOTS\b|\bHISTORY_LIMIT\b|\bHISTORY_OPACITY\b/.test(appSource)) {
+  ng('古い履歴定数の残骸', 'app.js に HISTORY_SLOTS / HISTORY_LIMIT / HISTORY_OPACITY を残さない');
+} else {
+  ok('履歴の定数は HISTORY_MAX_ROWS と濃さの 3 定数に統一されている');
 }
 
 // 履歴は innerHTML を写さず、名前と本文から小さめ（13px・最大2行）に描き直す。
@@ -149,19 +199,25 @@ if (/\bid="val-ambience"[^>]*>30</.test(html)) {
 
 const roster = html.indexOf('id="table-roster-section"');
 const controls = html.indexOf('id="seated-controls"');
+const headerClose = html.indexOf('</header>');
+const prBanner = html.indexOf('id="pr-banner"');
 
-if (mainClose >= 0 && roster > mainClose) ok('roster は main の外（会話ログの下）');
-else ng('roster の位置', 'roster は </main> の後ろに置く');
+// 「隣のテーブル」はヘッダーの直下（main の外）。誰が座っているかを最初に示し、
+// その下へ会話を流す（下に置くと最新の会話の真上に来て、ログが分断される）。
+if (headerClose >= 0 && roster > headerClose && roster < mainOpen) ok('roster はヘッダーの直下（main の外）');
+else ng('roster の位置', '#table-roster-section は </header> の直後に置く');
 
-if (roster >= 0 && controls > roster) ok('roster は音声コントロールの直上');
+if (roster >= 0 && roster < mainOpen) ok('roster は字幕より上');
+else ng('roster と字幕の順序', 'roster < main（字幕）の順にする');
+
+if (prBanner < 0 || (roster < prBanner && prBanner < mainOpen)) ok('PR バッジは roster の下・字幕の上');
+else ng('PR バッジの位置', '#pr-banner は roster と main の間に置く');
+
+if (roster >= 0 && controls > roster) ok('roster は音声コントロールより上');
 else ng('roster とフッターの順序', 'roster < #seated-controls の順にする');
 
 if (!/<!--\s*Subtle Divider\s*-->/.test(html)) ok('重複した区切り線は無い');
 else ng('区切り線', '会話ログを分断する Subtle Divider を残さない');
-
-const rosterBeforeMain = html.indexOf('id="table-roster-section"') < mainOpen;
-if (!rosterBeforeMain) ok('roster は上部ヘッダー側に残っていない');
-else ng('roster の残置', 'main の外（ヘッダー側）にも roster がある');
 
 // 再生画面の運営ロゴは中央に置く（スマホで右端に寄ると窮屈に見える）
 const seatedStart = html.indexOf('id="state-seated"');

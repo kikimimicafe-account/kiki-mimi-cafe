@@ -128,6 +128,43 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
       animation: fadeSlideUp 450ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
     }
 
+    /*
+     * 字幕の履歴は最新から下へ積み重ねるので、枠に収まらない古い行は下端で
+     * フェードさせて切る（スロットを潰すと文字が半端に見切れてしまう）。
+     */
+    #subtitle-history {
+      -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 20px), transparent);
+      mask-image: linear-gradient(to bottom, #000 calc(100% - 20px), transparent);
+    }
+
+    /*
+     * 字幕ステージは高さが確定している（absolute + inset で上下を固定）ので、
+     * 自分自身をコンテナとして「残りの高さ」を測れる。
+     * 最新行だけで枠が埋まってしまう画面（小型端末 / PR バッジ + 4 人などの
+     * 混雑時）では、履歴を潰して幽霊のような 1 行を見せるより、履歴ごと畳む。
+     */
+    #subtitle-stage {
+      container-type: size;
+      container-name: subtitle-stage;
+    }
+
+    @container subtitle-stage (max-height: 239px) {
+      #subtitle-history {
+        display: none;
+      }
+    }
+
+    /*
+     * ここまで狭いと（320×568 + PR バッジ + 4 人など）最新行すら入りきらない。
+     * 行の途中で切れるより、一段小さい字に畳んで最後まで読めるようにする。
+     */
+    @container subtitle-stage (max-height: 159px) {
+      #subtitle-current p {
+        font-size: 15px;
+        line-height: 21px;
+      }
+    }
+
     @keyframes softPulse {
       0%, 100% { opacity: 1; }
       50% { opacity: 0.35; }
@@ -268,7 +305,7 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
       <!-- ========================================================= -->
       <!-- STATE 2: 着席中（再生画面 / Seated Radio Screen）          -->
       <!-- ========================================================= -->
-      <section id="state-seated" class="hidden flex-1 flex flex-col justify-between transition-opacity duration-surface-enter ease-surface-enter">
+      <section id="state-seated" class="hidden flex-1 h-[100svh] sm:h-auto flex flex-col justify-between transition-opacity duration-surface-enter ease-surface-enter">
 
         <!-- Header -->
         <header class="flex items-center justify-between px-gutter-lg pt-gutter-md pb-gutter-sm border-b border-outline-variant/25">
@@ -295,45 +332,8 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
           </div>
         </header>
 
-        <!-- Conditional PR Banner (Hidden by default, shown only during sponsor slot) -->
-        <div id="pr-banner" class="hidden px-gutter-lg pt-gutter-md flex justify-center">
-          <span data-component-id="badge-pr" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-surface-container-low border border-outline-variant/40 text-on-surface-variant">
-            <span id="pr-banner-text" data-design-text-token="label-md" class="font-label text-label-md">PR: 琥珀堂珈琲店 提供</span>
-          </span>
-        </div>
-
-        <!-- Real-time Overheard Subtitle Stage -->
-        <!-- 5 スロット固定（履歴 4 + 現在行）。履歴は等分、現在行はその 2.5 倍（最低 120px）で
-             17px のセリフが 3 行まで入る。行数・行の長さ、履歴の件数でスロットの高さは
-             変わらないので、100svh の枠が伸び縮みしない。 -->
-        <main class="relative flex-1 min-h-[340px] px-gutter-lg py-gutter-md overflow-hidden" aria-live="polite">
-          <!-- 消音中の帯（ミュート中だけ字幕の一番上に重ねる。押すと音が戻る）
-               高さを持たない絶対配置にして、出し入れで字幕の枠が動かないようにする -->
-          <div id="mute-banner" class="hidden absolute inset-x-0 top-0 z-10 px-gutter-lg pt-gutter-md">
-            <button id="mute-banner-btn" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="w-full inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-sm border border-primary bg-primary text-on-primary font-label text-label-md transition-colors duration-state-change ease-state-change hover:bg-secondary active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
-              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">volume_off</span>
-              <span data-design-text-token="label-md">消音中です ・ タップで音を出します</span>
-            </button>
-          </div>
-
-          <div id="subtitle-stage" class="h-full min-h-0 grid grid-rows-[repeat(4,minmax(0,1fr))_minmax(120px,2.5fr)] gap-gutter-xs">
-            <!-- Faded Stream History (previous utterances / SFX)。JS が常に 4 スロットを描く
-                 （上＝古い / 下＝新しい）。空きスロットも高さを保つので行が動かない -->
-            <div id="subtitle-history" class="row-span-4 min-h-0 grid grid-rows-4 gap-gutter-xs overflow-hidden" aria-hidden="true">
-              <!-- Populated dynamically by JS -->
-            </div>
-
-            <!-- Current Active Line or Sound Effect -->
-            <div id="subtitle-current" class="row-span-1 min-h-0 flex flex-col justify-center overflow-hidden">
-              <p class="font-body text-body-sm text-outline italic text-center" data-design-text-token="body-sm">
-                * 隣の席の気配に耳を澄ませています *
-              </p>
-            </div>
-          </div>
-        </main>
-
-        <!-- 隣のテーブルの着席メンバー（会話ログの下・フッターの真上に固定） -->
-        <section id="table-roster-section" aria-label="隣のテーブルの着席メンバー" aria-live="off" class="hidden flex-col gap-gutter-xs px-gutter-lg pb-gutter-sm">
+        <!-- 隣のテーブルの着席メンバー（ヘッダーの直下。最新の会話はこの下へ流す） -->
+        <section id="table-roster-section" aria-label="隣のテーブルの着席メンバー" aria-live="off" class="hidden flex-col gap-gutter-xs px-gutter-lg pt-gutter-sm pb-gutter-xs">
           <div class="flex items-center justify-between">
             <span class="font-label text-label-sm text-outline" data-design-text-token="label-sm">隣のテーブル</span>
             <span id="cast-count-label" class="font-mono text-mono-sm text-outline tabular-nums" data-design-text-token="mono-sm"></span>
@@ -342,6 +342,48 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
             <!-- Populated dynamically by JS（最大4名を 2行2列で表示） -->
           </div>
         </section>
+
+        <!-- Conditional PR Banner (Hidden by default, shown only during sponsor slot) -->
+        <div id="pr-banner" class="hidden px-gutter-lg pt-gutter-md flex justify-center">
+          <span data-component-id="badge-pr" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-surface-container-low border border-outline-variant/40 text-on-surface-variant">
+            <span id="pr-banner-text" data-design-text-token="label-md" class="font-label text-label-md">PR: 琥珀堂珈琲店 提供</span>
+          </span>
+        </div>
+
+        <!-- Real-time Overheard Subtitle Stage -->
+        <!-- 最新のセリフをヘッダー（隣のテーブル）の直下に置き、古い行ほど下へ積み重ねる。
+             字幕の枠は absolute で高さを持たないので、行数・行の長さが変わっても
+             100svh の枠は伸び縮みしない（スクロールも出ない）。 -->
+        <main class="relative flex-1 min-h-[120px] sm:min-h-[280px] overflow-hidden" aria-live="polite">
+          <!-- 消音中の帯（ミュート中だけ字幕の一番下＝いちばん古い行に重ねる。押すと音が戻る）
+               最新のセリフを隠さないよう下端に置き、高さを持たない絶対配置にして
+               出し入れで字幕の枠が動かないようにする -->
+          <div id="mute-banner" class="hidden absolute inset-x-0 bottom-0 z-10 px-gutter-lg pb-gutter-md">
+            <button id="mute-banner-btn" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="w-full inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-sm border border-primary bg-primary text-on-primary font-label text-label-md transition-colors duration-state-change ease-state-change hover:bg-secondary active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">volume_off</span>
+              <span data-design-text-token="label-md">消音中です ・ タップで音を出します</span>
+            </button>
+          </div>
+
+          <!-- 字幕の枠は absolute にして親の高さに影響させない（セリフが長くても画面が伸びない） -->
+          <div id="subtitle-stage" class="absolute inset-x-gutter-lg top-gutter-md bottom-gutter-md flex flex-col gap-gutter-xs">
+            <!-- 最新の行（Current Active Line or Sound Effect）。いちばん上に置き、
+                 その下へ古い行を積んでいく（隣のテーブル → 最新 → 履歴の順） -->
+            <div id="subtitle-current" class="shrink-0 max-h-full flex flex-col justify-center overflow-hidden">
+              <p class="font-body text-body-sm text-outline italic text-center" data-design-text-token="body-sm">
+                * 隣の席の気配に耳を澄ませています *
+              </p>
+            </div>
+
+            <!-- Faded Stream History (previous utterances / SFX)。JS が新しい順に描く
+                 （上＝新しい / 下＝古い）。行は内容の高さで下へ積み、空いた高さいっぱいまで
+                 伸ばす。枠に収まらない古い行は下端でフェードさせて切る（行を潰さない＝
+                 文字が見切れない） -->
+            <div id="subtitle-history" class="flex-1 min-h-0 flex flex-col gap-gutter-xs overflow-hidden" aria-hidden="true">
+              <!-- Populated dynamically by JS -->
+            </div>
+          </div>
+        </main>
 
         <!-- Bottom Fixed Sound Control Panel & Credits -->
         <div id="seated-controls" class="bg-surface-container border-t border-outline-variant/40 px-gutter-lg pt-gutter-sm pb-gutter-sm flex flex-col gap-gutter-sm">
