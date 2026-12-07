@@ -18,6 +18,15 @@ import fs from 'node:fs';
 
 const ROOT = new URL('..', import.meta.url);
 const read = (rel) => fs.readFileSync(new URL(rel, ROOT), 'utf8').replace(/\r\n/g, '\n');
+// seed/ は実データ（プロンプト本文）を含むため Git 管理外。CI には存在しない。
+const readIfExists = (rel) => {
+  try {
+    return read(rel);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return null;
+    throw error;
+  }
+};
 
 let failed = 0;
 const ok = (label, extra = '') => console.log(`[OK] ${label}${extra ? ' = ' + extra : ''}`);
@@ -144,23 +153,34 @@ for (const group of ['INDOOR_SFX', 'BACKGROUND_SFX', 'ACTION_SFX', 'EXIT_SFX']) 
   if (unknown.length) ng(`${group} に未定義の効果音キー`, unknown.join(', '));
 }
 
-// seed/seed.sql の base_prompt に載っているキー一覧
-const seedLine = read('seed/seed.sql')
-  .split('\n')
-  .find((line) => line.includes('se の sound は次のキーだけを使う'));
-const seedKeys = seedLine
-  ? seedLine.split(':').slice(1).join(':').trim().split(',').map((key) => key.trim()).filter(Boolean)
-  : [];
-if (!seedKeys.length) {
+// seed/seed.sql の base_prompt に載っているキー一覧（実データは Git 管理外なので、
+// ローカルにあるときだけ突き合わせる。CI には置かれていない）
+const seedSql = readIfExists('seed/seed.sql');
+const seedLine = seedSql
+  ? seedSql.split('\n').find((line) => line.includes('se の sound は次のキーだけを使う'))
+  : '';
+if (seedSql === null) {
+  ok('seed/seed.sql は Git 管理外のためスキップ', 'D1 の base_prompt は実行時に /internal/next-slot-config 経由');
+} else if (!seedLine) {
   ng('seed/seed.sql の効果音キー一覧を読めない', '「se の sound は次のキーだけを使う」の行');
-} else if (same(sorted(seedKeys), sorted(tsKeys))) {
-  ok('seed/seed.sql のキー一覧が SFX_KEYS と一致', `${seedKeys.length} キー`);
 } else {
-  ng(
-    'seed/seed.sql のキー一覧が SFX_KEYS とずれている',
-    `seed のみ: ${seedKeys.filter((key) => !tsKeys.includes(key)).join(',') || 'なし'} / ` +
-      `SFX_KEYS のみ: ${tsKeys.filter((key) => !seedKeys.includes(key)).join(',') || 'なし'}`
-  );
+  const seedKeys = seedLine
+    .split(':')
+    .slice(1)
+    .join(':')
+    .trim()
+    .split(',')
+    .map((key) => key.trim())
+    .filter(Boolean);
+  if (same(sorted(seedKeys), sorted(tsKeys))) {
+    ok('seed/seed.sql のキー一覧が SFX_KEYS と一致', `${seedKeys.length} キー`);
+  } else {
+    ng(
+      'seed/seed.sql のキー一覧が SFX_KEYS とずれている',
+      `seed のみ: ${seedKeys.filter((key) => !tsKeys.includes(key)).join(',') || 'なし'} / ` +
+        `SFX_KEYS のみ: ${tsKeys.filter((key) => !seedKeys.includes(key)).join(',') || 'なし'}`
+    );
+  }
 }
 
 // 廃止キーがプロンプト・検証・契約に残っていないこと（コメント中の言及は除く）
@@ -168,8 +188,8 @@ const stale = [
   ['scripts/generate.py', generatePy],
   ['scripts/validate_meta.py', validatePy],
   ['functions/_lib/sfx.ts', read('functions/_lib/sfx.ts')],
-  ['seed/seed.sql', read('seed/seed.sql')],
   ['functions/internal/next-slot-config.ts', read('functions/internal/next-slot-config.ts')],
+  ['seed/seed.sql', seedSql || ''],
 ].filter(([, source]) => /['"]cup_clink['"]/.test(source));
 if (stale.length) ng('廃止した cup_clink の参照が残っている', stale.map(([name]) => name).join(', '));
 else ok('廃止キー cup_clink の参照なし');
