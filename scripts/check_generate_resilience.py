@@ -138,6 +138,58 @@ def main() -> int:
         (0.0, 2819.0),
     )
 
+    # 1 範囲が JSON エラーでも、成功した範囲を捨てずにその範囲だけ作り直す
+    original_call = generate.call_gemini
+    calls = []
+
+    def flaky_call(prompt: str, model: str, api_key: str) -> dict:
+        calls.append(prompt)
+        if "【JSON の再指示】" not in prompt and "全 4 範囲中の 2/4" in prompt:
+            raise generate.GenerateError("gemini_invalid_json", "truncated")
+        return {
+            "sceneNote": "お昼のカフェ",
+            "cast": ["calm_woman"],
+            "attributes": {"calm_woman": "落ち着いた女性"},
+            "lines": [
+                {"t": index, "speaker_id": "calm_woman", "text": "……。"}
+                for index in range(120)
+            ],
+            "se": [],
+        }
+
+    try:
+        generate.call_gemini = flaky_call  # type: ignore[assignment]
+        raw = generate.generate_raw_meta("prompt", "model", "key", 3600)
+    finally:
+        generate.call_gemini = original_call  # type: ignore[assignment]
+    check("chunk failure keeps others", len(raw["lines"]), 480)
+    check("chunk failure retries only one", len(calls), 5)
+    check(
+        "chunk failure retry prompt",
+        sum(1 for prompt in calls if "【JSON の再指示】" in prompt),
+        1,
+    )
+
+    # 途中で切れた JSON は call_gemini 内でやり直す（1 回目で諦めない）
+    original_http = generate.http_json
+    original_sleep = generate.time.sleep
+    responses = [
+        {"candidates": [{"content": {"parts": [{"text": '{"lines": ['}]}}]},
+        {"candidates": [{"content": {"parts": [{"text": '{"lines": []}'}]}}]},
+    ]
+
+    def fake_http(*args, **kwargs) -> dict:
+        return responses.pop(0)
+
+    try:
+        generate.http_json = fake_http  # type: ignore[assignment]
+        generate.time.sleep = lambda _seconds: None  # type: ignore[assignment]
+        parsed = generate.call_gemini("prompt", "model", "key")
+    finally:
+        generate.http_json = original_http  # type: ignore[assignment]
+        generate.time.sleep = original_sleep  # type: ignore[assignment]
+    check("invalid json retried", parsed, {"lines": []})
+
     if failed:
         print(f"結果: NG（{failed} 件）")
         return 1

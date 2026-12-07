@@ -752,7 +752,7 @@ def generate_raw_meta(
     if len(windows) <= 1:
         return call_gemini(prompt + extra_hint, model, api_key)
 
-    parts: list[dict] = []
+    parts: list[dict | None] = []
     for index, (start, end) in enumerate(windows, 1):
         part_prompt = (
             prompt
@@ -767,11 +767,14 @@ def generate_raw_meta(
         except GenerateError as err:
             if err.code in ("gemini_unauthorized", "gemini_model_not_found"):
                 raise
+            # 1 範囲の失敗で、成功した他の範囲まで捨てない（1 回の生成は行数が
+            # 28 行まで落ちることがあり、かえって無音の枠になる）。
             print(
                 f"[WARN] gemini chunk={index}/{len(windows)} 失敗（{err.code}）。"
-                "1 回の生成へ切り替えます"
+                "この範囲だけ後で作り直します"
             )
-            return call_gemini(prompt + extra_hint, model, api_key)
+            parts.append(None)
+            continue
 
         # 範囲ごとの行数が足りないまま merge すると、全体では「ほぼ無音」になる。
         # 全体を作り直す前に、その範囲だけ 1 回だけ増やし直す（Gemini 呼び出しを節約）。
@@ -805,7 +808,43 @@ def generate_raw_meta(
             )
         parts.append(raw)
         print(f"[INFO] gemini chunk={index}/{len(windows)} t={start:.0f}-{end:.0f} OK")
-    return merge_chunks(parts, windows)
+
+    # 失敗した範囲だけを、成功した範囲を保ったまま 1 回ずつ作り直す。
+    if any(part is None for part in parts):
+        for offset, part in enumerate(parts):
+            if part is not None:
+                continue
+            index = offset + 1
+            start, end = windows[offset]
+            retry_prompt = (
+                prompt
+                + "\n\n"
+                + timeline_hint(duration, start, end)
+                + "\n\n"
+                + chunk_hint(index, len(windows), start, end)
+                + extra_hint
+                + "\n\n【JSON の再指示】\n"
+                + "- 前回の応答は JSON として読めませんでした。説明やコードフェンスを付けず、"
+                + '{"sceneNote":...,"cast":...,"attributes":...,"lines":[...],"se":[...]} だけを返す。\n'
+                + f"- lines は {density_target(end - start)[0]} 行以上。t は {start:.0f}〜{end:.0f} 秒。"
+            )
+            try:
+                parts[offset] = call_gemini(retry_prompt, model, api_key)
+                print(f"[INFO] gemini chunk={index}/{len(windows)} 再生成 OK")
+            except GenerateError as err:
+                if err.code in ("gemini_unauthorized", "gemini_model_not_found"):
+                    raise
+                print(
+                    f"[WARN] gemini chunk={index}/{len(windows)} の再生成に失敗（{err.code}）。"
+                    "この範囲は空のまま続けます"
+                )
+                parts[offset] = {"lines": [], "se": []}
+
+    if not any(part and (part.get("lines") or part.get("se")) for part in parts):
+        # 全範囲が失敗したときだけ、従来どおり 1 回の生成へ切り替える。
+        print("[WARN] 全範囲の生成に失敗したため、1 回の生成へ切り替えます")
+        return call_gemini(prompt + extra_hint, model, api_key)
+    return merge_chunks([part or {} for part in parts], windows)
 
 
 def season_hint(season: dict) -> str:
@@ -1225,11 +1264,10 @@ def call_gemini(prompt: str, model: str, api_key: str, retries: int = 3) -> dict
         },
     }
     headers = {"x-goog-api-key": api_key}
-    data: dict = {}
+    last_error: GenerateError | None = None
     for attempt in range(1, retries + 1):
         try:
             data = http_json(url, method="POST", payload=payload, headers=headers, timeout=900.0)
-            break
         except ApiError as err:
             if err.status in (401, 403):
                 raise GenerateError("gemini_unauthorized", "GEMINI_API_KEY が拒否されました") from None
@@ -1238,18 +1276,36 @@ def call_gemini(prompt: str, model: str, api_key: str, retries: int = 3) -> dict
                     "gemini_model_not_found",
                     f"GEMINI_MODEL={model} が見つかりません（{err.detail[:200]}）",
                 ) from None
+            last_error = GenerateError(f"gemini_http_{err.status}", err.detail)
             if err.status not in (429, 500, 502, 503, 504) or attempt == retries:
-                raise GenerateError(f"gemini_http_{err.status}", err.detail) from None
+                raise last_error from None
             time.sleep(5 * attempt)
-        except GenerateError:
+            continue
+        except GenerateError as err:
+            last_error = err
             if attempt == retries:
                 raise
             time.sleep(5 * attempt)
+            continue
 
-    text = extract_gemini_text(data)
-    if not text:
-        raise GenerateError("gemini_empty", "応答が空でした")
-    return parse_json_object(text)
+        text = extract_gemini_text(data)
+        if not text:
+            last_error = GenerateError("gemini_empty", "応答が空でした")
+            if attempt == retries:
+                raise last_error
+            time.sleep(3 * attempt)
+            continue
+        try:
+            return parse_json_object(text)
+        except GenerateError as err:
+            # 応答が途中で切れて JSON として読めないことがある（15 分チャンクで実測）。
+            # 同じプロンプトでやり直すと通ることが多いので、HTTP エラーと同じ回数だけ試す。
+            last_error = err
+            if attempt == retries:
+                raise
+            time.sleep(3 * attempt)
+
+    raise last_error or GenerateError("gemini_failed")
 
 
 def list_gemini_models(api_key: str) -> list[str]:
