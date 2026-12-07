@@ -141,6 +141,25 @@ def load_sound_keys() -> set[str]:
     return keys
 
 
+def load_sfx_aliases() -> dict[str, str]:
+    """audio-engine.js の SFX_ALIASES（廃止キー → 現行キー）を読む。
+
+    配信済みの枠には廃止キー（例: cup_clink）が残っている。フロントは alias で
+    鳴らすため、検証では **エラーにせず警告** にして生成を止めない。
+    """
+    try:
+        text = ENGINE_PATH.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    block = re.search(r"const SFX_ALIASES\s*=\s*\{(.*?)\};", text, re.S)
+    if not block:
+        return {}
+    return {
+        matched.group(1): matched.group(2)
+        for matched in re.finditer(r"([A-Za-z0-9_]+)\s*:\s*'([^']+)'", block.group(1))
+    }
+
+
 def parse_ng_words(args: argparse.Namespace) -> list[str]:
     raw = ""
     if args.ng_words_file:
@@ -353,6 +372,7 @@ def main() -> int:
 
     # --- se -----------------------------------------------------------
     sound_keys = set(args.sound_keys or []) or load_sound_keys()
+    sfx_aliases = load_sfx_aliases()
     se = meta.get("se")
     if not isinstance(se, list):
         errors.append("se が配列ではありません")
@@ -366,7 +386,14 @@ def main() -> int:
         if not isinstance(sound, str) or not sound.strip():
             errors.append(f"se[{index}] の sound が空です")
         elif sound_keys and sound not in sound_keys:
-            errors.append(f"se[{index}] の sound（{sound}）が未定義です（有効: {', '.join(sorted(sound_keys))}）")
+            alias = sfx_aliases.get(sound)
+            if alias and alias in sound_keys:
+                warnings.append(
+                    f"se[{index}] の sound（{sound}）は廃止キーです"
+                    f"（{alias} として鳴ります）。台本は {alias} に直す"
+                )
+            else:
+                errors.append(f"se[{index}] の sound（{sound}）が未定義です（有効: {', '.join(sorted(sound_keys))}）")
         if not 0 <= t <= duration:
             errors.append(f"se[{index}] の t（{t}）が枠外です（0〜{duration:.0f} 秒）")
 

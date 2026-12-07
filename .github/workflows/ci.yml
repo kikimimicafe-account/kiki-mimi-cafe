@@ -200,6 +200,9 @@ jobs:
               {"t": 20.0, "speaker_id": "young_man", "text": "……うん。"},
               {"t": 30.0, "speaker_id": "young_man", "text": "……そうか。"},
           ]
+          # 廃止キー（cup_clink）は alias で鳴るため警告（exit 0）
+          legacy = json.loads(json.dumps(good))
+          legacy["se"] = [{"t": 30.2, "sound": "cup_clink", "label": "グラスが触れ合う音"}]
           # sceneNote の定番の言い回し: 警告
           season = json.loads(json.dumps(good))
           season["sceneNote"] = "冬の朝の静かなカフェで、温かい飲み物を片手に話しています"
@@ -212,6 +215,7 @@ jobs:
           (tmp / "gender.json").write_text(json.dumps(gender, ensure_ascii=False), encoding="utf-8")
           (tmp / "phone.json").write_text(json.dumps(phone, ensure_ascii=False), encoding="utf-8")
           (tmp / "season.json").write_text(json.dumps(season, ensure_ascii=False), encoding="utf-8")
+          (tmp / "legacy.json").write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
 
           good_code = subprocess.run([sys.executable, "scripts/validate_meta.py", "--meta", str(tmp / "good.json")]).returncode
           bad_code = subprocess.run([sys.executable, "scripts/validate_meta.py", "--meta", str(tmp / "bad.json")]).returncode
@@ -237,9 +241,13 @@ jobs:
               [sys.executable, "scripts/validate_meta.py", "--meta", str(tmp / "season.json")],
               capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
           )
+          legacy_run = subprocess.run(
+              [sys.executable, "scripts/validate_meta.py", "--meta", str(tmp / "legacy.json")],
+              capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+          )
 
           print(f"good={good_code} bad={bad_code} gender={gender_run.returncode} gender_strict={gender_strict}")
-          print(f"phone={phone_run.returncode} phone_strict={phone_strict} season={season_run.returncode}")
+          print(f"phone={phone_run.returncode} phone_strict={phone_strict} season={season_run.returncode} legacy={legacy_run.returncode}")
           if good_code != 0 or bad_code != 1:
               sys.exit("validate_meta.py の終了コードが想定と違います（good=0 / bad=1 期待）")
           if gender_run.returncode != 0 or "male" not in gender_run.stdout:
@@ -252,4 +260,6 @@ jobs:
               sys.exit("--strict で通話手がかり不足が NG になっていません")
           if season_run.returncode != 0 or "定番の言い回し" not in season_run.stdout:
               sys.exit("sceneNote の定番の言い回しが警告として出ていません")
+          if legacy_run.returncode != 0 or "廃止キー" not in legacy_run.stdout:
+              sys.exit("廃止キー（cup_clink）が警告として扱われていません")
           PY
