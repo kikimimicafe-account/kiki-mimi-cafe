@@ -172,6 +172,22 @@ if (/line-clamp-2/.test(appSource)) {
   ng('履歴の行数', 'historyHtml() で line-clamp-2 を付ける');
 }
 
+// 履歴の行は「属性ラベル（10px）：本文（13px）」。そのままだと一文に見えるため、
+// ラベルの直後を全角コロンで区切る（本文が折り返しても対応が崩れないようラベル側に付ける）。
+{
+  const historyFn = appSource.match(/function historyHtml\(entry\) \{([\s\S]*?)\n {2}\}/)?.[1] || '';
+  if (/entry\.speaker[\s\S]{0,160}：/.test(historyFn)) {
+    ok('履歴の行は属性ラベルと本文を「：」で区切る');
+  } else {
+    ng('履歴の区切り', 'historyHtml() で `${escapeHtml(entry.speaker)}：` のように全角コロンで区切る');
+  }
+  if (/line-clamp-2[^`]*\$\{escapeHtml\(entry\.text/.test(historyFn)) {
+    ok('履歴の本文は折り返し2行まで（ラベルのコロンは本文の外）');
+  } else {
+    ng('履歴の本文', 'historyHtml() は本文を line-clamp-2 の <p> に分けて描く');
+  }
+}
+
 if (/const AMBIENCE_VOLUME_DEFAULT = 30;/.test(appSource)) {
   ok('環境音・効果音の既定値は 30%（イヤホン基準）');
 } else {

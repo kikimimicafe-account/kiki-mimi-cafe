@@ -782,8 +782,12 @@
     if (entry.type === 'sfx') {
       return `<p class="font-body text-[13px] leading-[19px] text-outline italic text-center line-clamp-2">* ${escapeHtml(entry.text || '')} *</p>`;
     }
+    // 属性ラベル（話者名）と本文の境目が分かるよう、ラベルの直後を全角コロン「：」で
+    // 区切る（10px のラベルと 13px の本文が並ぶと、そのままだと一文に見えてしまう）。
+    // 区切りはラベル側に付けるので、本文が 2 行に折り返しても対応は崩れない。
+    const label = entry.speaker ? `${escapeHtml(entry.speaker)}：` : '';
     return `<div class="flex items-baseline gap-gutter-xs">
-      <span class="font-label text-[10px] leading-[14px] text-outline tracking-wide shrink-0">${escapeHtml(entry.speaker || '')}</span>
+      <span class="font-label text-[10px] leading-[14px] text-outline tracking-wide shrink-0">${label}</span>
       <p class="font-body text-[13px] leading-[19px] text-outline text-pretty line-clamp-2 min-w-0">${escapeHtml(entry.text || '')}</p>
     </div>`;
   }
