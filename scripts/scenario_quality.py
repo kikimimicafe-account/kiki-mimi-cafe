@@ -125,6 +125,15 @@ DEFAULT_READINGS: dict[str, str] = {
     "後味": "アトアジ",
     "口当たり": "クチアタリ",
     "行方": "ユクエ",
+    # 「行」は単独だと「くだり」と読まれる（「行こっか」→「くだりこっか」）。
+    # 「銀行」など他の「行」を巻き込まないよう、活用形をまるごと固定する。
+    # 長い語から一致するので「行こう」と「行こ」は併記してよい。
+    "行こっか": "イコッカ",
+    "行こうか": "イコウカ",
+    "行っとく": "イットク",
+    "行っとこ": "イットコ",
+    "行こう": "イコウ",
+    "行こ": "イコ",
     "眼鏡": "メガネ",
     "足元": "アシモト",
     "手袋": "テブクロ",
@@ -201,6 +210,289 @@ def apply_readings(text: str, readings: dict[str, str] | None = None) -> str:
         return text
     pattern = re.compile("|".join(re.escape(key) for key in keys))
     return pattern.sub(lambda matched: readings[matched.group(0)], text)
+
+
+# ---------------------------------------------------------------
+# セリフの整形（括弧書きの演出・「……」の連続）
+# ---------------------------------------------------------------
+# 字幕と TTS の両方から落とす括弧書き。朗読用の読み（積読（つんどく））や
+# 笑い（（笑））、演出（（ドアが開く））がそのまま音声になるのを防ぐ。
+_PAREN_RE = re.compile(r"[（(][^（）()]{0,80}[）)]")
+_NOTE_RE = re.compile(r"^[※＊*]\s*[^。\n]{0,80}$")
+PAUSE_TEXT_RE = re.compile(r"^[\s…‥。、，．,.・！？!?ー~〜\-—―:;：；「」『』（）()]*$")
+# 「……」だけの行は 1 枠に 10 回まで、かつ連続させない（間を記号で埋めすぎない）。
+PAUSE_LINES_PER_HOUR_MAX = 10
+MAX_CONSECUTIVE_PAUSES = 1
+
+
+def strip_scene_annotations(text: object) -> str:
+    """セリフから括弧書きの演出・読み・笑いを落とす。
+
+    例: 「積読（つんどく）ってやつですね。」→「積読ってやつですね。」
+        「（ドアが開く）」→ 空文字（行ごと落とす）
+    """
+    body = str(text or "")
+    body = _PAREN_RE.sub("", body)
+    body = _NOTE_RE.sub("", body.strip())
+    return re.sub(r"\s+", " ", body).strip(" 　")
+
+
+def is_pause_text(text: object) -> bool:
+    """「……」など、記号だけでできた「間」の行か。"""
+    return bool(PAUSE_TEXT_RE.match(str(text or "")))
+
+
+# 店の外・移動中の描写（聞き手は店内の席にいる）
+OUTSIDE_SCENE_TERMS: tuple[str, ...] = (
+    "外の風",
+    "外は",
+    "外も",
+    "外に出",
+    "店を出",
+    "歩きながら",
+    "街の灯り",
+    "帰り道",
+    "歩いて帰",
+    "信号待ち",
+    "駅まで",
+    "駅前",
+    "夜風",
+)
+
+# 実際には流していない BGM・店内音楽を話題にしない（鳴っている音と食い違う）
+BGM_TERMS: tuple[str, ...] = (
+    "店内のBGM",
+    "店のBGM",
+    "店内音楽",
+    "有線",
+    "音楽が流れ",
+    "曲が流れ",
+)
+
+# 効果音の直前に「その音が話題になる」語。生成後の位置合わせに使う。
+SFX_CUE_TERMS: dict[str, tuple[str, ...]] = {
+    "door_bell": ("ベルが鳴", "チャイムが鳴", "カラン"),
+    "phone_vibrate": ("バイブが鳴", "スマホが震", "通知が鳴", "着信が鳴"),
+    "phone_tap": ("スマホを操作", "スマホをいじ", "画面をタップ", "端末を操作"),
+    "typing": ("キーボードを叩", "キーボードの音", "タイプ音", "パソコンを打"),
+    "cup_put": ("カップを置", "ソーサーに置"),
+    "page_turn": ("ページをめく", "本をめく"),
+    "footsteps": ("足音", "歩き出"),
+}
+
+# ---------------------------------------------------------------
+# 効果音の適否（動作に合わない音は「無音」にする）
+# ---------------------------------------------------------------
+# 左の語が `se[].label`（無ければ前後のセリフ）に出たら、右のキーを期待する。
+# 右が空の動作は**鳴らす音が無い**ので、効果音を置かない（無音にする）。
+#
+# 実測 2026-12-06〜07 のレポートでは「ノートに書き込む音」「スマホを操作する音」が
+# どちらも typing（PC のキーボード）で鳴っていた。代替の音を無理に当てると
+# 「その動作の音ではない」と分かるため、**当てはまらないときは無音を選ぶ**方針に
+# した（試聴レビューの提案）。ここは generate.py（生成後の修復）と
+# validate_meta.py（警告）で同じ表を使う。
+SFX_FIT_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    # 手書き・メモを取る動作は専用の音源が無い（typing で代用しない）
+    (
+        (
+            "ノートに書",
+            "手帳に書",
+            "メモを取",
+            "メモを書",
+            "書き込",
+            "書きつけ",
+            "ペンを走",
+            "鉛筆",
+            "シャープペン",
+            "万年筆",
+            "手書き",
+        ),
+        (),
+    ),
+    # スマホの操作は画面のタップ（キーボードの音ではない）
+    (
+        ("スマホ", "スマートフォン", "携帯", "端末を操作", "画面をタップ", "タップ操作", "フリック"),
+        ("phone_tap",),
+    ),
+    (("キーボード", "タイプ", "パソコンを打", "PC で入力", "打ち込"), ("typing",)),
+    (("通知", "振動", "バイブ", "震え"), ("phone_vibrate",)),
+    (("ページをめく", "本をめく", "本を開", "ページを開", "めくる"), ("page_turn",)),
+    (("カップを置", "ソーサーに置"), ("cup_put", "cup_put_table")),
+    (("氷", "グラスに氷"), ("ice_glass",)),
+    (("お湯を注", "ポット", "注ぐ"), ("pour_water",)),
+    (("椅子を引", "席を立", "立ち上が", "腰を上げ"), ("chair_pull",)),
+    (("歩き出", "歩いて", "足音"), ("footsteps",)),
+    (
+        (
+            "上着",
+            "コート",
+            "マフラー",
+            "膝に掛",
+            "膝に置",
+            "衣擦れ",
+            "袖を通",
+            "座り直",
+            "布",
+        ),
+        ("cloth_rustle", "cloth_fall"),
+    ),
+    (("ベル", "チャイム", "カラン"), ("door_bell",)),
+    (("ドア", "扉", "入ってき", "出て行"), ("door_open", "door_close", "door_bell")),
+    (("豆を挽", "ミル"), ("coffee_grinder", "coffee_brew")),
+    (("エスプレッソ", "抽出", "蒸気"), ("espresso_machine", "coffee_brew")),
+)
+
+# 手がかり語と動詞が離れて書かれる動作（「スマートフォンをテーブルに置く音」）は
+# 上の表では拾えないため、**対象＋動詞の両方が出たら無音**という規則を持つ。
+# ここに載る動作は、鳴らす音源が無い（似た音で代用すると「違う音」と分かる）。
+SFX_FIT_SILENT: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    # スマホを置く・伏せる・しまう（操作音ではない）
+    (("スマホ", "スマートフォン", "携帯", "端末"), ("置", "伏せ", "しま")),
+)
+
+
+def sfx_silent_cue(*texts: object) -> str:
+    """「音源が無い動作」の手がかりを返す（無ければ空文字）。"""
+    for text in texts:
+        body = str(text or "")
+        if not body:
+            continue
+        for subjects, verbs in SFX_FIT_SILENT:
+            subject = next((word for word in subjects if word in body), "")
+            verb = next((word for word in verbs if word in body), "")
+            if subject and verb:
+                return f"{subject}…{verb}"
+    return ""
+
+
+# `label` が無い効果音で、前後のセリフから動作を推測してよい手がかり。
+# 実際に取り違えが起きた動作（手書き・スマホ・キーボード）だけに絞る。他の語まで
+# 見ると、たまたま近くにある別の動作の音を巻き込む。
+SFX_FIT_NEAR_CUES: tuple[str, ...] = (
+    "スマホ",
+    "スマートフォン",
+    "携帯",
+    "ノートに書",
+    "手帳に書",
+    "メモを取",
+    "書き込",
+    "キーボード",
+)
+# `label` が無いときの推測で、差し替え先として認めるキー（この 2 つ以外は無音にする）
+SFX_FIT_NEAR_KEYS: tuple[str, ...] = ("phone_tap", "typing")
+
+
+def sfx_cue(text: object) -> tuple[str, tuple[str, ...]]:
+    """動作の手がかり語と、そこで鳴らすべき効果音キーを返す。
+
+    見つからなければ `("", ())`。複数の語が当たるときは、より長い語（具体的な
+    動作）を優先する（「ノートに書き込む」は「書き込」ではなく「ノートに書」）。
+    """
+    body = str(text or "")
+    best: tuple[str, tuple[str, ...]] = ("", ())
+    if not body:
+        return best
+    for cues, keys in SFX_FIT_RULES:
+        for cue in cues:
+            if cue and cue in body and len(cue) > len(best[0]):
+                best = (cue, keys)
+    return best
+
+
+def sfx_fit_finding(sound: str, label: str = "", near_text: str = "") -> dict | None:
+    """効果音が動作に合っているかを見る（合っている／判断できないときは None）。
+
+    戻り値は `{"cue", "expected", "sound", "verdict"}`。`verdict` は
+    `"replace"`（別の音へ差し替える）か `"drop"`（鳴らす音が無いので無音にする）。
+    `label` を優先し、`label` が空のときだけ `near_text` を見る。
+    """
+    name = str(sound or "")
+    if not name:
+        return None
+    # `label` が無いときだけ、前後のセリフから動作を推測する（手がかりは絞る）
+    near = "" if label else str(near_text or "")
+    near_allowed = bool(near) and any(term in near for term in SFX_FIT_NEAR_CUES)
+    # 「スマホを置く」のような、鳴らす音源が無い動作（対象＋動詞で判定）
+    silent = sfx_silent_cue(label) or (sfx_silent_cue(near) if near_allowed else "")
+    if silent:
+        return {"cue": silent, "expected": (), "sound": name, "verdict": "drop"}
+    cue, expected = sfx_cue(label)
+    if not cue and near_allowed:
+        cue, expected = sfx_cue(near)
+        # 近くのセリフからの推測は、取り違えが実際に起きた動作だけに限る
+        # （無音にする判断まではしない。近くに別の動作があるだけかもしれない）
+        if not expected or not set(expected) <= set(SFX_FIT_NEAR_KEYS):
+            return None
+    if not cue:
+        return None
+    if name in expected:
+        return None
+    return {
+        "cue": cue,
+        "expected": expected,
+        "sound": name,
+        "verdict": "replace" if expected else "drop",
+    }
+
+
+# 差し替え時のラベル（`label` を書き換えると字幕の「* … *」も揃う）
+SFX_FIT_LABELS: dict[str, str] = {
+    "phone_tap": "スマートフォンを操作する音",
+    "typing": "キーボードを叩く音",
+    "phone_vibrate": "スマートフォンの振動音",
+    "page_turn": "ページをめくる音",
+    "cup_put": "カップを置く音",
+    "cup_put_table": "カップをテーブルに置く音",
+    "ice_glass": "氷がグラスに入る音",
+    "pour_water": "お湯を注ぐ音",
+    "chair_pull": "椅子を引く音",
+    "footsteps": "足音",
+    "cloth_rustle": "衣擦れの音",
+    "cloth_fall": "布が落ちる音",
+    "door_bell": "ドアベルの音",
+    "door_open": "ドアが開く音",
+    "door_close": "ドアが閉まる音",
+    "coffee_grinder": "豆を挽く音",
+    "espresso_machine": "エスプレッソの抽出音",
+    "coffee_brew": "コーヒーを淹れる音",
+}
+
+
+def sfx_fit_label(keys: tuple[str, ...]) -> str:
+    """差し替え先のキーから、`se[].label` に置く短い説明を返す（無音なら空）。"""
+    return SFX_FIT_LABELS.get(keys[0], "") if keys else ""
+
+# 時間帯ごとの話題プール（同じ話題が短時間に重なるのを避ける）
+TIME_OF_DAY_TOPICS: dict[str, tuple[str, ...]] = {
+    "morning": (
+        "朝の支度でいつも省いてしまうこと",
+        "眠気覚ましに効く小さな習慣",
+        "朝の道で見かける同じ人",
+        "トーストやおにぎりの食べ方",
+        "一日の予定を決めすぎる癖",
+    ),
+    "daytime": (
+        "昼休みにスマホで見てしまうもの",
+        "午後の眠気との付き合い方",
+        "買い物リストを忘れる理由",
+        "ランチの店を決めるまでの時間",
+        "仕事の合間に見つけた小さな発見",
+    ),
+    "evening": (
+        "帰り道に寄りたくなる店",
+        "夕方の空の色と写真の話",
+        "今日あった小さな失敗",
+        "夕食の献立を決めるまで",
+        "一日の区切りに飲むもの",
+    ),
+    "night": (
+        "夜更かししてしまう理由",
+        "静かな時間に聞こえる生活音",
+        "寝る前に考えてしまうこと",
+        "深夜のコンビニの空気",
+        "明日に回してしまう家事",
+    ),
+}
 
 
 # ---------------------------------------------------------------
@@ -335,3 +627,338 @@ def repeated_scene_phrases(note: str) -> list[str]:
     """sceneNote に残っている定番の言い回しを返す。"""
     body = str(note or "")
     return [phrase for phrase in SCENE_NOTE_TEMPLATES if phrase in body]
+
+
+def to_sec(value: object) -> float:
+    """`t` などの数値を安全に float へ（欠け・文字列でも 0.0）。"""
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+
+
+# ---------------------------------------------------------------
+# 校正（誤字脱字の疑い）
+# ---------------------------------------------------------------
+# 形態素解析を使わず、**打ち間違いだと分かる形**だけを拾う（誤検知で枠を落とさない）。
+# 生成後の修復（generate.py）と警告（validate_meta.py）で同じ判定を使う。
+PROOFREAD_MAX_FINDINGS = 8
+_KANJI_RE = re.compile(r"[一-龠々〆ヶ]")
+_DUP_UNIT_RE = re.compile(r"(.+?)\1")
+_DUP_PUNCT_RE = re.compile(r"[、，,]{2,}|[。．.]{2,}|[、，,][。．.]")
+# 助詞の重複。日本語として成立しない組み合わせだけ（「のの字」「ととのう」のような
+# 実在する語を巻き込まないよう、の・と・は・も・や・か は見ない）。
+_PARTICLE_DUP_RE = re.compile(r"(をを|がが|にに|でで|へへ)")
+_BRACKET_PAIRS = (("「", "」"), ("『", "』"), ("（", "）"), ("(", ")"))
+_TERMINAL_PUNCT = "、，,"
+
+
+def proofread_issues(text: object) -> list[dict[str, str]]:
+    """明らかな誤字脱字の疑いを返す（`kind` と抜粋だけ。本文は持ち出さない）。
+
+    - `dup_phrase`: 同じ語の二重（「今日は今日は」）
+    - `dup_punct`: 句読点の連続（「、、」「。。」「、。」）
+    - `trailing_comma`: 文末が読点（「〜です、」）
+    - `brackets`: 括弧の開閉が合っていない
+    - `particle`: 助詞の重複（「をを」「がが」「にに」「でで」「へへ」）
+    """
+    body = str(text or "")
+    findings: list[dict[str, str]] = []
+    if not body.strip():
+        return findings
+
+    for match in _DUP_UNIT_RE.finditer(body):
+        unit = match.group(1)
+        # 「あのね、あのね」のような言い直しは文末が読点で切れるので除外する
+        if unit[-1:] in _TERMINAL_PUNCT or unit[-1:] in "。．.":
+            continue
+        # 「いろいろ」「ますます」のような畳語は 2 文字なので拾わない
+        if len(unit) >= 4 or (len(unit) >= 3 and _KANJI_RE.search(unit)):
+            findings.append({"kind": "dup_phrase", "sample": match.group(0)[:24]})
+    for match in _DUP_PUNCT_RE.finditer(body):
+        findings.append({"kind": "dup_punct", "sample": match.group(0)[:8]})
+    if body.rstrip()[-1:] in _TERMINAL_PUNCT:
+        findings.append({"kind": "trailing_comma", "sample": body[-12:]})
+    for opener, closer in _BRACKET_PAIRS:
+        if body.count(opener) != body.count(closer):
+            findings.append({"kind": "brackets", "sample": body[:24]})
+            break
+    for match in _PARTICLE_DUP_RE.finditer(body):
+        findings.append({"kind": "particle", "sample": match.group(0)})
+    return findings
+
+
+def proofread_slot(
+    lines: list[dict], limit: int = PROOFREAD_MAX_FINDINGS
+) -> list[dict[str, object]]:
+    """セリフ全体の校正所見（`t` / `kind` / `sample`）。上限までで打ち切る。"""
+    found: list[dict[str, object]] = []
+    for line in lines or []:
+        if not isinstance(line, dict):
+            continue
+        for issue in proofread_issues(line.get("text")):
+            found.append({"t": to_sec(line.get("t")), **issue})
+            if len(found) >= limit:
+                return found
+    return found
+
+
+# ---------------------------------------------------------------
+# 枠の終わりの「間」埋め（「……。」で水増ししない）
+# ---------------------------------------------------------------
+# 実測 2026-12-07T09:00 は最後の 2 分が「……。」だけの行と情景の呟きで埋まり、
+# 会話が終わったあとに尺を合わせているように聞こえた。末尾の記号だけの行は落とす。
+TAIL_PAUSE_GUARD_SEC = 90.0
+
+
+def tail_pause_findings(
+    lines: list[dict], duration: float, guard: float = TAIL_PAUSE_GUARD_SEC
+) -> list[dict[str, object]]:
+    """枠の終盤・末尾にある「……」だけの行（＝無音埋め）を返す。"""
+    rows = [line for line in (lines or []) if isinstance(line, dict)]
+    if not rows:
+        return []
+    span = max(1.0, to_sec(duration) or 3600.0)
+    guard_start = span - max(0.0, float(guard))
+    found: list[dict[str, object]] = []
+    for index, line in enumerate(rows):
+        if not is_pause_text(line.get("text")):
+            continue
+        t = to_sec(line.get("t"))
+        if index == len(rows) - 1 or t >= guard_start:
+            found.append({"t": t, "last": index == len(rows) - 1})
+    return found
+
+
+def trim_tail_pauses(
+    lines: list[dict], duration: float, guard: float = TAIL_PAUSE_GUARD_SEC
+) -> tuple[list[dict], int]:
+    """枠の終盤と末尾の「……」だけの行を落とす。戻り値は (lines, 落とした行数)。"""
+    rows = [line for line in (lines or []) if isinstance(line, dict)]
+    if not rows:
+        return rows, 0
+    span = max(1.0, to_sec(duration) or 3600.0)
+    guard_start = span - max(0.0, float(guard))
+    kept: list[dict] = []
+    dropped = 0
+    for line in rows:
+        if is_pause_text(line.get("text")) and to_sec(line.get("t")) >= guard_start:
+            dropped += 1
+            continue
+        kept.append(line)
+    # 末尾が「……」だけの行で終わらないようにする（残り時間を記号で埋めない）
+    while kept and is_pause_text(kept[-1].get("text")):
+        kept.pop()
+        dropped += 1
+    return kept, dropped
+
+
+# ---------------------------------------------------------------
+# 退店 → 同じ組が再開（15 分チャンクの境目の名残）
+# ---------------------------------------------------------------
+# チャンクごとに場面を完結させると「全員退店 → 次の範囲で同じ組が席に戻る」になる
+# （実測 2026-12-07T11:00 は t=935 で退店、t=994 から同じ店で会話を再開）。
+EXIT_DOOR_SFX: tuple[str, ...] = ("door_open", "door_close")
+EXIT_DOOR_CLUSTER_SEC = 8.0  # この秒数以内のドア音は 1 回の出入りとみなす
+EXIT_FAREWELL_WINDOW_SEC = 90.0  # 退店の何秒前までの別れの挨拶を手がかりにするか
+EXIT_RESUME_AFTER_SEC = 20.0  # 退店からこの秒数より後にセリフがあれば「再開」
+EXIT_RESUME_MIN_LINES = 2  # 再開とみなす最小行数
+EXIT_MID_RATIO = (0.08, 0.90)  # 枠の途中とみなす位置（端の退店は正しい）
+# 退店の直前によく出る言葉（generate.py / validate_meta.py もここから読む）。
+FAREWELL_TERMS: tuple[str, ...] = (
+    "お会計",
+    "帰りましょう",
+    "帰ろうか",
+    "そろそろ行こう",
+    "出ようか",
+    "帰ります",
+    "お疲れ様",
+    "お疲れさま",
+    "失礼します",
+    "お邪魔しました",
+    "また来ます",
+    "ごちそうさま",
+    "じゃあ、行きますか",
+    "立ちますか",
+)
+
+
+def exit_resume_findings(
+    lines: list[dict], se: list[dict], duration: float
+) -> list[dict[str, object]]:
+    """「退店の音 → 同じ組が会話を再開」を検出する（入店と区別する）。
+
+    `present`（その行の時点で席にいる cast）があれば、退店の前後で顔ぶれが
+    変わっていないことまで見て「新しい客の入店」と区別する。
+    """
+    rows = [line for line in (lines or []) if isinstance(line, dict)]
+    effects = [item for item in (se or []) if isinstance(item, dict)]
+    span = max(1.0, to_sec(duration) or 3600.0)
+    if not rows or not effects:
+        return []
+
+    doors = sorted(
+        (item for item in effects if str(item.get("sound") or "") in EXIT_DOOR_SFX),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    clusters: list[list[dict]] = []
+    for item in doors:
+        if (
+            clusters
+            and to_sec(item.get("t")) - to_sec(clusters[-1][-1].get("t"))
+            <= EXIT_DOOR_CLUSTER_SEC
+        ):
+            clusters[-1].append(item)
+        else:
+            clusters.append([item])
+
+    low, high = EXIT_MID_RATIO
+    found: list[dict[str, object]] = []
+    for cluster in clusters:
+        exit_t = to_sec(cluster[-1].get("t"))
+        if not span * low <= exit_t < span * high:
+            continue
+        before = [line for line in rows if to_sec(line.get("t")) <= exit_t]
+        after = [
+            line for line in rows if to_sec(line.get("t")) >= exit_t + EXIT_RESUME_AFTER_SEC
+        ]
+        if len(after) < EXIT_RESUME_MIN_LINES:
+            continue
+        # 別れの挨拶が無い退出は「新しい客の入店」の可能性が高い
+        farewell = any(
+            any(term in str(line.get("text") or "") for term in FAREWELL_TERMS)
+            for line in before
+            if exit_t - EXIT_FAREWELL_WINDOW_SEC <= to_sec(line.get("t"))
+        )
+        if not farewell:
+            continue
+        # 顔ぶれが変わっていない（＝同じ組が戻ってきた）ことを確かめる
+        before_present = {
+            str(value) for line in before[-6:] for value in (line.get("present") or [])
+        }
+        after_present = {
+            str(value) for line in after[:6] for value in (line.get("present") or [])
+        }
+        if before_present and after_present and not after_present <= before_present:
+            continue
+        found.append(
+            {"t": exit_t, "after": to_sec(after[0].get("t")), "lines": len(after)}
+        )
+    return found
+
+
+
+# ---------------------------------------------------------------
+# 同じ話題を引き延ばしていないか（内容語の偏り）
+# ---------------------------------------------------------------
+# 「同じグループが同じ話題を続けている」という指摘は、語の偏りとして現れる。
+# 実測（2026-12-07T14:00 の 640 行）は 15 分窓で「アルバム」6 行・「ページ」5 行が
+# 最大だったため、しきい値は 8 行（窓の 5% 前後）に置く。誤検知で枠を落とさないよう
+# 警告に留める。
+TOPIC_WINDOW_SEC = 900.0  # 15 分ごとに見る
+TOPIC_WORD_MIN_LINES = 8  # 1 つの語が同じ窓でこの行数以上に出たら「同じ話題」
+TOPIC_SLOT_MIN_LINES = 20  # 枠全体でも見る（この行数以上かつ…）
+TOPIC_SLOT_RATIO = 0.06  # …内容語を含む行のこの割合以上なら「同じ話題を引き延ばしている」
+_TOPIC_WORD_RE = re.compile(r"[一-龠]{2,}|[ァ-ヶー]{2,}")
+# 話題ではないが頻出する語（漢字・カタカナだけを拾うので、ひらがなは元から対象外）
+TOPIC_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "時間",
+        "最近",
+        "今日",
+        "明日",
+        "昨日",
+        "自分",
+        "本当",
+        "一緒",
+        "大丈夫",
+        "気持",
+        "感じ",
+        "気分",
+        "面白",
+        "普通",
+        "全部",
+        "一番",
+        "最後",
+        "最初",
+    }
+)
+
+
+def topic_words(text: object) -> set[str]:
+    """話題を見るときの内容語（2 文字以上の漢字・カタカナ）を返す。"""
+    return {
+        word for word in _TOPIC_WORD_RE.findall(str(text or "")) if word not in TOPIC_STOP_WORDS
+    }
+
+
+def topic_concentration(
+    lines: list[dict],
+    window: float = TOPIC_WINDOW_SEC,
+    min_lines: int = TOPIC_WORD_MIN_LINES,
+) -> list[dict[str, object]]:
+    """同じ語が同じ時間窓に何行出たかを数え、しきい値を超えたものだけ返す。
+
+    戻り値は `[{"window": 窓の開始秒, "word": 語, "lines": 行数}]`（行数の多い順）。
+    """
+    rows = [
+        (to_sec(line.get("t")), topic_words(line.get("text")))
+        for line in (lines or [])
+        if isinstance(line, dict)
+    ]
+    rows = [(t, words) for t, words in rows if words]
+    if not rows:
+        return []
+    span = max(window, 1.0)
+    found: list[dict[str, object]] = []
+    start = 0.0
+    last = max(t for t, _words in rows)
+    while start <= last:
+        counts: dict[str, int] = {}
+        for t, words in rows:
+            if not start <= t < start + span:
+                continue
+            for word in words:
+                counts[word] = counts.get(word, 0) + 1
+        for word, count in counts.items():
+            if count >= min_lines:
+                found.append({"window": start, "word": word, "lines": count})
+        start += span
+    # 同数のときも並びを固定する（set の走査順に依存させない）
+    found.sort(key=lambda item: (-int(item["lines"]), str(item["word"])))  # type: ignore[arg-type]
+    return found[:5]
+
+
+def topic_slot_findings(
+    lines: list[dict],
+    min_lines: int = TOPIC_SLOT_MIN_LINES,
+    ratio: float = TOPIC_SLOT_RATIO,
+) -> list[dict[str, object]]:
+    """枠全体で同じ語が繰り返されていないか（15 分窓に散らばった同じ話題）。
+
+    窓ごとには濃くないが 1 時間ずっと同じ語が出ている枠（写真の話を延々とする等）を
+    拾う。行数と割合の両方を見て、長い枠でだけ発火しないよう `min_lines` を置く。
+    """
+    rows = [
+        topic_words(line.get("text"))
+        for line in (lines or [])
+        if isinstance(line, dict)
+    ]
+    rows = [words for words in rows if words]
+    if not rows:
+        return []
+    counts: dict[str, int] = {}
+    for words in rows:
+        for word in words:
+            counts[word] = counts.get(word, 0) + 1
+    threshold = max(min_lines, int(len(rows) * ratio))
+    found = [
+        {"word": word, "lines": count}
+        for word, count in counts.items()
+        if count >= threshold
+    ]
+    # 同数のときも並びを固定する（set の走査順に依存させない）
+    found.sort(key=lambda item: (-int(item["lines"]), str(item["word"])))  # type: ignore[arg-type]
+    return found[:5]
+
+

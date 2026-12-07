@@ -82,16 +82,33 @@ VALIDATE_SCRIPT = REPO_ROOT / "scripts" / "validate_meta.py"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み込む)
     EVERGREEN_TOPICS,
+    FAREWELL_TERMS,
+    MAX_CONSECUTIVE_PAUSES,
+    OUTSIDE_SCENE_TERMS,
+    PAUSE_LINES_PER_HOUR_MAX,
     REPEATED_TOPIC_TERMS,
     SCENE_NOTE_SIMILARITY_MAX,
     SEASON_PHRASE,
     SEASON_PHRASE_LINES_MAX,
     SEASON_TERMS_PER_HOUR_MAX,
+    SFX_CUE_TERMS,
+    TIME_OF_DAY_TOPICS,
     apply_readings,
+    exit_resume_findings,
+    is_pause_text,
     merge_readings,
     most_similar_scene_note,
+    proofread_issues,
+    proofread_slot,
     repeated_scene_phrases,
     season_term_count,
+    sfx_fit_finding,
+    sfx_fit_label,
+    strip_scene_annotations,
+    tail_pause_findings,
+    topic_concentration,
+    topic_slot_findings,
+    trim_tail_pauses,
 )
 
 # Cloudflare の Browser Integrity Check（BIC）は既定の UA `Python-urllib/3.x` を
@@ -141,11 +158,17 @@ LINE_CHARS_MAX = 38
 LINE_CHARS_TYPICAL = (LINE_CHARS_MIN + LINE_CHARS_MAX) // 2  # 28 文字（間の見積もりの基準）
 # 目標にする行間（平均）。実測の短い行（発話 2.4〜2.7 秒）+ 3 秒 ≒ 5.3〜6 秒/行
 LINE_GAP_TARGET_SEC = 3.0
+# 生成された t は「だいたいこの辺」で、実際には 1 秒前後の間隔も混ざる。
+# 試聴で「普通〜食い気味」と感じたため、並べ直しでは 2.6 秒を下限にする
+# （枠に収まらないときだけ平均 3 秒へ寄せる）。
+LINE_GAP_MIN_SEC = 2.6
 # 2026-12-07 の試聴で「声と声の間が 7 秒近くある」との指摘。実測の 1 行は
 # 28 文字より短く（発話 2.4〜2.7 秒）、7.8 秒間隔だと無音が 5 秒を超える。
 # 間隔の上限を 6.0 秒（60 分枠で 600 行が下限）へ詰め、無音を平均 3 秒前後に保つ。
 LINE_INTERVAL_MAX_SEC = 6.0  # これより疎だと無言が目立つ（60 分枠で 600 行が下限）
 LINE_INTERVAL_MIN_SEC = 5.3  # これより密だと息継ぎが消える（60 分枠で 679 行が上限）
+# 1 つの会話に同時に居る人数の上限（UI の「隣のテーブル」も 4 名まで）
+MAX_PRESENT = 4
 # これを超える無言は「詰め直す」うえで警告する（60 分枠で 600 行なら 1 行 6.0 秒）
 LONG_GAP_WARN_SEC = 30.0
 # 枠の終わりがこれより長く無音だと「最後が途切れて聞こえる」
@@ -157,6 +180,11 @@ CHUNK_MAX = 6
 # 退場の合図になる効果音。これを置いたあとに新しい話題を足させない
 # （validate_meta.py も同じ定義で「退場の音のあとにセリフがある」を警告する）。
 EXIT_SFX = ("chair_pull", "door_open", "door_close")
+# 実際に「店を出た」と分かる音。chair_pull は席で立つだけのこともあるため、
+# 途中の場面転換を検出するときはドアの開閉だけを強い手がかりにする。
+DOOR_EXIT_SFX = ("door_open", "door_close")
+# 退店の直前によく出る言葉（場面転換で店を出させないための検出用）。
+# 語の一覧は scripts/scenario_quality.py の FAREWELL_TERMS を共有する（冒頭で import）。
 # 入店の合図。客が増えた情報なので、聞き手役が一度反応する。
 ENTRANCE_SFX = ("door_open", "door_bell")
 # 屋内の効果音。1 人（電話）の枠＝屋外では鳴らさない。
@@ -169,6 +197,9 @@ INDOOR_SFX = (
     "ice_glass",
     "page_turn",
     "typing",
+    "phone_tap",
+    "cloth_rustle",
+    "cloth_fall",
     "coffee_grinder",
     "espresso_machine",
     "coffee_brew",
@@ -193,8 +224,11 @@ ACTION_SFX = (
     "pour_water",
     "page_turn",
     "typing",
+    "phone_tap",
     "phone_vibrate",
     "ice_glass",
+    "cloth_rustle",
+    "cloth_fall",
     "footsteps",
 )
 # 1 人枠を「電話（屋外）」とみなすかの手がかり。cast が 1 人なら相手
@@ -656,7 +690,8 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
         "（長い無言は「放送が止まった」ように聞こえる）。",
         f"- 行数は必ず {low} 行以上（{high} 行程度まで）。{span / max(low, 1):.1f} 秒に 1 行の計算になる。",
         f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字（平均 {LINE_CHARS_TYPICAL} 文字・発話 3〜6 秒）。"
-        f"行と行の間は平均 {LINE_GAP_TARGET_SEC:.0f} 秒（0.5〜4 秒）にし、"
+        f"前の行の発話が終わってから次の行まで、平均 {LINE_GAP_TARGET_SEC:.0f} 秒"
+        f"（{LINE_GAP_MIN_SEC:.1f}〜4 秒）あける。食い気味にしない。"
         f"長くても {LONG_GAP_WARN_SEC:.0f} 秒までにする。",
         "- 「間」は無音で取らず、相槌・短い呟き・効果音・「……」だけの行で埋める。",
         f"- 最初の行は {start + lead:.0f} 秒前後、最後の行は {end - tail:.0f}〜{end:.0f} 秒に置く"
@@ -664,6 +699,8 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
         "- 話題は 3〜5 分ごとに切り替えてよいが、切り替えでも長く黙らない。",
         "- 同じ話題を引き延ばしてよい。会話の往復（相手の返事・相槌）を必ず入れる。",
         "- se は枠全体に散らし、同じ効果音を続けて置かない（金属音の連打は耳につく）。",
+        "- 枠の終わりを「……」だけの行で終えない。残り時間を「……」や情景の呟きで"
+        "埋めない（最後まで会話を続け、退店するならその一言で締める）。",
     ]
     if start > 0 or end < duration:
         lines.insert(
@@ -688,20 +725,53 @@ def chunk_windows(duration: float) -> list[tuple[float, float]]:
     return windows
 
 
-def chunk_hint(index: int, total: int, start: float, end: float) -> str:
-    """分割生成の「何本目か・前後のつながり」を指示する。"""
+def chunk_hint(
+    index: int, total: int, start: float, end: float, previous_tail: str = ""
+) -> str:
+    """分割生成の「何本目か・前後のつながり」を指示する。
+
+    15 分ごとに場面を完結させると「全員退店 → 同じ組が再入店」になる
+    （実測 2026-12-07T11:00 は t=935 で退店、t=994 から再開）。範囲の境目でも
+    席を立たせず、会話の途中として次へ渡す。
+    """
     head = [
         "【この範囲の担当】",
         f"- 全 {total} 範囲中の {index}/{total}。{start:.0f}〜{end:.0f} 秒だけを作る。",
-        "- 同じ店・同じ登場人物の会話の続きとして書く（毎回あいさつから始め直さない）。",
+        "- 同じ店・同じ席・同じ会話の続きとして書く（毎回あいさつから始め直さない）。",
         "- 話題は前の範囲から自然につなぎ、新しい小話を 2〜3 本入れる。",
-        "- sceneNote と cast / attributes は枠で統一する（登場人物を増やさない）。",
+        "- この範囲の終わりで退店させない。会話を続けたまま次の範囲へ渡す。",
+        "- 退店（door_open / door_close）は枠の最後の 1 回だけ。途中で全員を店の外へ出さない。"
+        "出て行った組を次の範囲で席に戻さない（戻すと「退店したのに話している」になる）。",
+        "- 店の外・歩きながら・帰り道の描写は書かない（聞き手は店内の席にいる）。",
+        "- 話題の切り替えで席を立たせない。「……そういえば」で続ける。",
+        "- sceneNote と cast / attributes は枠で統一する。人数は固定しないが、cast 候補は増やさない。",
     ]
+    if previous_tail:
+        head.append(
+            "- 直前の範囲の最後（この続きから書く。同じ人物・同じ話題の途中として扱う）:"
+        )
+        head.append(f"  {previous_tail}")
     if index <= 1:
         head.append("- この範囲が枠の冒頭。店内の空気が伝わる短い情景から始める。")
     if index >= total:
-        head.append("- この範囲が枠の最後。終わりまで会話を続け、余韻の一言で締める。")
+        head.append(
+            "- この範囲が枠の最後。終わりまで会話を続け、最後に一度だけ退店して余韻で締める。"
+        )
     return "\n".join(head)
+
+
+def chunk_tail(raw: object, limit: int = 3) -> str:
+    """チャンクの最後の数行を、次のチャンクへ渡す「続き」の手がかりにする。"""
+    if not isinstance(raw, dict):
+        return ""
+    lines = [item for item in (raw.get("lines") or []) if isinstance(item, dict)]
+    lines.sort(key=lambda item: to_float(item.get("t"), 0.0))
+    tail = []
+    for item in lines[-limit:]:
+        text = str(item.get("text") or "").strip()
+        if text:
+            tail.append(f"{item.get('speaker_id')}: {text}")
+    return " / ".join(tail)
 
 
 def merge_chunks(parts: list[dict], windows: list[tuple[float, float]]) -> dict:
@@ -716,10 +786,16 @@ def merge_chunks(parts: list[dict], windows: list[tuple[float, float]]) -> dict:
             continue
         if not scene and isinstance(raw.get("sceneNote"), str):
             scene = raw["sceneNote"]
-        if not cast and isinstance(raw.get("cast"), list):
-            cast = list(raw["cast"])
-        if not attributes and isinstance(raw.get("attributes"), dict):
-            attributes = dict(raw["attributes"])
+        # 人数は枠内で増減してよい。各チャンクの cast / attributes を union する
+        # （1 本目の cast だけで固定すると、途中参加の属性名が落ちる）。
+        if isinstance(raw.get("cast"), list):
+            for cast_id in raw["cast"]:
+                if isinstance(cast_id, str) and cast_id and cast_id not in cast:
+                    cast.append(cast_id)
+        if isinstance(raw.get("attributes"), dict):
+            for speaker_id, label in raw["attributes"].items():
+                if isinstance(speaker_id, str) and isinstance(label, str) and label.strip():
+                    attributes.setdefault(speaker_id, label.strip())
         chunk_lines = [item for item in (raw.get("lines") or []) if isinstance(item, dict)]
         # 範囲内の相対秒（0 始まり）で返ってきた場合は絶対秒へ直す
         span = end - start
@@ -758,13 +834,14 @@ def generate_raw_meta(
         return call_gemini(prompt + extra_hint, model, api_key)
 
     parts: list[dict | None] = []
+    previous_tail = ""
     for index, (start, end) in enumerate(windows, 1):
         part_prompt = (
             prompt
             + "\n\n"
             + timeline_hint(duration, start, end)
             + "\n\n"
-            + chunk_hint(index, len(windows), start, end)
+            + chunk_hint(index, len(windows), start, end, previous_tail)
             + extra_hint
         )
         try:
@@ -812,6 +889,7 @@ def generate_raw_meta(
                 f"（再生成: {'不足のまま' if count < floor else '解消'}）"
             )
         parts.append(raw)
+        previous_tail = chunk_tail(raw)
         print(f"[INFO] gemini chunk={index}/{len(windows)} t={start:.0f}-{end:.0f} OK")
 
     # 失敗した範囲だけを、成功した範囲を保ったまま 1 回ずつ作り直す。
@@ -826,7 +904,7 @@ def generate_raw_meta(
                 + "\n\n"
                 + timeline_hint(duration, start, end)
                 + "\n\n"
-                + chunk_hint(index, len(windows), start, end)
+                + chunk_hint(index, len(windows), start, end, previous_tail)
                 + extra_hint
                 + "\n\n【JSON の再指示】\n"
                 + "- 前回の応答は JSON として読めませんでした。説明やコードフェンスを付けず、"
@@ -893,14 +971,28 @@ def season_hint(season: dict) -> str:
     return "\n".join(lines)
 
 
-def evergreen_hint() -> str:
-    """時期を問わない話題の種（季節の種だけに寄らないため）。"""
+def evergreen_hint(time_of_day: str = "", slot: str = "") -> str:
+    """時期を問わない話題の種（季節の種だけに寄らないため）。
+
+    同じ 20 個を毎回同じ順で見せると、モデルが前半だけを選びやすい。
+    枠ごとに開始位置を回し、時間帯の空気に合う種を先に置く。
+    """
+    topics = list(EVERGREEN_TOPICS)
+    offset = sum(ord(char) for char in slot) % max(1, len(topics))
+    rotated = topics[offset:] + topics[:offset]
     lines = [
         "【時期を問わない話題の種（半分以上はここから選ぶ）】",
         "- 季節の話ばかりにしない。15 分ごとの新しい小話 2〜3 本のうち、"
         "半分以上はこの中から選ぶ（全部使わなくてよい）。",
+        "- 同じ話題を別の枠で使うときは、切り口を変える"
+        "（買ったきっかけ／失敗談／ちょっとしたこだわり／相手とのズレ）。",
     ]
-    lines.extend(f"  - {topic}" for topic in EVERGREEN_TOPICS)
+    pool = TIME_OF_DAY_TOPICS.get(str(time_of_day or "").strip().lower(), ())
+    if pool:
+        lines.append("- この時間帯の空気に合う種（優先してよい）:")
+        lines.extend(f"  - {topic}" for topic in pool)
+    lines.append("- 時期を問わない種:")
+    lines.extend(f"  - {topic}" for topic in rotated)
     return "\n".join(lines)
 
 
@@ -955,6 +1047,13 @@ def plan_hint(duration: float, phone: bool = False) -> str:
         f"{intro / 60:.0f}〜{turn / 60:.0f} 分 本題（山場は 1 回）→ "
         f"{turn / 60:.0f}〜{outro / 60:.0f} 分 余韻 → "
         f"{outro / 60:.0f}〜{span / 60:.0f} 分 退場（新しい話題を出さない）",
+        "- この枠は「隣の席の 1 組」を聞き続ける。店の外・歩きながら・帰り道の会話にしない。"
+        "全員が退店するのは枠の最後の 1 回だけ。退店したら同じ組を再入店させない。",
+        "- 人数は固定しない。途中で席に加わる／先に帰るのは可。"
+        "その場合は `lines[].present` を変えた行で更新し、加わった最初の発話の前に着席/入店の音、"
+        "抜ける最後の発話の後に椅子の音を置く（全員退店は最後だけ）。",
+        "- 話題の切り替えで席を立たせない。15 分ごとに場面を完結させず、"
+        "「……そういえば」で同じ席の会話を続ける。",
         "- 天気・寒さ・温かさは冒頭の 1 往復まで。そのあとは具体的な出来事（用事・人・"
         "予定・小さな失敗）を話す。「寒い→息が白い→襟を立てる」のような言い換えを続けない。",
         "- 「お会計にしよう」「そろそろ帰ろう」は枠の最後（92% 以降）に一度だけ。"
@@ -974,8 +1073,10 @@ def relationship_hint(cast_size: int, phone: bool = False) -> str:
         "【関係と「今日話す理由」】",
         "- 「友達」で終わらせない。関係（元同僚／姉と弟／先輩と後輩／幼なじみ／常連とマスター）と"
         "呼び方を決め、枠内で変えない。関係は会話の中で自然に分かるようにする（説明しない）。",
-        "- 二人のあいだに温度差を 1 つ作る（片方だけ知っている・言い出せない・誤解している・"
-        "言ったことを後悔している）。全員が同じことを知っている状態から始めない。",
+        "- cast は選ばれた候補者。全員を必ず登場させなくてよい。"
+        "会話の中心になる二人（またはグループ）を決め、人数は枠内で増減してよい。",
+        "- 会話の中心になる二人のあいだに温度差を 1 つ作る（片方だけ知っている・言い出せない・"
+        "誤解している・言ったことを後悔している）。全員が同じことを知っている状態から始めない。",
         "- 今日この店に来た用事を 1 つ決め、枠の途中で必ず進める（告げる・渡す・聞く・謝る）。"
         "最後まで引っぱらない。",
     ]
@@ -1008,6 +1109,32 @@ def relationship_hint(cast_size: int, phone: bool = False) -> str:
     return "\n".join(lines)
 
 
+def eavesdrop_hint() -> str:
+    """「聞き耳」の心理を、会話の設計に反映する。
+
+    聞き手は店内の別の席にいて、会話に参加しない。自分宛てではない気楽さ、
+    断片から情景を想像する余白、誰かがそばにいる薄い繋がりが心地よさになる。
+    積み上げ・伏線・強いオチを作ると「作業用に流す」心地よさが壊れる。
+    """
+    return "\n".join(
+        [
+            "【聞き耳の心理（この枠の方向性）】",
+            "- 聞き手は店内の別の席。会話に参加せず、返事も求められない。"
+            "「自分宛てではない」気楽さを壊さない。",
+            "- 断片から「どんな人たちだろう」と想像できる余白を残す。"
+            "説明しすぎず、関係や用事は会話の端々で分かる程度にする。",
+            "- 誰かがそばにいる気配を、ちょうどいい温度で届ける。"
+            "大きな事件・強いオチ・複雑な伏線・情報量の多い講義は作らない。",
+            "- 途中から聴いても、席を立って戻っても、置いていかれる感覚がない。"
+            "前の話題を知らなくても分かる、その場かぎりの日常の話にする。",
+            "- 聞き手が「意識を向ければ会話、逸らせば生活音」を行き来できるよう、"
+            "声を張らず、間を 3 秒前後に保つ。",
+            "- 話題は時間帯・人物・切り口で散らす。同じ話題の蒸し返しをしない。"
+            "（例: 本 → 買ったきっかけ／積読／失敗談／相手とのズレ）",
+        ]
+    )
+
+
 def rhythm_hint() -> str:
     """会話の「呼吸」（長さの差・相槌の種類・言い換えの禁止・間）を指示する。"""
     return "\n".join(
@@ -1021,7 +1148,10 @@ def rhythm_hint() -> str:
             "- 相手の言葉を受けて、少しズレた反応を返す（「もらい物」→「先輩が『もらい物』って言うの、"
             "珍しいなって」）。噛み合いすぎた相槌は台本っぽく聞こえる。",
             "- 感想の言い換えを続けない。次の台詞には新しい情報か感情の変化を必ず 1 つ入れる。",
-            "- 「間」は無音ではなく、記号だけの行（「……」）か効果音で作る。1 枠に 3 回以上。",
+            "- 「間」は無音ではなく、記号だけの行（「……」）か効果音で作る。"
+            f"1 枠に 3〜{PAUSE_LINES_PER_HOUR_MAX} 回まで。"
+            "「……」だけの行を 2 行続けない（ひたすら連続させない）。"
+            "枠の最後は記号で終えない（会話か退店の一言で締める）。",
         ]
     )
 
@@ -1036,14 +1166,24 @@ def sfx_hint(phone: bool = False, span: float = 3600.0) -> str:
         "- 効果音を置いたら、直後の 1〜2 行で誰かが反応する（「今の、常連さんかな」"
         "「あ、すみません」）。反応させたくないなら、その効果音を置かない。"
         "（背景の淹れる音だけは例外。下記）",
+        "- セリフで音を話題にするなら、その台詞の直前か同時に鳴らす。"
+        "「ベルが鳴ったね」と言った数秒後にベルを鳴らさない。",
         "- 入店の効果音（door_open / door_bell）は「客が増えた」という情報。"
-        "会話の腰を折る一言を一度入れる。",
-        f"- 退場の効果音（{' → '.join(EXIT_SFX)}）を置いたら、そのあとに新しい話題を出さない。",
+        "会話の腰を折る一言を一度入れる。人数が増えるときだけ使う。",
+        f"- 退場の効果音（{' → '.join(EXIT_SFX)}）は枠の最後の 1 回だけ。"
+        "15 分ごとの場面転換で店を出させない。退店の音のあとに新しい話題を出さない。",
         "- 同じ効果音を短い間に連続で置かない（金属音の連打は耳につく）。",
         "- 客の動作の音は同じものに偏らせない（cup_put / chair_pull ばかりにしない）。"
-        "場面に合えば typing（ノート PC）・ice_glass（冷たい飲み物）・"
-        "phone_vibrate（スマホ）・page_turn（本）・pour_water も 1 枠で 1 回は使う。"
+        "場面に合えば typing（ノート PC のキーボード）・phone_tap（スマホ操作）・"
+        "phone_vibrate（スマホの振動）・ice_glass（冷たい飲み物）・page_turn（本）・"
+        "pour_water も 1 枠で 1 回は使う。"
+        "スマホの操作音に typing を使わない（キーボードの音になる）。"
         "音が鳴らない枠は「隣の席が静かすぎる」と感じられる。",
+        "- 布の音は cloth_rustle（座り直す・上着を直す）と cloth_fall（上着を脱いで膝に置く）。"
+        "**音源の無い動作（ノートに手で書く・メモを取る・食事など）は効果音を置かない**"
+        "（無音のままでよい。typing や page_turn で代用しない）。",
+        "- 店内 BGM・有線・流れている曲を話題にしない（実際には流していない）。"
+        "音の話をするなら、ドアベル・カップ・足音など実際に鳴る音にする。",
         f"- 背景でマスターがコーヒーを淹れている音は `coffee_brew` を 1 時間に {low}〜{high} 回。"
         "ミル→エスプレッソが自動で続くので、客の会話が続いている途中に置くだけでよい。"
         "鳴ったことに誰も触れなくてよい（店の空気として鳴らす）。"
@@ -1136,6 +1276,48 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             "（飲み物の言い回しが繰り返されています）"
         )
 
+    duration = to_float(meta.get("durationSec"), 3600.0)
+
+    # 誤字脱字の疑い（本文は出さない。件数と t だけ）
+    proof = proofread_slot(lines)
+    if proof:
+        where = ", ".join(f"t={to_float(item.get('t'), 0.0):.0f}" for item in proof[:5])
+        print(
+            f"[WARN] proofread={len(proof)}（誤字脱字の疑い: {where}）。"
+            "校正パスで直します（--no-proofread で無効）"
+        )
+
+    # 枠の終わりを「……」で埋めていないか（残り時間の水増しに見える）
+    tail = tail_pause_findings(lines, duration)
+    if tail:
+        print(f"[WARN] tail_pause={len(tail)}（枠の終わりを「……」で埋めています）")
+
+    # 同じ語が同じ時間帯に何度も出ていないか（同じ話題の引き延ばし）
+    topics = topic_concentration(lines)
+    if topics:
+        first = topics[0]
+        print(
+            f"[WARN] topic={first['word']} lines={first['lines']}"
+            f"（{to_float(first['window'], 0.0) / 60:.0f} 分〜の 15 分で同じ話題を引き延ばしています）"
+        )
+    slot_topics = topic_slot_findings(lines)
+    if slot_topics:
+        first = slot_topics[0]
+        print(
+            f"[WARN] topic={first['word']} lines={first['lines']}"
+            f"（枠全体で同じ語が繰り返されています。話題は 3〜5 分で着地させる）"
+        )
+
+    # 退店した組が同じ枠で会話を再開していないか（チャンク境界の名残）
+    resume = exit_resume_findings(lines, meta.get("se") or [], duration)
+    if resume:
+        first = resume[0]
+        print(
+            f"[WARN] exit_resume={len(resume)}（t={to_float(first.get('t'), 0.0):.0f} で退店 → "
+            f"t={to_float(first.get('after'), 0.0):.0f} から会話が再開）"
+            "。退店した組を同じ枠で再入店させない"
+        )
+
 
 def build_prompt(
     config: dict, include_timeline: bool = True, duration: float | None = None
@@ -1199,22 +1381,32 @@ def build_prompt(
     if cast_lines:
         sections.append(
             "【登場人物】\n"
-            f"cast は次の {len(cast)} 人で固定。speaker_id は必ず下の id を使う。\n"
+            f"cast は次の {len(cast)} 人の候補。全員を必ず登場させなくてよい。"
+            "speaker_id は必ず下の id を使う。\n"
             + "\n".join(cast_lines)
-            + f"\ncast 配列には [{cast_ids}] を必ず入れる。\n"
+            + f"\ncast 配列には候補者 [{cast_ids}] を入れる。\n"
             "attributes の属性名は、その人物の性別・年齢層・人物像と矛盾させない"
             "（男性キャラに「女子高生」「主婦」、女性キャラに「男子学生」「お父さん」を付けない）。"
-            "属性名は cast 全員に 1 つずつ、枠内で同じ名前を使い続ける。"
+            "属性名は出る人物に 1 つずつ、枠内で同じ名前を使い続ける。"
+            "人数は固定しない（途中参加・途中退席は可）。"
+            "`lines[].present` は、その行の時点で席に居る cast の id 配列。"
+            "人数が変わった最初の行だけに入れ、省略時は前の行と同じ扱いにする。"
         )
     if style:
         sections.append(f"【文体ルール】\n{style}")
     sections.append(plan_hint(span_sec, phone_slot))
     sections.append(relationship_hint(len(cast), phone_slot))
+    sections.append(eavesdrop_hint())
     sections.append(rhythm_hint())
     if topics:
         sections.append(f"【話題の種（この中から 4〜6 個まで・全部使わない）】\n{topics}")
     # 季節の種だけに寄らないよう、時期を問わない話題を同じ重みで置く。
-    sections.append(evergreen_hint())
+    sections.append(
+        evergreen_hint(
+            str(config.get("timeOfDay") or ""),
+            str(config.get("slot") or ""),
+        )
+    )
     # 季節感（月・行事）。話題の種と並べて早い段階で効かせる。
     season_block = season_hint(season)
     if season_block:
@@ -1674,22 +1866,29 @@ def lay_out_timeline(
         # 1) 枠いっぱいに使うよう、まず比率を合わせる（山が残っていても総量は枠に合わせる）
         total_gap = sum(gaps)
         scale = budget / total_gap if total_gap > 0 else 0.0
-        gaps = [max(RETIME_MIN_GAP_SEC, gap * scale) for gap in gaps]
-        # 2) 上限を超える間を切り、切った分をまだ余っている間へ配り直す
-        cap = max(max_gap, budget / max(1, len(gaps)))
-        gaps = [min(gap, cap) for gap in gaps]
-        deficit = budget - sum(gaps)
-        for _ in range(8):
-            if deficit <= 1e-6:
+        # 2) 「食い気味」を避けるため、平均が許す範囲で 2.6 秒の下限を置く。
+        #    長い行が多くて枠に収まらないときは、下限を平均まで下げる（重なりは作らない）。
+        count = max(1, len(gaps))
+        floor = max(RETIME_MIN_GAP_SEC, min(LINE_GAP_MIN_SEC, budget / count))
+        cap = max(max_gap, budget / count)
+        gaps = [min(max(gap * scale, floor), cap) for gap in gaps]
+        # 3) 上限・下限の範囲で、合計が budget になるよう配り直す
+        for _ in range(16):
+            diff = budget - sum(gaps)
+            if abs(diff) <= 1e-6:
                 break
-            room = [i for i, gap in enumerate(gaps) if gap < cap - 1e-6]
+            if diff > 0:
+                room = [i for i, gap in enumerate(gaps) if gap < cap - 1e-6]
+            else:
+                room = [i for i, gap in enumerate(gaps) if gap > floor + 1e-6]
             if not room:
                 break
-            share = deficit / len(room)
+            share = diff / len(room)
             for i in room:
-                add = min(share, cap - gaps[i])
-                gaps[i] += add
-                deficit -= add
+                if diff > 0:
+                    gaps[i] = min(cap, gaps[i] + share)
+                else:
+                    gaps[i] = max(floor, gaps[i] + share)
 
     out: list[dict] = []
     cursor = lead
@@ -1806,6 +2005,393 @@ def coverage_hint(audit: dict, min_lines: int, duration: float) -> str:
     )
 
 
+def clean_dialogue_lines(lines: list[dict], duration: float) -> list[dict]:
+    """括弧書きの演出・読み・笑いを落とし、「……」の連続を 1 行にまとめる。
+
+    LLM は `（ドアが開く）` のような演出や `積読（つんどく）` の読みを
+    セリフ欄へ書き、TTS がそのまま読むことがある。字幕にも出したくないため、
+    正規化の時点で両方から落とす（`synth_line` でも二重に落とす）。
+    """
+    cleaned: list[dict] = []
+    for line in sorted(lines, key=lambda item: to_float(item.get("t"), 0.0)):
+        text = strip_scene_annotations(line.get("text"))
+        if not text:
+            continue
+        item = dict(line)
+        item["text"] = text
+        cleaned.append(item)
+
+    # 連続する「……」を 1 行へ。総数も 1 時間あたりの上限までに薄める。
+    max_pauses = max(3, int(round(PAUSE_LINES_PER_HOUR_MAX * max(1.0, duration) / 3600.0)))
+    out: list[dict] = []
+    pauses = 0
+    run = 0
+    for line in cleaned:
+        if is_pause_text(line.get("text")):
+            run += 1
+            if run > MAX_CONSECUTIVE_PAUSES:
+                continue
+            pauses += 1
+            if pauses > max_pauses:
+                continue
+        else:
+            run = 0
+        out.append(line)
+    return out
+
+
+def repair_sfx_fit(
+    lines: list[dict], se: list[dict], duration: float
+) -> tuple[list[dict], int, int]:
+    """動作に合わない効果音を直す（差し替え／無音）。
+
+    `SFX_FIT_RULES`（scenario_quality.py）と `se[].label`（無ければ前後のセリフ）を
+    突き合わせ、合う音があれば差し替え、無ければ**その効果音を落とす**（無音）。
+    実測 2026-12-06〜07 は「ノートに書き込む音」も「スマホを操作する音」も
+    typing（PC のキーボード）で鳴っていた。代替の音が無い動作に別の音を当てると
+    「違う音」と分かるため、鳴らさない方を選ぶ（試聴レビューの提案）。
+
+    戻り値は (se, 差し替えた件数, 無音にした件数)。
+    """
+    fixed = 0
+    dropped = 0
+    if not se:
+        return se, fixed, dropped
+    line_rows = [
+        (to_float(line.get("t"), 0.0), str(line.get("text") or "")) for line in lines
+    ]
+    kept: list[dict] = []
+    for item in se:
+        sound = str(item.get("sound") or "")
+        label = str(item.get("label") or "")
+        t = to_float(item.get("t"), 0.0)
+        near = " ".join(text for line_t, text in line_rows if abs(line_t - t) <= 8.0)
+        finding = sfx_fit_finding(sound, label, near)
+        if finding is None:
+            kept.append(item)
+            continue
+        expected = tuple(finding["expected"])  # type: ignore[arg-type]
+        if finding["verdict"] == "drop" or not expected:
+            dropped += 1
+            continue
+        item["sound"] = expected[0]
+        new_label = sfx_fit_label(expected)
+        if new_label:
+            item["label"] = new_label
+        fixed += 1
+        kept.append(item)
+    return kept, fixed, dropped
+
+
+def repair_exit_flow(
+    lines: list[dict], se: list[dict], duration: float
+) -> tuple[list[dict], list[dict], int]:
+    """15 分チャンクの境目で「全員退店 → 同じ組が再入店」になるのを直す。
+
+    実測 2026-12-07T11:00 は t=935 で 4 人が店を出た直後、t=994 から同じ店で
+    会話を再開していた（チャンクごとに場面を完結させていた）。聞き手は店内の
+    席にいるため、①枠の途中の退店ドア音、②その前後の別れの挨拶、③退店直後の
+    外の描写を落とし、会話を続けたまま次の話題へ移す。
+    """
+    if not se or duration <= 0:
+        return lines, se, 0
+    mid_start = duration * 0.08
+    mid_end = duration * 0.90
+
+    def at(item: object) -> float:
+        return to_float(item.get("t") if isinstance(item, dict) else 0.0, 0.0)
+
+    def sound(item: object) -> str:
+        return str(item.get("sound") or "") if isinstance(item, dict) else ""
+
+    # ドアの開閉を 6 秒以内で 1 つの出入りとみなす
+    doors = sorted(
+        [item for item in se if sound(item) in DOOR_EXIT_SFX and mid_start <= at(item) < mid_end],
+        key=at,
+    )
+    clusters: list[list[dict]] = []
+    for item in doors:
+        if clusters and at(item) - at(clusters[-1][-1]) <= 6.0:
+            clusters[-1].append(item)
+        else:
+            clusters.append([item])
+
+    drop_ranges: list[tuple[float, float]] = []
+
+    def present_of(rows: list[dict]) -> set[str]:
+        return {str(value) for row in rows for value in (row.get("present") or [])}
+
+    def same_group_after(start_t: float, end_t: float) -> bool:
+        """退店の前後で顔ぶれが変わらない＝同じ組が席に戻ってきた。
+
+        別れの挨拶や椅子の音が無い退出は「新しい客の入店」と区別できないため、
+        実際に起きた「出て行った組が同じ枠で会話を再開」（チャンク境界の名残）を
+        `present` の比較で拾う。
+        """
+        before = [
+            line
+            for line in lines
+            if start_t - 60.0 <= to_float(line.get("t"), 0.0) <= start_t
+        ]
+        after = [
+            line
+            for line in lines
+            if end_t + 15.0 <= to_float(line.get("t"), 0.0) <= end_t + 120.0
+        ]
+        if not before or not after:
+            return False
+        before_set, after_set = present_of(before), present_of(after)
+        if not before_set or not after_set:
+            return False
+        return after_set <= before_set
+
+    for cluster in clusters:
+        start = at(cluster[0]) - 20.0
+        end = at(cluster[-1]) + 30.0
+        near_lines = [
+            (to_float(line.get("t"), 0.0), str(line.get("text") or ""))
+            for line in lines
+            if start - 10.0 <= to_float(line.get("t"), 0.0) <= end + 10.0
+        ]
+        farewell = any(
+            any(term in text for term in FAREWELL_TERMS) for _t, text in near_lines
+        )
+        chair_near = any(
+            sound(item) == "chair_pull" and start <= at(item) <= end for item in se
+        )
+        resumed = same_group_after(at(cluster[0]), at(cluster[-1]))
+        if not (farewell or chair_near or resumed):
+            # 途中の入店（新しい客）は残す。会話を止めて外へ出た形だけを直す。
+            continue
+        drop_ranges.append((at(cluster[0]) - 0.5, at(cluster[-1]) + 0.5))
+
+    if not drop_ranges:
+        # 終盤の退店後にセリフが続く場合は、退店の音で終える。
+        end_doors = sorted(
+            [item for item in se if sound(item) in DOOR_EXIT_SFX and at(item) >= mid_end],
+            key=at,
+        )
+        if end_doors:
+            last_exit = at(end_doors[-1])
+            lines = [
+                line for line in lines if to_float(line.get("t"), 0.0) <= last_exit + 2.0
+            ]
+        return lines, se, 0
+
+    removed = 0
+    kept_se: list[dict] = []
+    for item in se:
+        t = at(item)
+        in_cluster = any(start <= t <= end for start, end in drop_ranges)
+        cluster_near = any(start - 6.0 <= t <= end + 10.0 for start, end in drop_ranges)
+        if in_cluster:
+            removed += 1
+            continue
+        if cluster_near and sound(item) in ("chair_pull", "door_bell", "footsteps"):
+            removed += 1
+            continue
+        kept_se.append(item)
+
+    kept_lines: list[dict] = []
+    for line in lines:
+        t = to_float(line.get("t"), 0.0)
+        text = str(line.get("text") or "")
+        near_exit = any(start - 25.0 <= t <= end + 35.0 for start, end in drop_ranges)
+        if not near_exit:
+            kept_lines.append(line)
+            continue
+        is_farewell = any(term in text for term in FAREWELL_TERMS)
+        is_outside = any(term in text for term in OUTSIDE_SCENE_TERMS)
+        if is_farewell or is_outside or is_pause_text(text):
+            removed += 1
+            continue
+        kept_lines.append(line)
+
+    kept_lines.sort(key=lambda item: to_float(item.get("t"), 0.0))
+    kept_se.sort(key=lambda item: to_float(item.get("t"), 0.0))
+    return kept_lines, kept_se, removed
+
+
+def align_sfx_cues(
+    lines: list[dict], se: list[dict], duration: float
+) -> tuple[list[dict], int]:
+    """「ベルが鳴った」と言った直後ではなく、話題にした瞬間に鳴らす。
+
+    実測では「ベルの話 → 数秒後にベル」の順になり、会話と音が食い違っていた。
+    セリフに効果音の語があれば、同じ音をその行の 0.6 秒前へ寄せる。無ければ
+    door_bell / phone_tap など安全な音だけ新しく置く（BGM は音源が無いので足さない）。
+    """
+    if not lines or duration <= 0:
+        return se, 0
+    addable = {"door_bell", "phone_vibrate", "phone_tap", "typing", "cup_put", "page_turn"}
+    labels = {
+        "door_bell": "ドアベルの音",
+        "phone_vibrate": "スマートフォンの振動音",
+        "phone_tap": "スマートフォンを操作する音",
+        "typing": "キーボードを叩く音",
+        "cup_put": "カップを置く音",
+        "page_turn": "ページをめくる音",
+    }
+    changed = 0
+    # 追加しすぎると効果音の密度（20〜60 個/時）を超えるため、1 時間あたり 6 個まで
+    add_budget = max(2, int(round(duration / 3600.0 * 6)))
+    added = 0
+    for line in sorted(lines, key=lambda item: to_float(item.get("t"), 0.0)):
+        if added >= add_budget:
+            break
+        line_t = to_float(line.get("t"), 0.0)
+        text = str(line.get("text") or "")
+        for name, terms in SFX_CUE_TERMS.items():
+            if not any(term in text for term in terms):
+                continue
+            # 「話題にしてから少し遅れて鳴る」を拾えるよう、後ろは 20 秒まで見る
+            # （実測のズレは数秒〜十数秒。遠すぎる音は別の出来事なので動かさない）
+            candidates = [
+                item
+                for item in se
+                if str(item.get("sound") or "") == name
+                and -10.0 <= to_float(item.get("t"), 0.0) - line_t <= 20.0
+            ]
+            target = max(0.0, line_t - 0.6)
+            if candidates:
+                item = min(
+                    candidates,
+                    key=lambda entry: abs(to_float(entry.get("t"), 0.0) - line_t),
+                )
+                if to_float(item.get("t"), 0.0) > line_t + 0.2:
+                    item["t"] = round(target, 2)
+                    changed += 1
+                continue
+            if name not in addable:
+                continue
+            if any(
+                str(item.get("sound") or "") == name
+                and abs(to_float(item.get("t"), 0.0) - target) < 2.0
+                for item in se
+            ):
+                continue
+            se.append({"t": round(target, 2), "sound": name, "label": labels[name]})
+            changed += 1
+            added += 1
+            if added >= add_budget:
+                break
+    se.sort(key=lambda item: to_float(item.get("t"), 0.0))
+    # 同じ音が 1.5 秒以内に重なるのを避ける
+    deduped: list[dict] = []
+    for item in se:
+        duplicate = any(
+            str(prev.get("sound") or "") == str(item.get("sound") or "")
+            and abs(to_float(prev.get("t"), 0.0) - to_float(item.get("t"), 0.0)) < 1.5
+            for prev in deduped
+        )
+        if not duplicate:
+            deduped.append(item)
+    return deduped, changed
+
+
+def apply_present_timeline(lines: list[dict], cast_ids: list[str]) -> list[dict]:
+    """`lines[].present` を継承し、人数が変わった行だけ残す。
+
+    LLM に毎行の人数を書かせると冗長になるため、`present` は「変わった行」に
+    だけ入れる。ここで直前の値を継承し、API がそのまま配れる形にする。
+    一度も `present` が無い旧台本は、従来どおり cast 全員を表示する。
+    """
+    has_present = any(
+        isinstance(line.get("present"), list) and line.get("present") for line in lines
+    )
+    if not has_present:
+        return lines
+    current = list(cast_ids[:MAX_PRESENT])
+    out: list[dict] = []
+    for line in lines:
+        raw = line.get("present")
+        if isinstance(raw, list):
+            present = [
+                str(item) for item in raw if isinstance(item, str) and item in cast_ids
+            ]
+            present = list(dict.fromkeys(present))[:MAX_PRESENT]
+            if present:
+                current = present
+        item = dict(line)
+        item["present"] = current
+        out.append(item)
+    return out
+
+
+PROOFREAD_INSTRUCTION = """以下の JSON はカフェの会話台本です。**誤字脱字と表記の乱れだけ**を直してください。
+- 直す対象: 同じ語の重複（「今日は今日は」）、句読点の連続（「、、」「。。」「、。」）、
+  文末の読点、括弧の開閉不一致、助詞の重複（「をを」「がが」「にに」）、明らかな変換ミス。
+- 直さない対象: 話の内容・順番・話者・t・present・se。語尾や口調、方言も変えない。
+- 出力は {"lines": [{"i": 0, "text": "..."}]} だけ。要素数・i は入力と同じにする。
+- 直す箇所が無い行は text をそのまま返す。説明文・コードフェンスは付けない。"""
+
+
+def proofread_meta(
+    meta: dict, model: str, api_key: str, args: argparse.Namespace
+) -> tuple[dict, int]:
+    """誤字脱字だけを直す校正パス（Gemini 1 回。台本の構造は変えない）。
+
+    実測の台本には「同じ語の二重」「読点の連続」のような打ち間違いが混ざる。
+    内容を作り直すと `t` と発話がずれるため、**text 以外を変えない**よう指示し、
+    返ってきた JSON が元と同じ行数のときだけ、長さの変わらない行だけを採用する。
+    校正の必要が無ければ呼ばない（クォータを使わない）。
+    """
+    if getattr(args, "no_proofread", False):
+        return meta, 0
+    lines = [line for line in (meta.get("lines") or []) if isinstance(line, dict)]
+    if not lines:
+        return meta, 0
+    suspects: list[str] = []
+    for index, line in enumerate(lines):
+        kinds = sorted({issue["kind"] for issue in proofread_issues(line.get("text"))})
+        if kinds:
+            suspects.append(f"- i={index}: " + ", ".join(kinds))
+    if not suspects:
+        return meta, 0
+
+    payload = {"lines": [{"i": index, "text": line.get("text")} for index, line in enumerate(lines)]}
+    prompt = (
+        PROOFREAD_INSTRUCTION
+        + "\n\n【台本】\n"
+        + json.dumps(payload, ensure_ascii=False)
+        + "\n\n【校正の疑いがある行（行番号と種類）】\n"
+        + "\n".join(suspects)
+    )
+    try:
+        raw = call_gemini(prompt, model, api_key, retries=2)
+    except GenerateError as err:
+        if err.code in ("gemini_unauthorized", "gemini_model_not_found"):
+            raise
+        print(f"[WARN] proofread 失敗（{err.code}）。校正せずに続けます")
+        return meta, 0
+
+    rows = raw.get("lines")
+    if not isinstance(rows, list) or len(rows) != len(lines):
+        print("[WARN] proofread の行数が一致しないため採用しません")
+        return meta, 0
+
+    fixed = 0
+    for line, row in zip(lines, rows):
+        if not isinstance(row, dict):
+            continue
+        text = row.get("text")
+        if not isinstance(text, str):
+            continue
+        before = str(line.get("text") or "")
+        cleaned = re.sub(r"\s+", " ", strip_scene_annotations(text)).strip()[:MAX_TEXT_LEN]
+        if not cleaned or cleaned == before:
+            continue
+        # 長さが大きく変わる行は「書き直し」なので採らない（校正だけを通す）
+        if abs(len(cleaned) - len(before)) > 6:
+            continue
+        line["text"] = cleaned
+        fixed += 1
+    if fixed:
+        remaining = len(proofread_slot(lines))
+        print(f"[INFO] stage=proofread fixed={fixed} remaining={remaining}")
+    return meta, fixed
+
+
 def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -> dict:
     """cast / attributes / lines / se を契約の形へ整える（厳密判定は validate_meta.py）。"""
     cast = [m for m in (config.get("cast") or []) if isinstance(m, dict) and m.get("id")]
@@ -1843,14 +2429,22 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
             if speaker_id not in cast_ids or not isinstance(text, str) or not text.strip():
                 continue
             t = round(max(0.0, min(to_float(item.get("t"), 0.0), duration)), 2)
-            lines.append(
-                {
-                    "t": t,
-                    "speaker_id": speaker_id,
-                    "text": re.sub(r"\s+", " ", text).strip()[:MAX_TEXT_LEN],
-                }
-            )
+            entry = {
+                "t": t,
+                "speaker_id": speaker_id,
+                "text": re.sub(r"\s+", " ", text).strip()[:MAX_TEXT_LEN],
+            }
+            present = item.get("present")
+            if isinstance(present, list):
+                entry["present"] = [
+                    str(value)
+                    for value in present
+                    if isinstance(value, str) and value in cast_ids
+                ][:MAX_PRESENT]
+            lines.append(entry)
     lines.sort(key=lambda line: line["t"])
+    # 括弧書きの演出・読みを落とし、「……」の連続を 1 行にまとめる。
+    lines = clean_dialogue_lines(lines, duration)
 
     se_raw = raw.get("se")
     se: list[dict] = []
@@ -1870,6 +2464,18 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
                 entry["label"] = label.strip()[:60]
             se.append(entry)
     se.sort(key=lambda item: item["t"])
+    # 人数（present）を全行へ配ってから退店まわりを見る（顔ぶれの比較に使う）
+    lines = apply_present_timeline(lines, cast_ids)
+    se, sfx_fixed, sfx_silent = repair_sfx_fit(lines, se, duration)
+    lines, se, repaired_exit = repair_exit_flow(lines, se, duration)
+    se, cue_moves = align_sfx_cues(lines, se, duration)
+    # 枠の終盤・末尾の「……。」だけの行を落とす（残り時間を記号で埋めない）
+    lines, tail_pauses = trim_tail_pauses(lines, duration)
+    if sfx_fixed or sfx_silent or repaired_exit or cue_moves or tail_pauses:
+        print(
+            f"[INFO] scenario repair sfx_fit={sfx_fixed} sfx_silent={sfx_silent} "
+            f"exit_flow={repaired_exit} sfx_cue={cue_moves} tail_pause={tail_pauses}"
+        )
 
     lines, se, spread_scale = spread_timeline(lines, se, duration)
     if spread_scale:
@@ -2007,7 +2613,11 @@ def synth_line(
     `readings` は TTS へ渡す文字だけを置き換える（字幕・台本は漢字のまま）。
     読みを直すとキャッシュキーも変わるため、古い音声は使われない。
     """
-    text = apply_readings(str(text or ""), readings)
+    # 旧台本（--rebuild）でも括弧書きの演出を読まないよう、TTS の直前に再確認する。
+    text = apply_readings(strip_scene_annotations(text), readings)
+    if not text:
+        # 旧台本に「（ドアが開く）」だけの行が残っていても、再構築を止めず無音の間に置く。
+        text = "……"
     speaker = int(to_float(voice.get("speakerId"), 0))
     speed = to_float(voice.get("speedScale"), 1.0) or 1.0
     intonation = to_float(voice.get("intonationScale"), 1.0)
@@ -2348,6 +2958,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="音声化後の検査で発話量が足りなければ台本を作り直す（Gemini を最大 1 回多く呼ぶ）",
     )
     parser.add_argument("--llm-attempts", type=int, default=2, help="Gemini の試行回数（既定: 2）")
+    parser.add_argument(
+        "--no-proofread",
+        action="store_true",
+        help="誤字脱字の校正パス（Gemini を最大 1 回呼ぶ）を行わない",
+    )
     parser.add_argument("--strict-validate", action="store_true", help="警告も NG として扱う")
     parser.add_argument("--work-dir", help="作業ディレクトリ（既定: .tmp/generate/<slot>）")
     parser.add_argument("--keep-work", action="store_true", help="作業ディレクトリを残す")
@@ -2422,6 +3037,10 @@ def resolve_meta(
                 args.max_seconds,
             )
             meta = write_and_validate(meta)
+            # 誤字脱字の校正（疑いがある行だけ。text 以外は変えない）
+            meta, proofread_fixed = proofread_meta(meta, model, api_key, args)
+            if proofread_fixed:
+                meta = write_and_validate(meta)
         except GenerateError as err:
             if err.code in (
                 "gemini_unauthorized",

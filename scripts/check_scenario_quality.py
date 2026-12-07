@@ -12,12 +12,20 @@ import sys
 from scenario_quality import (
     DEFAULT_READINGS,
     apply_readings,
+    exit_resume_findings,
     merge_readings,
     most_similar_scene_note,
     parse_readings,
+    proofread_issues,
     repeated_scene_phrases,
     scene_note_similarity,
     season_term_count,
+    sfx_cue,
+    sfx_fit_finding,
+    tail_pause_findings,
+    topic_concentration,
+    topic_slot_findings,
+    trim_tail_pauses,
 )
 
 failed = 0
@@ -44,6 +52,29 @@ check(
     "readings longest match",
     apply_readings("珈琲店の看板", DEFAULT_READINGS),
     "コーヒーテンの看板",
+)
+
+# 2b. 「行」の活用形（VOICEVOX が「行」を「くだり」と読む誤読の修正）
+check(
+    "readings 行こっか",
+    apply_readings("そろそろ行こっか", DEFAULT_READINGS),
+    "そろそろイコッカ",
+)
+check(
+    "readings 行こう",
+    apply_readings("じゃあ、行こうか", DEFAULT_READINGS),
+    "じゃあ、イコウカ",
+)
+check(
+    "readings 行こ（単独）",
+    apply_readings("もう行こ", DEFAULT_READINGS),
+    "もうイコ",
+)
+# 「銀行」「流行」など、他の読みの「行」を巻き込まない
+check(
+    "readings 行（他の語）",
+    apply_readings("銀行に寄ってから流行の店へ", DEFAULT_READINGS),
+    "銀行に寄ってから流行の店へ",
 )
 
 # 3. 置換の連鎖をしない（A→B, B→C で A が C にならない）
@@ -87,6 +118,128 @@ check(
     ["静かなカフェ", "温かい飲み物", "冬の朝"],
 )
 
+# 8f. 同じ話題の引き延ばし（内容語の偏り）
+same_topic = [{"t": index * 60.0, "text": "アルバムの話をしています。"} for index in range(9)]
+check("topic 同じ語の偏りを拾う", [item["word"] for item in topic_concentration(same_topic)], ["アルバム"])
+check(
+    "topic ばらけた話題は拾わない",
+    topic_concentration(
+        [
+            {"t": 0.0, "text": "アルバムを見ています。"},
+            {"t": 60.0, "text": "スープが温かいです。"},
+            {"t": 120.0, "text": "鞄の底にレシート。"},
+        ]
+    ),
+    [],
+)
+# 15 分窓に散らばった「1 時間ずっと同じ話」も枠全体で拾う（20/40 行）
+spread = [
+    {"t": index * 80.0, "text": "アルバムの写真を見ています。" if index % 2 == 0 else "そうですね。"}
+    for index in range(40)
+]
+check(
+    "topic 枠全体の繰り返しを拾う",
+    sorted(item["word"] for item in topic_slot_findings(spread)),
+    ["アルバム", "写真"],
+)
+long_slot = [
+    {"t": index * 45.0, "text": "アルバムの話です。" if index < 6 else "そうですね、なんとなく。"}
+    for index in range(80)
+]
+check("topic 長い枠の少数は拾わない", topic_slot_findings(long_slot), [])
+
+
+check("sfx 手書きは音源なし", sfx_cue("ノートに書き込む音"), ("ノートに書", ()))
+check("sfx スマホは phone_tap", sfx_cue("スマートフォンを操作する音"), ("スマートフォン", ("phone_tap",)))
+fit = sfx_fit_finding("typing", "ノートに書き込む音")
+check("sfx 手書きの typing は drop", (fit or {}).get("verdict"), "drop")
+check("sfx 合っている音は None", sfx_fit_finding("typing", "キーボードを叩く音"), None)
+check(
+    "sfx 布は cloth",
+    (sfx_fit_finding("cloth_rustle", "衣擦れの音") is None),
+    True,
+)
+# label が無いときは、前後のセリフの手がかり（取り違えが起きた動作だけ）を見る
+check(
+    "sfx label 無しでもスマホは phone_tap",
+    (sfx_fit_finding("typing", "", "スマホを操作しています") or {}).get("verdict"),
+    "replace",
+)
+check(
+    "sfx 別の動作の音は巻き込まない",
+    sfx_fit_finding("typing", "", "コートを膝に掛けました"),
+    None,
+)
+# スマホを「置く」は鳴らす音源が無い（cup_put を残さない）
+check(
+    "sfx スマホを置くは無音",
+    (sfx_fit_finding("cup_put_table", "スマートフォンをテーブルに置く音") or {}).get("verdict"),
+    "drop",
+)
+# グラスを置く音は「氷」の音ではない（判断しない）
+check(
+    "sfx グラスを置くは判断しない",
+    sfx_fit_finding("cup_put_table", "グラスを置く音"),
+    None,
+)
+
+# 8c. 校正（誤字脱字の疑い）
+check("proofread 語の二重", [item["kind"] for item in proofread_issues("今日は今日は寒い。")], ["dup_phrase"])
+check("proofread 句読点の連続", [item["kind"] for item in proofread_issues("そうですね、、そう。")], ["dup_punct"])
+check("proofread 文末の読点", [item["kind"] for item in proofread_issues("また来ます、")], ["trailing_comma"])
+check("proofread 助詞の重複", [item["kind"] for item in proofread_issues("それを見をを直した。")], ["particle"])
+check("proofread 括弧の不一致", [item["kind"] for item in proofread_issues("「積読ってやつですね。")], ["brackets"])
+# 畳語・実在する語は拾わない（誤検知しない）
+for ok_text in ("いろいろあります。", "ますます寒くなる。", "のの字を書いた。", "ととのえて飲む。"):
+    if proofread_issues(ok_text):
+        failed += 1
+        print(f"[NG] proofread false positive: {ok_text} -> {proofread_issues(ok_text)}")
+    else:
+        print(f"[OK] proofread false positive none = {ok_text}")
+
+# 8d. 枠の終わりの「……」埋め
+tail_lines = [
+    {"t": 100.0, "text": "また来ます。"},
+    {"t": 3550.0, "text": "……"},
+    {"t": 3590.0, "text": "……。"},
+]
+check(
+    "tail_pause 終盤を拾う",
+    len(tail_pause_findings(tail_lines, 3600.0)),
+    2,
+)
+trimmed, trimmed_count = trim_tail_pauses(tail_lines, 3600.0)
+check("tail_pause は落とす", [line["text"] for line in trimmed], ["また来ます。"])
+check("tail_pause 落とした件数", trimmed_count, 2)
+
+# 8e. 退店 → 同じ組が再開（present で入店と区別する）
+resume_lines = [
+    {"t": 100.0, "present": ["a", "b"], "text": "それじゃ、お会計にしましょう。"},
+    {"t": 110.0, "present": ["a", "b"], "text": "また来ます。"},
+    {"t": 160.0, "present": ["a", "b"], "text": "さっきの話だけど。"},
+    {"t": 170.0, "present": ["a", "b"], "text": "うん、なんだっけ。"},
+]
+resume_se = [
+    {"t": 112.0, "sound": "door_open"},
+    {"t": 114.0, "sound": "door_close"},
+]
+check("exit_resume を検出", len(exit_resume_findings(resume_lines, resume_se, 600.0)), 1)
+# 新しい客が入って別人が話すなら「再開」ではない
+check(
+    "exit_resume は入店を除く",
+    exit_resume_findings(
+        resume_lines[:2]
+        + [
+            {"t": 160.0, "present": ["c", "d"], "text": "こんにちは。"},
+            {"t": 170.0, "present": ["c", "d"], "text": "空いてますね。"},
+        ],
+        resume_se,
+        600.0,
+    ),
+    [],
+)
+
+
 # 9. TTS へ渡す文字だけが置き換わる（字幕の漢字は変えない）
 try:
     import pathlib
@@ -120,6 +273,57 @@ try:
     check("TTS は元の漢字を送らない", "珈琲" in spoken, False)
 except ImportError as err:  # pragma: no cover - 依存関係の欠如はスキップ
     print(f"[SKIP] TTS 経路の確認（{err}）")
+
+# 10. 校正パスは text だけを直し、構造が変わった応答は採用しない
+try:
+    import argparse
+
+    import generate
+
+    original_call = generate.call_gemini
+    seen = {"prompt": ""}
+
+    def fake_call(prompt: str, model: str, api_key: str, retries: int = 3) -> dict:
+        seen["prompt"] = prompt
+        return {"lines": [{"i": 0, "text": "今日は寒いですね。"}]}
+
+    generate.call_gemini = fake_call
+    proof_meta = {"lines": [{"t": 1.0, "speaker_id": "a", "text": "今日は今日は寒いですね。"}]}
+    proof_out, proof_fixed = generate.proofread_meta(
+        proof_meta, "m", "k", argparse.Namespace(no_proofread=False)
+    )
+    check("proofread は text を直す", proof_out["lines"][0]["text"], "今日は寒いですね。")
+    check("proofread の件数", proof_fixed, 1)
+    check("proofread は t を変えない", proof_out["lines"][0]["t"], 1.0)
+    check("proofread は疑いの種類を渡す", "dup_phrase" in seen["prompt"], True)
+
+    def broken_call(prompt: str, model: str, api_key: str, retries: int = 3) -> dict:
+        return {"lines": []}
+
+    generate.call_gemini = broken_call
+    broken_meta = {"lines": [{"t": 1.0, "speaker_id": "a", "text": "今日は今日は寒いですね。"}]}
+    broken_out, broken_fixed = generate.proofread_meta(
+        broken_meta, "m", "k", argparse.Namespace(no_proofread=False)
+    )
+    check(
+        "proofread は行数不一致を採用しない",
+        (broken_out["lines"][0]["text"], broken_fixed),
+        ("今日は今日は寒いですね。", 0),
+    )
+
+    def never_call(prompt: str, model: str, api_key: str, retries: int = 3) -> dict:
+        raise AssertionError("--no-proofread で呼ばれてはいけない")
+
+    generate.call_gemini = never_call
+    skip_meta = {"lines": [{"t": 1.0, "speaker_id": "a", "text": "今日は今日は寒いですね。"}]}
+    _, skip_fixed = generate.proofread_meta(
+        skip_meta, "m", "k", argparse.Namespace(no_proofread=True)
+    )
+    check("--no-proofread は Gemini を呼ばない", skip_fixed, 0)
+    generate.call_gemini = original_call
+except ImportError as err:  # pragma: no cover - 依存関係の欠如はスキップ
+    print(f"[SKIP] 校正パスの確認（{err}）")
+
 
 if failed:
     print(f"\n{failed} 件の NG")

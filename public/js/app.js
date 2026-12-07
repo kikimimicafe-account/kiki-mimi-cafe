@@ -9,22 +9,23 @@
 
   const audio = window.cafeAudio;
   const PREFS_KEY = 'kikimimi.prefs.v1';
+  // 端末内設定の形式。音量の既定値を変えたときに、古い既定値だけを移行するために使う。
+  const PREFS_VERSION = 2;
+
+  // イヤホン視聴の基準。効果音が耳元で大きく鳴らないよう、環境音・効果音の
+  // 既定値を 30% にする（実際の SFX は audio-engine.js の SFX_MASTER_GAIN で
+  // さらに 25〜30% 帯に収める）。
+  const AMBIENCE_VOLUME_DEFAULT = 30;
 
   // 入店時に出す「その枠の空気感」1行（sceneNote）の表示時間
   const SCENE_NOTE_HOLD_MS = 6000;
 
-  // 字幕の履歴保持数と、古い行ほど薄く見せるための不透明度（mock/6_4 相当）。
-  // 3 件だと画面の上半分が空いて「会話ログが下に溜まる」見え方になるため、
-  // 履歴を 6 件まで残して上方向へ伸ばす（#subtitle-history は flex-1）。
-  const HISTORY_LIMIT = 6;
-  const HISTORY_OPACITY = [
-    'opacity-40',
-    'opacity-50',
-    'opacity-60',
-    'opacity-70',
-    'opacity-80',
-    'opacity-95',
-  ];
+  // 字幕は「現在行 + 履歴 4 行」の 5 スロット固定（index.html の #subtitle-stage）。
+  // 行数や行の長さで高さが変わると、読んでいる途中で枠が伸び縮みして視線が外れる。
+  // 常に同じ高さの 5 行を描き、空きは空行のまま残す。
+  const HISTORY_SLOTS = 4;
+  // Tailwind の opacity スケールに依存せず、4 スロットぶんを上（古い）から指定する。
+  const HISTORY_OPACITY = [0.5, 0.65, 0.8, 0.95];
 
   // 隣のテーブルに同時着席できる最大人数（属性名チップの表示上限）
   const MAX_ROSTER = 4;
@@ -59,11 +60,6 @@
   // 間に合わなければ入店前に持っていた枠情報で始める（字幕を遅らせない）。
   const ENTRANCE_REFRESH_TIMEOUT_MS = 2500;
 
-  // 一時停止がこれを超えたら、再開時に「続きから」ではなく「いまの枠のライブ位置」へ戻す。
-  // R2 の音声は 1 日で自動削除され、枠も 1 時間で切り替わるため、長い停止のあとに
-  // 古い位置から鳴らすと「止めた場所の会話」と「いまの字幕」がずれる。
-  const PAUSE_RESYNC_AFTER_MS = 60 * 1000;
-
   /** 音を出してよい status（'mock' は /api/current 不通時のフォールバック） */
   const PLAYABLE_STATUSES = ['live', 'mock'];
 
@@ -90,13 +86,11 @@
     voiceEnabled: true,
     ambienceEnabled: true,
     voiceVolume: 80,
-    ambienceVolume: 60,
+    ambienceVolume: AMBIENCE_VOLUME_DEFAULT,
     // 音量スライダーの折りたたみ（既定は閉じておき、必要な人だけ開く）
     volumePanelOpen: false,
-    paused: false,
-    // 長い一時停止から戻すときの判定用（止めた時刻・止めた枠）
-    pausedAt: 0,
-    pausedSlot: null,
+    // 全音声のミュート。字幕・会話の進行は止めない（ライブ配信とズレない）
+    muted: false,
     currentIndex: 0,
     events: [],
     // 字幕の進行位置（ミリ秒）。posMarkAt 時点の経過を posMs に持ち、そこからの実時間を足す
@@ -117,14 +111,17 @@
     entranceWatchId: null,
     // メンテナンス・休止で配信を止めている間は true（再開時に true → false）
     suspended: false,
+    // 字幕は「現在項目 + 履歴 4 件」の 5 スロット固定。履歴は innerHTML ではなく
+    // イベント（名前・本文）で持ち、小さめの専用マークアップで描く。
     history: [],
+    lastEvent: null,
   };
 
   // =========================================================
   // 2. フォールバックデータ（/api/current が取得できない時のみ使用）
   //    speaker は「属性名」で表示する（VOICEVOX の話者名は使わない）
   //    cast は着席メンバー（API と同じ {id, name} 形式、最大4名）
-  //    credits は VOICEVOX クレジット名の配列（人数の分母にだけ使う）
+  //    credits は VOICEVOX クレジット名の配列（画面には出さない。クレジット表示用）
   //    sound に audio-engine.js が知っている名前を入れると効果音が鳴る
   // =========================================================
   const MOCK_STREAM_PAYLOAD = {
@@ -207,20 +204,13 @@
   const rosterEl = document.getElementById('table-roster');
   const castCountLabel = document.getElementById('cast-count-label');
 
-  const btnPauseStream = document.getElementById('btn-pause-stream');
-  const pauseIcon = document.getElementById('pause-icon');
-  const pauseLabel = document.getElementById('pause-label');
+  const btnMuteStream = document.getElementById('btn-mute-stream');
+  const muteIcon = document.getElementById('mute-icon');
+  const muteLabel = document.getElementById('mute-label');
 
   const IDLE_SUBTITLE = `
     <p class="font-body text-body-sm text-outline italic text-center" data-design-text-token="body-sm">
       * 隣の席の気配に耳を澄ませています *
-    </p>
-  `;
-
-  // 長い一時停止から戻したとき、取り直しの間だけ出す一文（固まって見えないように）
-  const RESYNC_SUBTITLE = `
-    <p class="font-body text-body-sm text-outline italic text-center py-gutter-sm" data-design-text-token="body-sm">
-      * いまの会話に追いついています *
     </p>
   `;
 
@@ -234,8 +224,15 @@
       const saved = JSON.parse(raw);
       if (typeof saved.voiceEnabled === 'boolean') state.voiceEnabled = saved.voiceEnabled;
       if (typeof saved.ambienceEnabled === 'boolean') state.ambienceEnabled = saved.ambienceEnabled;
+      if (typeof saved.muted === 'boolean') state.muted = saved.muted;
       if (typeof saved.voiceVolume === 'number') state.voiceVolume = clamp(saved.voiceVolume, 0, 100);
       if (typeof saved.ambienceVolume === 'number') state.ambienceVolume = clamp(saved.ambienceVolume, 0, 100);
+      // v1 の既定値 60% は、イヤホン視聴では効果音が大きすぎた。端末に残った
+      // 「旧既定の 60%」だけを新しい既定 30% へ移行する（自分で変えた値は残す）。
+      const savedVersion = Number(saved.prefsVersion) || 1;
+      if (savedVersion < PREFS_VERSION && state.ambienceVolume === 60) {
+        state.ambienceVolume = AMBIENCE_VOLUME_DEFAULT;
+      }
       if (typeof saved.volumePanelOpen === 'boolean') state.volumePanelOpen = saved.volumePanelOpen;
     } catch (err) {
       /* プライベートブラウズ等で localStorage が使えなくても動作を継続する */
@@ -247,8 +244,10 @@
       window.localStorage.setItem(
         PREFS_KEY,
         JSON.stringify({
+          prefsVersion: PREFS_VERSION,
           voiceEnabled: state.voiceEnabled,
           ambienceEnabled: state.ambienceEnabled,
+          muted: state.muted,
           voiceVolume: state.voiceVolume,
           ambienceVolume: state.ambienceVolume,
           volumePanelOpen: state.volumePanelOpen,
@@ -334,17 +333,19 @@
     updateVolumeSummary();
   }
 
-  /** 閉じている間の 1 行要約（会話音声 80% ・ 環境音・効果音 60%） */
+  /** 閉じている間の 1 行要約（会話音声 80% ・ 環境音・効果音 30%） */
   function updateVolumeSummary() {
     if (!volumeSummary) return;
     const voice = state.voiceEnabled ? `${state.voiceVolume}%` : 'オフ';
     const ambience = state.ambienceEnabled ? `${state.ambienceVolume}%` : 'オフ';
-    volumeSummary.textContent = `会話音声 ${voice} ・ 環境音・効果音 ${ambience}`;
+    volumeSummary.textContent = state.muted
+      ? `ミュート中 ・ 会話音声 ${voice} ・ 環境音・効果音 ${ambience}`
+      : `会話音声 ${voice} ・ 環境音・効果音 ${ambience}`;
   }
 
   /**
    * 音量パネル（トグル・スライダー・現在値）を丸ごと折りたたむ。
-   * 既定は閉じた状態で、閉じている間は「会話音声 80% ・ 環境音・効果音 60%」だけを見せる。
+   * 既定は閉じた状態で、閉じている間は「会話音声 80% ・ 環境音・効果音 30%」だけを見せる。
    * 開閉状態は端末内に保存する。
    */
   function setVolumePanelOpen(open, persist) {
@@ -444,6 +445,12 @@
         speakerId: typeof event.speakerId === 'string' ? event.speakerId : '',
         speaker: typeof event.speaker === 'string' ? event.speaker : '',
         sound: typeof event.sound === 'string' ? event.sound : '',
+        // その行の時点で席に居る人（人数が増減したらここで更新する）
+        presentIds: Array.isArray(event.presentIds)
+          ? event.presentIds
+              .filter((id) => typeof id === 'string' && id)
+              .slice(0, MAX_ROSTER)
+          : [],
         sponsor: typeof event.sponsor === 'string' && event.sponsor ? event.sponsor : null,
       }));
   }
@@ -576,8 +583,7 @@
 
   function showPending() {
     stopSchedule();
-    state.history = [];
-    if (subtitleHistory) subtitleHistory.innerHTML = '';
+    clearHistory();
     if (subtitleCurrent) {
       subtitleCurrent.dataset.hasContent = 'false';
       subtitleCurrent.innerHTML = PENDING_SUBTITLE;
@@ -589,37 +595,43 @@
   /**
    * メンテナンス・休止中: 会話を止めて、店内アナウンスだけを見せる。
    * 1 行目が「* ただいま店内の準備をしております *」、2 行目が再開予定。
-   * 一時停止ボタンは意味を持たないため無効化する（席を立つは常に可能）。
+   * ミュートボタンは音が無いため無効化する（席を立つは常に可能）。
    */
   function showStreamNotice(payload) {
     stopSchedule();
-    state.history = [];
-    if (subtitleHistory) subtitleHistory.innerHTML = '';
+    clearHistory();
     if (subtitleCurrent) {
       subtitleCurrent.dataset.hasContent = 'false';
       subtitleCurrent.innerHTML = noticeHtml(payload);
     }
     renderRoster([], null);
     updatePrBanner(null);
-    if (btnPauseStream) {
-      btnPauseStream.disabled = true;
-      btnPauseStream.setAttribute('aria-pressed', 'false');
-    }
-    if (pauseIcon) pauseIcon.textContent = 'pause';
-    if (pauseLabel) pauseLabel.textContent = '一時停止';
+    setMuteEnabled(false);
+    updateMuteButton();
   }
 
-  /** 一時停止ボタンの有効・無効（休止中は押しても意味がないので無効化） */
-  function setPauseEnabled(enabled) {
-    if (!btnPauseStream) return;
-    btnPauseStream.disabled = !enabled;
+  /** ミュートボタンの有効・無効（休止中は押しても意味がないので無効化） */
+  function setMuteEnabled(enabled) {
+    if (!btnMuteStream) return;
+    btnMuteStream.disabled = !enabled;
+  }
+
+  /** 最初の会話に居るメンバー（途中入店でも人数を合わせる） */
+  function firstPresentIds(events) {
+    const first = (events || []).find(
+      (event) => event && event.type === 'dialogue' && event.presentIds && event.presentIds.length
+    );
+    return first ? first.presentIds : null;
   }
 
   /** 隣のテーブルの着席メンバー（属性名のみ・最大4名を2行2列で）描き直す */
-  function renderRoster(cast, activeSpeakerId) {
+  function renderRoster(cast, activeSpeakerId, presentIds) {
     if (!rosterSection || !rosterEl) return;
 
-    const members = (cast || []).slice(0, MAX_ROSTER);
+    const activeIds = Array.isArray(presentIds) ? presentIds : null;
+    const members = (cast || [])
+      .filter((member) => !activeIds || activeIds.includes(member.id))
+      .slice(0, MAX_ROSTER);
     if (!members.length) {
       rosterEl.innerHTML = '';
       rosterEl.dataset.rosterKey = '';
@@ -631,13 +643,13 @@
 
     // 同じメンバー・同じ属性名・同じ話者なら描き直さない（字幕のたびの再描画と読み上げを防ぐ）
     // 属性名は枠ごとに変わるため、id だけでなく name もキーに入れる。
-    const credits = currentPayload && Array.isArray(currentPayload.credits) ? currentPayload.credits.length : 0;
+    // 人数の表示は「いま席に居る人数」だけ（キャスティング上限は分母に出さない）。
     const rosterKey =
       members.map((member) => `${member.id}:${member.name}`).join(',') +
       '|' +
       String(activeSpeakerId || '') +
       '|' +
-      String(credits);
+      (activeIds ? activeIds.join(',') : 'all');
     if (rosterEl.dataset.rosterKey === rosterKey) return;
     rosterEl.dataset.rosterKey = rosterKey;
 
@@ -660,37 +672,82 @@
     rosterSection.classList.remove('hidden');
     rosterSection.classList.add('flex');
 
-    // 「着席人数 / 全キャスト人数」— 分母は VOICEVOX クレジットの人数（名前は出さない）
-    const total = credits > members.length ? credits : members.length;
-    if (castCountLabel) castCountLabel.textContent = `${members.length} / ${total} 名`;
+    // いま隣のテーブルに居る人数だけを出す（`3 人`）。キャスティング候補数のような
+    // システム内部の情報は、聞き手には意味がないので分母に出さない。
+    if (castCountLabel) castCountLabel.textContent = `${members.length} 人`;
   }
 
-  /** 表示中の行を履歴へ送る（最新6件・古い行ほど薄く） */
+  /**
+   * 履歴 1 行分の HTML。現在行より小さく（13px）、最大 2 行に収める。
+   * スロットの高さは固定なので、長いセリフでも履歴から溢れて行が動くことはない。
+   */
+  function historyHtml(entry) {
+    if (entry.type === 'sfx') {
+      return `<p class="font-body text-[13px] leading-[19px] text-outline italic text-center line-clamp-2">* ${escapeHtml(entry.text || '')} *</p>`;
+    }
+    return `<div class="flex items-baseline gap-gutter-xs">
+      <span class="font-label text-[10px] leading-[14px] text-outline tracking-wide shrink-0">${escapeHtml(entry.speaker || '')}</span>
+      <p class="font-body text-[13px] leading-[19px] text-outline text-pretty line-clamp-2 min-w-0">${escapeHtml(entry.text || '')}</p>
+    </div>`;
+  }
+
+  /**
+   * 履歴の 4 スロットを必ず描く（中身が無くても空行として残す）。
+   * スロットの高さは CSS の grid（1fr）で決まるので、行の長さに関係なく
+   * ステージの高さは変わらない＝枠が伸び縮みしない。
+   */
+  function renderHistory() {
+    if (!subtitleHistory) return;
+    // 空きは上に寄せる（新しい行ほど下＝現在行のすぐ上）
+    const pad = Math.max(0, HISTORY_SLOTS - state.history.length);
+    subtitleHistory.innerHTML = Array.from({ length: HISTORY_SLOTS }, (_, idx) => {
+      const entry = state.history[idx - pad];
+      if (!entry) return '<div class="min-h-0" aria-hidden="true"></div>';
+      const opacity = HISTORY_OPACITY[Math.min(HISTORY_OPACITY.length - 1, idx)];
+      return `<div class="min-h-0 overflow-hidden flex flex-col justify-center transition-opacity duration-dialogue-fade pointer-events-none select-none" style="opacity:${opacity}">${historyHtml(entry)}</div>`;
+    }).join('');
+  }
+
+  /** 履歴を空にする（休止・枠切り替え・退席時） */
+  function clearHistory() {
+    state.history = [];
+    state.lastEvent = null;
+    renderHistory();
+  }
+
+  /** 表示中の行を履歴へ送る（最新4行・古い行ほど薄く） */
   function pushHistory() {
     if (!subtitleCurrent || !subtitleHistory) return;
     if (subtitleCurrent.dataset.hasContent !== 'true') return;
+    // 直前のイベント（名前・本文）をそのまま積む。innerHTML を写すと
+    // 大きい文字（17px）のまま履歴に入り、固定スロットから溢れてしまう。
+    if (!state.lastEvent) return;
 
-    state.history.push(subtitleCurrent.innerHTML);
-    if (state.history.length > HISTORY_LIMIT) state.history.shift();
-
-    const offset = HISTORY_LIMIT - state.history.length;
-    subtitleHistory.innerHTML = state.history
-      .map((html, idx) => {
-        const opacityClass = HISTORY_OPACITY[Math.min(HISTORY_OPACITY.length - 1, idx + offset)];
-        return `<div class="${opacityClass} transition-opacity duration-dialogue-fade pointer-events-none select-none">${html}</div>`;
-      })
-      .join('');
+    state.history.push(state.lastEvent);
+    if (state.history.length > HISTORY_SLOTS) state.history.shift();
+    renderHistory();
   }
 
   function renderSubtitleStage(event) {
-    // 表示中のセリフを履歴へ（最新6件まで）
+    // 表示中のセリフを履歴へ（空きも含めて常に 4 スロット＝計 5 行）
     pushHistory();
 
     // 案件枠のPR表記（イベント単位 → 枠単位の順で解決）
     updatePrBanner(eventPrLabel(event));
 
-    // 着席メンバーのうち、いま話している人だけ点灯（効果音では誰も点灯させない）
-    renderRoster(currentPayload.cast, event.type === 'dialogue' ? event.speakerId : null);
+    // 着席メンバーのうち、いま話している人だけ点灯（効果音では誰も点灯させない）。
+    // presentIds が付いた行では、その時点の人数へ更新する（途中参加・退席）。
+    // 空配列（= 旧台本で人数情報が無い）は「全員」として扱う。空配列をそのまま渡すと
+    // フィルタで 0 人になり、メンバー欄が消えてしまう。
+    const presentIds =
+      event.type === 'dialogue' && event.presentIds && event.presentIds.length
+        ? event.presentIds
+        : null;
+    renderRoster(
+      currentPayload.cast,
+      event.type === 'dialogue' ? event.speakerId : null,
+      presentIds
+    );
 
     // 効果音イベントは音も鳴らす（素材が定義されている sound 名のみ）
     if (event.type === 'sfx' && event.sound) {
@@ -718,6 +775,9 @@
         </div>
       `;
     }
+
+    // 次に進むときに履歴へ積めるよう、表示した内容を覚えておく（履歴は 13px で描き直す）
+    state.lastEvent = { type: event.type, speaker: event.speaker || '', text: event.text || '' };
   }
 
   /**
@@ -741,7 +801,8 @@
 
   /**
    * 字幕の進行は setTimeout の連鎖ではなく「予定時刻との比較」で行う。
-   * これにより一時停止／再開でタイマーを積み直さずに残り時間を保てる。
+   * これにより枠の切り替えやタブ復帰でタイマーを積み直さずに残り時間を保てる。
+   * ミュートは音だけを消すので、tick（と字幕）はそのまま進む。
    */
   function startTicker() {
     if (state.tickId) return;
@@ -815,7 +876,7 @@
     const el = audio && audio.dialogue;
     const baseSec = state.audioBaseSec;
     if (!el || baseSec === null || baseSec === undefined) return null;
-    if (state.paused || state.suspended) return null;
+    if (state.suspended) return null;
     if (el.paused || el.seeking || el.readyState < 2) return null;
     const posMs = (el.currentTime - baseSec) * 1000;
     // シーク前（currentTime が 0 のまま）は基準に使わない
@@ -823,7 +884,7 @@
   }
 
   function tick() {
-    if (!state.seated || state.paused || state.suspended) return;
+    if (!state.seated || state.suspended) return;
     if (!state.events || !state.events.length) return;
 
     // 直前の tick から間が空いている＝背面タブで setInterval が間引かれた。
@@ -900,91 +961,26 @@
   }
 
   /**
-   * 一時停止から戻すとき、続きからではなく「いまのライブ位置」へ合わせ直すか。
-   * - 停止が 60 秒以上（音声が削除されている・枠が変わっている可能性がある）
-   * - 停止した枠と、いまの枠が違う
-   * のどちらかなら true。
+   * 全音声のミュート／解除。
+   *
+   * 24/7 のライブ配信では「一時停止」がユーザーの期待とズレる（止めている間も
+   * 店内の会話は進み、再開時に話が飛ぶ）。音だけを消して字幕と会話の進行は
+   * 続けることで、戻ったときに違和感が出ない。
    */
-  function shouldResyncAfterPause(pausedMs, pausedSlot, liveSlot) {
-    if (pausedMs >= PAUSE_RESYNC_AFTER_MS) return true;
-    return Boolean(pausedSlot) && Boolean(liveSlot) && pausedSlot !== liveSlot;
+  function setMuted(muted) {
+    if (!state.seated || state.suspended) return;
+    state.muted = Boolean(muted);
+    audio.setMuted(state.muted);
+    updateMuteButton();
+    savePrefs();
   }
 
-  /** 字幕・音声の一時停止／再開（経過位置を保ったまま再開する） */
-  function setPaused(paused) {
-    if (!state.seated || state.suspended || state.paused === paused) return;
-
-    if (paused) {
-      state.paused = true;
-      state.pausedAt = Date.now();
-      state.pausedSlot = currentPayload && currentPayload.slot ? currentPayload.slot : null;
-      audio.setPaused(true);
-      // 経過を確定してから止める（再開時は posMarkAt を今に置き直して続きから進める）
-      if (state.posMarkAt > 0) state.posMs += Date.now() - state.posMarkAt;
-      state.posMarkAt = Date.now();
-      updatePauseButton();
-      return;
-    }
-
-    const pausedMs = state.pausedAt ? Date.now() - state.pausedAt : 0;
-    const pausedSlot = state.pausedSlot;
-    const liveSlot = currentPayload && currentPayload.slot ? currentPayload.slot : null;
-    state.paused = false;
-    state.pausedAt = 0;
-    state.pausedSlot = null;
-    state.posMarkAt = Date.now();
-    state.holdUntil = 0;
-    state.lastTickAt = 0; // 再開直後は「間引きなし」として扱う（溜まった効果音を鳴らさない）
-    updatePauseButton();
-
-    // 長い停止・枠またぎは、古い位置や削除済みの音声に戻らないよう取り直す
-    if (shouldResyncAfterPause(pausedMs, pausedSlot, liveSlot)) {
-      void resumeAtLiveEdge();
-      return;
-    }
-
-    audio.setPaused(false);
-    // 再開時は音声の位置へ合わせ直す（停止中に読み込みが進んでいてもズレない）
-    const audioPosMs = audioSchedulePosMs();
-    if (audioPosMs !== null) state.posMs = audioPosMs;
-  }
-
-  /**
-   * 長い一時停止のあと、いまの枠のライブ位置へ戻す。
-   * 停止中に枠が変わっていても、音声が削除されていても、ここで取り直せば同じ経路
-   * （startStream）に戻れる。取得に失敗したときはフォールバック（mock）で続ける。
-   */
-  async function resumeAtLiveEdge() {
-    // 止めた位置の音を鳴らさない（silence は state.paused も解除する）。
-    // ここで setPaused(false) を先に呼ぶと、古い位置の音が一瞬鳴ってしまう。
-    audio.silence(0);
-    if (subtitleCurrent) {
-      subtitleCurrent.dataset.hasContent = 'false';
-      subtitleCurrent.innerHTML = RESYNC_SUBTITLE;
-    }
-
-    const payload = await fetchCurrentStream();
-    if (!state.seated || state.paused || state.suspended) return;
-
-    if (!isPlayable(payload)) {
-      suspendForNotice(payload);
-      return;
-    }
-    if (!payload.events || !payload.events.length) {
-      currentPayload = payload;
-      renderEntranceNotice(payload);
-      renderRoster(payload.cast, null);
-      showPending();
-      scheduleStreamRefresh();
-      return;
-    }
-    startStream(payload);
-  }
-
-  function updatePauseButton() {
-    if (pauseIcon) pauseIcon.textContent = state.paused ? 'play_arrow' : 'pause';
-    if (pauseLabel) pauseLabel.textContent = state.paused ? '再開する' : '一時停止';
-    if (btnPauseStream) btnPauseStream.setAttribute('aria-pressed', String(state.paused));
+  function updateMuteButton() {
+    if (muteIcon) muteIcon.textContent = state.muted ? 'volume_up' : 'volume_off';
+    if (muteLabel) muteLabel.textContent = state.muted ? 'ミュート解除' : 'ミュート';
+    if (btnMuteStream) btnMuteStream.setAttribute('aria-pressed', String(state.muted));
+    // 音量パネルを閉じているときの要約にも「ミュート中」を出す
+    updateVolumeSummary();
   }
 
   // =========================================================
@@ -1013,16 +1009,16 @@
 
     state.currentIndex = 0;
     state.suspended = false;
-    state.history = [];
-    if (subtitleHistory) subtitleHistory.innerHTML = '';
+    clearHistory();
     if (subtitleCurrent) subtitleCurrent.dataset.hasContent = 'false';
-    setPauseEnabled(true);
+    setMuteEnabled(true);
+    updateMuteButton();
 
     // 疑似ライブ同期: 枠内の経過秒へシークして途中から再生する
     audio.setAmbienceSource(payload.ambienceUrl || null);
     audio.setDialogueSource(payload.audioUrl, payload.startOffsetSec || 0);
     updatePrBanner(payload.prLabel || null);
-    renderRoster(payload.cast, null);
+    renderRoster(payload.cast, null, firstPresentIds(payload.events));
 
     if (!payload.events || !payload.events.length) {
       showPending();
@@ -1035,8 +1031,8 @@
     const holdMs = renderSceneNote(payload.sceneNote) ? SCENE_NOTE_HOLD_MS : 0;
     startSchedule(payload.events, holdMs);
     // 枠が変わると音声 URL が差し替わり、<audio> は止まった状態になる。
-    // 字幕の進行に合わせて、いまの位置から鳴らし直す（長い停止の再開も同じ経路）。
-    if (!state.paused) audio.resumeTracks(600);
+    // 字幕の進行に合わせて、いまの位置から鳴らし直す。
+    audio.resumeTracks(600);
   }
 
   function stopStreamRefresh() {
@@ -1053,8 +1049,6 @@
     state.refreshId = setTimeout(async () => {
       state.refreshId = null;
       if (!state.seated) return;
-      // 一時停止中は枠を動かさない（再開時に resumeAtLiveEdge が取り直す）
-      if (state.paused) return;
       const payload = await fetchCurrentStream();
       if (!state.seated) return;
       if (isPlayable(payload) && !payload.events.length) scheduleStreamRefresh(wait);
@@ -1071,8 +1065,6 @@
     state.refreshId = setTimeout(async () => {
       state.refreshId = null;
       if (!state.seated) return;
-      // 一時停止中は枠を動かさない（再開時に取り直す）
-      if (state.paused) return;
       const payload = await fetchCurrentStream();
       if (!state.seated) return;
 
@@ -1140,8 +1132,6 @@
 
   async function recheckNow() {
     if (!state.seated) return;
-    // 一時停止中は何も進めない（枠・メンテナンスの変化は再開時に取り直す）
-    if (state.paused) return;
     const previous = currentPayload;
     const payload = await fetchCurrentStream();
     if (!state.seated) return;
@@ -1181,14 +1171,10 @@
   /** 配信を止めて、店内アナウンスへ切り替える（停止中は環境音も鳴らさない） */
   function suspendForNotice(payload) {
     state.suspended = true;
-    state.paused = false;
-    state.pausedAt = 0;
-    state.pausedSlot = null;
     currentPayload = payload;
     renderEntranceNotice(payload);
     stopSchedule();
     stopStreamRefresh();
-    audio.setPaused(false);
     audio.silence(); // 環境音・会話をフェードアウトして停止
     showStreamNotice(payload);
     scheduleStreamRefresh(payload.retryAfterSec * 1000);
@@ -1221,19 +1207,15 @@
 
     state.seated = true;
     state.currentIndex = 0;
-    state.history = [];
-    state.paused = false;
-    state.pausedAt = 0;
-    state.pausedSlot = null;
+    clearHistory();
     state.suspended = false;
-    setPauseEnabled(true);
+    setMuteEnabled(true);
     stopEntranceWatch();
     startRecheck();
 
     // UI は先に着席画面へ切り替える。
     // 停止中は最初から「* ただいま店内の準備をしております *」を出し、
     // 「* 隣の席の気配に耳を澄ませています *」は挟まない（順序の逆転を防ぐ）。
-    if (subtitleHistory) subtitleHistory.innerHTML = '';
     if (subtitleCurrent) {
       subtitleCurrent.dataset.hasContent = 'false';
       subtitleCurrent.innerHTML = playable ? IDLE_SUBTITLE : noticeHtml(currentPayload);
@@ -1242,14 +1224,19 @@
     if (elEntrance) elEntrance.classList.add('hidden');
     if (elSeated) elSeated.classList.remove('hidden');
 
-    updatePauseButton();
-    renderRoster(playable ? currentPayload.cast : [], null);
+    updateMuteButton();
+    renderRoster(
+      playable ? currentPayload.cast : [],
+      null,
+      playable ? firstPresentIds(currentPayload.events) : null
+    );
 
     // 現在のトグル・音量をエンジンへ反映
     audio.setVoiceEnabled(state.voiceEnabled);
     audio.setAmbienceEnabled(state.ambienceEnabled);
     audio.setVoiceVolume(state.voiceVolume);
     audio.setAmbienceVolume(state.ambienceVolume);
+    audio.setMuted(state.muted);
 
     // 停止中（メンテナンス・休止）は入店演出も環境音も鳴らさない
     if (!playable) {
@@ -1295,25 +1282,21 @@
 
   function leaveSeat() {
     state.seated = false;
-    state.paused = false;
-    state.pausedAt = 0;
-    state.pausedSlot = null;
     state.suspended = false;
     stopSchedule();
     stopStreamRefresh();
     stopRecheck();
-    setPauseEnabled(true);
+    setMuteEnabled(false);
     audio.leave(); // 環境音・会話をフェードアウトして停止
 
     state.currentIndex = 0;
-    state.history = [];
-    if (subtitleHistory) subtitleHistory.innerHTML = '';
+    clearHistory();
     if (subtitleCurrent) {
       subtitleCurrent.dataset.hasContent = 'false';
       subtitleCurrent.innerHTML = IDLE_SUBTITLE;
     }
     renderRoster([], null);
-    updatePauseButton();
+    updateMuteButton();
     if (prBanner) prBanner.classList.add('hidden');
     if (elSeated) elSeated.classList.add('hidden');
     if (elEntrance) elEntrance.classList.remove('hidden');
@@ -1324,7 +1307,8 @@
 
   if (btnTakeSeat) btnTakeSeat.addEventListener('click', takeSeat);
   if (btnLeaveSeat) btnLeaveSeat.addEventListener('click', leaveSeat);
-  if (btnPauseStream) btnPauseStream.addEventListener('click', () => setPaused(!state.paused));
+  // 一時停止ではなくミュート。ライブ配信を止めずに音だけ消す（字幕は進み続ける）
+  if (btnMuteStream) btnMuteStream.addEventListener('click', () => setMuted(!state.muted));
 
   // =========================================================
   // 10. 初期化
@@ -1332,14 +1316,14 @@
   loadPrefs();
   syncAllControls();
   setVolumePanelOpen(state.volumePanelOpen, false);
-  updatePauseButton();
+  updateMuteButton();
 
   // 入店と同時に音を出せるよう、現在枠の情報は先読みしておく
   fetchCurrentStream()
     .then((payload) => {
       currentPayload = payload;
       renderEntranceNotice(payload);
-      renderRoster(payload.cast, null);
+      renderRoster(payload.cast, null, firstPresentIds(payload.events));
       audio.setAmbienceSource(payload.ambienceUrl || null);
       audio.setDialogueSource(payload.audioUrl, payload.startOffsetSec || 0);
     })

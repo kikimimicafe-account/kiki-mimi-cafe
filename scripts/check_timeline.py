@@ -21,6 +21,7 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     INDOOR_SFX,
     LINE_CHARS_MAX,
     LINE_CHARS_MIN,
+    LINE_GAP_MIN_SEC,
     LINE_GAP_TARGET_SEC,
     LINE_INTERVAL_MAX_SEC,
     LINE_INTERVAL_MIN_SEC,
@@ -34,10 +35,13 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     SPEED_SCALE_MAX,
     SPEED_STEP_MAX,
     TAIL_SILENCE_WARN_SEC,
+    align_sfx_cues,
+    apply_present_timeline,
     audit_speech,
     bump_voice_speeds,
     chunk_hint,
     chunk_windows,
+    clean_dialogue_lines,
     density_target,
     effective_chars,
     estimate_line_sec,
@@ -47,6 +51,8 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     merge_chunks,
     plan_hint,
     relationship_hint,
+    repair_exit_flow,
+    repair_sfx_fit,
     retime_timeline,
     rhythm_hint,
     rotation_hint,
@@ -340,6 +346,90 @@ def main() -> int:
         is_phone_slot({"cast": single + [{"id": "plain_woman", "name": "女性"}], "config": {}}),
         False,
     )
+
+    # 16. 括弧書きの演出・読みを落とす（TTS がそのまま読むのを防ぐ）
+    cleaned = clean_dialogue_lines(
+        [
+            {"t": 0.0, "text": "積読（つんどく）ってやつですね。"},
+            {"t": 5.0, "text": "（笑）"},
+            {"t": 10.0, "text": "（ドアが開く）"},
+            {"t": 15.0, "text": "……"},
+            {"t": 20.0, "text": "……"},
+        ],
+        3600.0,
+    )
+    check("括弧書きの読みを落とす", cleaned[0]["text"], "積読ってやつですね。")
+    check("括弧だけの行は落とす", len(cleaned), 2)
+    check("「……」の連続を 1 行に", cleaned[1]["text"], "……")
+
+    # 17. 動作に合わない効果音を直す（差し替え／無音）
+    fixed_se, fixed_count, silent_count = repair_sfx_fit(
+        [{"t": 10.0, "text": "スマホを操作してる。"}],
+        [{"t": 10.0, "sound": "typing", "label": "スマートフォンを操作する音"}],
+        3600.0,
+    )
+    check("スマホ操作は phone_tap", fixed_se[0]["sound"], "phone_tap")
+    check("差し替え件数", (fixed_count, silent_count), (1, 0))
+    # 手書きの音源は無い → typing を鳴らさない（無音）
+    silent_se, silent_fixed, silent_dropped = repair_sfx_fit(
+        [{"t": 10.0, "text": "ノートに書き込んでいます。"}],
+        [{"t": 10.0, "sound": "typing", "label": "ノートに書き込む音"}],
+        3600.0,
+    )
+    check("手書きの typing は無音にする", (len(silent_se), silent_fixed, silent_dropped), (0, 0, 1))
+    # 合っている音はそのまま
+    kept_se, kept_fixed, kept_dropped = repair_sfx_fit(
+        [{"t": 10.0, "text": "キーボードを叩いています。"}],
+        [{"t": 10.0, "sound": "typing", "label": "キーボードを叩く音"}],
+        3600.0,
+    )
+    check("合っている音は残す", (kept_se[0]["sound"], kept_fixed, kept_dropped), ("typing", 0, 0))
+
+    # 18. 枠の途中の退店（別れの挨拶つき）を落とし、外の描写も消す
+    exit_lines = [
+        {"t": 100.0, "speaker_id": "a", "text": "今日は楽しかったね。"},
+        {"t": 105.0, "speaker_id": "b", "text": "じゃあ、お会計にしましょうか。"},
+        {"t": 110.0, "speaker_id": "a", "text": "外の風、気持ちいいね。"},
+        {"t": 120.0, "speaker_id": "b", "text": "それで、さっきの本の話だけど。"},
+    ]
+    exit_se = [
+        {"t": 107.0, "sound": "chair_pull"},
+        {"t": 108.0, "sound": "door_open"},
+        {"t": 109.0, "sound": "door_close"},
+    ]
+    kept_lines, kept_se, _removed = repair_exit_flow(exit_lines, exit_se, 600.0)
+    check("途中の退店ドア音を落とす", [item["sound"] for item in kept_se], [])
+    check("退店後の外の描写を落とす", all("外の風" not in line["text"] for line in kept_lines), True)
+    check("別れの挨拶も落とす", all("お会計" not in line["text"] for line in kept_lines), True)
+    check("次の話題は残す", any("さっきの本" in line["text"] for line in kept_lines), True)
+
+    # 19. 終盤の退店のあとにセリフを残さない
+    end_lines, _end_se, _end_removed = repair_exit_flow(
+        [{"t": 570.0, "text": "また来ます。"}, {"t": 590.0, "text": "余韻。"}],
+        [{"t": 580.0, "sound": "door_close"}],
+        600.0,
+    )
+    check("退店後のセリフを落とす", [line["text"] for line in end_lines], ["また来ます。"])
+
+    # 20. 「ベルが鳴った」の直後に鳴っていたベルを、台詞の直前へ寄せる
+    cue_se, cue_count = align_sfx_cues(
+        [{"t": 50.0, "text": "あ、ベルが鳴ったね。"}],
+        [{"t": 55.0, "sound": "door_bell", "label": "ドアベルの音"}],
+        600.0,
+    )
+    check("ベルの位置を台詞の直前へ", round(cue_se[0]["t"], 1), 49.4)
+    check("位置を直した件数", cue_count, 1)
+
+    # 21. present の継承（人数が変わった行だけ指定しても全行へ配る）
+    present_lines = apply_present_timeline(
+        [
+            {"t": 0.0, "present": ["a", "b"]},
+            {"t": 10.0},
+            {"t": 20.0, "present": ["b"]},
+        ],
+        ["a", "b", "c"],
+    )
+    check("present を継承", [line["present"] for line in present_lines], [["a", "b"], ["a", "b"], ["b"]])
 
     if FAILED:
         print(f"\n{FAILED} 件の失敗")

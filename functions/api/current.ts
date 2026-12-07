@@ -94,6 +94,8 @@ interface PublicEvent {
   speaker?: string;
   speakerId?: string;
   sound?: string;
+  /** その行の時点で席に居る cast（UI の人数表示を途中で更新する） */
+  presentIds?: string[];
 }
 
 interface PublicCastMember {
@@ -473,18 +475,27 @@ function buildEvents(
     previousT = item.t;
 
     if (item.type === 'dialogue') {
-      const line = item.raw as { speaker_id?: unknown; text?: unknown; attribute?: unknown };
+      const line = item.raw as {
+        speaker_id?: unknown;
+        text?: unknown;
+        attribute?: unknown;
+        present?: unknown;
+      };
       const text = typeof line.text === 'string' ? line.text.trim() : '';
       if (!text) continue;
       const speakerId = typeof line.speaker_id === 'string' ? line.speaker_id : '';
       // 行単位の attribute があれば最優先（無ければ枠の attributes → display_name）
       const lineAttribute = typeof line.attribute === 'string' ? line.attribute.trim() : '';
+      const presentIds = Array.isArray(line.present)
+        ? line.present.filter((id): id is string => typeof id === 'string' && id.length > 0)
+        : [];
       events.push({
         type: 'dialogue',
         speakerId,
         speaker: lineAttribute || attributeById.get(speakerId) || nameById.get(speakerId) || UNKNOWN_SPEAKER,
         text,
         delayMs,
+        ...(presentIds.length ? { presentIds } : {}),
       });
       continue;
     }

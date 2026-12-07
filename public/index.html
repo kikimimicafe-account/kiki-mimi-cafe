@@ -303,17 +303,23 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
         </div>
 
         <!-- Real-time Overheard Subtitle Stage -->
-        <main class="flex-1 min-h-0 flex flex-col justify-end px-gutter-lg py-gutter-md gap-gutter-sm overflow-hidden" aria-live="polite">
-          <!-- Faded Stream History (previous utterances / SFX)。履歴は上方向へ伸ばし、空いた上部も会話ログに使う -->
-          <div id="subtitle-history" class="flex-1 min-h-0 flex flex-col justify-end gap-gutter-md overflow-hidden">
-            <!-- Populated dynamically by JS -->
-          </div>
+        <!-- 5 スロット固定（履歴 4 + 現在行）。履歴は等分、現在行はその 2.5 倍（最低 120px）で
+             17px のセリフが 3 行まで入る。行数・行の長さ、履歴の件数でスロットの高さは
+             変わらないので、100svh の枠が伸び縮みしない。 -->
+        <main class="flex-1 min-h-[340px] px-gutter-lg py-gutter-md overflow-hidden" aria-live="polite">
+          <div id="subtitle-stage" class="h-full min-h-0 grid grid-rows-[repeat(4,minmax(0,1fr))_minmax(120px,2.5fr)] gap-gutter-xs">
+            <!-- Faded Stream History (previous utterances / SFX)。JS が常に 4 スロットを描く
+                 （上＝古い / 下＝新しい）。空きスロットも高さを保つので行が動かない -->
+            <div id="subtitle-history" class="row-span-4 min-h-0 grid grid-rows-4 gap-gutter-xs overflow-hidden" aria-hidden="true">
+              <!-- Populated dynamically by JS -->
+            </div>
 
-          <!-- Current Active Line or Sound Effect -->
-          <div id="subtitle-current" class="min-h-[96px] flex flex-col justify-center gap-gutter-sm">
-            <p class="font-body text-body-sm text-outline italic text-center" data-design-text-token="body-sm">
-              * 隣の席の気配に耳を澄ませています *
-            </p>
+            <!-- Current Active Line or Sound Effect -->
+            <div id="subtitle-current" class="row-span-1 min-h-0 flex flex-col justify-center overflow-hidden">
+              <p class="font-body text-body-sm text-outline italic text-center" data-design-text-token="body-sm">
+                * 隣の席の気配に耳を澄ませています *
+              </p>
+            </div>
           </div>
         </main>
 
@@ -336,7 +342,7 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
             <button id="btn-volume-toggle" data-component-id="button-text" data-component-type="button" data-component-variant="text" type="button" aria-expanded="false" aria-controls="volume-panel" class="flex w-full items-center gap-gutter-xs px-gutter-xs py-gutter-xs rounded-sm font-label text-label-sm text-outline transition-colors duration-state-change ease-state-change hover:text-on-surface-variant focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
               <span class="material-symbols-outlined text-[16px]" aria-hidden="true">tune</span>
               <span id="volume-toggle-label" data-design-text-token="label-sm">音量を調整</span>
-              <!-- 閉じている間の要約（会話音声 80% ・ 環境音・効果音 60%） -->
+              <!-- 閉じている間の要約（会話音声 80% ・ 環境音・効果音 30%） -->
               <span id="volume-summary" class="ml-auto font-mono text-mono-sm text-outline tabular-nums truncate" data-design-text-token="mono-sm"></span>
               <span id="volume-toggle-icon" class="material-symbols-outlined text-[18px] shrink-0 transition-transform duration-state-change ease-state-change" aria-hidden="true">expand_more</span>
             </button>
@@ -362,20 +368,20 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
                   <span class="pointer-events-none inline-block h-5 w-5 translate-x-5 rounded-full bg-on-primary transition-transform duration-state-change ease-state-change"></span>
                 </button>
                 <span class="font-label text-label-md text-on-surface w-24 shrink-0" data-design-text-token="label-md">環境音・効果音</span>
-                <input id="slider-ambience" data-component-id="slider-continuous" data-component-type="slider" data-component-variant="continuous" type="range" min="0" max="100" value="60" step="1" aria-label="環境音・効果音の音量" class="flex-1 min-w-0 h-1.5 rounded-full bg-surface-container-highest accent-primary cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+                <input id="slider-ambience" data-component-id="slider-continuous" data-component-type="slider" data-component-variant="continuous" type="range" min="0" max="100" value="30" step="1" aria-label="環境音・効果音の音量" class="flex-1 min-w-0 h-1.5 rounded-full bg-surface-container-highest accent-primary cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-primary">
                 <span class="ml-auto flex items-baseline gap-0.5 shrink-0">
-                  <span id="val-ambience" class="font-mono text-mono-sm text-outline tabular-nums" data-design-text-token="mono-sm">60</span>
+                  <span id="val-ambience" class="font-mono text-mono-sm text-outline tabular-nums" data-design-text-token="mono-sm">30</span>
                   <span class="font-mono text-label-sm text-outline/70" data-design-text-token="label-sm" aria-hidden="true">%</span>
                 </span>
               </div>
             </div>
           </div>
 
-          <!-- Action Row: 一時停止 / 席を立つ -->
+          <!-- Action Row: ミュート / 席を立つ -->
           <div class="grid grid-cols-2 gap-gutter-sm">
-            <button id="btn-pause-stream" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-sm rounded-md bg-surface-container-high text-on-surface border border-outline-variant/60 font-label text-label-md transition-colors duration-state-change ease-state-change hover:bg-surface-container-highest active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
-              <span id="pause-icon" class="material-symbols-outlined text-[18px]" aria-hidden="true">pause</span>
-              <span id="pause-label" data-design-text-token="label-md">一時停止</span>
+            <button id="btn-mute-stream" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" aria-pressed="false" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-sm rounded-md bg-surface-container-high text-on-surface border border-outline-variant/60 font-label text-label-md transition-colors duration-state-change ease-state-change hover:bg-surface-container-highest active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+              <span id="mute-icon" class="material-symbols-outlined text-[18px]" aria-hidden="true">volume_off</span>
+              <span id="mute-label" data-design-text-token="label-md">ミュート</span>
             </button>
 
             <button id="btn-leave-seat" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-sm rounded-md bg-surface-container-high text-on-surface border border-outline-variant/60 font-label text-label-md transition-colors duration-state-change ease-state-change hover:bg-surface-container-highest active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
@@ -384,9 +390,9 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
             </button>
           </div>
 
-          <!-- ご案内リンク / クレジット / 運営ロゴ（スマホでも 1〜2 行に収める） -->
-          <footer class="pt-gutter-xs border-t border-outline-variant/20 flex flex-wrap items-center justify-between gap-x-gutter-sm gap-y-1">
-            <nav aria-label="ご案内" class="flex flex-wrap items-center gap-x-gutter-sm gap-y-1 font-body text-label-sm text-outline/80" data-design-text-token="label-sm">
+          <!-- ご案内リンク / クレジット / 運営ロゴ（再生画面ではロゴを中央に置く） -->
+          <footer class="pt-gutter-xs border-t border-outline-variant/20 flex flex-col items-center gap-y-gutter-xs">
+            <nav aria-label="ご案内" class="flex flex-wrap items-center justify-center gap-x-gutter-sm gap-y-1 font-body text-label-sm text-outline/80" data-design-text-token="label-sm">
               <a href="./about.html" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">KIKI-MIMIについて</a>
               <a href="./terms.html" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">利用規約</a>
               <a href="./privacy.html" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">プライバシーポリシー</a>

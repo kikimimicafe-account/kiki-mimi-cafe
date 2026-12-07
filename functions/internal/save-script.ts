@@ -27,6 +27,7 @@ import type { Env, SlotMetaFile } from '../_lib/types';
 
 const SLOT_SEC = SLOT_DURATION_MS / 1000;
 const MAX_CAST = 8;
+const MAX_PRESENT = 4;
 const MAX_LINES = 2000;
 const MAX_SFX = 400;
 const MAX_TEXT = 400;
@@ -51,6 +52,8 @@ interface NormalizedLine {
   speaker_id: string;
   text: string;
   attribute?: string;
+  /** その行の時点で席に居る cast の id（最大 4 名） */
+  present?: string[];
 }
 
 interface NormalizedSfx {
@@ -228,6 +231,13 @@ function parseRequest(body: SaveScriptRequest): ParseResult {
     if (typeof item.attribute === 'string') {
       const attribute = item.attribute.replace(/\s+/g, ' ').trim().slice(0, MAX_ATTRIBUTE);
       if (attribute) line.attribute = attribute;
+    }
+    if (Array.isArray(item.present)) {
+      const present = item.present.filter(
+        (id): id is string => typeof id === 'string' && cast.includes(id)
+      );
+      const unique = Array.from(new Set(present)).slice(0, MAX_PRESENT);
+      if (unique.length) line.present = unique;
     }
     lines.push(line);
   }

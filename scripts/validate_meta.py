@@ -31,13 +31,27 @@ ENGINE_PATH = ROOT / "public" / "js" / "audio-engine.js"
 # 季節語・定番の言い回し・使い回しの話題は generate.py と同じ定義を使う
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scenario_quality import (  # noqa: E402
+    BGM_TERMS,
+    FAREWELL_TERMS,
+    MAX_CONSECUTIVE_PAUSES,
+    OUTSIDE_SCENE_TERMS,
+    PAUSE_LINES_PER_HOUR_MAX,
+    PAUSE_TEXT_RE,
     REPEATED_TOPIC_TERMS,
     SEASON_PHRASE,
     SEASON_PHRASE_LINES_MAX,
     SEASON_TERMS,
     SEASON_TERMS_PER_HOUR_MAX,
+    TAIL_PAUSE_GUARD_SEC,
+    exit_resume_findings,
+    is_pause_text,
+    proofread_slot,
     repeated_scene_phrases,
     season_term_count,
+    sfx_fit_finding,
+    tail_pause_findings,
+    topic_concentration,
+    topic_slot_findings,
 )
 
 DEFAULT_DURATION_SEC = 3600
@@ -64,6 +78,8 @@ GENDER_NG_TERMS = {
 # 退場の合図。これ以降にセリフがあると「帰る宣言のあと会話が続く」枠になる。
 # scripts/generate.py の EXIT_SFX と同じ定義（プロンプトの指示と検証を揃える）。
 EXIT_SFX = ("chair_pull", "door_open", "door_close")
+# 実際に店を出たと分かる音（chair_pull は席で立つだけのこともある）
+DOOR_EXIT_SFX = ("door_open", "door_close")
 # 屋内の効果音。1 人（電話）の枠＝屋外では鳴らさない（generate.py の INDOOR_SFX と同じ）。
 INDOOR_SFX = (
     "cup_put",
@@ -72,6 +88,9 @@ INDOOR_SFX = (
     "ice_glass",
     "page_turn",
     "typing",
+    "phone_tap",
+    "cloth_rustle",
+    "cloth_fall",
     "coffee_grinder",
     "espresso_machine",
     "coffee_brew",
@@ -84,7 +103,7 @@ PHONE_STRONG_CUES = ("もしもし", "電話", "受話器", "通話", "留守番
 # scripts/generate.py の BACKGROUND_SFX と同じ定義。
 BACKGROUND_SFX = ("coffee_brew",)
 # 客の動作として置く音。1 枠に 1 回も無い音があると「効果音が鳴っていない」と感じる。
-ACTION_SFX = ("cup_put", "cup_put_table", "pour_water", "page_turn", "typing", "phone_vibrate", "ice_glass", "footsteps")
+ACTION_SFX = ("cup_put", "cup_put_table", "pour_water", "page_turn", "typing", "phone_tap", "phone_vibrate", "ice_glass", "cloth_rustle", "cloth_fall", "footsteps")
 # 背景の淹れる音の目安（1 時間あたり）。generate.py の BREW_PER_HOUR と同じ。
 BREW_PER_HOUR = (3, 6)
 # 同じ効果音が SE 全体のこの割合を超えたら「偏り」とみなす
@@ -113,11 +132,13 @@ BACKCHANNEL_TERMS = (
 )
 BACKCHANNEL_RUN_LIMIT = 2  # 3 連続から警告（2 連続までは自然）
 # 「……」だけの行（間）の最低数
-PAUSE_TEXT_RE = re.compile(r"^[\s…‥。、，．,.・！？!?ー~〜\-—―:;：；「」『』（）()]*$")
 MIN_PAUSES = 3
 # 「帰る宣言」が早すぎないか（枠のこの割合より前に出たら警告）
 EXIT_ANNOUNCE_TERMS = ("お会計", "帰りましょう", "帰ろうか", "そろそろ行こう", "出ようか", "帰ります")
 EXIT_ANNOUNCE_RATIO = 0.9
+# 退店の直前によく出る言葉（generate.py と同じ定義を scenario_quality.py から読む）
+# 1 つの会話に同時に居る人数の上限（UI も 4 名まで）
+MAX_PRESENT = 4
 # 使い回しが目立つ話題（1 枠でこの行数を超えたら警告）。
 # 語の一覧は scripts/scenario_quality.py と共有する（generate.py も同じ語を使う）。
 REPEATED_TOPIC_MAX_LINES = 2
@@ -320,6 +341,7 @@ def main() -> int:
         lines = []
 
     previous_t = -1.0
+    present_seen = False
     texts: list[str] = [scene_note] if isinstance(scene_note, str) else []
     for index, line in enumerate(lines):
         if not isinstance(line, dict):
@@ -330,10 +352,32 @@ def main() -> int:
         t = as_number(line.get("t"), -1)
         if not isinstance(speaker_id, str) or speaker_id not in cast_ids:
             errors.append(f"lines[{index}] の speaker_id（{speaker_id}）が cast にありません")
+        present = line.get("present")
+        if present is not None:
+            if not isinstance(present, list) or not present:
+                errors.append(f"lines[{index}] の present は空でない配列にしてください")
+            else:
+                present_seen = True
+                if len(present) > MAX_PRESENT:
+                    errors.append(
+                        f"lines[{index}] の present が {len(present)} 人（最大 {MAX_PRESENT} 人）"
+                    )
+                unknown_present = [
+                    str(item) for item in present if not isinstance(item, str) or item not in cast_ids
+                ]
+                if unknown_present:
+                    errors.append(
+                        f"lines[{index}] の present に cast 外の id があります（{', '.join(unknown_present)}）"
+                    )
         if not isinstance(text, str) or not text.strip():
             errors.append(f"lines[{index}] の text が空です")
         else:
             texts.append(text)
+            # 括弧書きの演出・読みが残っていると TTS がそのまま読む
+            if re.search(r"[（(][^（）()]{1,80}[）)]", text):
+                warnings.append(
+                    f"lines[{index}] に括弧書きが残っています（TTS が演出まで読む）"
+                )
             length = len(text.strip())
             if not LINE_TEXT_LIMITS[0] <= length <= LINE_TEXT_LIMITS[1]:
                 warnings.append(
@@ -355,6 +399,11 @@ def main() -> int:
                 errors.append(
                     f"lines[{index}] の属性（{line_attribute.strip()}）が枠の attributes（{expected}）と違います"
                 )
+
+    if present_seen and lines and not isinstance(lines[0].get("present"), list):
+        warnings.append(
+            "最初の行に present がありません（途中入店の聞き手に人数が出るまで時間がかかる）"
+        )
 
     # --- 時間の散らばり（冒頭に固まると枠の大半が無音になる）----------------
     if lines and duration > 0:
@@ -394,6 +443,28 @@ def main() -> int:
                 )
             else:
                 errors.append(f"se[{index}] の sound（{sound}）が未定義です（有効: {', '.join(sorted(sound_keys))}）")
+        label = str(item.get("label") or "")
+        # 動作に合わない効果音（手書きに typing、スマホに typing など）。
+        # 音源の無い動作は「鳴らさない（無音）」が正しい。
+        near_text = " ".join(
+            str(line.get("text") or "")
+            for line in lines
+            if isinstance(line, dict)
+            and abs(as_number(line.get("t"), 0.0) - t) <= 8.0
+        )
+        fit = sfx_fit_finding(str(sound or ""), label, near_text)
+        if fit is not None:
+            expected = tuple(fit["expected"])
+            if fit["verdict"] == "drop" or not expected:
+                warnings.append(
+                    f"se[{index}] の効果音（{sound}）は動作に合いません"
+                    f"（「{fit['cue']}」に鳴らす音源が無い）。この効果音は置かない（無音にする）"
+                )
+            else:
+                warnings.append(
+                    f"se[{index}] は「{fit['cue']}」に {sound} が付いています。"
+                    f"{expected[0]} にする（当てはまらない音は置かない）"
+                )
         if not 0 <= t <= duration:
             errors.append(f"se[{index}] の t（{t}）が枠外です（0〜{duration:.0f} 秒）")
 
@@ -455,6 +526,51 @@ def main() -> int:
                 f"退場の効果音（t={last_exit:.0f}）のあとにセリフが {len(after)} 行あります"
                 "（最後は退場の音で終える）"
             )
+
+    # 枠の途中で店を出ていないか（チャンクごとに場面を完結させると起こる）
+    mid_exits = [
+        as_number(item.get("t"), 0.0)
+        for item in se_items
+        if str(item.get("sound") or "") in DOOR_EXIT_SFX
+        and duration * 0.08 <= as_number(item.get("t"), 0.0) < duration * 0.90
+    ]
+    if mid_exits:
+        warnings.append(
+            f"枠の途中でドアの開閉が {len(mid_exits)} 回あります"
+            "（全員退店は最後の 1 回だけ。チャンク境界で場面を完結させない）"
+        )
+
+    # 退店直後の「外の描写」（聞き手は店内の席にいる）
+    if mid_exits:
+        outside_lines = []
+        for line in lines:
+            if not isinstance(line, dict):
+                continue
+            text = str(line.get("text") or "")
+            t = as_number(line.get("t"), 0.0)
+            hit = next((term for term in OUTSIDE_SCENE_TERMS if term in text), "")
+            if hit and any(0 <= t - exit_t <= 60.0 for exit_t in mid_exits):
+                outside_lines.append(f"t={t:.0f}:{hit}")
+        if outside_lines:
+            warnings.append(
+                "退店のあとに店の外の描写があります（"
+                + ", ".join(outside_lines[:4])
+                + "）。聞き手は店内の席にいる"
+            )
+
+    # 実際には流していない BGM・店内音楽を話題にしていないか
+    bgm_lines = [
+        f"t={as_number(line.get('t'), 0):.0f}"
+        for line in lines
+        if isinstance(line, dict)
+        and any(term in str(line.get("text") or "") for term in BGM_TERMS)
+    ]
+    if bgm_lines:
+        warnings.append(
+            "店内 BGM・有料音楽を話題にしています（"
+            + ", ".join(bgm_lines[:4])
+            + "）。実際に鳴る環境音の話にする"
+        )
 
     # 1人（電話）の枠に屋内の効果音が入っていないか（店内か外か分からなくなる）
     if args.phone:
@@ -532,9 +648,29 @@ def main() -> int:
             warnings.append(f"相槌「{run_term}」が {run_len} 回続いています（単調に聞こえる）")
             run_term, run_len = "", 0  # 同じ連続で何度も出さない
 
-    pauses = sum(1 for text in line_texts if PAUSE_TEXT_RE.match(text))
+    pauses = sum(1 for text in line_texts if is_pause_text(text))
     if line_texts and pauses < MIN_PAUSES:
         warnings.append(f"「……」だけの行が {pauses} 行（1 枠に {MIN_PAUSES} 回以上ほしい）")
+    if line_texts and duration > 0:
+        max_pauses = max(
+            3, int(round(PAUSE_LINES_PER_HOUR_MAX * duration / 3600.0))
+        )
+        if pauses > max_pauses:
+            warnings.append(
+                f"「……」だけの行が {pauses} 行（1 時間あたり {PAUSE_LINES_PER_HOUR_MAX} 行まで）。"
+                "間を記号で埋めすぎない"
+            )
+    pause_run = 0
+    for text in line_texts:
+        if is_pause_text(text):
+            pause_run += 1
+            if pause_run > MAX_CONSECUTIVE_PAUSES:
+                warnings.append(
+                    f"「……」だけの行が {pause_run} 行連続しています（連続させない）"
+                )
+                pause_run = 0
+        else:
+            pause_run = 0
 
     # --- 「帰る宣言」が早すぎないか -------------------------------------
     if duration > 0:
@@ -561,6 +697,56 @@ def main() -> int:
                 f"「{term}」が {hits} 行で出てきます"
                 f"（{REPEATED_TOPIC_MAX_LINES} 行まで。使うなら役割を変える）"
             )
+
+    # --- 校正（誤字脱字の疑い）------------------------------------------
+    proof = proofread_slot([line for line in lines if isinstance(line, dict)])
+    if proof:
+        kinds = Counter(str(item.get("kind") or "") for item in proof)
+        detail = "／".join(f"{kind}={count}" for kind, count in kinds.most_common())
+        where = ", ".join(f"t={as_number(item.get('t'), 0.0):.0f}" for item in proof[:4])
+        warnings.append(
+            f"誤字脱字の疑いが {len(proof)} 件あります（{detail}・{where}）。"
+            "同じ語の二重・句読点の連続・括弧の不一致を直す"
+        )
+
+    # --- 同じ語の繰り返し（同じ話題の引き延ばし）------------------------
+    topics = topic_concentration([line for line in lines if isinstance(line, dict)])
+    if topics:
+        detail = ", ".join(f"{item['word']}×{item['lines']}" for item in topics[:3])
+        warnings.append(
+            f"同じ時間帯に同じ語が繰り返されています（{detail}）。"
+            "1 つの話題は 3〜5 分で着地させ、切り口か相手を変える"
+        )
+    slot_topics = topic_slot_findings([line for line in lines if isinstance(line, dict)])
+    if slot_topics:
+        detail = ", ".join(f"{item['word']}×{item['lines']}" for item in slot_topics[:3])
+        warnings.append(
+            f"枠全体で同じ語が繰り返されています（{detail}）。"
+            "話題を 3〜5 分で切り替え、同じ話を引き延ばさない"
+        )
+
+    # --- 枠の終わりを「……」で埋めていないか ---------------------------
+    tail_pauses = tail_pause_findings(
+        [line for line in lines if isinstance(line, dict)], duration
+    )
+    if tail_pauses:
+        last = "末尾" if any(item.get("last") for item in tail_pauses) else "終盤"
+        warnings.append(
+            f"枠の{last}（最後の {int(TAIL_PAUSE_GUARD_SEC)} 秒）に「……」だけの行が"
+            f" {len(tail_pauses)} 行あります（残り時間を記号で埋めない。会話で終える）"
+        )
+
+    # --- 退店した組が同じ枠で会話を再開していないか ----------------------
+    resumes = exit_resume_findings(
+        [line for line in lines if isinstance(line, dict)], se_items, duration
+    )
+    if resumes:
+        first = resumes[0]
+        warnings.append(
+            f"t={as_number(first.get('t'), 0.0):.0f} で退店した組が"
+            f" t={as_number(first.get('after'), 0.0):.0f} から会話を再開しています"
+            "（同じ枠で再入店させない）"
+        )
 
     # --- NG ワード（プロンプトの禁止事項の二重チェック）------------------
     ng_words = parse_ng_words(args)

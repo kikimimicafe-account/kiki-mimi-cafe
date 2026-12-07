@@ -1,3 +1,9 @@
 # scripts/generate.py の依存（標準ライブラリ以外）
 # GitHub Actions は scripts/requirements.txt があればそれを pip install する。
 numpy>=1.26,<3
+
+# 読み監査（scripts/audit_readings.py）の候補出しには SudachiPy を使える。
+# 本番の音声生成には不要なので、既定では入れない（使うときだけ手元で入れる）。
+#   python -m pip install sudachipy sudachidict_core
+# sudachipy>=0.6
+# sudachidict_core>=20240109

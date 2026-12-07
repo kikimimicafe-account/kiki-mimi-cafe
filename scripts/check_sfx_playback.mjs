@@ -110,11 +110,11 @@ console.warn = (...args) => warnings.push(args.join(' '));
 await import('../public/js/audio-engine.js');
 const engine = win.cafeAudio;
 
-// 着席・環境音ON・音量 60%（既定）の状態にする
+// 着席・環境音ON・音量 30%（既定）の状態にする
 engine.state.seated = true;
 engine.state.paused = false;
 engine.state.ambienceEnabled = true;
-engine.state.ambienceLevel = 0.6;
+engine.state.ambienceLevel = 0.3;
 engine._unlocked = true; // アンロック競合の検証だけ、あとで false に戻す
 
 const near = (a, b) => Math.abs(a - b) < 0.001;
@@ -153,11 +153,27 @@ const espBefore = espresso.playCalls;
 check('旧キー cup_clink は espresso_machine として鳴る', engine.playSfx('cup_clink') === true && espresso.playCalls === espBefore + 1, `playCalls=${espresso.playCalls}`);
 check('未定義キーは false を返す（例外にしない）', engine.playSfx('chair_scrape') === false);
 
-// 5. 音量（SFX_GAIN）。0.5〜0.9 秒の短い音は会話に埋もれないよう持ち上げてある
+// 5. 音量（SFX_GAIN × SFX_MASTER_GAIN）。0.5〜0.9 秒の短い音は会話に埋もれないよう
+//    素材ごとに持ち上げつつ、既定 30% では最大でも実音量 0.28 前後に収める（イヤホン基準）。
+const SFX_MASTER_GAIN = 0.72;
 engine.playSfx('espresso_machine');
-check('espresso_machine は控えめ（1.4 倍）', near(espresso.volume, 0.6 * 0.4 * 1.4), `volume=${espresso.volume}`);
+check(
+  'espresso_machine は控えめ（1.4 倍）',
+  near(espresso.volume, 0.3 * 0.4 * SFX_MASTER_GAIN * 1.4),
+  `volume=${espresso.volume}`
+);
 engine.playSfx('cup_put');
-check('cup_put は聞こえる音量（3.0 倍）', near(engine.sfx.cup_put.volume, 0.6 * 0.4 * 3.0), `volume=${engine.sfx.cup_put.volume}`);
+check(
+  'cup_put は聞こえる音量（3.0 倍）',
+  near(engine.sfx.cup_put.volume, 0.3 * 0.4 * SFX_MASTER_GAIN * 3.0),
+  `volume=${engine.sfx.cup_put.volume}`
+);
+const maxSfxVolume = 0.3 * 0.4 * SFX_MASTER_GAIN * 3.2; // cup_put_table
+check(
+  '既定30%の最大効果音は25〜30%帯',
+  maxSfxVolume >= 0.25 && maxSfxVolume <= 0.3,
+  `max=${maxSfxVolume.toFixed(3)}`
+);
 
 // 6. アンロック（自動再生の解除）と入店のドア音の競合
 engine._unlocked = false;

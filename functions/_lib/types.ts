@@ -89,6 +89,13 @@ export interface SlotMetaFile {
   cast?: string[];
   /** 枠内で統一する属性ラベル（speaker_id → 「若い男性」「女子高生」など） */
   attributes?: Record<string, string>;
-  lines?: Array<{ t?: number; speaker_id?: string; text?: string; attribute?: string }>;
+  lines?: Array<{
+    t?: number;
+    speaker_id?: string;
+    text?: string;
+    attribute?: string;
+    /** その行の時点で席に居る cast の id（人数が変わった行だけ入れる） */
+    present?: string[];
+  }>;
   se?: Array<{ t?: number; sound?: string; label?: string }>;
 }

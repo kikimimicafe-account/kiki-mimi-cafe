@@ -11,7 +11,7 @@
  *   rain-ambience.mp3  … 雨の環境音（ループ／APIの ambienceUrl で差し替え可）
  *   door-close.mp3     … 背後でドアがパタンと閉まる音
  *   chair-pull.mp3 / cup-put.mp3 / cup-put-table.mp3
- *   pour-water.mp3 / page-turn.mp3 / typing.mp3 / phone-vibrate.mp3
+ *   pour-water.mp3 / page-turn.mp3 / typing.mp3 / phone-tap.mp3 / phone-vibrate.mp3
  *   ice-glass.mp3 / footsteps.mp3
  *   coffee-grinder.mp3 / espresso-machine.mp3 … マスターの淹れる音（背景）
  *   … 店内SE。meta/{slot}.json の se[].sound（アンダースコア名）で指定する。
@@ -28,8 +28,9 @@
  * 「店内の環境音・効果音」OFF のときは入店用の効果音を鳴らさず、
  * 会話も 0.0 秒から合流させる。
  *
- * 画面の「一時停止／再開」は setPaused(true/false)。全トラックを止め、
- * 再開時は現在位置から鳴らし直す（字幕側は app.js が残り時間を保持する）。
+ * 画面の「ミュート／解除」は setMuted(true/false)。音量を 0 にするだけで
+ * 再生は止めない（24/7 のライブ配信で、戻ったときに会話が飛ばないように）。
+ * 全トラックを止める setPaused(true/false) も内部向けに残している。
  *
  * メンテナンス・休止中は silence() を呼ぶ。着席状態は保ったまま
  * 環境音・会話・効果音を止める（閉店中の店内にざわめきを残さない）。
@@ -50,8 +51,11 @@
     pour_water: 'pour-water.mp3',
     page_turn: 'page-turn.mp3',
     typing: 'typing.mp3',
+    phone_tap: 'phone-tap.mp3',
     phone_vibrate: 'phone-vibrate.mp3',
     ice_glass: 'ice-glass.mp3',
+    cloth_rustle: 'cloth-rustle.mp3',
+    cloth_fall: 'cloth-fall.mp3',
     footsteps: 'footsteps.mp3',
     coffee_grinder: 'coffee-grinder.mp3',
     espresso_machine: 'espresso-machine.mp3',
@@ -96,13 +100,24 @@
     pour_water: 2.6,
     page_turn: 2.2,
     typing: 2.4,
+    phone_tap: 2.0,
     phone_vibrate: 2.3,
     ice_glass: 2.2,
+    // 布は「鳴っていると気づかない」帯なので、短い page_turn と同じくらい持ち上げる
+    // （cloth-rustle は素材が小さいまま -24 LUFS で書き出しているため少し高め）
+    cloth_rustle: 3.0,
+    cloth_fall: 2.4,
     footsteps: 2.4,
     coffee_grinder: 1.9,
     // 蒸気音は耳に残りやすいので他より控えめ（背景として鳴らす前提）
     espresso_machine: 1.4,
   };
+
+  // イヤホン視聴の基準。既定の「環境音・効果音」30% のとき、いちばん大きい
+  // cup_put_table が 0.3 × 0.4 × 0.72 × 3.2 ≒ 0.276（システム音量の約 28%）に
+  // 収まるよう、効果音だけを追加で抑える。環境音（0.12）より少し前に出るが、
+  // 耳元で急に鳴る感じを避けつつ、会話の邪魔をしない帯にしている。
+  const SFX_MASTER_GAIN = 0.72;
 
   // 環境音ファイルごとの音量補正（-27.5 LUFS の cafe-ambience を基準に揃える）
   const AMBIENCE_GAIN = {
@@ -121,7 +136,8 @@
     voiceFadeMs: 1500,
   };
 
-  // スライダー100%時の実音量（環境音は会話を埋もれさせない 0.15〜0.25 帯に収める）
+  // スライダー100%時の実音量（既定30%は 0.12。イヤホンで環境音が前に出すぎず、
+  // 効果音（SFX_MASTER_GAIN 込み）が会話を埋もれさせない帯に収める）
   const AMBIENCE_MAX_GAIN = 0.4;
   const VOICE_MAX_GAIN = 1.0;
 
@@ -168,10 +184,12 @@
       this.state = {
         seated: false,
         paused: false,
+        // 画面の「ミュート」。音量だけ 0 にし、再生位置は進めたままにする
+        muted: false,
         voiceEnabled: true,
         ambienceEnabled: true,
         voiceLevel: 0.8, // スライダー値 0.0〜1.0
-        ambienceLevel: 0.6, // スライダー値 0.0〜1.0
+        ambienceLevel: 0.3, // スライダー値 0.0〜1.0（イヤホン基準の既定 30%）
       };
 
       this._unlocked = false;
@@ -198,16 +216,20 @@
      * ------------------------------------------------------- */
 
     get voiceGain() {
+      // ミュート中は 0（再生は止めない。解除したら同じ位置から聞こえる）
+      if (this.state.muted) return 0;
       return this.state.voiceLevel * VOICE_MAX_GAIN;
     }
 
     get ambienceGain() {
+      if (this.state.muted) return 0;
       return this.state.ambienceLevel * AMBIENCE_MAX_GAIN * this.ambienceBoost;
     }
 
     /** 単発SEの基準音量（環境音のブースト補正は含めない） */
     get sfxGain() {
-      return this.state.ambienceLevel * AMBIENCE_MAX_GAIN;
+      if (this.state.muted) return 0;
+      return this.state.ambienceLevel * AMBIENCE_MAX_GAIN * SFX_MASTER_GAIN;
     }
 
     /**
@@ -487,7 +509,7 @@
      * @returns {boolean} 再生したかどうか（素材未定義なら false）
      */
     playSfx(name) {
-      if (!name || !this.state.ambienceEnabled) return false;
+      if (!name || !this.state.ambienceEnabled || this.state.muted) return false;
       const key = SFX_ALIASES[name] || name;
       if (SFX_SEQUENCES[key]) {
         this._playSequence(key);
@@ -500,8 +522,35 @@
 
 
     /**
+     * 全音声のミュート／解除。
+     *
+     * 24/7 のライブ配信では「一時停止」がユーザーの期待とズレる（止めている間も
+     * 店内の会話は進み、再開時に話が飛ぶ）。音量だけ 0 にして再生は止めないため、
+     * 解除すると「いまの会話」がそのまま聞こえる（字幕ともズレない）。
+     * @param {boolean} muted
+     */
+    setMuted(muted) {
+      const next = !!muted;
+      if (this.state.muted === next) return;
+      this.state.muted = next;
+
+      // 予約済みの効果音（合成キーの後半）は鳴らさない
+      if (next) {
+        this._clearTimers('sfx');
+        this._clearSequenceTimers();
+        Object.keys(this.sfx).forEach((key) => this._resetTrack(this.sfx[key]));
+      }
+      if (!this.state.seated || this.state.paused) return;
+
+      // 再生は止めず、音量だけフェードさせる（位置はライブのまま）
+      if (this.state.voiceEnabled) this._fade(this.dialogue, this.voiceGain, 250);
+      if (this.state.ambienceEnabled) this._fade(this.ambience, this.ambienceGain, 250);
+    }
+
+    /**
      * 一時停止／再開。字幕側の状態（app.js）に合わせて全トラックを止める／戻す。
      * 停止中は入店演出の残りタイマーも破棄し、再開時に現在位置から鳴らし直す。
+     * 画面のボタンはミュート（setMuted）を使う。こちらは内部向けに残している。
      * @param {boolean} paused
      */
     setPaused(paused) {

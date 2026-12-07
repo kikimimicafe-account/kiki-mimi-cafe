@@ -53,6 +53,11 @@ TRACKS = [
     # 以前ここには `Empty Cup.mp3`（食器が触れ合う音）を割り当てていたが、
     # 試聴で「金属音が不快」との指摘があり、エスプレッソマシンに差し替えた。
     ("espresso_machine", "Espresso Machine.mp3", "espresso-machine.mp3", "oneshot", None, 0.0, -20.0),
+    # 布・衣擦れ（2026-12 追加）。効果音の無い動作（ノートに手で書く・上着を脱ぐ）に
+    # typing や page_turn を当てていたため、専用の 2 音を用意した。
+    # どちらも短く小さい音なので、他の店内SEより 2dB 控えめ（-22 LUFS）に揃える。
+    ("cloth_rustle", "Cloth shift.mp3", "cloth-rustle.mp3", "oneshot", 2.0, 0.0, -22.0),
+    ("cloth_fall", "Cloth Fall.mp3", "cloth-fall.mp3", "oneshot", 2.0, 0.0, -22.0),
     ("rain_ambience", "dragon-studio-relaxing-rain-444802.mp3", "rain-ambience.mp3", "loop", 60.0, 60.0, -30.0),
     ("cafe_ambience", "environmenat-cafe.mp3", "cafe-ambience.mp3", "reexport", 60.7, 0.0, None),
 ]

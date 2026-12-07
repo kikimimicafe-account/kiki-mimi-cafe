@@ -7,6 +7,13 @@ name: Daily scenario report
 # 台本は /internal/slot-script（D1 slot_scripts）から読む。API は台本本文と
 # 話者パラメータしか返さないため、プロンプト・人格・NG ワードは含まれない。
 #
+# 読み（TTS）の学習状況ものせる:
+#   - 辞書（既定＋D1 tts_readings）が今日どれだけ効いたか／未使用の語
+#   - 読みが未固定の箇所（読みの割れる漢字の語。例: 行ってきます）
+#   - VOICEVOX のモーラ照合は、ENGINE に到達できるときだけ実行（このランナーには
+#     無いので通常はスキップ。ローカルや常時起動のエンジンがある環境では実行される）
+#   - --export-dict で辞書を VOICEVOX のユーザー辞書 JSON としても残す
+#
 # ※ このリポジトリは PUBLIC のため、workflow_dispatch の成果物（artifact）は
 #    GitHub にログインしていれば誰でもダウンロードできる（= 台本が公開される）。
 #    台本は配信サイトの字幕 API でも配信しているので機密ではないが、残したくない場合は
@@ -94,6 +101,8 @@ jobs:
           if [ -n "${END_SLOT:-}" ]; then
             args+=(--end-slot "$END_SLOT")
           fi
+          # 読み辞書（既定＋D1 tts_readings）を VOICEVOX のユーザー辞書形式でも残す。
+          args+=(--export-dict)
           if [ "${SEND_DISCORD:-0}" = "1" ]; then
             args+=(--discord)
           fi
@@ -105,7 +114,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: scenario-report-${{ github.run_number }}
-          path: .tmp/reports/scenario-*.txt
+          path: |
+            .tmp/reports/scenario-*.txt
+            .tmp/reports/voicevox-user_dict.json
+            .tmp/reports/readings-candidates.json
           if-no-files-found: error
           retention-days: 14
 

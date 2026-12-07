@@ -27,9 +27,12 @@
 | `cup_put_table` | `cup-put-table.mp3` | カップをテーブルに置く | `put-cup-on-table.mp3` | [Pixabay](https://pixabay.com/) |
 | `pour_water` | `pour-water.mp3` | お湯を注ぐ | `Pour Hot Water In Cup.mp3` | [Pixabay](https://pixabay.com/) |
 | `page_turn` | `page-turn.mp3` | ページをめくる | `Page flip ( smaller page ).mp3` | [Pixabay](https://pixabay.com/) |
-| `typing` | `typing.mp3` | キーボード入力 | `Keyboard Typing Sound Effect.mp3` | [Pixabay](https://pixabay.com/) |
+| `typing` | `typing.mp3` | ノート PC のキーボード入力 | `Keyboard Typing Sound Effect.mp3` | [Pixabay](https://pixabay.com/) |
+| `phone_tap` | `phone-tap.mp3` | スマートフォンの画面操作（短いタップ 2 回） | 合成音（ffmpeg で生成。44.1kHz mono 96kbps） | 自作（このリポジトリ） |
 | `phone_vibrate` | `phone-vibrate.mp3` | スマホの振動 | `mobile phone vibration.mp3` | [Pixabay](https://pixabay.com/) |
 | `ice_glass` | `ice-glass.mp3` | 氷がグラスに入る | `Ice Faling into Glass SFX.mp3` | [Pixabay](https://pixabay.com/) |
+| `cloth_rustle` | `cloth-rustle.mp3` | 衣擦れ（座り直す・上着を直す） | `Cloth shift.mp3` | [Pixabay](https://pixabay.com/) |
+| `cloth_fall` | `cloth-fall.mp3` | 布が落ちる（上着を脱いで膝に置く） | `Cloth Fall.mp3` | [Pixabay](https://pixabay.com/) |
 | `footsteps` | `footsteps.mp3` | 足音（退店など） | `Pasos (steps).mp3` | [Pixabay](https://pixabay.com/) |
 | `coffee_grinder` | `coffee-grinder.mp3` | 豆を挽く（背景の淹れる音の前半） | `031079_Grannie's old coffee bean mill.mp3` | [Pixabay](https://pixabay.com/) |
 | `espresso_machine` | `espresso-machine.mp3` | エスプレッソの抽出（背景の淹れる音の後半） | `Espresso Machine.mp3` | [Pixabay](https://pixabay.com/) |
