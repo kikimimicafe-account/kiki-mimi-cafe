@@ -1,6 +1,8 @@
 name: Hourly generate
 
-# 毎時35分（UTC = JST も毎時35分）に「次の正時枠」を事前生成する。
+# 毎時10分（UTC = JST も毎時10分）に「次の正時枠」を事前生成する。
+# 656 行の枠は TTS の速度調整を含めて 30 分ほどかかるため、35 分開始では
+# 正時をまたいで「準備中」が見えることがあった。10 分開始に前倒しする。
 # ログには slot / status のみを出し、プロンプト・人格・案件内容は出力しない。
 #
 # 必要な GitHub Secrets / Variables は README「GitHub Actions の設定」を参照。
@@ -8,7 +10,7 @@ name: Hourly generate
 
 on:
   schedule:
-    - cron: '35 * * * *'
+    - cron: '10 * * * *'
   workflow_dispatch:
     inputs:
       slot:

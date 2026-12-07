@@ -349,7 +349,7 @@ npm run dev     # http://localhost:8788
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | 使用モデル。404（提供終了）の場合は `gemini-flash-lite-latest` 等へ自動フォールバック |
 | `R2_BUCKET` | `kikimimi-media` | アップロード先バケット名 |
 
-- 生成バッチは `.github/workflows/hourly-generate.yml`（毎時35分 UTC / `workflow_dispatch` で任意枠も可）。`ffmpeg` はジョブ内で自動インストールし、`--self-check` が VOICEVOX 起動前に ffmpeg・認証・UA・Gemini をまとめて検証します。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` あり）。
+- 生成バッチは `.github/workflows/hourly-generate.yml`（毎時10分 UTC / `workflow_dispatch` で任意枠も可）。`ffmpeg` はジョブ内で自動インストールし、`--self-check` が VOICEVOX 起動前に ffmpeg・認証・UA・Gemini をまとめて検証します。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` あり）。
 - 台本のレビュー用に `.github/workflows/daily-scenario.yml`（毎日 00:10 JST / `workflow_dispatch` で任意期間）があります。下記「シナリオの日次レポート」を参照してください。
 - 実行ログには `slot` と `status` のみを出し、プロンプト・人格・案件内容は出力しません。Discord 通知も同じ方針（枠・状態・件数・`sceneNote` まで）。
 - `wrangler.toml` は `.env` から生成します（`npm run config:sync`）。R2 のバケット名を変えるときは `wrangler.toml.example` を編集してください（`database_name` / `database_id` は生成時に `.env` で上書きされます）。
@@ -510,7 +510,7 @@ npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO slo
 
 - お題だけ渡して、キャストに自由に喋らせる（既存のプロンプト・NGワード検証に乗る）。
 - 一字一句固定したい告知だけ `kind='script'` ＋ `script_text`。
-- **前枠の生成（毎時35分）までに登録**する。done 済みの枠は再生成されない。
+- **前枠の生成（毎時10分）までに登録**する。done 済みの枠は再生成されない。
 - 取り消しは `UPDATE slot_plans SET is_active=0, updated_at=datetime('now') WHERE target_slot='...'`。
 
 ### 4) 1人枠（電話）を出す・出さない
