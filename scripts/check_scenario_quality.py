@@ -107,6 +107,39 @@ check(
     "得るものがある。窓が開いていた",
 )
 
+# 2d. 2026-12-07 の継続観察で確認した誤読（気取り→ケドリ／はは、→ワワ）
+check(
+    "readings 気取りすぎ",
+    apply_readings("気取りすぎましたかー", DEFAULT_READINGS),
+    "キドリスギましたかー",
+)
+check(
+    "readings 気取って（活用形）",
+    apply_readings("気取って見える", DEFAULT_READINGS),
+    "キドッテ見える",
+)
+check(
+    "readings はは、（笑い）",
+    apply_readings("はは、そうですね。", DEFAULT_READINGS),
+    "ハハ、そうですね。",
+)
+check(
+    "readings あはは（笑い）",
+    apply_readings("あはは、すっきりした。", DEFAULT_READINGS),
+    "アハハ、すっきりした。",
+)
+# 助詞の「は」＋語頭の「は」は巻き込まない（母は話す／空気取り入れ）
+check(
+    "readings 母は話す（助詞の は）",
+    apply_readings("母は話していた", DEFAULT_READINGS),
+    "母は話していた",
+)
+check(
+    "readings 空気取り入れ（気取 を含む語）",
+    apply_readings("空気取り入れ口の話", DEFAULT_READINGS),
+    "空気取り入れ口の話",
+)
+
 # 3. 置換の連鎖をしない（A→B, B→C で A が C にならない）
 check(
     "readings no cascade",

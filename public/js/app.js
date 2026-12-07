@@ -10,6 +10,27 @@
   const audio = window.cafeAudio;
   // 告知（停止・準備中）に出す「次に開く時刻」の計算（public/js/notice-time.js）
   const noticeTime = window.cafeNoticeTime;
+
+  /**
+   * エンジンの外側（OS のメディアキー・ブラウザの再生パネルなど）で会話・環境音が
+   * 止められたときの受け皿。そのままだと「音だけ止まって字幕は進む」状態になるため、
+   * **「席を立つ」に読み替える**（音を止めて入店前の画面へ戻し、状態を揃える）。
+   * 自分で止めたとき（席を立つ・休止・ミュート等）はエンジンが区別して呼ばない。
+   */
+  audio.onExternalPause = () => {
+    if (state.seated) leaveSeat();
+  };
+
+  /**
+   * 会話音声が途中で読めなくなった（読み直しても駄目）ときの受け皿。
+   * そのままだと「音声が無いのに字幕だけ進む」状態になるため、告知（準備中）へ
+   * 戻して次の確認で取り直す（`suspendForNotice`）。
+   */
+  audio.onDialogueUnavailable = () => {
+    if (!state.seated || state.suspended) return;
+    suspendForNotice(currentPayload);
+  };
+
   const PREFS_KEY = 'kikimimi.prefs.v1';
   // 端末内設定の形式。音量の既定値を変えたときに、古い既定値だけを移行するために使う。
   const PREFS_VERSION = 2;
@@ -68,6 +89,11 @@
   // 入店演出（2.8 秒）の裏で枠情報を取り直すときの上限。
   // 間に合わなければ入店前に持っていた枠情報で始める（字幕を遅らせない）。
   const ENTRANCE_REFRESH_TIMEOUT_MS = 2500;
+
+  // 会話音声が実際に置かれているかを確かめる猶予（audio-engine.js の
+  // DIALOGUE_PROBE_TIMEOUT_MS と同じ考え方）。`status: 'live'` でも音声がまだ
+  // 無い枠があり、そのまま始めると「音声が無いのに字幕だけ進む」。
+  const DIALOGUE_PROBE_TIMEOUT_MS = 8000;
 
   /** 音を出してよい status（'mock' は /api/current 不通時のフォールバック） */
   const PLAYABLE_STATUSES = ['live', 'mock'];
@@ -139,6 +165,9 @@
     // ではなくイベント（名前・本文）で持ち、小さめの専用マークアップで描く。
     history: [],
     lastEvent: null,
+    // 会話音声の読み込み確認（`confirmDialogueAudio`）の世代番号。
+    // 別の枠を始めたら、古い確認の結果で告知へ戻さないための目印
+    dialogueProbe: 0,
   };
 
   // =========================================================
@@ -1075,20 +1104,29 @@
    * 24/7 のライブ配信では「一時停止」がユーザーの期待とズレる（止めている間も
    * 店内の会話は進み、再開時に話が飛ぶ）。音だけを消して字幕と会話の進行は
    * 続けることで、戻ったときに違和感が出ない。
+   *
+   * 入店前（着席していない）でも状態だけは変える。入店前画面のトグルと同じく
+   * 「先に決めておく」操作を許し、押しても何も起きないボタンにしない
+   * （エンジンは着席時に `audio.setMuted()` で反映する）。
    */
   function setMuted(muted) {
-    if (!state.seated || state.suspended) return;
-    state.muted = Boolean(muted);
+    if (state.suspended) return; // 休止中は音そのものが出ない（ボタンも無効）
+    const next = Boolean(muted);
+    if (state.muted === next) return;
+    state.muted = next;
     audio.setMuted(state.muted);
     updateMuteButton();
     savePrefs();
   }
 
   /**
-   * ミュートボタンの見た目（アイコン・文言・色）と、消音中の帯を切り替える。
+   * ミュートボタンの見た目（アイコン・文言・スイッチ）と、消音中の帯を切り替える。
    *
-   * 消音中は「なぜ音が出ないのか」が分かるように、
-   *   1. ボタンを地の色からブランド色の塗りつぶしへ変える（押すと音が戻る）
+   * 状態は `aria-pressed` に持たせ、色は index.html の <style> が
+   * `#btn-mute-stream[aria-pressed="true"]` で固定する。Tailwind CDN のクラス生成順に
+   * 左右されないので、押した瞬間に見た目が変わる（以前はクラス名の付け替えだけで、
+   * 生成順によっては色が変わらなかった）。消音中は
+   *   1. ボタンをブランド色で塗りつぶし、小型スイッチを右へ（押すと音が戻る）
    *   2. 字幕の一番下に「消音中です」の帯を出す（帯自体も押せる）
    *   3. 音量の要約にも「消音中」を出す
    * の 3 か所で示す。
@@ -1096,18 +1134,12 @@
   function updateMuteButton() {
     const muted = Boolean(state.muted);
     if (muteIcon) muteIcon.textContent = muted ? 'volume_off' : 'volume_up';
-    if (muteLabel) muteLabel.textContent = muted ? '音を出す' : 'ミュート';
+    if (muteLabel) muteLabel.textContent = muted ? 'ミュート中' : 'ミュート';
     if (btnMuteStream) {
       btnMuteStream.setAttribute('aria-pressed', String(muted));
       btnMuteStream.setAttribute('aria-label', muted ? '音を出す（現在は消音中）' : 'ミュートする（音を消す）');
-      btnMuteStream.classList.toggle('bg-primary', muted);
-      btnMuteStream.classList.toggle('text-on-primary', muted);
-      btnMuteStream.classList.toggle('border-primary', muted);
-      btnMuteStream.classList.toggle('hover:bg-secondary', muted);
-      btnMuteStream.classList.toggle('bg-surface-container-high', !muted);
-      btnMuteStream.classList.toggle('text-on-surface', !muted);
-      btnMuteStream.classList.toggle('hover:bg-surface-container-highest', !muted);
-      btnMuteStream.classList.toggle('border-outline-variant/60', !muted);
+      // 色分けの手掛かり（CSS は aria-pressed を見る。デバッグ・検証用に属性も残す）
+      btnMuteStream.dataset.state = muted ? 'muted' : 'sound';
     }
     updateMuteBanner();
     // 音量パネルを閉じているときの要約にも「消音中」を出す
@@ -1163,6 +1195,31 @@
     return Math.min(remaining + 1500, SLOT_WAIT_MAX_MS);
   }
 
+  /**
+   * 会話音声が実際に鳴らせるかを確かめる（`status: 'live'` でも音声が無い枠がある）。
+   *
+   * 生成や R2 への反映が終わる前に `live` を返すことがあり、そのまま始めると
+   * **音声が無いまま字幕だけが進む**（入店の演出＝ドアの音だけ鳴る）。
+   * 読めなかったときは告知（準備中）へ戻し、`retryAfterSec` 後に取り直す。
+   *
+   * 字幕は止めずに始める（音声が普通に読める枠で字幕を遅らせないため）。
+   * 読めないと分かった時点で告知に切り替わる。
+   */
+  function confirmDialogueAudio(payload) {
+    if (!payload || !payload.audioUrl) return; // 生成音声なし（フォールバック）は字幕だけ
+    if (typeof audio.probeDialogue !== 'function') return; // 旧エンジン
+
+    const token = (state.dialogueProbe += 1);
+    // `probeDialogue` は「読めないと確定したときだけ false」。undefined（旧エンジン・
+    // テストのスタブ）は失敗扱いにしない。
+    Promise.resolve(audio.probeDialogue(DIALOGUE_PROBE_TIMEOUT_MS)).then((ok) => {
+      if (token !== state.dialogueProbe) return; // 別の枠を始めていた
+      if (!state.seated || ok !== false) return;
+      if (state.suspended) return; // すでに告知を出している
+      suspendForNotice(payload);
+    });
+  }
+
   function startStream(payload) {
     // 枠の巻き戻り（境界で古い枠の応答が後から届いた）は無視する。古い枠を掴み直すと
     // 終わり際の会話をもう一度出し直して「ループ」に見える（slot は `YYYY-MM-DDTHH:00`
@@ -1194,6 +1251,7 @@
       audio.setDialogueSource(payload.audioUrl, payload.startOffsetSec || 0);
       audio.resumeTracks(600);
       if (state.currentIndex < state.events.length) startTicker();
+      confirmDialogueAudio(payload);
       return;
     }
 
@@ -1225,6 +1283,8 @@
     // 枠が変わると音声 URL が差し替わり、<audio> は止まった状態になる。
     // 字幕の進行に合わせて、いまの位置から鳴らし直す。
     audio.resumeTracks(600);
+    // 音声が本当に置かれているかを確かめる（無ければ告知へ戻す）
+    confirmDialogueAudio(payload);
   }
 
   function stopStreamRefresh() {
@@ -1333,6 +1393,15 @@
     const payload = await fetchCurrentStream();
     if (!state.seated) return;
 
+    // 告知中（メンテナンス・休止・音声待ち）で音を出せる状態になった。
+    // 同じ枠・同じ status でも「音声が置かれたか」は /api/current では分からないため、
+    // 実際の読み込みを確かめる resumeAfterNotice に任せる（読めなければ告知のまま）。
+    // 取得失敗（mock）で本番の状態を上書きしない。
+    if (state.suspended && isPlayable(payload) && payload.status !== 'mock') {
+      resumeAfterNotice(payload);
+      return;
+    }
+
     const sameSlot = Boolean(previous.slot) && payload.slot === previous.slot;
     if (sameSlot && payload.status === previous.status) {
       // 停止中は再開予定が進む（19:00 → 20:00 など）ことがあるので、
@@ -1351,11 +1420,7 @@
       return;
     }
 
-    // メンテナンス・休止が明けた: 入店の演出から静かに戻す
-    if (state.suspended) {
-      resumeAfterNotice(payload);
-      return;
-    }
+    // （告知からの復帰は上の `state.suspended` の分岐で処理済み）
 
     // 枠が切り替わった（または配信が始まった）
     if (payload.events && payload.events.length) startStream(payload);
@@ -1373,21 +1438,50 @@
     stopSchedule();
     stopStreamRefresh();
     audio.silence(); // 環境音・会話をフェードアウトして停止
+    setMediaPlaybackState('paused');
     showStreamNotice(payload);
     scheduleStreamRefresh(payload.retryAfterSec * 1000);
   }
 
-  /** メンテナンス・休止が明けたら、入店の演出から戻す（画面は着席のまま） */
+  /**
+   * メンテナンス・休止が明けたら、入店の演出から戻す（画面は着席のまま）。
+   *
+   * 音声がまだ置かれていない枠（API は live を返すが mp3 が 404）で入店演出だけを
+   * 鳴らすと「ドアの音だけして会話が無い」状態になるため、**音声の読み込みを確かめて
+   * から**演出を始める。読めないときは告知のまま次の確認を待つ（演出は鳴らさない）。
+   */
   function resumeAfterNotice(payload) {
-    state.suspended = false;
     currentPayload = payload;
     stopStreamRefresh();
-    audio.setAmbienceSource(payload.ambienceUrl || null);
     audio.setDialogueSource(payload.audioUrl, payload.startOffsetSec || 0);
-    const entranceDone = audio.playEntrance();
-    entranceDone.then(() => {
-      if (!state.seated || state.suspended) return;
-      startStream(currentPayload);
+
+    const token = (state.dialogueProbe += 1);
+    // 生成音声が無い（フォールバックのモック）ときは確かめるものが無い。
+    // `probeDialogue` は「読めないと確定したときだけ false」（undefined は成功扱い）。
+    const probe = payload.audioUrl && typeof audio.probeDialogue === 'function'
+      ? Promise.resolve(audio.probeDialogue(DIALOGUE_PROBE_TIMEOUT_MS))
+      : Promise.resolve(true);
+
+    void probe.then((ok) => {
+      if (token !== state.dialogueProbe) return; // 別の枠を始めていた
+      if (!state.seated) return;
+
+      if (ok === false) {
+        // 音声が無い: 演出を鳴らさず、告知のまま次の確認を待つ
+        setMediaPlaybackState('paused');
+        showStreamNotice(payload);
+        scheduleStreamRefresh((payload.retryAfterSec || 60) * 1000);
+        return;
+      }
+
+      state.suspended = false;
+      setMediaPlaybackState('playing');
+      audio.setAmbienceSource(payload.ambienceUrl || null);
+      const entranceDone = audio.playEntrance();
+      entranceDone.then(() => {
+        if (!state.seated || state.suspended) return;
+        startStream(currentPayload);
+      });
     });
   }
 
@@ -1409,6 +1503,8 @@
     setMuteEnabled(true);
     stopEntranceWatch();
     startRecheck();
+    // OS の再生パネルに「再生中」を出す（PC のメディアキーをこのタブへ向ける）
+    setMediaPlaybackState('playing');
 
     // UI は先に着席画面へ切り替える。
     // 停止中は最初から「* ただいま店内の準備をしております *」と次に開く時刻を出し、
@@ -1491,6 +1587,8 @@
     stopNoticeCountdown();
     setMuteEnabled(false);
     audio.leave(); // 環境音・会話をフェードアウトして停止
+    // OS の再生パネルから外す（再生キーで戻ってこられるよう、状態は none にする）
+    setMediaPlaybackState('none');
 
     state.currentIndex = 0;
     clearHistory();
@@ -1515,6 +1613,107 @@
   if (btnMuteStream) btnMuteStream.addEventListener('click', () => setMuted(!state.muted));
   // 消音中の帯もタップで音を戻せる（ミュートボタンを探さなくてよい）
   if (muteBannerBtn) muteBannerBtn.addEventListener('click', () => setMuted(false));
+
+  // =========================================================
+  // 9.5 PC のメディアキー（再生／一時停止・ミュート）
+  // =========================================================
+  /**
+   * PC のキーボードにある再生／一時停止キーは、ブラウザが MediaSession を通じて
+   * `<audio>` を直接 pause させる。そのままだと「音だけ止まって字幕は進む」状態に
+   * なり、枠の途中で音が消える（アプリの状態とズレる）。
+   *
+   * そこでキーを**アプリの操作**に割り当てる:
+   *   - 一時停止／停止キー → 「席を立つ」（音を止めて入店前の画面へ戻す）
+   *   - 再生キー           → 「席に着く」（戻ってきたとき）
+   *   - ミュートキー       → ミュート（`AudioVolumeMute` を keydown で渡す環境のみ）
+   *
+   * OS が握っている音量ミュートキー（Windows の音量 0 など）は Web からは取れない
+   * ため、画面のミュートボタンも併せて使う（README に明記）。
+   * なお、同じキーが keydown と MediaSession の両方で届く環境があるため、
+   * 同じ操作の 300ms 以内の重複は捨てる（入店・退席が二重に走らないように）。
+   */
+  const MEDIA_ACTION_GUARD_MS = 300;
+  const mediaActionAt = new Map();
+  let mediaSessionReady = false;
+
+  /** MediaSession（未対応ブラウザ・テスト環境では undefined） */
+  function mediaSessionApi() {
+    return typeof navigator !== 'undefined' && navigator ? navigator.mediaSession : undefined;
+  }
+
+  /** メディアキーの操作を 1 か所にまとめる（keydown と MediaSession の両方から呼ぶ） */
+  function runMediaAction(name) {
+    const now = Date.now();
+    if (now - (mediaActionAt.get(name) || 0) < MEDIA_ACTION_GUARD_MS) return;
+    mediaActionAt.set(name, now);
+
+    if (name === 'mute') {
+      setMuted(!state.muted);
+      return;
+    }
+    // 一時停止・停止は「席を立つ」。再生は「席に着く」（戻ってきたとき）
+    if (name === 'pause' || name === 'stop') {
+      if (state.seated) leaveSeat();
+      return;
+    }
+    if (name === 'play' && !state.seated) takeSeat();
+  }
+
+  /** OS の再生パネル（Windows / macOS）にアプリ名と状態を出す */
+  function setMediaPlaybackState(value) {
+    const session = mediaSessionApi();
+    if (!session) return;
+    try {
+      session.playbackState = value;
+    } catch (err) {
+      /* 未対応ブラウザでは無視する */
+    }
+  }
+
+  /** MediaSession の操作を割り当てる（未対応ブラウザでは何もしない） */
+  function setupMediaSession() {
+    const session = mediaSessionApi();
+    if (!session || typeof session.setActionHandler !== 'function' || mediaSessionReady) return;
+    mediaSessionReady = true;
+    ['play', 'pause', 'stop'].forEach((action) => {
+      try {
+        session.setActionHandler(action, () => runMediaAction(action));
+      } catch (err) {
+        /* その操作に対応していないブラウザ（stop 非対応など）は無視する */
+      }
+    });
+    try {
+      if (typeof MediaMetadata === 'function') {
+        session.metadata = new MediaMetadata({
+          title: 'KIKI-MIMI 聞き耳カフェ メアリー',
+          artist: 'Cafe Mary — 24/7 Overheard AI Chatter',
+          album: 'KIKI-MIMI',
+        });
+      }
+    } catch (err) {
+      /* メタデータを設定できなくても操作の割り当ては効く */
+    }
+  }
+
+  /**
+   * MediaSession を経由しない環境（キーが keydown で届くブラウザ・OS）の受け皿。
+   * 再生／一時停止キーは状態で振り分ける（着席中＝席を立つ／入店前＝席に着く）。
+   */
+  document.addEventListener('keydown', (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === 'AudioVolumeMute') {
+      event.preventDefault();
+      runMediaAction('mute');
+      return;
+    }
+    if (event.key === 'MediaPlayPause') {
+      runMediaAction(state.seated ? 'pause' : 'play');
+      return;
+    }
+    if (event.key === 'MediaStop') runMediaAction('stop');
+  });
+
+  setupMediaSession();
 
   // =========================================================
   // 10. 初期化

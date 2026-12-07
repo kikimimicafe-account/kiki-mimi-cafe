@@ -161,6 +161,34 @@
   const AMBIENCE_MAX_GAIN = 0.4;
   const VOICE_MAX_GAIN = 1.0;
 
+  /**
+   * 外側から止められた `pause` とみなすのに必要な再生位置（秒）。
+   *
+   * 音源を差し替えた直後（`src` を入れて `load()` した瞬間）にもブラウザは `pause` を
+   * 投げてくることがある。位置が 0 のままの `pause` は「まだ鳴っていない」ので、
+   * メディアキーによる停止ではないと判断する（誤って席を立たせない）。
+   */
+  const EXTERNAL_PAUSE_MIN_SEC = 0.25;
+
+  /**
+   * 音源の差し替え中は、`pause` を外側からの操作とみなさない猶予（ミリ秒）。
+   * `_resetTrack()` の印（`_pauseMarks`）が届く前の暗黙の停止もここで吸収する。
+   */
+  const SOURCE_CHANGE_GUARD_MS = 1500;
+
+  /**
+   * 会話音声（audio/{slot}.mp3）が実際に読み込めるかを確かめる猶予（ミリ秒）。
+   *
+   * `/api/current` が `live` を返しても、生成や R2 への反映が終わっていない枠がある。
+   * そのまま字幕を始めると **音声が無いまま字幕だけが進み**、入店の演出（ドアの音）だけが
+   * 鳴って会話が聞こえない状態になる（2026-12 の継続観察）。読み込みの成否を
+   * この時間だけ待ち、駄目ならプレイヤーは告知（準備中）へ戻して取り直す。
+   */
+  const DIALOGUE_PROBE_TIMEOUT_MS = 8000;
+
+  /** 会話音声の読み込み確認の polling 間隔（ミリ秒） */
+  const DIALOGUE_PROBE_POLL_MS = 200;
+
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 
   /** 環境音の指定を URL へ解決する（`rain-ambience.mp3` のようなファイル名も許容） */
@@ -231,6 +259,37 @@
       /** 同じ URL での再試行の上限（無線が切れた等で無限に読み直さないため） */
       this._dialogueMaxRetry = 2;
       this.dialogue.addEventListener('error', () => this._recoverDialogue());
+
+      /**
+       * こちらから止めた `pause` を見分けるための印（音源ごとの回数）。
+       * `pause` イベントは非同期に届くので、止めた瞬間に 1 つ積み、イベント側で消費する。
+       * 印が無い `pause` は**外側から止められた**（OS のメディアキー・ブラウザの再生パネル・
+       * 端末のイヤホン操作など）とみなす。
+       * @type {WeakMap<HTMLAudioElement, number>}
+       */
+      this._pauseMarks = new WeakMap();
+      /**
+       * 音源を差し替えた直後の猶予（この時刻までは `pause` を外側扱いしない）。
+       * ブラウザは `src` の入れ替えに伴って `pause` を投げることがあるため。
+       */
+      this._sourceChangeUntil = 0;
+      /**
+       * 外側から止められたときに呼ばれる（app.js が「席を立つ」に繋ぐ）。
+       * 音だけ止まって字幕が進む状態を残さないための入口。
+       * @type {null | ((audio: HTMLAudioElement) => void)}
+       */
+      this.onExternalPause = null;
+      /**
+       * 会話音声を読み直しても駄目だったとき（枠が変わるまで音が戻らない）に呼ばれる。
+       * app.js はこれを受けて **告知（準備中）へ戻す**（字幕だけ進む状態を残さない）。
+       * @type {null | ((url: string) => void)}
+       */
+      this.onDialogueUnavailable = null;
+
+      [this.dialogue, this.ambience].forEach((audio) => {
+        audio.addEventListener('play', () => this._pauseMarks.delete(audio));
+        audio.addEventListener('pause', () => this._handlePauseEvent(audio));
+      });
     }
 
     /* ---------------------------------------------------------
@@ -279,7 +338,7 @@
 
         const restore = () => {
           if (this._playTokens.get(audio) !== token) return; // 本物の再生が始まっている
-          audio.pause();
+          this._pause(audio);
           audio.currentTime = 0;
           audio.volume = previousVolume;
         };
@@ -361,15 +420,21 @@
     setDialogueSource(url, offsetSeconds) {
       if (!url) return;
 
+      // `src` の差し替えに伴う暗黙の pause を外側扱いしない（§ _handlePauseEvent）
+      this._sourceChangeUntil = Date.now() + SOURCE_CHANGE_GUARD_MS;
+
       const offset = typeof offsetSeconds === 'number' && offsetSeconds > 0 ? offsetSeconds : 0;
       const sameUrl = this._dialogueUrl === url;
+      // 同じ URL でも、前回は読み込めずに諦めている（`_dialogueGaveUp`）なら読み直す。
+      // 生成・R2 への反映が遅れていただけの枠は、ここで拾い直せる。
+      const retryAfterGiveUp = sameUrl && this._dialogueGaveUp;
 
       this._dialogueUrl = url;
       this._dialogueOffset = offset;
       this._dialogueRetry = 0;
       this._dialogueGaveUp = false;
 
-      if (sameUrl) {
+      if (sameUrl && !retryAfterGiveUp) {
         // 準備済みの音声。基準が進んでいる（＝途中入店・休止明け・再入店）ときだけ合わせ直す
         const current = this.dialogue.currentTime || 0;
         const drift = Math.abs(current - offset);
@@ -384,6 +449,14 @@
 
       this.dialogue.preload = 'auto';
       this.dialogue.src = url;
+      if (retryAfterGiveUp) {
+        // 同じ src を入れ直しても読み込みが始まらない環境があるため、明示的に読み直す
+        try {
+          this.dialogue.load();
+        } catch (err) {
+          /* 読み込みを始められない場合は次の確認で再試行する */
+        }
+      }
 
       if (offset > 0) this._seekDialogue(offset);
     }
@@ -416,7 +489,9 @@
       if (this._dialogueRetry >= this._dialogueMaxRetry) {
         if (!this._dialogueGaveUp) {
           this._dialogueGaveUp = true;
-          console.warn('[kiki-mimi] 会話音声を読み込めませんでした（枠が変わるまで字幕のみで再生します）');
+          console.warn('[kiki-mimi] 会話音声を読み込めませんでした（準備中の案内へ戻して取り直します）');
+          // プレイヤーは告知（準備中）へ戻し、音声が置かれてから入り直す
+          if (typeof this.onDialogueUnavailable === 'function') this.onDialogueUnavailable(this._dialogueUrl);
         }
         return;
       }
@@ -472,6 +547,9 @@
     setAmbienceSource(url) {
       const src = normalizeAmbienceUrl(url) || soundUrl('cafe-ambience.mp3');
       if (this.ambience.getAttribute('src') === src) return;
+
+      // `src` の差し替えに伴う暗黙の pause を外側扱いしない（§ _handlePauseEvent）
+      this._sourceChangeUntil = Date.now() + SOURCE_CHANGE_GUARD_MS;
 
       // 音量補正の表はファイル名で引く（`?v=` が付くのでクエリを落としてから見る）
       const file = String(src).split('?')[0].split('/').pop();
@@ -591,12 +669,8 @@
       if (next) {
         this._clearTimers();
         Object.keys(this.sfx).forEach((key) => this._resetTrack(this.sfx[key]));
-        try {
-          this.dialogue.pause();
-          this.ambience.pause();
-        } catch (err) {
-          /* 読み込み前は pause できない */
-        }
+        this._pause(this.dialogue);
+        this._pause(this.ambience);
         return;
       }
 
@@ -618,7 +692,56 @@
       if (this.state.ambienceEnabled) this._startAmbience(fade);
     }
 
+    /**
+     * 会話音声が実際に読み込めるかを確かめる（`status: 'live'` でも音声が無い枠がある）。
+     *
+     * `setDialogueSource()` の直後に呼ぶ。**読み込めないと確定したときだけ false**
+     * （＝読み直しても駄目だった）。時間切れは「まだ分からない」（遅い回線）なので
+     * true に倒し、再生を止めない。呼び出し側（app.js）は false のとき字幕を始めず、
+     * 告知（準備中）へ戻して次の確認を待つ。
+     *
+     * @param {number} [timeoutMs] 「確定」を待つ上限（時間切れは true）
+     * @returns {Promise<boolean>}
+     */
+    probeDialogue(timeoutMs) {
+      if (!this._dialogueUrl) return Promise.resolve(false);
+      const wait = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+        ? Number(timeoutMs)
+        : DIALOGUE_PROBE_TIMEOUT_MS;
+      const startedAt = Date.now();
+
+      return new Promise((resolve) => {
+        const poll = () => {
+          if (this._dialogueUsable()) {
+            resolve(true);
+            return;
+          }
+          // 読み直しても駄目（404 等）: 待ち続けても鳴らない
+          if (this._dialogueGaveUp) {
+            resolve(false);
+            return;
+          }
+          if (Date.now() - startedAt >= wait) {
+            // 時間切れ＝まだ分からない。鳴らないと決まったわけではないので止めない
+            resolve(true);
+            return;
+          }
+          global.setTimeout(poll, DIALOGUE_PROBE_POLL_MS);
+        };
+        poll();
+      });
+    }
+
+    /** 会話音声が鳴らせる状態か（メタデータ取得済み・エラー無し） */
+    _dialogueUsable() {
+      const el = this.dialogue;
+      if (!this._dialogueUrl || !el) return false;
+      if (el.error) return false;
+      return Number(el.readyState) >= 1;
+    }
+
     /** 「席を立つ」— 再生中のすべてをフェードアウトして停止する */
+
     leave() {
       this._clearTimers();
       this.state.seated = false;
@@ -781,12 +904,52 @@
     }
 
     _resetTrack(audio) {
+      this._pause(audio);
       try {
-        audio.pause();
         audio.currentTime = 0;
       } catch (err) {
         /* 読み込み前はシーク不可 */
       }
+    }
+
+    /**
+     * 音源を止める（こちらから止めた印を付けてから pause する）。
+     *
+     * `pause` イベントは非同期に届くので、止めた瞬間に印を 1 つ積む。イベント側
+     * （`_handlePauseEvent`）が印を消費し、印が無い `pause` だけを「外側から止められた」と
+     * 判定する（OS の再生／一時停止キー・ブラウザの再生パネルなど）。
+     */
+    _pause(audio) {
+      if (!audio) return;
+      if (!audio.paused) this._pauseMarks.set(audio, (this._pauseMarks.get(audio) || 0) + 1);
+      try {
+        audio.pause();
+      } catch (err) {
+        /* 読み込み前は pause できない */
+      }
+    }
+
+    /**
+     * `pause` イベントの受け皿。
+     *
+     * - 印がある: こちらから止めた（席を立つ・休止・フェードの後片付け・音源の差し替え）
+     * - `ended`: 枠の終わりまで鳴り切った（正常。退席させない）
+     * - 音源の差し替え直後: ブラウザ都合の暗黙の停止（外側扱いしない）
+     * - 再生位置がまだ 0 のまま: 鳴り始める前の停止（外側扱いしない）
+     * - 上記以外の、着席中で一時停止していない `pause`: 外側から止められた
+     *   → `onExternalPause`（app.js が「席を立つ」に繋ぐ）
+     */
+    _handlePauseEvent(audio) {
+      const marks = this._pauseMarks.get(audio) || 0;
+      if (marks > 0) {
+        this._pauseMarks.set(audio, marks - 1);
+        return;
+      }
+      if (audio.ended) return;
+      if (!this.state.seated || this.state.paused) return;
+      if (Date.now() < this._sourceChangeUntil) return;
+      if (!((audio.currentTime || 0) > EXTERNAL_PAUSE_MIN_SEC)) return;
+      if (typeof this.onExternalPause === 'function') this.onExternalPause(audio);
     }
 
     _after(group, delayMs, callback) {

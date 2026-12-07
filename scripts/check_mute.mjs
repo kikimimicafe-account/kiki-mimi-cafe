@@ -125,13 +125,29 @@ check(
 );
 check(
   'ミュートボタンは文言とアイコンを切り替える',
-  /muted \? 'volume_off' : 'volume_up'/.test(app) && /muted \? '音を出す' : 'ミュート'/.test(app)
+  /muted \? 'volume_off' : 'volume_up'/.test(app) && /muted \? 'ミュート中' : 'ミュート'/.test(app)
 );
-// 消音中は「なぜ音が出ないか」が分かるように、ボタンの色・字幕上の帯・音量の要約で示す
+// 2026-12: クラス名の付け替えだけだと Tailwind CDN の生成順に左右されて
+// 「押しても色が変わらない」ことがあった。状態は aria-pressed に持たせ、
+// 色は index.html の <style> が #btn-mute-stream[aria-pressed="…"] で固定する。
 check(
-  '消音中はボタンを塗りつぶす',
-  /btnMuteStream\.classList\.toggle\('bg-primary', muted\)/.test(app) &&
-    /btnMuteStream\.classList\.toggle\('text-on-primary', muted\)/.test(app)
+  '状態の切り替えは aria-pressed で行う（色はクラス名に頼らない）',
+  /btnMuteStream\.setAttribute\('aria-pressed', String\(muted\)\)/.test(app) &&
+    !/btnMuteStream\.classList\.toggle\('bg-primary'/.test(app)
+);
+check(
+  '消音中はボタンをブランド色で塗りつぶす（CSS で固定）',
+  /#btn-mute-stream\[aria-pressed="true"\]\s*\{[^}]*background-color:\s*#FFB778/.test(html)
+);
+check(
+  '音が出ているときは地の色（CSS で固定）',
+  /#btn-mute-stream\[aria-pressed="false"\]\s*\{[^}]*background-color:\s*#302923/.test(html)
+);
+check(
+  'ボタンに小型スイッチを出す（左＝音が出る / 右＝消音中）',
+  /id="mute-switch"/.test(html) &&
+    /id="mute-knob"/.test(html) &&
+    /#btn-mute-stream\[aria-pressed="true"\] #mute-knob\s*\{[^}]*translateX\(12px\)/.test(html)
 );
 check(
   '消音中は字幕の帯を出す',
@@ -158,6 +174,42 @@ check(
 check(
   'ボタンの読み上げ名も状態で変える',
   /'音を出す（現在は消音中）' : 'ミュートする（音を消す）'/.test(app)
+);
+// 入店前でも押せる（押しても何も起きないボタンにしない。入店時に反映される）
+check(
+  '入店前でもミュートを切り替えられる',
+  /function setMuted\(muted\) \{\s*\n\s*if \(state\.suspended\) return;/.test(app) &&
+    !/if \(!state\.seated \|\| state\.suspended\) return;\s*\n\s*state\.muted/.test(app)
+);
+
+// --- 1.5 PC のメディアキー（再生／一時停止・ミュート） ---
+check(
+  'MediaSession に再生／一時停止の操作を割り当てる',
+  /navigator\.mediaSession/.test(app) &&
+    /session\.setActionHandler\(action, \(\) => runMediaAction\(action\)\)/.test(app)
+);
+check(
+  '一時停止・停止キーは「席を立つ」',
+  /if \(name === 'pause' \|\| name === 'stop'\) \{\s*\n\s*if \(state\.seated\) leaveSeat\(\);/.test(app)
+);
+check(
+  '再生キーは「席に着く」',
+  /if \(name === 'play' && !state\.seated\) takeSeat\(\);/.test(app)
+);
+check(
+  'ミュートキー（AudioVolumeMute）はミュート',
+  /event\.key === 'AudioVolumeMute'/.test(app) && /runMediaAction\('mute'\)/.test(app)
+);
+check(
+  'キーと MediaSession の二重発火を捨てる',
+  /MEDIA_ACTION_GUARD_MS = 300/.test(app) && /mediaActionAt\.get\(name\)/.test(app)
+);
+check(
+  '外側から止められた再生は「席を立つ」に読み替える',
+  /audio\.onExternalPause = \(\) => \{/.test(app) &&
+    /audio\.addEventListener\('pause', \(\) => this\._handlePauseEvent\(audio\)\)/.test(
+      fs.readFileSync(new URL('../public/js/audio-engine.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
+    )
 );
 
 // --- 2. エンジン：ミュートしても再生を止めない ---
@@ -202,6 +254,61 @@ engine.setMuted(true);
 check('入店前でもミュート状態は保持される', engine.state.muted === true);
 engine.setMuted(false);
 check('入店前でも解除できる', engine.state.muted === false);
+
+// --- 5. 外側から止められた再生（OS のメディアキー等）を「席を立つ」に繋ぐ ---
+// 自分で止めた pause（席を立つ・休止・フェードの後片付け）と区別できないと、
+// 枠の終わりや休止のたびに退席してしまうため、印（_pauseMarks）で見分ける。
+const engineSrc = fs.readFileSync(new URL('../public/js/audio-engine.js', import.meta.url), 'utf8');
+check('エンジンは外側からの pause を受け取る', /onExternalPause = null;/.test(engineSrc));
+
+engine.state.seated = true;
+engine.state.paused = false;
+const external = [];
+engine.onExternalPause = (audio) => external.push(audio);
+
+// こちらから止めた pause（_resetTrack）は外部扱いしない
+engine.dialogue.currentTime = 12;
+engine.dialogue.paused = false;
+engine._resetTrack(engine.dialogue);
+engine.dialogue.dispatchEvent(new Event('pause'));
+check('自分の pause は外部扱いしない', external.length === 0, `count=${external.length}`);
+
+// 音源を差し替えた直後の暗黙の pause は外部扱いしない（席を立たせない）
+engine.dialogue.paused = true;
+engine.dialogue.currentTime = 12;
+engine._sourceChangeUntil = Date.now() + 1000;
+engine.dialogue.dispatchEvent(new Event('pause'));
+check('差し替え直後の pause では呼ばない', external.length === 0, `count=${external.length}`);
+engine._sourceChangeUntil = 0;
+
+// まだ鳴り始めていない（位置 0）pause は外部扱いしない
+// （src を入れた直後にブラウザが投げる pause で退席してしまうため）
+engine.dialogue.currentTime = 0;
+engine.dialogue.dispatchEvent(new Event('pause'));
+check('再生位置 0 の pause では呼ばない', external.length === 0, `count=${external.length}`);
+
+// 印の無い pause（メディアキー・再生パネル・イヤホン操作）は外部扱い
+engine.dialogue.currentTime = 12.4;
+engine.dialogue.dispatchEvent(new Event('pause'));
+check('外側から止められたら onExternalPause を呼ぶ', external.length === 1, `count=${external.length}`);
+
+// 終端まで鳴り切った pause は正常（枠の終わりに退席させない）
+engine.dialogue.ended = true;
+engine.dialogue.dispatchEvent(new Event('pause'));
+check('終端の pause では呼ばない', external.length === 1, `count=${external.length}`);
+engine.dialogue.ended = false;
+
+// 入店前（席を立っている間）は呼ばない
+engine.state.seated = false;
+engine.dialogue.dispatchEvent(new Event('pause'));
+check('入店前の pause では呼ばない', external.length === 1, `count=${external.length}`);
+
+// 環境音も同じ扱い（会話だけ止められた場合も退席する）
+engine.state.seated = true;
+engine.ambience.currentTime = 30;
+engine.ambience.paused = true;
+engine.ambience.dispatchEvent(new Event('pause'));
+check('環境音が外側から止められても呼ぶ', external.length === 2, `count=${external.length}`);
 
 if (failed) {
   console.error(`\n${failed} 件の NG`);

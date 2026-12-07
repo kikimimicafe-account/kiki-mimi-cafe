@@ -77,6 +77,8 @@
    *   1. API の resumeLabel（台本と音声が用意できた枠）→ そのまま使う（確定）
    *   2. メンテナンスの解除予定（maintenanceUntil）→ その時刻
    *   3. 生成待ち（pending）・枠休止（paused）→ 次の枠（nextSlot）の頭
+   *      pending だけは「その時刻までに開店します」（上限）と伝える。生成が
+   *      この枠の途中で終われば、告知した時刻より**早く**開くため（§ 3 の説明）。
    *   4. 手動停止（maintenanceUntil なし）→ 時刻は出さず「分かり次第」と伝える
    *
    * @param payload /api/current のレスポンス（status / message / resumeAt /
@@ -113,8 +115,18 @@
     // 3) 生成待ち（この枠の台本・音声がまだ無い）／枠休止（rest）→ 次の枠の頭
     const nextStartMs = slotStartMs(payload.nextSlot);
     if (nextStartMs > now) {
+      // 生成待ちは「準備ができ次第、自動で開店する」。生成がこの枠の途中で
+      // 終われば、次の枠の頭（＝告知する時刻）**より早く**開店する。
+      // 「次の配信予定」と書くと「その時刻ちょうどに開く」約束に見え、
+      // 早く開いたときに告知と食い違う（2026-12 の継続観察）。
+      // `live` でも音声がまだ無い枠（生成直後・R2 反映待ち）は同じ扱いにする。
+      // 休止枠（rest）は予定どおり明けるので「次の配信予定」と書く。
+      const opensEarly = payload.status === 'pending' || payload.status === 'live';
+      const label = opensEarly
+        ? `${jstSlotLabel(payload.nextSlot)}までに開店します`
+        : `次の配信予定: ${jstSlotLabel(payload.nextSlot)}`;
       return {
-        label: `次の配信予定: ${jstSlotLabel(payload.nextSlot)}`,
+        label,
         atMs: nextStartMs,
         confirmed: false,
         note: '準備ができ次第、自動で開店します',

@@ -84,16 +84,37 @@ eq(
 eq('解除予定の基準時刻', untilPlan && untilPlan.atMs, Date.UTC(2026, 11, 7, 10, 15));
 
 const pending = N.resumePlan({ status: 'pending', nextSlot: slot, message: null }, nowPending);
-eq('生成待ち（pending）は次の枠を出す', pending && pending.label, '次の配信予定: 2026年12月7日 19時00分');
+eq(
+  '生成待ち（pending）は「その時刻までに開店」と上限で出す',
+  pending && pending.label,
+  '2026年12月7日 19時00分までに開店します'
+);
 eq('生成待ちのカウントダウン基準', pending && pending.atMs, slotStart);
 check(
   '生成待ちは「準備ができ次第、自動で開店」と補足する',
   Boolean(pending && /準備ができ次第/.test(pending.note) && /自動で開店/.test(pending.note)),
   pending && pending.note
 );
+// 生成待ちは準備ができ次第（告知した時刻より早く）開く。文言が「までに」なら、
+// 予定より早く開いても告知と食い違わない（2026-12 の継続観察）。
+check(
+  '生成待ちの文言は「次の配信予定」と約束しない',
+  Boolean(pending && !/次の配信予定/.test(pending.label)),
+  pending && pending.label
+);
 
 const paused = N.resumePlan({ status: 'paused', nextSlot: slot }, nowPending);
 eq('枠休止（paused）も次の枠を出す', paused && paused.label, '次の配信予定: 2026年12月7日 19時00分');
+eq('枠休止は「までに」にしない（休止枠は予定どおり明ける）', paused && paused.atMs, slotStart);
+
+// 配信中でも音声がまだ無い枠（生成直後・R2 反映待ち）は、プレイヤーが「準備中」へ
+// 戻して 60 秒ごとに取り直す。同じ枠の音声が置かれれば告知より早く開くので「までに」。
+const unreadyLive = N.resumePlan({ status: 'live', nextSlot: slot, message: null }, nowPending);
+eq(
+  '音声がまだ無い（live）も「までに開店」と上限で出す',
+  unreadyLive && unreadyLive.label,
+  '2026年12月7日 19時00分までに開店します'
+);
 
 const manual = N.resumePlan({ status: 'maintenance' }, nowPending);
 eq('手動停止は「分かり次第」と伝える', manual && manual.label, '再開日時は分かり次第、この画面でお知らせします');

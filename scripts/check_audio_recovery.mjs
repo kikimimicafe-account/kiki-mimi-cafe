@@ -50,7 +50,9 @@ class FakeAudio extends EventTarget {
     this.paused = true;
   }
 
-  load() {}
+  load() {
+    this.loadCalls = (this.loadCalls || 0) + 1;
+  }
 }
 
 let failed = 0;
@@ -164,6 +166,52 @@ check(
   engine.dialogue.playCalls === beforeEndPlayCalls,
   `playCalls=${engine.dialogue.playCalls}`
 );
+
+// ---- 音声がまだ置かれていない枠の検出（2026-12 の継続観察） -------------
+// `/api/current` は live を返すのに mp3 が 404、という枠がある。そのまま始めると
+// 「音声が無いまま字幕だけ進む」（入店の演出＝ドアの音だけ鳴る）ため、プレイヤーは
+// 読み込みを確かめて告知（準備中）へ戻す。ここでは判定側（エンジン）を確かめる。
+const URL_MISSING = 'https://kikimimi.lifewarelab.com/api/media/audio/2026-12-07T11:00.mp3';
+engine.dialogue.ended = false;
+engine.dialogue.duration = NaN;
+engine.dialogue.currentTime = 0;
+
+// 1) 読み込み済み（メタデータあり）なら true
+engine.setDialogueSource(URL_MISSING, 0);
+engine.dialogue.readyState = 1;
+check('probeDialogue は読み込めたら true', (await engine.probeDialogue(300)) === true);
+
+// 2) 読み込みが進まないまま時間切れなら true（遅い回線を「音声なし」と誤判定しない）
+engine.setDialogueSource(URL_MISSING, 0); // 同じ URL のまま（readyState は 0 に戻る）
+engine.dialogue.readyState = 0;
+check('probeDialogue は時間切れなら再生を止めない（true）', (await engine.probeDialogue(120)) === true);
+
+// 3) 読み直しても駄目（404）なら、諦めた時点で false 側に倒す
+let unavailableCalls = 0;
+engine.onDialogueUnavailable = () => {
+  unavailableCalls += 1;
+};
+engine.dialogue.dispatchEvent(new Event('error'));
+engine.dialogue.dispatchEvent(new Event('error'));
+engine.dialogue.dispatchEvent(new Event('error'));
+check('読み直しても駄目なら onDialogueUnavailable を 1 回だけ呼ぶ', unavailableCalls === 1, `calls=${unavailableCalls}`);
+check('probeDialogue は諦めたら false', (await engine.probeDialogue(1000)) === false);
+
+// 4) 同じ URL でも、諦めたあとに取り直せば読み直す（音声が後から置かれた枠）
+const loadCallsBefore = engine.dialogue.loadCalls || 0;
+engine.setDialogueSource(URL_MISSING, 0);
+check(
+  '諦めた同じ URL は setDialogueSource で読み直す',
+  (engine.dialogue.loadCalls || 0) === loadCallsBefore + 1,
+  `loadCalls=${engine.dialogue.loadCalls}`
+);
+engine.dialogue.readyState = 1;
+check('読み直しで読み込めたら probeDialogue は true', (await engine.probeDialogue(300)) === true);
+
+// 5) 読めている間は onDialogueUnavailable を呼ばない（誤って告知へ戻さない）
+const callsBeforeReady = unavailableCalls;
+engine.dialogue.dispatchEvent(new Event('loadedmetadata'));
+check('読めている間は告知へ戻さない', unavailableCalls === callsBeforeReady, `calls=${unavailableCalls}`);
 
 console.warn = realWarn;
 console.log(failed === 0 ? '\nALL OK' : `\nFAILED ${failed}`);
