@@ -31,6 +31,7 @@ ENGINE_PATH = ROOT / "public" / "js" / "audio-engine.js"
 # 季節語・定番の言い回し・使い回しの話題は generate.py と同じ定義を使う
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scenario_quality import (  # noqa: E402
+    AMBIENCE_SFX,
     BGM_TERMS,
     FAREWELL_TERMS,
     MAX_CONSECUTIVE_PAUSES,
@@ -42,16 +43,23 @@ from scenario_quality import (  # noqa: E402
     SEASON_PHRASE_LINES_MAX,
     SEASON_TERMS,
     SEASON_TERMS_PER_HOUR_MAX,
+    SHORT_EPISODE_GAP_SEC,
     TAIL_PAUSE_GUARD_SEC,
+    door_pair_findings,
     exit_resume_findings,
+    farewell_greeting_findings,
+    is_ambience_se,
     is_pause_text,
+    long_gap_findings,
     proofread_slot,
+    repeated_line_findings,
     repeated_scene_phrases,
     season_term_count,
     sfx_fit_finding,
     tail_pause_findings,
     topic_concentration,
     topic_slot_findings,
+    topic_switch_findings,
 )
 
 DEFAULT_DURATION_SEC = 3600
@@ -444,6 +452,12 @@ def main() -> int:
             else:
                 errors.append(f"se[{index}] の sound（{sound}）が未定義です（有効: {', '.join(sorted(sound_keys))}）")
         label = str(item.get("label") or "")
+        # 隙間を埋める「店内の気配」（role: ambience）は、遠くの席の物音なので
+        # 誰も反応しないのが正しい。動作の一致・反応の判定から外す。
+        if is_ambience_se(item):
+            if not 0 <= t <= duration:
+                errors.append(f"se[{index}] の t（{t}）が枠外です（0〜{duration:.0f} 秒）")
+            continue
         # 動作に合わない効果音（手書きに typing、スマホに typing など）。
         # 音源の無い動作は「鳴らさない（無音）」が正しい。
         near_text = " ".join(
@@ -471,7 +485,10 @@ def main() -> int:
     # --- se の密度・偏り・背景の淹れる音 ---------------------------------
     se_items = [item for item in se if isinstance(item, dict)]
     line_times = [as_number(line.get("t"), 0.0) for line in lines if isinstance(line, dict)]
-    sounds = [str(item.get("sound") or "") for item in se_items]
+    # 隙間埋めの「気配」（role: ambience）は台詞に紐づかないので、偏り・動作音の
+    # 判定から外す（密度＝鳴っている音の量なので、そちらには数える）。
+    audible = [item for item in se_items if not is_ambience_se(item)]
+    sounds = [str(item.get("sound") or "") for item in audible]
     if se_items and duration >= 1800:  # 30 分未満は件数がぶれるので見ない
         per_hour = len(se_items) * 3600.0 / duration
         if not SFX_PER_HOUR[0] <= per_hour <= SFX_PER_HOUR[1]:
@@ -481,12 +498,13 @@ def main() -> int:
             )
         # 同じ音ばかり鳴っていないか（cup_put / chair_pull に偏る事例があった）
         counts = Counter(sounds)
-        top_sound, top_count = counts.most_common(1)[0]
-        if len(se_items) >= 8 and top_count / len(se_items) > SFX_DOMINANT_RATIO:
-            warnings.append(
-                f"効果音が {top_sound} に偏っています（{len(se_items)} 個中 {top_count} 個）。"
-                "場面に合う別の音（typing / ice_glass / page_turn など）も混ぜる"
-            )
+        if sounds:
+            top_sound, top_count = counts.most_common(1)[0]
+            if len(sounds) >= 8 and top_count / len(sounds) > SFX_DOMINANT_RATIO:
+                warnings.append(
+                    f"効果音が {top_sound} に偏っています（{len(sounds)} 個中 {top_count} 個）。"
+                    "場面に合う別の音（typing / ice_glass / page_turn など）も混ぜる"
+                )
         # 客の動作音がまったく無い枠（「効果音の一部が鳴っていない」と感じられる）
         if not args.phone:
             missing = [sound for sound in ACTION_SFX if sound not in counts]
@@ -600,6 +618,9 @@ def main() -> int:
         last_line_t = max(line_times)
         orphans = []
         for item in se_items:
+            # 隙間埋めの「気配」は遠くの席の物音なので、反応の行が無いのが正しい
+            if is_ambience_se(item):
+                continue
             t = as_number(item.get("t"), -1)
             if t < 0:
                 continue
@@ -616,6 +637,29 @@ def main() -> int:
                 f"効果音 {len(orphans)} 個がセリフから離れています（{', '.join(orphans[:5])}）。"
                 "鳴った直後に誰かが反応する形にする"
             )
+
+    # ドアの開閉が同時に鳴っていないか（13:00 の 12:27 / 18:00 の 01:55 で発生）。
+    # 「開いてすぐ閉じた」は人来た情報として矛盾し、誰も反応しないと空間が崩れる。
+    simultaneous = door_pair_findings(se_items)
+    if simultaneous:
+        places = ", ".join(f"{item['sounds']}(t={item['t']:.0f})" for item in simultaneous[:3])
+        warnings.append(
+            f"ドアの開閉が同じ秒に鳴っています（{places}）。開閉は 1 往復ずつ離して置き、"
+            "入店なら直後に誰かが反応する形にする"
+        )
+    # 隙間埋めに使ってよい音（状態を変えない音）だけか
+    state_changing = [
+        str(item.get("sound") or "")
+        for item in se_items
+        if is_ambience_se(item) and str(item.get("sound") or "") not in AMBIENCE_SFX
+    ]
+    if state_changing:
+        warnings.append(
+            f"隙間埋め（role: ambience）に {', '.join(sorted(set(state_changing)))} が入っています。"
+            "ドア・ベル・椅子・足音は入退店の情報になるので、環境音（"
+            + " / ".join(AMBIENCE_SFX)
+            + "）だけにする"
+        )
 
     # --- 会話の呼吸（相槌の連続・「間」の数）------------------------------
     line_texts = [str(line.get("text") or "") for line in lines if isinstance(line, dict)]
@@ -746,6 +790,60 @@ def main() -> int:
             f"t={as_number(first.get('t'), 0.0):.0f} で退店した組が"
             f" t={as_number(first.get('after'), 0.0):.0f} から会話を再開しています"
             "（同じ枠で再入店させない）"
+        )
+
+    # --- 同じ一文の繰り返し（別れの挨拶ループ）---------------------------
+    # 実測 2026-12-07 の 21:00 は「お疲れ様でした。」×18、「失礼します。」×16、
+    # 「おやすみなさい。」×13 で終盤を埋めていた。話題の偏りでは拾えない。
+    repeats = repeated_line_findings([line for line in lines if isinstance(line, dict)])
+    if repeats:
+        detail = ", ".join(f"×{int(item['count'])}" for item in repeats[:3])
+        where = ", ".join(f"t={as_number(item['first_t'], 0.0):.0f}" for item in repeats[:3])
+        warnings.append(
+            f"同じ一文が繰り返されています（{detail} / {where}）。"
+            "同じ台詞を並べて尺を埋めない（1 回ずつ言えば足りる）"
+        )
+
+    # --- 別れの挨拶の使い回し -------------------------------------------
+    greetings = farewell_greeting_findings(
+        [line for line in lines if isinstance(line, dict)], duration
+    )
+    if greetings:
+        detail = ", ".join(f"{item['term']}×{int(item['lines'])}" for item in greetings[:3])
+        warnings.append(
+            f"別れの挨拶が繰り返されています（{detail}）。"
+            "1 人が 1 回ずつにし、締めたあと会話を再開しない"
+        )
+
+    # --- 話題の切り替え定型句の多用 -------------------------------------
+    switches = topic_switch_findings(
+        [line for line in lines if isinstance(line, dict)], duration
+    )
+    if switches:
+        detail = ", ".join(
+            f"{item['term']}×{int(item['lines'])}({float(item['per_hour']):.1f}/時)"
+            for item in switches[:3]
+        )
+        warnings.append(
+            f"話題の切り替えが定型句に寄っています（{detail}）。"
+            "相手の発言・効果音・目の前の物から入る切り替えも混ぜる"
+        )
+
+    # --- 行間（無言）が長すぎないか -------------------------------------
+    # 20〜120 秒は generate.py が隙間へ店内の気配（role: ambience）を置いて埋める。
+    # 2 分以上は環境音では持たない（ショートエピソードを入れる）ので、そこだけ警告する。
+    gaps = long_gap_findings(
+        [line for line in lines if isinstance(line, dict)],
+        SHORT_EPISODE_GAP_SEC,
+        limit=99,
+    )
+    if gaps:
+        first = gaps[0]
+        warnings.append(
+            f"無言が {float(first['gap_sec']):.0f} 秒空く箇所が {len(gaps)} か所あります"
+            f"（t={as_number(first['t'], 0.0):.0f} のあと）。"
+            "2 分以上は環境音では持たないので、その間をショートエピソードで埋める"
+            "（20〜120 秒は店内の気配の効果音で足りる）"
         )
 
     # --- NG ワード（プロンプトの禁止事項の二重チェック）------------------

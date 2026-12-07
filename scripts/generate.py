@@ -82,6 +82,9 @@ VALIDATE_SCRIPT = REPO_ROOT / "scripts" / "validate_meta.py"
 # 読み辞書・季節語・sceneNote の判定は validate_meta.py と共有する
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み込む)
+    AMBIENCE_ROLE,
+    AMBIENCE_SFX,
+    AMBIENCE_SFX_LABELS,
     EVERGREEN_TOPICS,
     FAREWELL_TERMS,
     MAX_CONSECUTIVE_PAUSES,
@@ -93,14 +96,20 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     SEASON_PHRASE_LINES_MAX,
     SEASON_TERMS_PER_HOUR_MAX,
     SFX_CUE_TERMS,
+    SHORT_EPISODE_GAP_SEC,
     TIME_OF_DAY_TOPICS,
     apply_readings,
     exit_resume_findings,
+    farewell_greeting_findings,
+    is_ambience_se,
     is_pause_text,
+    long_gap_findings,
     merge_readings,
     most_similar_scene_note,
+    pause_silence_sec,
     proofread_issues,
     proofread_slot,
+    repeated_line_findings,
     repeated_scene_phrases,
     season_term_count,
     sfx_fit_finding,
@@ -109,6 +118,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     tail_pause_findings,
     topic_concentration,
     topic_slot_findings,
+    topic_switch_findings,
     trim_tail_pauses,
 )
 
@@ -237,6 +247,38 @@ BACKGROUND_SFX = ("coffee_brew",)
 # 多すぎると蒸気音が耳につく。generate.py は回数を指示し、
 # validate_meta.py は 0 回を警告する。
 BREW_PER_HOUR = (3, 6)
+# 行が足りない枠の「隙間」を、店内の気配（状態を変えない音）で埋める設定。
+# 行数が足りない枠は lay_out_timeline() でも間を詰めきれず、20〜90 秒の無言が残る。
+# 20 秒未満はエピソードの切れ目の呼吸として残し、それ以上だけ埋める。
+AMBIENCE_GAP_MIN_SEC = 20.0  # これ未満の無言はそのまま（呼吸）
+AMBIENCE_GAP_STEP_SEC = 18.0  # 置く間隔（10〜20 秒の範囲。耳で確認して調整する）
+AMBIENCE_GAP_EDGE_SEC = 5.0  # 前の行の終わり／次の行の頭から離す余白
+AMBIENCE_GAP_MAX_PER_GAP = 6  # 1 つの隙間に置く上限（鳴らしすぎない）
+AMBIENCE_GAP_MAX_PER_SLOT = 12  # 1 枠の上限（効果音が耳につかないように）
+# 2 分以上残った隙間は環境音では持たない（ショートエピソードを入れる）。
+# 定数は scenario_quality.SHORT_EPISODE_GAP_SEC を共有する（validate_meta も見る）。
+#
+# 隙間のショートエピソード（`fill_short_episodes`）。生成し終わった台本を測って、
+# 2 分以上あいた所にだけ「入店→会話→退店」の 1 話を足す。話者は既存 cast から
+# 2 人（新しい VOICEVOX 話者は増やさない）。20〜120 秒は環境音で足りるので触らない。
+SHORT_FILL_EDGE_SEC = 4.0  # 前後の台詞から離す余白（入店の音ぶん）
+SHORT_FILL_MAX_PER_SLOT = 3  # 1 枠で差し込む本数（Gemini の呼び出しを抑える）
+SHORT_FILL_MIN_LINES = 8  # 返ってきた行がこれ未満なら採用しない（薄い小話を入れない）
+SHORT_FILL_MAX_LINES = 40  # 多すぎる行は末尾から落とす（窓に収める）
+SHORT_FILL_SPAN_MAX_SEC = 360.0  # 1 話で埋める上限（それ以上は残りを次の隙間として扱う）
+SHORT_FILL_GAP_MAX_SEC = 12.0  # 小話の内部の間の上限（これを超えると間延びする）
+SHORT_FILL_TAIL_SEC = 5.0  # 末尾に退店の効果音ぶんを空ける
+# 小話の中で、モデルが返した se を残す条件（鳴った直後に誰かのセリフがある）。
+# `validate_meta.py` の SE_REACTION_SEC（8 秒）と同じ見方で、孤立した音を残さない。
+SHORT_FILL_SE_REACTION_SEC = 8.0
+# 退店の音。ドアの開閉（door_open / door_close）は「全員退店」の合図として
+# 予約したいので、出入りはベルの 1 音で表す（validate_meta の途中退店の判定とも喧嘩しない）。
+SHORT_FILL_TAIL_SFX = (("chair_pull", 3.6), ("footsteps", 2.4), ("door_bell", 1.0))
+SHORT_FILL_SFX_LABELS = {
+    "door_bell": "入口のベル",
+    "chair_pull": "椅子を引く音",
+    "footsteps": "足音",
+}
 # 客の動作として置く効果音（場面に合えば 1 枠で 1 回は使いたい音）。
 # 実測では cup_put / chair_pull / cup_clink に偏り、typing / ice_glass /
 # phone_vibrate がほぼ 0 回だった（「一部の効果音が鳴っていない」の一因）。
@@ -771,11 +813,15 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
         f"前の行の発話が終わってから次の行まで、平均 {LINE_GAP_TARGET_SEC:.0f} 秒"
         f"（{LINE_GAP_MIN_SEC:.1f}〜4 秒）あける。食い気味にしない。"
         f"長くても {LONG_GAP_WARN_SEC:.0f} 秒までにする。",
-        "- 「間」は無音で取らず、相槌・短い呟き・効果音・「……」だけの行で埋める。",
+        "- 「間」は 2〜4 秒あける（無言を何十秒も置かない）。長い間は効果音か"
+        "「……」だけの行で作り、その範囲に 3 回までにする"
+        "（同じ台詞や挨拶の言い直しで間を埋めない）。",
         f"- 最初の行は {start + lead:.0f} 秒前後、最後の行は {end - tail:.0f}〜{end:.0f} 秒に置く"
         "（終わりまで喋っている状態にする）。",
         "- 話題は 3〜5 分ごとに切り替えてよいが、切り替えでも長く黙らない。",
-        "- 同じ話題を引き延ばしてよい。会話の往復（相手の返事・相槌）を必ず入れる。",
+        "- 話が尽きたら、話題を引き延ばすのではなく小さな出来事（入店・注文・席移動・"
+        "隣の席の物音・外の天気）を 1 つ挟んで別の話題へ移る。会話の往復（相手の返事・"
+        "相槌）は必ず入れるが、同じ台詞を言い直して尺を埋めない。",
         "- se は枠全体に散らし、同じ効果音を続けて置かない（金属音の連打は耳につく）。",
         "- 枠の終わりを「……」だけの行で終えない。残り時間を「……」や情景の呟きで"
         "埋めない（最後まで会話を続け、退店するならその一言で締める）。",
@@ -1122,8 +1168,11 @@ def generate_raw_meta(
                 + "\n\n【この範囲の行数が不足】\n"
                 + f"- 前回は {count} 行でした。{floor} 行以上（{_ceiling} 行程度まで）に増やす。\n"
                 + f"- t は {start:.0f}〜{end:.0f} 秒の範囲に置き、cast / attributes は変えない。\n"
-                + "- 相槌・短い呟き・「……」だけの行で間を埋め、数分の無言を作らない。\n"
-                + "- 話題を引き延ばしてよい。会話の往復（相手の返事）を必ず入れる。"
+                + "- 数分の無言を作らない（間は 2〜4 秒）。\n"
+                + "- 増やすのは新しい行（小さな出来事を挟む・別の話題へ移る・相手に問いかける）。\n"
+                + "- 同じ台詞や別れの挨拶を言い直して行数を増やさない。\n"
+                + "- 「……」だけの行は 3 行まで（記号で行数を作らない）。\n"
+                + "- 会話の往復（相手の返事）を必ず入れる。"
             )
             try:
                 retried, model = call_gemini_any(retry_prompt, model, api_key)
@@ -1307,8 +1356,9 @@ def plan_hint(duration: float, phone: bool = False) -> str:
         "- 人数は固定しない。途中で席に加わる／先に帰るのは可。"
         "その場合は `lines[].present` を変えた行で更新し、加わった最初の発話の前に着席/入店の音、"
         "抜ける最後の発話の後に椅子の音を置く（全員退店は最後だけ）。",
-        "- 話題の切り替えで席を立たせない。15 分ごとに場面を完結させず、"
-        "「……そういえば」で同じ席の会話を続ける。",
+        "- 話題の切り替えで席を立たせない。15 分ごとに場面を完結させず、同じ席の会話を続ける。"
+        "切り替えの入り方は毎回変える（相手の発言を受ける／効果音に反応する／目の前の物に触る／"
+        "小さな出来事を挟む）。「そういえば」で入るのは 1 範囲に 2 回まで。",
         "- 天気・寒さ・温かさは冒頭の 1 往復まで。そのあとは具体的な出来事（用事・人・"
         "予定・小さな失敗）を話す。「寒い→息が白い→襟を立てる」のような言い換えを続けない。",
         "- 「お会計にしよう」「そろそろ帰ろう」は枠の最後（92% 以降）に一度だけ。"
@@ -1403,6 +1453,11 @@ def rhythm_hint() -> str:
             "- 相手の言葉を受けて、少しズレた反応を返す（「もらい物」→「先輩が『もらい物』って言うの、"
             "珍しいなって」）。噛み合いすぎた相槌は台本っぽく聞こえる。",
             "- 感想の言い換えを続けない。次の台詞には新しい情報か感情の変化を必ず 1 つ入れる。",
+            "- **同じ一文を繰り返さない**。別れの挨拶（お疲れ様・おやすみなさい・失礼します・"
+            "またね・いってきます）は 1 人が 1 回ずつ。同じ挨拶を 3 回以上言い直さない"
+            "（「お疲れ様でした。」を並べて尺を埋めない）。",
+            "- 話題の切り替えは「そういえば」だけに頼らない（1 時間に 8 回まで）。"
+            "相手の発言を受ける・効果音に反応する・目の前の物に触れる、などで入る。",
             "- 「間」は無音ではなく、記号だけの行（「……」）か効果音で作る。"
             f"1 枠に 3〜{PAUSE_LINES_PER_HOUR_MAX} 回まで。"
             "「……」だけの行を 2 行続けない（ひたすら連続させない）。"
@@ -1571,6 +1626,44 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             f"[WARN] exit_resume={len(resume)}（t={to_float(first.get('t'), 0.0):.0f} で退店 → "
             f"t={to_float(first.get('after'), 0.0):.0f} から会話が再開）"
             "。退店した組を同じ枠で再入店させない"
+        )
+
+    # 同じ一文の繰り返し（別れの挨拶ループ）。本文は出さず、回数と t だけ。
+    repeats = repeated_line_findings(lines)
+    if repeats:
+        first = repeats[0]
+        print(
+            f"[WARN] repeated_line={len(repeats)}（最多 {int(first['count'])} 回: "
+            f"t={to_float(first['first_t'], 0.0):.0f}〜{to_float(first['last_t'], 0.0):.0f}）"
+            "。同じ台詞を繰り返して尺を埋めない"
+        )
+
+    # 別れの挨拶の使い回し（「お疲れ様でした。」×18 のような締めのループ）
+    greetings = farewell_greeting_findings(lines, duration)
+    if greetings:
+        first = greetings[0]
+        print(
+            f"[WARN] farewell_greeting={first['term']} lines={int(first['lines'])}"
+            "（同じ挨拶を言い直して時間を埋めています。1 回ずつでよい）"
+        )
+
+    # 「そういえば」など話題の切り替え定型句の多用（毎回同じ運びに聞こえる）
+    switches = topic_switch_findings(lines, duration)
+    if switches:
+        first = switches[0]
+        print(
+            f"[WARN] topic_switch={first['term']} lines={int(first['lines'])}"
+            f" per_hour={float(first['per_hour']):.1f}"
+            "（話題の入り方を変える）"
+        )
+
+    # 行間（無言）が長すぎないか（「喋る→数分黙る」の山）
+    gaps = long_gap_findings(lines, LONG_GAP_WARN_SEC, limit=99)
+    if gaps:
+        first = gaps[0]
+        print(
+            f"[WARN] long_gap={len(gaps)}（最大 {float(first['gap_sec']):.0f} 秒: "
+            f"t={to_float(first['t'], 0.0):.0f} のあと）"
         )
 
 
@@ -2103,7 +2196,12 @@ def cast_gender_arg(config: dict) -> str:
 
 
 def estimate_line_sec(line: dict, voices: dict[str, dict] | None = None) -> float:
-    """1 行の発話秒を見積もる（`t` を置き直すときに使う）。"""
+    """1 行の発話秒を見積もる（`t` を置き直すときに使う）。
+
+    「……」だけの行は TTS せず無音を置く（`pause_silence_sec`）ので、その長さで数える。
+    """
+    if is_pause_text(line.get("text")):
+        return pause_silence_sec(line.get("text"))
     voice = (voices or {}).get(str(line.get("speaker_id"))) or {}
     speed = to_float(voice.get("speedScale"), 1.0) or 1.0
     return max(0.5, effective_chars(line.get("text")) / (SPEECH_RATE_EST_CPS * speed))
@@ -2232,6 +2330,521 @@ def lay_out_timeline(
     return out, _remap_se_along(se, lines, out, lengths, span), worst
 
 
+def fill_ambience_gaps(
+    lines: list[dict],
+    se: list[dict],
+    duration: float,
+    voices: dict[str, dict] | None = None,
+    phone: bool = False,
+) -> tuple[list[dict], int, int]:
+    """行が足りない枠の隙間へ「店内の気配」を置く（状態を変えない音だけ）。
+
+    行数が足りない枠は `lay_out_timeline()` でも間を詰めきれず、20〜90 秒の無言が
+    残る（実測 2026-12-07 の 01:00〜06:00・10:00。平均 23〜94 秒間隔）。無言そのものは
+    「エピソードの切れ目の呼吸」として 20 秒ほどなら自然だが、それを超えると
+    「放送が止まった」ように聞こえる。
+
+    隙間の長さで埋め方を変える（2026-12 のレビュー合意）:
+      - 20 秒未満 … そのまま（切れ目の呼吸）
+      - 20〜120 秒 … 15〜20 秒ごとに環境音を 1 つ
+      - 120 秒以上 … 同上で埋めつつ、**ショートエピソードを入れる候補**として数える
+        （台詞を足すのは生成側の仕事なので、ここでは数えて返すだけ）
+
+    使うのは `AMBIENCE_SFX`（食器・ページ・お湯・衣擦れ）だけ。ドア・ベル・椅子・
+    足音は「誰か来た／出た」という情報になるので、入退店と対応させずに鳴らさない。
+    戻り値は `(se, 置いた数, 2 分以上の隙間の数)`。
+    """
+    if not lines or duration <= 0 or phone:
+        return se, 0, 0
+    # 既存の「気配」は捨ててから置き直す（--from-meta の作り直しで二重に増やさない）
+    base = [
+        item
+        for item in se or []
+        if isinstance(item, dict) and not is_ambience_se(item)
+    ]
+    span = float(duration)
+    lengths = [estimate_line_sec(line, voices) for line in lines]
+    rows = sorted(
+        (
+            (to_float(line.get("t"), 0.0), length)
+            for line, length in zip(lines, lengths)
+        ),
+        key=lambda row: row[0],
+    )
+    line_times = [start for start, _length in rows]
+    # 隙間の区間（前の行の終わり → 次の行の頭）。最後の行のあとも 1 つ見る。
+    windows: list[tuple[float, float]] = []
+    for index, (start, length) in enumerate(rows[:-1]):
+        windows.append((start + length, rows[index + 1][0]))
+    windows.append((rows[-1][0] + rows[-1][1], span - 1.0))
+
+    busy = [to_float(item.get("t"), 0.0) for item in base]
+    added: list[dict] = []
+    short_gaps = 0
+    for index, (gap_start, gap_end) in enumerate(windows):
+        gap = gap_end - gap_start
+        if gap < AMBIENCE_GAP_MIN_SEC:
+            continue
+        # 最後の行のあとの無言は「退店の余韻」なので、ショートの候補に数えない
+        # （数えると、埋め終わった枠でも「2 分以上の隙間が残っています」と出る）。
+        if gap >= SHORT_EPISODE_GAP_SEC and index < len(windows) - 1:
+            short_gaps += 1
+        low = gap_start + AMBIENCE_GAP_EDGE_SEC
+        high = gap_end - AMBIENCE_GAP_EDGE_SEC
+        if high <= low:
+            continue
+        wanted = int((high - low) // AMBIENCE_GAP_STEP_SEC) + 1
+        for step in range(min(wanted, AMBIENCE_GAP_MAX_PER_GAP)):
+            if len(added) >= AMBIENCE_GAP_MAX_PER_SLOT:
+                break
+            at = round(low + step * AMBIENCE_GAP_STEP_SEC, 2)
+            # 既存の効果音・行と重ねない（同じ秒に鳴ると「音が固まった」と聞こえる）
+            if any(abs(at - other) < 3.0 for other in busy):
+                continue
+            if any(abs(at - line_t) < 1.5 for line_t in line_times):
+                continue
+            sound = AMBIENCE_SFX[len(added) % len(AMBIENCE_SFX)]
+            added.append(
+                {
+                    "t": at,
+                    "sound": sound,
+                    "label": AMBIENCE_SFX_LABELS[sound],
+                    "role": AMBIENCE_ROLE,
+                }
+            )
+            busy.append(at)
+    if not added:
+        return se, 0, short_gaps
+    merged = base + added
+    merged.sort(key=lambda item: to_float(item.get("t"), 0.0))
+    return merged, len(added), short_gaps
+
+
+def spoken_gaps(
+    lines: list[dict], duration: float, voices: dict[str, dict] | None = None
+) -> list[dict]:
+    """台詞と台詞のあいだに残った無言を、時刻順に返す。
+
+    戻り値は `[{"start", "end", "gap"}, ...]`。`start` は前の行が**発話し終わる**
+    秒（最初の行より前は 0 秒）、`end` は次の行が始まる秒。最後の行のあとは
+    「退店の余韻」なので含めない（ここを埋めると終わりが濁る）。
+
+    `lay_out_timeline()` は行数が足りない枠では 1 か所に数分の無言を残す
+    （実測 2026-12-07T06:00 は 277 秒が 9 か所）。どこが空いているかを秒で出す。
+    """
+    span = float(duration or 0.0)
+    if span <= 0:
+        return []
+    rows = sorted(
+        (
+            (to_float(line.get("t"), 0.0), estimate_line_sec(line, voices))
+            for line in lines
+            if isinstance(line, dict)
+        ),
+        key=lambda row: row[0],
+    )
+    gaps: list[dict] = []
+    previous_end = 0.0
+    for start, length in rows:
+        if start - previous_end > 0:
+            gaps.append(
+                {
+                    "start": round(previous_end, 2),
+                    "end": round(start, 2),
+                    "gap": round(start - previous_end, 2),
+                }
+            )
+        previous_end = max(previous_end, start + length)
+    return gaps
+
+
+def pick_short_speakers(
+    lines: list[dict],
+    cast_ids: list[str],
+    start: float,
+    end: float,
+    window_sec: float = 45.0,
+) -> list[str]:
+    """小話の話者を 2 人選ぶ（前後の会話の人物を避けて「別の席」に見せる）。
+
+    新しい VOICEVOX 話者は増やさない（`cast` は枠で固定）。前後 45 秒に居る
+    人物を避け、足りなければ枠の先頭から埋める。
+    """
+    near = {
+        str(line.get("speaker_id"))
+        for line in lines
+        if isinstance(line, dict)
+        and (
+            abs(to_float(line.get("t"), 0.0) - start) <= window_sec
+            or abs(to_float(line.get("t"), 0.0) - end) <= window_sec
+        )
+    }
+    picked = [cast_id for cast_id in cast_ids if cast_id not in near][:2]
+    for cast_id in cast_ids:
+        if len(picked) >= 2:
+            break
+        if cast_id not in picked:
+            picked.append(cast_id)
+    return picked[:2]
+
+
+def spread_short_lines(
+    rows: list[dict], start: float, end: float, voices: dict[str, dict] | None = None
+) -> list[dict]:
+    """小話の行を、決まった窓（start〜end）へ均等に置く。
+
+    小話は窓の長さが先に決まっているので、モデルが返した `t` は使わない
+    （絶対秒に直すときの計算違いと、片側に固まる癖の両方を避ける）。
+    末尾は `SHORT_FILL_TAIL_SEC` だけ退店の効果音に空け、行が長すぎて窓に
+    収まらないときは末尾の行から落とす（重なりを作らない）。
+    """
+    span = max(1.0, float(end) - float(start))
+    keep = [dict(row) for row in rows[:SHORT_FILL_MAX_LINES]]
+    lead = min(4.0, span * 0.03)
+    tail = min(SHORT_FILL_TAIL_SEC, span * 0.15)
+    while True:
+        lengths = [estimate_line_sec(row, voices) * 1.05 for row in keep]
+        count = max(1, len(keep) - 1)
+        budget = span - lead - tail - sum(lengths)
+        if budget >= count * RETIME_MIN_GAP_SEC or len(keep) <= 1:
+            break
+        keep.pop()
+    if not keep:
+        return []
+    lengths = [estimate_line_sec(row, voices) * 1.05 for row in keep]
+    count = max(1, len(keep) - 1)
+    budget = max(0.0, span - lead - tail - sum(lengths))
+    gap = budget / count
+    # 間延びは避けたいが、窓の終わりに大きな無言を残すほうが悪い。
+    # `SHORT_FILL_GAP_MAX_SEC` で抑えたときの余りが 30 秒を超えるなら、
+    # 間を均等に広げて窓を埋める（余りは環境音 1 つでは持たない）。
+    if gap > SHORT_FILL_GAP_MAX_SEC and budget - count * SHORT_FILL_GAP_MAX_SEC <= 30.0:
+        gap = SHORT_FILL_GAP_MAX_SEC
+    gap = max(RETIME_MIN_GAP_SEC, gap)
+    out: list[dict] = []
+    cursor = start + lead
+    for row, length in zip(keep, lengths):
+        item = dict(row)
+        item["t"] = round(min(cursor, end - tail), 2)
+        out.append(item)
+        cursor += length + gap
+    return out
+
+
+def short_scene_se(start: float, end: float) -> list[dict]:
+    """小話の入店・退店の効果音（ベル・椅子・足音だけ）を作る。
+
+    ドアの開閉（door_open / door_close）は使わない。あの 2 音は「全員が店を
+    出た」合図として枠の最後に予約されていて、途中で鳴らすと
+    `validate_meta.py` の「枠の途中でドアの開閉」と `repair_exit_flow()` の
+    対象になる。カフェの入口のベル 1 音で「人が出入りした」は十分伝わる。
+    退店の 3 音は窓の終わりから数えて置く（直後の台詞が「反応」として続く）。
+    """
+    span = max(1.0, float(end) - float(start))
+    tail = min(SHORT_FILL_TAIL_SEC, span * 0.15)
+    effects = [
+        {"t": round(start + 1.0, 2), "sound": "door_bell", "label": "入口のベル（入店）"},
+        {"t": round(start + 2.6, 2), "sound": "chair_pull", "label": "椅子を引く音"},
+    ]
+    for index, (sound, back) in enumerate(SHORT_FILL_TAIL_SFX):
+        at = round(end - min(back, max(0.4, tail - 0.4 - index * 0.2)), 2)
+        label = SHORT_FILL_SFX_LABELS.get(sound, "")
+        effects.append(
+            {"t": at, "sound": sound, "label": f"{label}（退店）" if label else ""}
+        )
+    effects.sort(key=lambda item: item["t"])
+    return effects
+
+
+def parse_short_scene(
+    raw: object, cast_ids: list[str], sound_keys: set[str] | None = None
+) -> tuple[list[dict], list[dict]] | None:
+    """小話の応答（lines / se）を検算する（`t` は窓内の相対秒のまま返す）。
+
+    通せないものは `None`（行が `SHORT_FILL_MIN_LINES` 未満、cast に無い話者だけ、
+    など）。入退店と気配の音は `short_scene_se()` が置くので、モデルの se からは
+    door / bell / chair / footsteps / ambience を落とす（重ねて鳴らさない）。
+    """
+    if not isinstance(raw, dict):
+        return None
+    rows = raw.get("lines")
+    if not isinstance(rows, list):
+        return None
+    lines: list[dict] = []
+    pauses = 0
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        speaker_id = str(item.get("speaker_id") or "")
+        text = item.get("text")
+        if speaker_id not in cast_ids or not isinstance(text, str):
+            continue
+        cleaned = re.sub(r"\s+", " ", strip_scene_annotations(text)).strip()[:MAX_TEXT_LEN]
+        if not cleaned:
+            continue
+        if is_pause_text(cleaned):
+            # 「……」だけの行は TTS せず無音になる。小話では 3 行まで。
+            pauses += 1
+            if pauses > 3:
+                continue
+        lines.append(
+            {
+                "t": round(max(0.0, to_float(item.get("t"), 0.0)), 2),
+                "speaker_id": speaker_id,
+                "text": cleaned,
+            }
+        )
+    if len(lines) < SHORT_FILL_MIN_LINES:
+        return None
+    blocked = set(AMBIENCE_SFX) | {
+        "door_open",
+        "door_close",
+        "door_bell",
+        "chair_pull",
+        "footsteps",
+    }
+    effects: list[dict] = []
+    for item in raw.get("se") or []:
+        if not isinstance(item, dict):
+            continue
+        sound = str(item.get("sound") or "").strip()
+        if not sound or sound in blocked:
+            continue
+        if sound_keys and sound not in sound_keys:
+            continue
+        entry: dict = {"t": round(max(0.0, to_float(item.get("t"), 0.0)), 2), "sound": sound}
+        label = item.get("label")
+        if isinstance(label, str) and label.strip():
+            entry["label"] = label.strip()[:60]
+        effects.append(entry)
+    lines.sort(key=lambda line: line["t"])
+    effects.sort(key=lambda item: item["t"])
+    return lines, effects
+
+
+def build_short_episode_prompt(
+    config: dict,
+    start: float,
+    end: float,
+    speakers: list[str],
+    previous_tail: str = "",
+    next_head: str = "",
+) -> str:
+    """隙間 1 つを埋める「ショートエピソード」の指示を作る。
+
+    枠全体のプロンプト（人格・文体・禁止語・季節）は `build_prompt` を再利用し、
+    そのあとに「この窓だけ・入店から退店まで・行数と文字数」を上書きして足す。
+    `t` は窓の先頭からの相対秒で書かせる（絶対秒の計算をさせない）。
+    """
+    span = max(1.0, float(end) - float(start))
+    low = max(SHORT_FILL_MIN_LINES, density_target(span)[0] // 2)
+    high = max(low + 4, density_target(span)[1])
+    contract = config.get("metaContract") or {}
+    skip = {
+        "door_open",
+        "door_close",
+        "door_bell",
+        "chair_pull",
+        "footsteps",
+        *AMBIENCE_SFX,
+    }
+    sound_keys = [
+        str(key)
+        for key in (contract.get("soundKeys") or [])
+        if isinstance(key, str) and key and key not in skip
+    ]
+    block = [
+        "【この範囲の担当（隙間のショートエピソード）】",
+        f"- いま店内は静かで、台詞が {span:.0f} 秒ほど途切れている。この間に"
+        f"**別の席の短い一幕**を 1 つだけ入れる（{start:.0f}〜{end:.0f} 秒 / "
+        f"{span / 60:.1f} 分）。",
+        "- 前後の会話の続きにしない（話題も人物も切り離す）。ここだけで完結させる。",
+        "- 入店 → 短い会話 → 退店 までをこの範囲で終える。",
+        f"- 話者は次の {len(speakers)} 人だけ（speaker_id はこの id を使う）: "
+        + ", ".join(speakers)
+        + "。`lines[].present` は全行この 2 人（人数は変えない）。",
+        f"- 行数は {low}〜{high} 行。t は**この範囲の先頭からの相対秒**（0〜{span:.0f}）で書く。",
+        f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字（発話 3〜6 秒）。行間は 2〜5 秒。",
+        f"- 最初の行は {min(6.0, span * 0.05):.0f} 秒あたり、最後の行は "
+        f"{max(10.0, span * 0.10):.0f} 秒あたりまでに置く（末尾は退店の音に空ける）。",
+        "- 入退店の効果音と店内の気配はこちらで置くので、**se には入れない**"
+        "（ドア・ベル・椅子・足音・食器の気配は不要）。se は必要な音だけ 0〜2 個。",
+        "- 締めの挨拶で終わらせない（「お疲れ様でした」「またね」「おやすみ」を最後の行にしない）。"
+        "退店の一言（「ごちそうさま」「じゃあ、また」）で終える。",
+        "- 「……」だけの行は 3 行まで（記号で行数を作らない）。同じ台詞を言い直して尺を埋めない。",
+        "- 出力は "
+        '{"lines":[{"t":0,"speaker_id":"...","text":"..."}],"se":[...]} だけ。'
+        "sceneNote / cast / attributes は返さない（説明文・コードフェンスも付けない）。",
+    ]
+    if previous_tail:
+        block.append(f"- 直前の会話の最後（同じ人物・同じ話題にしない）: {previous_tail}")
+    if next_head:
+        block.append(f"- 直後の会話の最初（ここへ自然につなげる）: {next_head}")
+    if sound_keys:
+        block.append("- se[].sound はこの中から: " + ", ".join(sound_keys))
+    return build_prompt(config, include_timeline=False, duration=span) + "\n\n" + "\n".join(block)
+
+
+def fill_short_episodes(
+    meta: dict,
+    config: dict,
+    model: str,
+    api_key: str,
+    duration: float | None = None,
+    max_scenes: int | None = None,
+) -> tuple[dict, int]:
+    """2 分以上残った無言を、既存キャストの「入店→会話→退店」1 話で埋める。
+
+    `fill_ambience_gaps()` は 20〜120 秒を店内の気配で埋めるが、2 分を超えると
+    気配だけでは「店に誰も居ない」ように聞こえる。ここでは `spoken_gaps()` で
+    空いている秒を測り、長い順に `SHORT_FILL_MAX_PER_SLOT` 本まで小話を足す:
+
+      - 話者は既存 cast から 2 人（前後の会話の人物を避ける。VOICEVOX 話者は増やさない）
+      - 行の位置は窓へ均等に置き直す（モデルの `t` は使わない）
+      - 入店はベル 1 音、退店は椅子・足音・ベル（ドアの開閉は使わない）
+      - 差し込んだあと、20 秒以上の無言を気配で埋め直す（小話の内部も対象）
+
+    Gemini を 1 話につき最大 1 回呼ぶ（失敗したら諦めて次の隙間へ。枠は止めない）。
+    戻り値は `(meta, 差し込んだ本数)`。`meta` は呼び出し元の辞書を書き換えない。
+    """
+    lines = [dict(line) for line in (meta.get("lines") or []) if isinstance(line, dict)]
+    se = [dict(item) for item in (meta.get("se") or []) if isinstance(item, dict)]
+    span = float(duration or to_float(meta.get("durationSec"), 3600.0) or 3600.0)
+    if not lines or span <= 0 or is_phone_slot(config):
+        return meta, 0
+    cast_ids = [str(value) for value in (meta.get("cast") or []) if isinstance(value, str)]
+    if len(cast_ids) < 2:
+        # 1 人枠（独り言）に会話の小話は入れられない（相手の声が cast に無い）
+        return meta, 0
+    voices = voice_map(config)
+    gaps = [
+        gap
+        for gap in spoken_gaps(lines, span, voices)
+        if gap["gap"] >= SHORT_EPISODE_GAP_SEC
+        and gap["start"] >= span * 0.02
+        and gap["end"] <= span * 0.90
+    ]
+    limit = SHORT_FILL_MAX_PER_SLOT if max_scenes is None else max(0, int(max_scenes))
+    if not gaps or not limit:
+        return meta, 0
+    chosen = sorted(
+        sorted(gaps, key=lambda gap: gap["gap"], reverse=True)[:limit],
+        key=lambda gap: gap["start"],
+    )
+    print(
+        f"[INFO] 2 分以上の隙間が {len(gaps)} か所。ショートエピソードを "
+        f"{len(chosen)} 本差し込みます（Gemini を最大 {len(chosen)} 回）"
+    )
+    contract = config.get("metaContract") or {}
+    sound_keys = {
+        str(key) for key in (contract.get("soundKeys") or []) if isinstance(key, str)
+    } or None
+    has_present = any(
+        isinstance(line.get("present"), list) and line.get("present") for line in lines
+    )
+    added_scenes = 0
+    added_lines = 0
+    for gap in chosen:
+        start = gap["start"] + SHORT_FILL_EDGE_SEC
+        end = min(gap["end"] - SHORT_FILL_EDGE_SEC, start + SHORT_FILL_SPAN_MAX_SEC)
+        if end - start < SHORT_EPISODE_GAP_SEC * 0.6:
+            continue
+        speakers = pick_short_speakers(lines, cast_ids, start, end)
+        if len(speakers) < 2:
+            continue
+        before = [line for line in lines if to_float(line.get("t"), 0.0) < start][-2:]
+        after = [line for line in lines if to_float(line.get("t"), 0.0) > end][:2]
+        prompt = build_short_episode_prompt(
+            config,
+            start,
+            end,
+            speakers,
+            previous_tail=" / ".join(str(line.get("text") or "") for line in before),
+            next_head=" / ".join(str(line.get("text") or "") for line in after),
+        )
+        try:
+            raw, _model = call_gemini_any(prompt, model, api_key, retries=2)
+        except GenerateError as err:
+            if err.code in ("gemini_unauthorized", "gemini_model_not_found"):
+                raise
+            print(
+                f"[WARN] short t={start:.0f}-{end:.0f} の生成に失敗（{err.code}）。"
+                "この隙間は気配だけで埋めます"
+            )
+            continue
+        parsed = parse_short_scene(raw, cast_ids, sound_keys)
+        if not parsed:
+            print(
+                f"[WARN] short t={start:.0f}-{end:.0f} の行数が足りないため見送ります"
+                f"（{SHORT_FILL_MIN_LINES} 行未満）"
+            )
+            continue
+        rows, effects = parsed
+        placed = spread_short_lines(rows, start, end, voices)
+        if len(placed) < SHORT_FILL_MIN_LINES:
+            print(f"[WARN] short t={start:.0f}-{end:.0f} が窓に収まらず見送ります")
+            continue
+        if has_present:
+            # `present` を使っている枠だけ、差し込んだ行にも人数を配る
+            # （使っていない旧台本へ片方だけ足すと「最初の行に present が無い」になる）
+            for item in placed:
+                item["present"] = speakers[:MAX_PRESENT]
+        # 鳴った直後にセリフが無い音は落とす（小話の中で孤立した効果音を作らない）
+        scene_times = [item["t"] for item in placed]
+        effects = [
+            item
+            for item in effects
+            if any(
+                item["t"] - 1.0 <= at + start <= item["t"] + SHORT_FILL_SE_REACTION_SEC
+                for at in scene_times
+            )
+        ]
+        # 窓の中の古い効果音（前の場面の余韻・気配）は入れ替える
+        se = [
+            item
+            for item in se
+            if not (start - 0.5 <= to_float(item.get("t"), 0.0) <= end + 0.5)
+        ]
+        for item in effects:
+            entry = {
+                "t": round(start + item["t"], 2),
+                "sound": item["sound"],
+                "label": item.get("label") or "",
+            }
+            if not entry["label"]:
+                entry.pop("label")
+            se.append(entry)
+        se.extend(short_scene_se(start, end))
+        lines.extend(placed)
+        lines.sort(key=lambda line: to_float(line.get("t"), 0.0))
+        se.sort(key=lambda item: to_float(item.get("t"), 0.0))
+        added_scenes += 1
+        added_lines += len(placed)
+        print(
+            f"[INFO]   short t={start:.0f}-{end:.0f} lines={len(placed)} "
+            f"speakers={'+'.join(speakers)}"
+        )
+    if not added_scenes:
+        print("[WARN] ショートエピソードを差し込めませんでした（この枠は薄いまま配信します）")
+        return meta, 0
+    # 差し込んだ小話の内部（行間）も含めて、20 秒以上の無言を気配で埋め直す
+    se, ambience_added, short_left = fill_ambience_gaps(
+        lines, se, span, voices, phone=is_phone_slot(config)
+    )
+    if ambience_added:
+        print(f"[INFO] 差し込み後の環境音 ambience={ambience_added}")
+    if short_left:
+        print(
+            f"[WARN] 差し込み後も 2 分以上の隙間が {short_left} か所残ります"
+            f"（1 枠 {SHORT_FILL_MAX_PER_SLOT} 本までの上限）"
+        )
+    print(
+        f"[INFO] ショートエピソードを差し込みました scenes={added_scenes} "
+        f"lines=+{added_lines}（合計 {len(lines)} 行）"
+    )
+    return {**meta, "lines": lines, "se": se}, added_scenes
+
+
 def audit_speech(
     lines: list[dict],
     durations: dict[int, float],
@@ -2245,6 +2858,13 @@ def audit_speech(
     """
     span = max(1.0, float(duration or 0.0))
     speech_sec = sum(max(0.0, float(value)) for value in durations.values())
+    # 「……」だけの行は合成せず無音として置くため、速さ（cps）は**声が出ている行**だけで測る
+    # （無音の行を分母に入れると、間が多い枠が「ゆっくり喋っている」と誤判定される）。
+    voiced_sec = sum(
+        max(0.0, float(durations.get(index, 0.0)))
+        for index, line in enumerate(lines)
+        if not is_pause_text(line.get("text"))
+    )
     chars = sum(effective_chars(line.get("text")) for line in lines)
     rows = sorted(
         (
@@ -2262,7 +2882,8 @@ def audit_speech(
         "lines": len(rows),
         "chars": chars,
         "speech_sec": speech_sec,
-        "cps": (chars / speech_sec) if speech_sec > 0.5 else 0.0,
+        "voiced_sec": voiced_sec,
+        "cps": (chars / voiced_sec) if voiced_sec > 0.5 else 0.0,
         "coverage": speech_sec / span,
         "longest_gap": longest_gap,
         "tail_silence": max(0.0, span - previous_end) if rows else span,
@@ -2821,6 +3442,21 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
             f"[INFO] 行間の無音を詰め直しました lines={len(lines)} "
             f"longest_gap={worst_gap:.0f}s（行数が足りないと間は詰めきれません）"
         )
+    # 詰めきれずに残った 20 秒以上の無言は、店内の気配（状態を変えない音）で埋める。
+    # 2 分以上残った箇所は本来ショートエピソードを入れるので、数えて知らせる。
+    se, ambience_added, short_gaps = fill_ambience_gaps(
+        lines, se, duration, voice_map(config), phone=is_phone_slot(config)
+    )
+    if ambience_added:
+        print(
+            f"[INFO] 隙間の環境音を置きました ambience={ambience_added} "
+            f"（20 秒以上の無言に 15〜20 秒間隔）"
+        )
+    if short_gaps:
+        print(
+            f"[WARN] 2 分以上の隙間が {short_gaps} か所あります lines={len(lines)} "
+            "（環境音だけでは持たない。ショートエピソードの差し込み対象）"
+        )
 
     scene_note = raw.get("sceneNote")
     scene_note = (
@@ -3011,6 +3647,23 @@ def synth_line(
     return wav
 
 
+def silence_wav(seconds: float, sample_rate: int) -> bytes:
+    """無音の WAV を返す（`synth_line` と同じ 16bit モノラル形式）。
+
+    「……」だけの行は読む中身が無いので TTS にかけない（`pause_silence_sec`）。
+    WAV を返すのは、以降の工程（`wav_to_mono_int16` / 実測長で `t` を引き直す）が
+    すべての行に音声がある前提で組まれているため。
+    """
+    frames = max(1, int(round(max(0.1, float(seconds)) * sample_rate)))
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        handle.writeframes(b"\x00\x00" * frames)
+    return buffer.getvalue()
+
+
 def wav_to_mono_int16(data: bytes, sample_rate: int) -> "np.ndarray":
     with wave.open(io.BytesIO(data), "rb") as handle:
         channels = handle.getnchannels()
@@ -3037,17 +3690,31 @@ def synth_all(
     workers: int,
     readings: dict[str, str] | None = None,
 ) -> dict[int, bytes]:
-    """全行を TTS する（同じ入力はキャッシュ。進捗だけログに出す）。"""
+    """全行を TTS する（同じ入力はキャッシュ。進捗だけログに出す）。
+
+    「……」だけの行は**合成しない**（無音を置く）。記号だけの行を読ませても
+    中身が無いまま尺だけを食い、台本の水増しがそのまま音になるため。
+    """
     total = len(lines)
     wavs: dict[int, bytes] = {}
-    progress = {"done": 0}
+    progress = {"done": 0, "paused": 0}
     lock = threading.Lock()
 
     def synth(index: int) -> None:
         line = lines[index]
+        text = str(line.get("text") or "")
+        if is_pause_text(text):
+            wavs[index] = silence_wav(pause_silence_sec(text), sample_rate)
+            with lock:
+                progress["done"] += 1
+                progress["paused"] += 1
+                done = progress["done"]
+            if done % 25 == 0 or done == total:
+                print(f"[INFO] slot={slot} stage=tts progress={done}/{total}")
+            return
         wavs[index] = synth_line(
             engine,
-            str(line.get("text") or ""),
+            text,
             voices.get(str(line.get("speaker_id"))) or {},
             sample_rate,
             work / "tts",
@@ -3061,6 +3728,11 @@ def synth_all(
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         list(pool.map(synth, range(total)))
+    if progress["paused"]:
+        print(
+            f"[INFO] slot={slot} stage=tts paused={progress['paused']}"
+            "（「……」だけの行は合成せず無音にしました）"
+        )
     return wavs
 
 
@@ -3320,6 +3992,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="本編 + ショートの並びを使わず、従来どおり 15 分ずつの等分割で生成する",
     )
+    parser.add_argument(
+        "--no-short-fill",
+        action="store_true",
+        help="2 分以上あいた無言へショートエピソードを差し込まない（Gemini を最大 3 回節約）",
+    )
     parser.add_argument("--strict-validate", action="store_true", help="警告も NG として扱う")
     parser.add_argument("--work-dir", help="作業ディレクトリ（既定: .tmp/generate/<slot>）")
     parser.add_argument("--keep-work", action="store_true", help="作業ディレクトリを残す")
@@ -3419,6 +4096,14 @@ def resolve_meta(
                 args.max_seconds,
             )
             meta = write_and_validate(meta)
+            # 2 分以上あいた無言は、既存キャストの「入店→会話→退店」1 話で埋める
+            # （環境音だけでは「店に誰も居ない」ように聞こえる。Gemini を隙間 1 つにつき最大 1 回）。
+            if not getattr(args, "no_short_fill", False):
+                meta, short_filled = fill_short_episodes(
+                    meta, config, model, api_key, duration
+                )
+                if short_filled:
+                    meta = write_and_validate(meta)
             # 誤字脱字の校正（疑いがある行だけ。text 以外は変えない）
             meta, proofread_fixed = proofread_meta(meta, model, api_key, args)
             if proofread_fixed:
@@ -3457,8 +4142,9 @@ def resolve_meta(
             f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字。相槌・ため息・独り言・情景のつぶやきも 1 行として数える。\n"
             f"- 行と行の間は 0.5〜4 秒。{LONG_GAP_WARN_SEC:.0f} 秒を超える無言を作らない"
             "（数分の無言は「放送が止まった」ように聞こえる）。\n"
-            "- 同じ話題を引き延ばしてよい。会話の往復（相手の返事）を必ず入れ、"
-            "t は最初から最後まで均等に置く。\n"
+            "- 増やすのは新しい行（小さな出来事を挟む・別の話題へ移る・相手に問いかける）。"
+            "同じ台詞や別れの挨拶を言い直して行数を増やさない。\n"
+            "- 会話の往復（相手の返事）を必ず入れ、t は最初から最後まで均等に置く。\n"
             "- 行数を増やすときも契約は変えない: cast の speaker_id と attributes は固定、"
             "t は 0〜3600 秒、se はプロンプトにある有効なキーだけを使う。"
         )

@@ -63,8 +63,14 @@ from audit_readings import (  # noqa: E402
 )
 from scenario_quality import (  # noqa: E402
     DEFAULT_READINGS,
+    SHORT_EPISODE_GAP_SEC,
+    farewell_greeting_findings,
+    is_pause_text,
+    long_gap_findings,
     merge_readings,
     parse_readings,
+    repeated_line_findings,
+    topic_switch_findings,
 )
 
 JST = datetime.timezone(datetime.timedelta(hours=9))
@@ -178,6 +184,70 @@ def _comma(value: object) -> str:
         return f"{int(value):,}"  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return str(value)
+
+
+def build_structure_block(
+    slots: list[str], scripts: dict[str, dict | None]
+) -> tuple[str, dict]:
+    """尺を埋めるための繰り返し・無言を枠ごとに数える（人が読む節 + 集計）。
+
+    2026-12 のレビューでは「19:00 は 856 行中 315 行が『……』だけ」「21:00 は
+    『お疲れ様でした。』×18」「10:00 は 39 行が約 94 秒間隔」のように、**時間を
+    埋めるための水増し**が指摘された。ここでは閾値を超えた枠だけを並べる
+    （毎日同じ表を眺めるのではなく、直すべき枠が目に入るようにする）。
+    """
+    rows: list[dict[str, object]] = []
+    for slot in slots:
+        script = scripts.get(slot)
+        if not isinstance(script, dict):
+            continue
+        lines = [line for line in (script.get("lines") or []) if isinstance(line, dict)]
+        if not lines:
+            continue
+        duration = _number(script.get("durationSec"), 3600.0) or 3600.0
+        pauses = sum(1 for line in lines if is_pause_text(line.get("text")))
+        repeats = repeated_line_findings(lines, limit=1)
+        greetings = farewell_greeting_findings(lines, duration, limit=1)
+        switches = topic_switch_findings(lines, duration, limit=1)
+        # 20〜120 秒は生成側が店内の気配で埋める。2 分以上だけを「無言」として数える。
+        gaps = long_gap_findings(lines, SHORT_EPISODE_GAP_SEC, limit=99)
+        flags: list[str] = []
+        if repeats:
+            # レポートは本文を載せる前提なので、繰り返している台詞も短く添える
+            # （12 文字まで。生成ログ側は件数だけ）。
+            sample = str(repeats[0].get("sample") or "").strip()
+            flag = f"同一文×{int(repeats[0]['count'])}"
+            flags.append(f"{flag}「{sample}」" if sample else flag)
+        if greetings:
+            flags.append(f"{greetings[0]['term']}×{int(greetings[0]['lines'])}")
+        if switches:
+            flags.append(f"{switches[0]['term']}×{int(switches[0]['lines'])}")
+        if gaps:
+            flags.append(f"無言{float(gaps[0]['gap_sec']):.0f}秒×{len(gaps)}")
+        if not flags:
+            continue
+        rows.append({"slot": slot, "pauses": pauses, "flags": flags})
+
+    summary = {
+        "flagged": len(rows),
+        "slots": [str(row["slot"]) for row in rows],
+        "pauses": sum(int(row["pauses"]) for row in rows),
+    }
+    head = ["## 構成の見張り（同じ台詞の繰り返し・無言・定型句）", ""]
+    if not rows:
+        head.append("- 該当なし（同じ台詞の繰り返し・長い無言・定型句の多用は見つかりませんでした）")
+        return "\n".join(head), summary
+    for row in rows:
+        head.append(
+            f"- `{row['slot']}`: 「……」{int(row['pauses'])} 行 / "
+            + " / ".join(str(flag) for flag in row["flags"])
+        )
+    head.append("")
+    head.append(
+        f"合計: {len(rows)} 枠。同じ台詞を並べて尺を埋めていないか、"
+        "無言が長すぎないかを確認してください"
+    )
+    return "\n".join(head), summary
 
 
 def slot_texts(scripts: dict[str, dict | None]) -> list[str]:
@@ -415,6 +485,9 @@ def build_report(
     pieces = ["\n".join(header)]
     if readings_block.strip():
         pieces.append(readings_block.strip())
+    structure_block, structure_summary = build_structure_block(slots, scripts)
+    if structure_block.strip():
+        pieces.append(structure_block.strip())
     blocks = [format_slot_block(slot, scripts[slot] or {}, include_se) for slot in found]
     if blocks:
         pieces.append("\n\n".join(blocks))
@@ -429,6 +502,7 @@ def build_report(
         "lines": total_lines,
         "chars": total_chars,
         "readings": readings_summary,
+        "structure": structure_summary,
     }
 
 
@@ -457,6 +531,14 @@ def build_discord_message(report: dict) -> str:
         listed = ", ".join(report["missing"][:6])
         more = " ほか" if len(report["missing"]) > 6 else ""
         lines.append(f"・台本なし: {listed}{more}")
+    structure = report.get("structure")
+    if isinstance(structure, dict) and int(structure.get("flagged") or 0) > 0:
+        listed = ", ".join(str(slot) for slot in (structure.get("slots") or [])[:4])
+        more = " ほか" if len(structure.get("slots") or []) > 4 else ""
+        lines.append(
+            f"・⚠️ 構成の見張り: {int(structure['flagged'])} 枠（{listed}{more}）"
+            "＝同じ台詞の繰り返し・長い無言"
+        )
     lines.append("・全文は添付の .txt を参照してください")
     return "\n".join(lines)[:DISCORD_MAX_LEN]
 
@@ -776,6 +858,30 @@ def self_test() -> int:
     check("台本あり / なし", (report["found"], len(report["missing"])), (1, 1))
     check("合計行数", report["lines"], 2)
     check("台本なしの一覧", "台本なし: 2026-12-06T22:00" in report["text"], True)
+
+    # 構成の見張り（同じ台詞の繰り返し・長い無言）
+    loop_script = {
+        "slot": "2026-12-06T21:00",
+        "durationSec": 3600.0,
+        "lines": [
+            {"t": index * 150.0, "speaker_id": "a", "text": "お疲れ様でした。"}
+            for index in range(18)
+        ],
+    }
+    watch_text, watch_summary = build_structure_block(
+        ["2026-12-06T21:00"], {"2026-12-06T21:00": loop_script}
+    )
+    check("構成の見張り: 同じ一文を拾う", "同一文×18" in watch_text, True)
+    check("構成の見張り: 挨拶を拾う", "お疲れ様×18" in watch_text, True)
+    check("構成の見張り: 該当枠の数", watch_summary["flagged"], 1)
+    clean_text, clean_summary = build_structure_block(
+        ["2026-12-06T23:00"], {"2026-12-06T23:00": sample}
+    )
+    check(
+        "構成の見張り: 問題なしの表示",
+        (clean_summary["flagged"], "該当なし" in clean_text),
+        (0, True),
+    )
     message = build_discord_message(report)
     check("Discord の上限内", len(message) <= DISCORD_MAX_LEN, True)
     check("Discord に件数", "台本あり: 1 枠 / 台本なし: 1 枠" in message, True)

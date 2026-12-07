@@ -152,6 +152,20 @@ DEFAULT_READINGS: dict[str, str] = {
     "続く": "ツヅク",
     "続け": "ツヅケ",
     "続い": "ツヅイ",
+    # 誤読（2026-12-07 の試聴で確認）。「得」をエ、「歩き出そう」をアルキデソウ、
+    # 「空いて」をアイテと読む（「得る」＝エル、「開いて」＝アイテ に引っ張られる）。
+    # 「得」単独は「得る（エル）」「得点（トクテン）」が混在するので固定しない
+    # （送り仮名まで含めた形だけを置く）。
+    "得した": "トクシタ",
+    "得して": "トクシテ",
+    "得する": "トクスル",
+    "歩き出す": "アルキダス",
+    "歩き出そ": "アルキダソ",
+    "歩き出し": "アルキダシ",
+    # 「空いて」は「席が空いている（スイテ）」。ドアの「開いて（アイテ）」は
+    # 漢字が違うので巻き込まない。
+    "空いて": "スイテ",
+    "空いた": "スイタ",
 }
 
 READINGS_LIMIT = 500
@@ -769,6 +783,27 @@ def trim_tail_pauses(
 
 
 # ---------------------------------------------------------------
+# 「……」だけの行は合成しない（無音として置く）
+# ---------------------------------------------------------------
+# 実測 2026-12-07T19:00 は発話 856 行のうち 315 行が「……。」「…….」だけで、
+# うち 167 行（約 8.5 分）が連続していた。記号だけの行は**読む中身が無い**のに、
+# そのまま TTS にかけると尺だけを食い、台本の水増しがそのまま音になる。
+# 行は残し（字幕の「間」としては見せる）、合成せず一定の無音を置く。
+PAUSE_SILENCE_BASE_SEC = 1.3
+PAUSE_SILENCE_PER_MARK_SEC = 0.3
+PAUSE_SILENCE_MAX_SEC = 3.2
+
+
+def pause_silence_sec(text: object) -> float:
+    """「……」だけの行に置く無音の長さ（記号の数で少しだけ伸ばす）。0.0 なら通常の行。"""
+    if not is_pause_text(text):
+        return 0.0
+    marks = sum(1 for char in str(text or "") if char in "…‥。.．")
+    silence = PAUSE_SILENCE_BASE_SEC + PAUSE_SILENCE_PER_MARK_SEC * max(1, marks)
+    return round(min(PAUSE_SILENCE_MAX_SEC, silence), 2)
+
+
+# ---------------------------------------------------------------
 # 退店 → 同じ組が再開（15 分チャンクの境目の名残）
 # ---------------------------------------------------------------
 # チャンクごとに場面を完結させると「全員退店 → 次の範囲で同じ組が席に戻る」になる
@@ -975,5 +1010,249 @@ def topic_slot_findings(
     # 同数のときも並びを固定する（set の走査順に依存させない）
     found.sort(key=lambda item: (-int(item["lines"]), str(item["word"])))  # type: ignore[arg-type]
     return found[:5]
+
+
+# ---------------------------------------------------------------
+# 隙間を埋める環境音（状態を変えない音だけ）
+# ---------------------------------------------------------------
+# 行が足りない枠は行間が 20〜90 秒まで開き、「放送が止まった」ように聞こえる
+# （実測 2026-12-07 の 01:00〜06:00・10:00）。間を詰めきれないぶんは、店内の気配で
+# 埋める。ただし**状態を変える音（ドア・ベル・椅子・足音）は使わない**
+# （「誰か来た／出た」という情報になるため、入退店と対応させる）。
+AMBIENCE_ROLE = "ambience"
+AMBIENCE_SFX_LABELS: dict[str, str] = {
+    "cup_put": "遠くの席で食器が触れる音",
+    "page_turn": "遠くの席でページをめくる音",
+    "pour_water": "カウンターでお湯を注ぐ音",
+    "cloth_rustle": "遠くの席で衣擦れの音",
+}
+AMBIENCE_SFX: tuple[str, ...] = tuple(AMBIENCE_SFX_LABELS)
+
+
+def is_ambience_se(item: object) -> bool:
+    """`role: "ambience"` を付けた「店内の気配」の効果音か。
+
+    これらは台詞に反応させない（遠くの席の物音なので、誰も触れない）。
+    `validate_meta.py` は反応・動作の判定から外す。
+    """
+    return isinstance(item, dict) and str(item.get("role") or "") == AMBIENCE_ROLE
+
+
+def door_pair_findings(se: list[dict], window: float = 1.5) -> list[dict]:
+    """ドアの開閉が同時に鳴っている箇所を返す（`[{"t", "sounds"}]`）。
+
+    実測 2026-12-07 の 13:00（12:27）と 18:00（01:55）は `door_open` と
+    `door_close` が同じ秒に鳴り、誰も反応していなかった。開いてすぐ閉じる音は
+    「人が出入りした」情報として矛盾するので、開閉は 1 往復ずつ離して置く。
+    """
+    doors = sorted(
+        (
+            to_sec(item.get("t")),
+            str(item.get("sound") or ""),
+        )
+        for item in (se or [])
+        if isinstance(item, dict) and str(item.get("sound") or "") in ("door_open", "door_close")
+    )
+    found: list[dict] = []
+    for index, (time_a, sound_a) in enumerate(doors):
+        for time_b, sound_b in doors[index + 1:]:
+            if time_b - time_a > window:
+                break
+            if sound_a == sound_b:
+                continue
+            found.append({"t": round(time_a, 1), "sounds": f"{sound_a}+{sound_b}"})
+            break
+    return found
+
+
+# ---------------------------------------------------------------
+# 尺を埋めるための繰り返し（同じ一文・別れの挨拶・話題の切り替え）
+# ---------------------------------------------------------------
+# 2026-12-07 のレポート（22 枠 / 9,518 行）は、時間を埋めるために**同じ一文**を
+# 繰り返していた（「お疲れ様でした。」×18、「失礼します。」×16、「いってきます。」×24）。
+# 内容語の偏り（topic_concentration）は「同じ話題」しか見ないため、この
+# 「挨拶ループ」は拾えない。文そのものの一致と、挨拶の使い回しを別に見る。
+REPEATED_LINE_MIN_COUNT = 3  # 同じ一文がこの回数以上で警告
+REPEATED_LINE_MIN_CHARS = 4  # これより短い相槌（「うん」「はい」）は繰り返して自然
+REPEATED_LINE_SAMPLE_CHARS = 12  # ログに出す抜粋の長さ（全文は出さない）
+# 別れの挨拶。1 つの挨拶を何度も言い直すと「締めては戻る」ループに聞こえる。
+FAREWELL_GREETINGS: tuple[str, ...] = (
+    "お疲れ様",
+    "お疲れさま",
+    "おやすみなさい",
+    "おやすみ",
+    "失礼します",
+    "またね",
+    "また来ます",
+    "いってきます",
+    "いってらっしゃい",
+    "良い夜を",
+    "良い一日を",
+)
+# 同じ挨拶は 1 枠でこの回数まで（3 人で退出すれば 3 回は自然）。
+FAREWELL_GREETING_MAX_SAME = 4
+# 挨拶の合計（1 時間あたり）。実測の 21:00 は 47 行が挨拶だけで埋まっていた。
+FAREWELL_GREETING_MAX_PER_HOUR = 10
+# 話題の切り替えに使う定型句。多用すると「毎回同じ運び」に聞こえる
+# （実測は 22 枠で計 341 回。23:00 が 34 回、00:00 が 29 回）。
+TOPIC_SWITCH_TERMS: tuple[str, ...] = (
+    "そういえば",
+    "そう言えば",
+    "話は変わる",
+    "話は変わり",
+    "ところで",
+)
+TOPIC_SWITCH_PER_HOUR_MAX = 8
+# 行間（無言）の上限。generate.py の LONG_GAP_WARN_SEC と同じ 30 秒。
+# 実測の 10:00 枠は 39 行が約 94 秒間隔で、1 時間の半分以上が無音だった。
+LINE_GAP_WARN_SEC = 30.0
+# これ以上の無言は環境音では持たない（ショートエピソードを入れる）。
+# 20〜120 秒は generate.py が隙間へ店内の気配（role: ambience）を置いて埋める。
+SHORT_EPISODE_GAP_SEC = 120.0
+_NORMALIZE_LINE_RE = re.compile(r"[\s…‥。、，．,.・！？!?ー~〜\-—―:;：；「」『』（）()]")
+
+
+def normalize_line(text: object) -> str:
+    """比べるための正規化（記号・空白を落とす）。
+
+    「お疲れ様でした。」と「お疲れ様でした」、末尾の「……」の有無を同じに見る。
+    """
+    return _NORMALIZE_LINE_RE.sub("", str(text or ""))
+
+
+def repeated_line_findings(
+    lines: list[dict],
+    min_count: int = REPEATED_LINE_MIN_COUNT,
+    min_chars: int = REPEATED_LINE_MIN_CHARS,
+    limit: int = 5,
+) -> list[dict[str, object]]:
+    """同じ一文の繰り返し（別れの挨拶ループ）を返す。
+
+    戻り値は `[{"sample", "count", "first_t", "last_t"}]`（多い順）。本文は
+    `sample` に 12 文字までだけ入れる（ログに全文を出さない方針に合わせる）。
+    """
+    rows: dict[str, dict[str, object]] = {}
+    ordered = sorted(
+        (item for item in (lines or []) if isinstance(item, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    for line in ordered:
+        text = str(line.get("text") or "")
+        if is_pause_text(text):
+            continue
+        bare = normalize_line(text)
+        if len(bare) < min_chars:
+            continue
+        t = to_sec(line.get("t"))
+        row = rows.get(bare)
+        if row is None:
+            rows[bare] = {
+                "sample": text.strip()[:REPEATED_LINE_SAMPLE_CHARS],
+                "count": 1,
+                "first_t": t,
+                "last_t": t,
+            }
+            continue
+        row["count"] = int(row["count"]) + 1
+        row["last_t"] = t
+    found = [row for row in rows.values() if int(row["count"]) >= min_count]
+    found.sort(key=lambda item: (-int(item["count"]), float(item["first_t"])))
+    return found[:limit]
+
+
+def farewell_greeting_findings(
+    lines: list[dict],
+    duration: float,
+    max_same: int = FAREWELL_GREETING_MAX_SAME,
+    per_hour: int = FAREWELL_GREETING_MAX_PER_HOUR,
+    limit: int = 5,
+) -> list[dict[str, object]]:
+    """別れの挨拶の使い回し。上限を超えた枠だけ返す（`[{"term", "lines"}]`）。
+
+    合計（1 時間あたりに換算）が `per_hour` を超えるか、同じ挨拶が `max_same`
+    回を超えたときに返す（空なら問題なし）。3 人で退出して 3 回ずつ言うのは
+    自然なので、同じ挨拶の上限は 4 回に置く（「×18」のようなループだけを拾う）。
+    """
+    texts = [
+        str(line.get("text") or "")
+        for line in (lines or [])
+        if isinstance(line, dict) and not is_pause_text(line.get("text"))
+    ]
+    if not texts:
+        return []
+    counts: dict[str, int] = {}
+    total = 0
+    for text in texts:
+        # 入れ子の挨拶（「おやすみなさい」⊃「おやすみ」）は長い方だけを数える
+        term = max((word for word in FAREWELL_GREETINGS if word in text), key=len, default="")
+        if not term:
+            continue
+        total += 1
+        counts[term] = counts.get(term, 0) + 1
+    if not counts:
+        return []
+    hours = max(1.0 / 6.0, to_sec(duration) / 3600.0)
+    if total <= per_hour * hours and all(count <= max_same for count in counts.values()):
+        return []
+    found = [{"term": term, "lines": count} for term, count in counts.items()]
+    found.sort(key=lambda item: (-int(item["lines"]), str(item["term"])))
+    return found[:limit]
+
+
+def topic_switch_findings(
+    lines: list[dict],
+    duration: float,
+    per_hour_max: int = TOPIC_SWITCH_PER_HOUR_MAX,
+    limit: int = 3,
+) -> list[dict[str, object]]:
+    """「そういえば」など話題の切り替え定型句の多用を返す。
+
+    戻り値は `[{"term", "lines", "per_hour"}]`（多い順）。`per_hour` は枠の
+    長さで換算した 1 時間あたりの回数（短い枠でも同じ目安で見る）。
+    """
+    counts: dict[str, int] = {}
+    for line in lines or []:
+        if not isinstance(line, dict):
+            continue
+        text = str(line.get("text") or "")
+        if not text or is_pause_text(text):
+            continue
+        for term in TOPIC_SWITCH_TERMS:
+            if term in text:
+                counts[term] = counts.get(term, 0) + 1
+    if not counts:
+        return []
+    hours = max(1.0 / 6.0, to_sec(duration) / 3600.0)
+    found = [
+        {"term": term, "lines": count, "per_hour": round(count / hours, 1)}
+        for term, count in counts.items()
+        if count / hours > per_hour_max
+    ]
+    found.sort(key=lambda item: (-int(item["lines"]), str(item["term"])))
+    return found[:limit]
+
+
+def long_gap_findings(
+    lines: list[dict],
+    max_gap: float = LINE_GAP_WARN_SEC,
+    limit: int = 5,
+) -> list[dict[str, object]]:
+    """行間（無言）が長すぎる箇所を返す（`[{"t", "gap_sec"}]` 長い順）。
+
+    `t` は無言が始まる直前の行の時刻。実測 2026-12-07T01:00 は 10〜12 分の
+    無発話区間が 3 回あり、聞き手には「放送が止まった」ように聞こえた。
+    """
+    times = sorted(
+        to_sec(line.get("t"))
+        for line in (lines or [])
+        if isinstance(line, dict) and to_sec(line.get("t")) > 0
+    )
+    found: list[dict[str, object]] = []
+    for previous, current in zip(times, times[1:]):
+        gap = current - previous
+        if gap > max_gap:
+            found.append({"t": round(previous, 1), "gap_sec": round(gap, 1)})
+    found.sort(key=lambda item: -float(item["gap_sec"]))
+    return found[:limit]
 
 

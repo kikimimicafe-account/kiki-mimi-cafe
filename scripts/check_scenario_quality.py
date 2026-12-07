@@ -10,13 +10,19 @@ from __future__ import annotations
 import sys
 
 from scenario_quality import (
+    AMBIENCE_SFX,
     DEFAULT_READINGS,
     apply_readings,
+    door_pair_findings,
     exit_resume_findings,
+    farewell_greeting_findings,
+    long_gap_findings,
     merge_readings,
     most_similar_scene_note,
     parse_readings,
+    pause_silence_sec,
     proofread_issues,
+    repeated_line_findings,
     repeated_scene_phrases,
     scene_note_similarity,
     season_term_count,
@@ -25,6 +31,7 @@ from scenario_quality import (
     tail_pause_findings,
     topic_concentration,
     topic_slot_findings,
+    topic_switch_findings,
     trim_tail_pauses,
 )
 
@@ -75,6 +82,29 @@ check(
     "readings 行（他の語）",
     apply_readings("銀行に寄ってから流行の店へ", DEFAULT_READINGS),
     "銀行に寄ってから流行の店へ",
+)
+
+# 2c. 2026-12-07 の試聴で確認した誤読（得→エ／歩き出そう→アルキデソウ／空いて→アイテ）
+check(
+    "readings 得した",
+    apply_readings("得した気分", DEFAULT_READINGS),
+    "トクシタ気分",
+)
+check(
+    "readings 歩き出そう",
+    apply_readings("歩き出そうか", DEFAULT_READINGS),
+    "アルキダソうか",
+)
+check(
+    "readings 空いて（席）",
+    apply_readings("空いてますか", DEFAULT_READINGS),
+    "スイテますか",
+)
+# 「得る（エル）」「開いて（アイテ）」は巻き込まない（漢字・送り仮名が違う）
+check(
+    "readings 得る／開いて（他の語）",
+    apply_readings("得るものがある。窓が開いていた", DEFAULT_READINGS),
+    "得るものがある。窓が開いていた",
 )
 
 # 3. 置換の連鎖をしない（A→B, B→C で A が C にならない）
@@ -239,6 +269,99 @@ check(
     [],
 )
 
+# 8f. 「……」だけの行は合成せず無音を置く（記号を読ませない）
+check("pause 「……」の無音", pause_silence_sec("……"), 1.9)
+check("pause 「……。」の無音", pause_silence_sec("……。"), 2.2)
+check("pause 記号だけなら上限で頭打ち", pause_silence_sec("……………………"), 3.2)
+check("pause 普通の行は無音にしない", pause_silence_sec("今日は寒いですね。"), 0.0)
+
+# 8g. 同じ一文の繰り返し（別れの挨拶ループ）
+loop_lines = [{"t": index * 30.0, "text": "お疲れ様でした。"} for index in range(18)]
+loop_found = repeated_line_findings(loop_lines)
+check(
+    "repeat 同じ一文を拾う",
+    (len(loop_found), int(loop_found[0]["count"]), loop_found[0]["first_t"], loop_found[0]["last_t"]),
+    (1, 18, 0.0, 510.0),
+)
+check(
+    "repeat 2 回までは拾わない",
+    repeated_line_findings(
+        [{"t": 0.0, "text": "また来ます。"}, {"t": 30.0, "text": "また来ます。"}]
+    ),
+    [],
+)
+check(
+    "repeat 短い相槌は拾わない",
+    repeated_line_findings([{"t": index * 10.0, "text": "うん"} for index in range(6)]),
+    [],
+)
+check(
+    "repeat 「……」は拾わない",
+    repeated_line_findings([{"t": index * 10.0, "text": "……"} for index in range(6)]),
+    [],
+)
+check(
+    "repeat 記号の違いは同じに見る",
+    len(
+        repeated_line_findings(
+            [
+                {"t": 0.0, "text": "おやすみなさい。"},
+                {"t": 10.0, "text": "おやすみなさい"},
+                {"t": 20.0, "text": "おやすみなさい……"},
+            ]
+        )
+    ),
+    1,
+)
+
+# 8h. 別れの挨拶の使い回し（1 人が 1 回ずつなら警告しない）
+normal_exit = [
+    {"t": 100.0, "text": "それじゃあ、お会計お願いします。"},
+    {"t": 110.0, "text": "お疲れ様でした。"},
+    {"t": 120.0, "text": "おやすみなさい。"},
+    {"t": 130.0, "text": "またね。"},
+]
+check("farewell 普通の退出は警告しない", farewell_greeting_findings(normal_exit, 3600.0), [])
+check(
+    "farewell 3 人ぶんは自然",
+    farewell_greeting_findings(
+        [{"t": index * 5.0, "text": "お疲れ様でした。"} for index in range(3)], 3600.0
+    ),
+    [],
+)
+check(
+    "farewell 使い回しを拾う",
+    [item["term"] for item in farewell_greeting_findings(loop_lines, 3600.0)],
+    ["お疲れ様"],
+)
+
+# 8i. 話題の切り替え定型句の多用
+switch_spam = [
+    {"t": index * 120.0, "text": "……そういえば、今日の話なんですけど。"} for index in range(10)
+]
+check(
+    "topic_switch 多用を拾う",
+    [(item["term"], int(item["lines"])) for item in topic_switch_findings(switch_spam, 3600.0)],
+    [("そういえば", 10)],
+)
+check(
+    "topic_switch 少なければ拾わない",
+    topic_switch_findings(
+        [{"t": index * 120.0, "text": "そういえば、そうですね。"} for index in range(3)], 3600.0
+    ),
+    [],
+)
+
+# 8j. 行間（無言）が長すぎる（94 秒間隔の枠と、6 秒間隔の枠）
+sparse_lines = [{"t": index * 94.0, "text": "静かですね。"} for index in range(38)]
+sparse_gaps = long_gap_findings(sparse_lines)
+check("long_gap 等間隔の無言を拾う", (len(sparse_gaps), sparse_gaps[0]["gap_sec"]), (5, 94.0))
+check(
+    "long_gap 詰まっていれば拾わない",
+    long_gap_findings([{"t": index * 6.0, "text": "静かですね。"} for index in range(600)]),
+    [],
+)
+
 
 # 9. TTS へ渡す文字だけが置き換わる（字幕の漢字は変えない）
 try:
@@ -324,6 +447,46 @@ try:
 except ImportError as err:  # pragma: no cover - 依存関係の欠如はスキップ
     print(f"[SKIP] 校正パスの確認（{err}）")
 
+
+# 隙間を埋める「店内の気配」は、状態を変えない音だけを使う
+check(
+    "隙間埋めに使う音は状態を変えない",
+    ("door_open" in AMBIENCE_SFX, "chair_pull" in AMBIENCE_SFX, "footsteps" in AMBIENCE_SFX),
+    (False, False, False),
+)
+# ドアの開閉が同じ秒に鳴っていないか（13:00 の 12:27 / 18:00 の 01:55 で発生）
+check(
+    "ドアの開閉が同時に鳴る",
+    door_pair_findings(
+        [
+            {"t": 747.0, "sound": "door_open"},
+            {"t": 747.5, "sound": "door_close"},
+        ]
+    ),
+    [{"t": 747.0, "sounds": "door_open+door_close"}],
+)
+check(
+    "開閉が離れていれば警告しない",
+    door_pair_findings(
+        [
+            {"t": 747.0, "sound": "door_open"},
+            {"t": 752.0, "sound": "door_close"},
+        ]
+    ),
+    [],
+)
+check(
+    "開閉が正しく並ぶ（開 → 閉 → 開）",
+    door_pair_findings(
+        [
+            {"t": 10.0, "sound": "door_open"},
+            {"t": 14.0, "sound": "door_close"},
+            {"t": 120.0, "sound": "door_open"},
+            {"t": 126.0, "sound": "door_close"},
+        ]
+    ),
+    [],
+)
 
 if failed:
     print(f"\n{failed} 件の NG")

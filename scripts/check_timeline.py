@@ -16,8 +16,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import generate  # noqa: E402  （モジュールごと差し替えるテストで使う）
+
 from generate import (  # noqa: E402  （scripts/ を import パスに足してから読む）
+    AMBIENCE_GAP_MAX_PER_GAP,
     COVERAGE_MIN_RATIO,
+    AMBIENCE_SFX,
+    is_ambience_se,
     EPISODE_SHORT_MAX_SEC,
     EPISODE_SHORT_MIN_SEC,
     INDOOR_SFX,
@@ -30,6 +35,10 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     LONG_GAP_WARN_SEC,
     RETIME_MIN_GAP_SEC,
     RETIME_SE_CLEARANCE_SEC,
+    SHORT_EPISODE_GAP_SEC,
+    SHORT_FILL_GAP_MAX_SEC,
+    SHORT_FILL_MIN_LINES,
+    SHORT_FILL_SPAN_MAX_SEC,
     SPEECH_RATE_EST_CPS,
     SPEECH_RATE_MIN_CPS,
     SPEECH_RATE_MIN_SAMPLES,
@@ -50,9 +59,13 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     episode_plan,
     estimate_line_sec,
     estimate_speech_sec,
+    fill_ambience_gaps,
+    fill_short_episodes,
     is_phone_slot,
     lay_out_timeline,
     merge_chunks,
+    parse_short_scene,
+    pick_short_speakers,
     plan_hint,
     relationship_hint,
     repair_exit_flow,
@@ -61,7 +74,10 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     rhythm_hint,
     rotation_hint,
     sfx_hint,
+    short_scene_se,
+    spoken_gaps,
     speed_is_slow,
+    spread_short_lines,
     timeline_hint,
 )
 
@@ -210,6 +226,8 @@ def main() -> int:
     check("1 行の長さを指定", f"1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字" in hint, True)
     check("行間の目標（平均 3 秒）", f"平均 {LINE_GAP_TARGET_SEC:.0f} 秒" in hint, True)
     check("最後まで喋らせる", f"最後の行は {3600 - max(10, round(3600 * 0.02)):.0f}〜3600 秒に置く" in hint, True)
+    check("「……」で間を作る回数に上限", "その範囲に 3 回まで" in hint, True)
+    check("同じ台詞の言い直しを禁じる", "同じ台詞を言い直して尺を埋めない" in hint, True)
     # 分割生成では「その範囲だけ」を作らせる
     part = timeline_hint(3600.0, 900.0, 1800.0)
     check("範囲を絶対秒で指定", "t は 900〜1800 秒に置く" in part, True)
@@ -356,6 +374,9 @@ def main() -> int:
     check("行数不足なら間は上限まで", sparse_worst <= 3600.0 / 29 + 1.0, True)
     check("1 行だけなら先頭に置く", lay_out_timeline([{"t": 5.0, "text": "あ"}], [], 3600.0)[0][0]["t"], 10.0)
     check("発話長の推定（24 文字）", round(estimate_line_sec({"text": "あ" * 24}, voices), 2), round(24 / SPEECH_RATE_EST_CPS, 2))
+    # 「……」だけの行は TTS せず無音を置く（記号を読ませない）。長さは記号の数で決まる。
+    check("発話長の推定（「……」は無音 1.9 秒）", estimate_line_sec({"text": "……"}, voices), 1.9)
+    check("発話長の推定（「……。」は無音 2.2 秒）", estimate_line_sec({"text": "……。"}, voices), 2.2)
 
     # 13b. 3 秒ペース: 600 行（下限）・実測の短い行（15 文字）を 1 時間へ並べたときの平均の間
     #      （間は行数だけで決まる。lay_out_timeline は枠いっぱいに均等配分する）
@@ -414,6 +435,11 @@ def main() -> int:
         True,
     )
     check("時間配分に退場を明示", "分 退場（新しい話題を出さない）" in design, True)
+    check(
+        "話題の入り方を固定しない（「そういえば」に上限）",
+        "「そういえば」で入るのは 1 範囲に 2 回まで" in design,
+        True,
+    )
     relation = relationship_hint(2, False)
     check("関係の温度差", "温度差" in relation, True)
     check("cast に居ない人物の台詞を禁じる", "speaker_id を持てない" in relation, True)
@@ -527,6 +553,301 @@ def main() -> int:
         ["a", "b", "c"],
     )
     check("present を継承", [line["present"] for line in present_lines], [["a", "b"], ["a", "b"], ["b"]])
+
+    # 22. 隙間を埋める環境音（role: ambience）
+    #     20 秒未満はそのまま、20〜120 秒は 15〜20 秒ごとに 1 つ、
+    #     2 分以上は「ショートエピソードを入れる候補」として数える。
+    dense_lines = [
+        {"t": 0.0, "text": "いらっしゃいませ。", "speaker_id": "a"},
+        {"t": 6.0, "text": "こんにちは。", "speaker_id": "b"},
+        {"t": 80.0, "text": "お待たせしました。", "speaker_id": "a"},
+    ]
+    filled, added_count, short_gaps = fill_ambience_gaps(dense_lines, [], 95.0)
+    ambience = [item for item in filled if is_ambience_se(item)]
+    check("隙間埋めの件数", added_count, len(ambience))
+    check("隙間埋めは 1 つ以上", added_count > 0, True)
+    check("隙間埋めの間隔は 10〜20 秒", all(
+        10.0 <= later["t"] - earlier["t"] <= 20.0 for earlier, later in zip(ambience, ambience[1:])
+    ), True)
+    check("隙間埋めは行と重ならない", all(
+        abs(item["t"] - line["t"]) >= 1.5 for item in ambience for line in dense_lines
+    ), True)
+    check("隙間埋めは状態を変えない音だけ", all(item["sound"] in AMBIENCE_SFX for item in ambience), True)
+    check("隙間埋めに label が付く", all(item.get("label") for item in ambience), True)
+    check("2 分未満の隙間はショート候補にしない", short_gaps, 0)
+
+    # 20 秒未満の無言（呼吸）には何も置かない
+    tight_lines = [
+        {"t": 0.0, "text": "いらっしゃいませ。", "speaker_id": "a"},
+        {"t": 12.0, "text": "こんにちは。", "speaker_id": "b"},
+    ]
+    _tight, tight_added, _tight_short = fill_ambience_gaps(tight_lines, [], 20.0)
+    check("20 秒未満の無言はそのまま", tight_added, 0)
+
+    # 2 分以上あく箇所は「ショートエピソードの差し込み対象」として数える
+    sparse_lines = [
+        {"t": 0.0, "text": "いらっしゃいませ。", "speaker_id": "a"},
+        {"t": 200.0, "text": "お待たせしました。", "speaker_id": "a"},
+    ]
+    _sparse, sparse_added, sparse_short = fill_ambience_gaps(sparse_lines, [], 240.0)
+    check("2 分以上の隙間を数える", sparse_short, 1)
+    check(
+        "1 つの隙間に置く上限を守る",
+        len([item for item in _sparse if is_ambience_se(item) and item["t"] < 195.0]),
+        AMBIENCE_GAP_MAX_PER_GAP,
+    )
+    check("2 分以上の隙間にも環境音は置く", sparse_added >= AMBIENCE_GAP_MAX_PER_GAP, True)
+
+    # 電話（屋外）の枠には店内の気配を置かない
+    _phone, phone_added, _phone_short = fill_ambience_gaps(dense_lines, [], 95.0, phone=True)
+    check("電話枠は隙間を埋めない", phone_added, 0)
+
+    # 作り直しても二重に増えない（--from-meta の再実行）
+    twice, _added, _short = fill_ambience_gaps(dense_lines, filled, 95.0)
+    check(
+        "隙間埋めは増殖しない",
+        len([item for item in twice if is_ambience_se(item)]),
+        len(ambience),
+    )
+
+    # 既存の効果音と重ねない（同じ秒に鳴ると「音が固まった」と聞こえる）
+    clash_se = [{"t": 60.0, "sound": "cup_put", "label": "カップを置く音"}]
+    clash, _clash_added, _clash_short = fill_ambience_gaps(dense_lines, clash_se, 95.0)
+    check("既存の効果音と重ならない", all(
+        abs(item["t"] - 60.0) >= 3.0 for item in clash if is_ambience_se(item)
+    ), True)
+
+    # 23. 2 分以上あいた無言をショートエピソードで埋める（gemini は差し替える）
+    #     生成し終わった台本を測って、空いている所にだけ「入店→会話→退店」を足す。
+    sparse = [
+        {"t": 0.0, "text": "いらっしゃいませ。", "speaker_id": "a"},
+        {"t": 30.0, "text": "お待たせしました。", "speaker_id": "a"},
+        {"t": 330.0, "text": "ありがとうございます。", "speaker_id": "a"},
+    ]
+    gaps = spoken_gaps(sparse, 600.0)
+    first_len = round(estimate_line_sec(sparse[0]), 2)
+    check(
+        "隙間を秒で出す",
+        [(gap["start"], gap["end"]) for gap in gaps],
+        [(first_len, 30.0), (round(30.0 + estimate_line_sec(sparse[1]), 2), 330.0)],
+    )
+    check("2 分未満の隙間も返す（長さで選ぶ）", gaps[1]["gap"] >= SHORT_EPISODE_GAP_SEC, True)
+    check("最初の行より前の無言も返す", gaps[0]["start"], first_len)
+
+    # 小話の行は窓へ均等に置く（モデルの t は使わない）
+    rows = [{"t": 0.0, "speaker_id": "b", "text": "あの、すみません。"}] * 10
+    placed = spread_short_lines(rows, 400.0, 560.0)
+    check("小話の行数", len(placed), 10)
+    check("小話は窓の中", [placed[0]["t"] >= 400.0, placed[-1]["t"] <= 555.0], [True, True])
+    check(
+        "小話の行間は上限以内",
+        all(
+            placed[i + 1]["t"] - placed[i]["t"] <= SHORT_FILL_GAP_MAX_SEC + 6.5
+            for i in range(len(placed) - 1)
+        ),
+        True,
+    )
+    check(
+        "小話の行は前へ戻らない",
+        all(placed[i + 1]["t"] > placed[i]["t"] for i in range(len(placed) - 1)),
+        True,
+    )
+
+    # 入店・退店の効果音（ドアの開閉は使わない＝「全員退店」の合図と衝突させる）
+    scene_se = short_scene_se(400.0, 560.0)
+    check(
+        "入退店の音",
+        [item["sound"] for item in scene_se],
+        ["door_bell", "chair_pull", "chair_pull", "footsteps", "door_bell"],
+    )
+    check(
+        "ドアの開閉は使わない",
+        any(item["sound"] in ("door_open", "door_close") for item in scene_se),
+        False,
+    )
+    check(
+        "入退店の音は窓の中",
+        all(400.0 < item["t"] < 560.0 for item in scene_se),
+        True,
+    )
+    check(
+        "退店の音は末尾に固める",
+        min(item["t"] for item in scene_se[2:]) >= 560.0 - 5.0,
+        True,
+    )
+
+    # 応答の検算（cast に無い話者・入退店の音は落とす／行数が足りなければ見送る）
+    good_rows = [
+        {"t": index * 10.0, "speaker_id": "c" if index % 2 else "d", "text": f"{index} 行目です。"}
+        for index in range(12)
+    ]
+    parsed = parse_short_scene(
+        {
+            "lines": good_rows + [{"t": 5.0, "speaker_id": "zzz", "text": "知らない人"}],
+            "se": [
+                {"t": 1.0, "sound": "door_bell"},
+                {"t": 3.0, "sound": "ice_glass", "label": "グラスの氷"},
+                {"t": 4.0, "sound": "unknown_sound"},
+            ],
+        },
+        ["c", "d"],
+        {"cup_put", "ice_glass"},
+    )
+    check("小話の行数（cast 外は落とす）", len(parsed[0]) if parsed else 0, 12)
+    check(
+        "小話の se（入退店と未定義は落とす）",
+        [item["sound"] for item in parsed[1]],
+        ["ice_glass"],
+    )
+    check(
+        "契約に無い効果音は落とす",
+        parse_short_scene(
+            {"lines": good_rows, "se": [{"t": 1.0, "sound": "unknown_sound"}]},
+            ["c", "d"],
+            {"cup_put"},
+        )[1],
+        [],
+    )
+    check(
+        "行数不足は見送る",
+        parse_short_scene({"lines": good_rows[:5]}, ["c", "d"]),
+        None,
+    )
+
+    # 話者は前後の会話の人物を避ける
+    check(
+        "小話の話者は前後を避ける",
+        pick_short_speakers(
+            [
+                {"t": 400.0, "speaker_id": "a"},
+                {"t": 420.0, "speaker_id": "b"},
+                {"t": 560.0, "speaker_id": "a"},
+            ],
+            ["a", "b", "c", "d"],
+            400.0,
+            560.0,
+        ),
+        ["c", "d"],
+    )
+    check(
+        "全員が前後に居ても 2 人返す",
+        pick_short_speakers(
+            [{"t": 400.0, "speaker_id": "a"}, {"t": 420.0, "speaker_id": "b"}],
+            ["a", "b"],
+            400.0,
+            560.0,
+        ),
+        ["a", "b"],
+    )
+
+    # 実際に差し込む（Gemini は偽の応答に差し替える）
+    test_config = {
+        "slot": "2026-12-07T09:00",
+        "durationSec": 600.0,
+        "config": {"basePrompt": "あなたはカフェの会話を書く。{slot_time} / {time_of_day}"},
+        "metaContract": {
+            "soundKeys": [
+                "cup_put",
+                "page_turn",
+                "pour_water",
+                "door_open",
+                "door_close",
+                "door_bell",
+                "chair_pull",
+                "footsteps",
+            ]
+        },
+        "cast": [
+            {"id": "a", "gender": "male", "voicevox": {"speedScale": 1.0}},
+            {"id": "b", "gender": "female", "voicevox": {"speedScale": 1.0}},
+        ],
+    }
+    thin_meta = {
+        "sceneNote": "朝のカフェ",
+        "durationSec": 600.0,
+        "cast": ["a", "b"],
+        "attributes": {"a": "常連の男性", "b": "店員"},
+        "lines": [dict(line, present=["a"]) for line in sparse],
+        "se": [{"t": 160.0, "sound": "cup_put", "label": "カップを置く音"}],
+    }
+    fake_lines = [
+        {"t": index * 12.0, "speaker_id": "b" if index % 2 else "a", "text": f"短い話の {index} 行目。"}
+        for index in range(SHORT_FILL_MIN_LINES + 4)
+    ]
+    original_call = generate.call_gemini_any
+    generate.call_gemini_any = lambda *a, **k: ({"lines": fake_lines, "se": []}, "fake")
+    try:
+        filled_meta, scenes = fill_short_episodes(
+            thin_meta, test_config, "fake", "fake-key", 600.0
+        )
+    finally:
+        generate.call_gemini_any = original_call
+    check("ショートを差し込む", scenes, 1)
+    check(
+        "差し込みで行が増える",
+        len(filled_meta["lines"]) > len(thin_meta["lines"]),
+        True,
+    )
+    check("元の台本は書き換えない", len(thin_meta["lines"]), 3)
+    check(
+        "差し込んだ行は窓の中",
+        all(
+            34.0 <= line["t"] <= 326.0
+            for line in filled_meta["lines"]
+            if line["text"].startswith("短い話")
+        ),
+        True,
+    )
+    check(
+        "差し込んだ行に present が付く",
+        all(
+            sorted(line.get("present") or []) == ["a", "b"]
+            for line in filled_meta["lines"]
+            if line["text"].startswith("短い話")
+        ),
+        True,
+    )
+    check(
+        "差し込み後に入退店の音がある",
+        [
+            item["sound"]
+            for item in filled_meta["se"]
+            if item.get("sound") == "door_bell"
+        ],
+        ["door_bell", "door_bell"],
+    )
+    check(
+        "差し込み後に 2 分以上の隙間は残らない",
+        [
+            gap
+            for gap in spoken_gaps(filled_meta["lines"], 600.0)
+            if gap["gap"] >= SHORT_EPISODE_GAP_SEC
+            and 12.0 <= gap["start"]
+            and gap["end"] <= 540.0
+        ],
+        [],
+    )
+    check(
+        "小話を入れても後半の会話は消えない",
+        any(line["text"] == "ありがとうございます。" for line in filled_meta["lines"]),
+        True,
+    )
+
+    # present を使っていない旧台本には、片方だけ足さない（validate の警告になる）
+    legacy = {**thin_meta, "lines": [dict(line) for line in sparse]}
+    generate.call_gemini_any = lambda *a, **k: ({"lines": fake_lines, "se": []}, "fake")
+    try:
+        legacy_meta, legacy_scenes = fill_short_episodes(
+            legacy, test_config, "fake", "fake-key", 600.0
+        )
+    finally:
+        generate.call_gemini_any = original_call
+    check("旧台本にも差し込む", legacy_scenes, 1)
+    check(
+        "旧台本には present を足さない",
+        any("present" in line for line in legacy_meta["lines"]),
+        False,
+    )
 
     if FAILED:
         print(f"\n{FAILED} 件の失敗")
