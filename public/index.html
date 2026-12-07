@@ -304,27 +304,10 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
 
         <!-- Real-time Overheard Subtitle Stage -->
         <main class="flex-1 min-h-0 flex flex-col justify-end px-gutter-lg py-gutter-md gap-gutter-sm overflow-hidden" aria-live="polite">
-          <!-- Faded Stream History (previous 3 utterances / SFX) -->
-          <div id="subtitle-history" class="flex flex-col gap-gutter-md">
+          <!-- Faded Stream History (previous utterances / SFX)。履歴は上方向へ伸ばし、空いた上部も会話ログに使う -->
+          <div id="subtitle-history" class="flex-1 min-h-0 flex flex-col justify-end gap-gutter-md overflow-hidden">
             <!-- Populated dynamically by JS -->
           </div>
-
-          <!-- 隣のテーブルの着席メンバー（いま話している人の点灯を字幕の真上に置く） -->
-          <section id="table-roster-section" aria-label="隣のテーブルの着席メンバー" aria-live="off" class="hidden flex-col gap-gutter-xs pt-gutter-xs">
-            <div class="flex items-center justify-between">
-              <span class="font-label text-label-sm text-outline" data-design-text-token="label-sm">隣のテーブル</span>
-              <span id="cast-count-label" class="font-mono text-mono-sm text-outline tabular-nums" data-design-text-token="mono-sm"></span>
-            </div>
-            <div id="table-roster" class="grid grid-cols-2 gap-gutter-xs">
-              <!-- Populated dynamically by JS（最大4名を 2行2列で表示） -->
-            </div>
-          </section>
-
-          <!-- Subtle Divider -->
-          <div class="w-8 h-px bg-outline-variant/40 mx-auto my-gutter-xs"></div>
-
-          <!-- Subtle Divider -->
-          <div class="w-8 h-px bg-outline-variant/40 mx-auto my-gutter-xs"></div>
 
           <!-- Current Active Line or Sound Effect -->
           <div id="subtitle-current" class="min-h-[96px] flex flex-col justify-center gap-gutter-sm">
@@ -334,8 +317,19 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
           </div>
         </main>
 
+        <!-- 隣のテーブルの着席メンバー（会話ログの下・フッターの真上に固定） -->
+        <section id="table-roster-section" aria-label="隣のテーブルの着席メンバー" aria-live="off" class="hidden flex-col gap-gutter-xs px-gutter-lg pb-gutter-sm">
+          <div class="flex items-center justify-between">
+            <span class="font-label text-label-sm text-outline" data-design-text-token="label-sm">隣のテーブル</span>
+            <span id="cast-count-label" class="font-mono text-mono-sm text-outline tabular-nums" data-design-text-token="mono-sm"></span>
+          </div>
+          <div id="table-roster" class="grid grid-cols-2 gap-gutter-xs">
+            <!-- Populated dynamically by JS（最大4名を 2行2列で表示） -->
+          </div>
+        </section>
+
         <!-- Bottom Fixed Sound Control Panel & Credits -->
-        <div class="bg-surface-container border-t border-outline-variant/40 px-gutter-lg pt-gutter-sm pb-gutter-sm flex flex-col gap-gutter-sm">
+        <div id="seated-controls" class="bg-surface-container border-t border-outline-variant/40 px-gutter-lg pt-gutter-sm pb-gutter-sm flex flex-col gap-gutter-sm">
           <!-- Sound Controls（項目まるごと折りたたみ。閉時は現在値だけを 1 行表示） -->
           <div class="flex flex-col">
             <!-- 音量パネルの開閉（既定は折りたたみ・開閉状態は端末内に保存） -->

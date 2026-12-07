@@ -13,9 +13,18 @@
   // 入店時に出す「その枠の空気感」1行（sceneNote）の表示時間
   const SCENE_NOTE_HOLD_MS = 6000;
 
-  // 字幕の履歴保持数と、古い行ほど薄く見せるための不透明度（mock/6_4 相当）
-  const HISTORY_LIMIT = 3;
-  const HISTORY_OPACITY = ['opacity-75', 'opacity-85', 'opacity-95'];
+  // 字幕の履歴保持数と、古い行ほど薄く見せるための不透明度（mock/6_4 相当）。
+  // 3 件だと画面の上半分が空いて「会話ログが下に溜まる」見え方になるため、
+  // 履歴を 6 件まで残して上方向へ伸ばす（#subtitle-history は flex-1）。
+  const HISTORY_LIMIT = 6;
+  const HISTORY_OPACITY = [
+    'opacity-40',
+    'opacity-50',
+    'opacity-60',
+    'opacity-70',
+    'opacity-80',
+    'opacity-95',
+  ];
 
   // 隣のテーブルに同時着席できる最大人数（属性名チップの表示上限）
   const MAX_ROSTER = 4;
@@ -656,7 +665,7 @@
     if (castCountLabel) castCountLabel.textContent = `${members.length} / ${total} 名`;
   }
 
-  /** 表示中の行を履歴へ送る（最新3件・古い行ほど薄く） */
+  /** 表示中の行を履歴へ送る（最新6件・古い行ほど薄く） */
   function pushHistory() {
     if (!subtitleCurrent || !subtitleHistory) return;
     if (subtitleCurrent.dataset.hasContent !== 'true') return;
@@ -674,7 +683,7 @@
   }
 
   function renderSubtitleStage(event) {
-    // 表示中のセリフを履歴へ（最新3件まで）
+    // 表示中のセリフを履歴へ（最新6件まで）
     pushHistory();
 
     // 案件枠のPR表記（イベント単位 → 枠単位の順で解決）

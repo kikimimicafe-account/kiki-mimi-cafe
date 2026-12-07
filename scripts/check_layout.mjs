@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /* =========================================================
- * 着席画面のレイアウト（字幕と「隣のテーブル」の距離）のセルフテスト
+ * 着席画面のレイアウト（会話ログ・「隣のテーブル」・フッター）のセルフテスト
  * ---------------------------------------------------------
- * 話している人の点灯（#table-roster-section）が画面上部、字幕（#subtitle-current）が
- * 下部にあると、視線が上下に離れて「いま誰が話しているか」が追いにくい。
- * そのため roster は <main> の中・字幕履歴の後ろ・現在行の直前に置く。
+ * 会話ログは上方向へ伸ばして画面の上半分も使い、話している人の点灯
+ * （#table-roster-section）は会話ログの下・音声コントロール（#seated-controls）の
+ * 直上に固定する。roster を字幕の途中に挟むと「最新の会話の真上」に来て、
+ * ログが分断されて読みにくくなるため。
  *
  *   npm run check:layout
  * ========================================================= */
@@ -31,20 +32,31 @@ if (mainOpen < 0 || mainClose < 0) {
   ng('main が見つからない', '<main> ... </main> が必要');
 } else {
   const main = html.slice(mainOpen, mainClose);
-  const roster = main.indexOf('id="table-roster-section"');
   const history = main.indexOf('id="subtitle-history"');
   const current = main.indexOf('id="subtitle-current"');
-  const divider = main.indexOf('<!-- Subtle Divider -->');
 
-  if (history >= 0 && roster >= 0 && current >= 0) {
-    if (history < roster && roster < current) ok('roster は履歴と現在行のあいだ');
-    else ng('roster の位置', 'history < roster < current の順にする');
-    if (divider >= 0 && roster < divider && divider < current) ok('区切り線は roster と現在行のあいだ');
-    else ng('区切り線の位置', 'roster の下・現在行の上に置く');
+  if (history >= 0 && current >= 0 && history < current) ok('履歴は現在行の上');
+  else ng('字幕ステージの順序', 'history < current の順にする');
+
+  const historyTag = main.match(/<div id="subtitle-history"[^>]*>/)?.[0] || '';
+  if (/\bflex-1\b/.test(historyTag) && /\bmin-h-0\b/.test(historyTag)) {
+    ok('履歴は残りの高さを使う（flex-1 / min-h-0）');
   } else {
-    ng('字幕ステージの要素', 'history / roster / current が main の中に揃っていない');
+    ng('履歴の高さ', '#subtitle-history に flex-1 min-h-0 を付ける');
   }
 }
+
+const roster = html.indexOf('id="table-roster-section"');
+const controls = html.indexOf('id="seated-controls"');
+
+if (mainClose >= 0 && roster > mainClose) ok('roster は main の外（会話ログの下）');
+else ng('roster の位置', 'roster は </main> の後ろに置く');
+
+if (roster >= 0 && controls > roster) ok('roster は音声コントロールの直上');
+else ng('roster とフッターの順序', 'roster < #seated-controls の順にする');
+
+if (!/<!--\s*Subtle Divider\s*-->/.test(html)) ok('重複した区切り線は無い');
+else ng('区切り線', '会話ログを分断する Subtle Divider を残さない');
 
 const rosterBeforeMain = html.indexOf('id="table-roster-section"') < mainOpen;
 if (!rosterBeforeMain) ok('roster は上部ヘッダー側に残っていない');
