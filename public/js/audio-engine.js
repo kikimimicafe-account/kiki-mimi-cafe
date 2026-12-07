@@ -10,10 +10,13 @@
  *   cafe-ambience.mp3  … 店内のざわめき（ループ／既定）
  *   rain-ambience.mp3  … 雨の環境音（ループ／APIの ambienceUrl で差し替え可）
  *   door-close.mp3     … 背後でドアがパタンと閉まる音
- *   chair-pull.mp3 / cup-put.mp3 / cup-put-table.mp3 / cup-clink.mp3
+ *   chair-pull.mp3 / cup-put.mp3 / cup-put-table.mp3
  *   pour-water.mp3 / page-turn.mp3 / typing.mp3 / phone-vibrate.mp3
- *   ice-glass.mp3 / footsteps.mp3 / coffee-grinder.mp3
+ *   ice-glass.mp3 / footsteps.mp3
+ *   coffee-grinder.mp3 / espresso-machine.mp3 … マスターの淹れる音（背景）
  *   … 店内SE。meta/{slot}.json の se[].sound（アンダースコア名）で指定する。
+ *   `coffee_brew` は合成キーで、ミル → エスプレッソの 2 音を続けて鳴らす
+ *   （「背景でマスターがコーヒーを淹れている」＝1 杯ぶんの音）。
  *
  * 入店シーケンス（タップ＝0.0秒）
  *   0.0s ドアが開く
@@ -44,7 +47,6 @@
     chair_pull: 'chair-pull.mp3',
     cup_put: 'cup-put.mp3',
     cup_put_table: 'cup-put-table.mp3',
-    cup_clink: 'cup-clink.mp3',
     pour_water: 'pour-water.mp3',
     page_turn: 'page-turn.mp3',
     typing: 'typing.mp3',
@@ -52,25 +54,48 @@
     ice_glass: 'ice-glass.mp3',
     footsteps: 'footsteps.mp3',
     coffee_grinder: 'coffee-grinder.mp3',
+    espresso_machine: 'espresso-machine.mp3',
+  };
+
+  // 合成キー（1 つの sound 名で複数素材を決まった順番に鳴らす）。
+  //   coffee_brew … 「背景でマスターがコーヒーを淹れている」。
+  //                 ミル（7.0 秒）→ 抽出（3.1 秒）で 1 杯ぶんになり、
+  //                 単発の食器音として鳴らすより店内の空気に馴染む。
+  const SFX_SEQUENCES = {
+    coffee_brew: [
+      { sound: 'coffee_grinder', delayMs: 0 },
+      { sound: 'espresso_machine', delayMs: 6200 },
+    ],
+  };
+
+  // 旧キーの読み替え（配信済みの meta/{slot}.json は 3 日残るため、
+  // キーを差し替えたあとも古い枠が無音にならないようにする）。
+  //   cup_clink … 2026-12 に廃止（素材の Empty Cup が不快だった）。
+  //               espresso_machine（エスプレッソの抽出音）として鳴らす。
+  const SFX_ALIASES = {
+    cup_clink: 'espresso_machine',
   };
 
   // 効果音の音量倍率（環境音スライダーの実音量に対する掛け率）
   // 素材ごとの実測ラウドネス差（-20〜-30 LUFS）を打ち消して体感音量を揃えている。
+  // 0.5〜0.9 秒の「置く・めくる」系は、会話（voiceGain 0.8）に埋もれないよう
+  // 少し持ち上げてある（2026-12 の試聴で「鳴っているのに気づかない」との指摘）。
   const SFX_GAIN = {
     door_open: 2.0,
     door_bell: 1.6,
     door_close: 1.8,
     chair_pull: 2.3,
-    cup_put: 2.6,
-    cup_put_table: 2.6,
-    cup_clink: 1.0,
+    cup_put: 3.0,
+    cup_put_table: 3.2,
     pour_water: 2.6,
-    page_turn: 1.7,
-    typing: 2.2,
-    phone_vibrate: 1.9,
-    ice_glass: 1.8,
+    page_turn: 2.2,
+    typing: 2.4,
+    phone_vibrate: 2.3,
+    ice_glass: 2.2,
     footsteps: 2.4,
     coffee_grinder: 1.9,
+    // 蒸気音は耳に残りやすいので他より控えめ（背景として鳴らす前提）
+    espresso_machine: 1.4,
   };
 
   // 環境音ファイルごとの音量補正（-27.5 LUFS の cafe-ambience を基準に揃える）
@@ -110,6 +135,11 @@
     const audio = new Audio(SOUND_BASE + file);
     audio.loop = !!opts.loop;
     audio.preload = opts.preload || 'auto';
+    // 読み込み失敗（404・デプロイ漏れ・文字化けしたファイル名）を無音で見逃さない。
+    // 「一部の効果音が鳴らない」の原因をコンソールから特定できるようにする。
+    audio.addEventListener('error', () => {
+      global.console.warn(`[kiki-mimi] 効果音を読み込めませんでした: ${SOUND_BASE}${file}`);
+    });
     return audio;
   }
 
@@ -142,6 +172,10 @@
       this._entranceDone = true;
       this._timers = { sfx: [], voice: [], entrance: [] };
       this._fades = new WeakMap();
+      // 合成キー（coffee_brew 等）の「あとから鳴らす分」のタイマー
+      this._seqTimers = [];
+      // unlock() の後片付けから「本物の再生」を守るための世代番号（音源ごと）
+      this._playTokens = new WeakMap();
 
       // 会話トラックの復旧用（§ setDialogueSource / _recoverDialogue）
       this._dialogueUrl = null;
@@ -173,6 +207,12 @@
     /**
      * iOS Safari 等の自動再生制限対策。
      * タップハンドラ内で同期的に呼び、全音源を 0 音量で一度再生→停止してアンロックする。
+     *
+     * 注意: アンロックの play() は「再生開始」を待ってから止める。入店のドア音
+     * （0.0 秒）のように**同じタップの直後**に鳴る効果音があると、その待機中に
+     * 本物の再生が始まり、あとから来た後片付けがそれを止めてしまう
+     * （ドアの音が鳴らない／一瞬で切れる）。音源ごとの世代番号を見て、
+     * 本物の再生が始まっていたら後片付けはしない。
      */
     unlock() {
       if (this._unlocked) return;
@@ -183,26 +223,28 @@
         .concat([this.ambience]);
 
       tracks.forEach((audio) => {
+        const token = this._bumpPlayToken(audio);
         const previousVolume = audio.volume;
         audio.volume = 0;
-        const started = audio.play();
-        if (started && typeof started.then === 'function') {
-          started
-            .then(() => {
-              audio.pause();
-              audio.currentTime = 0;
-              audio.volume = previousVolume;
-            })
-            .catch(() => {
-              audio.volume = previousVolume;
-            });
-        } else {
+
+        const restore = () => {
+          if (this._playTokens.get(audio) !== token) return; // 本物の再生が始まっている
           audio.pause();
           audio.currentTime = 0;
           audio.volume = previousVolume;
+        };
+
+        const started = audio.play();
+        if (started && typeof started.then === 'function') {
+          started.then(restore).catch(() => {
+            if (this._playTokens.get(audio) === token) audio.volume = previousVolume;
+          });
+        } else {
+          restore();
         }
       });
     }
+
 
     /** 会話音声の ON / OFF */
     setVoiceEnabled(enabled) {
@@ -228,6 +270,7 @@
 
       if (!next) {
         this._clearTimers('sfx');
+        this._clearSequenceTimers();
         Object.keys(this.sfx).forEach((key) => this._resetTrack(this.sfx[key]));
         this._fade(this.ambience, 0, 600, { pauseOnEnd: true });
         return;
@@ -381,6 +424,7 @@
       this._clearTimers('sfx');
       this._clearTimers('voice');
       this._clearTimers('entrance');
+      this._clearSequenceTimers();
 
       this.state.seated = true;
       this.state.paused = false;
@@ -415,14 +459,21 @@
 
     /**
      * 単発効果音を鳴らす（meta/{slot}.json の `sound` 名をそのまま渡せる）。
+     * `coffee_brew` のような合成キーは、決まった順番で複数素材を鳴らす。
      * @returns {boolean} 再生したかどうか（素材未定義なら false）
      */
     playSfx(name) {
       if (!name || !this.state.ambienceEnabled) return false;
-      if (!this.sfx[name]) return false;
-      this._playOneShot(name);
+      const key = SFX_ALIASES[name] || name;
+      if (SFX_SEQUENCES[key]) {
+        this._playSequence(key);
+        return true;
+      }
+      if (!this.sfx[key]) return false;
+      this._playOneShot(key);
       return true;
     }
+
 
     /**
      * 一時停止／再開。字幕側の状態（app.js）に合わせて全トラックを止める／戻す。
@@ -510,11 +561,48 @@
       const audio = this.sfx[name];
       if (!audio || !this.state.ambienceEnabled) return;
 
+      this._bumpPlayToken(audio); // unlock() の後片付け対象から外す
       this._resetTrack(audio);
       audio.volume = clamp(this.sfxGain * (SFX_GAIN[name] || 1), 0, 1);
       const started = audio.play();
       if (started && typeof started.catch === 'function') started.catch(() => {});
     }
+
+    /**
+     * 合成キー（例: coffee_brew = ミル → エスプレッソ）を順に鳴らす。
+     * 「席を立つ」「一時停止」「無音化」で残りの予約は破棄する（`_clearTimers()`）。
+     */
+    _playSequence(name) {
+      const steps = SFX_SEQUENCES[name];
+      if (!steps || !steps.length || !this.state.ambienceEnabled) return;
+
+      this._clearSequenceTimers();
+      steps.forEach((step, index) => {
+        if (!index) {
+          this._playOneShot(step.sound);
+          return;
+        }
+        const id = global.setTimeout(() => {
+          this._seqTimers = this._seqTimers.filter((timerId) => timerId !== id);
+          if (!this.state.seated || this.state.paused || !this.state.ambienceEnabled) return;
+          this._playOneShot(step.sound);
+        }, Math.max(0, step.delayMs || 0));
+        this._seqTimers.push(id);
+      });
+    }
+
+    _clearSequenceTimers() {
+      this._seqTimers.forEach((id) => global.clearTimeout(id));
+      this._seqTimers = [];
+    }
+
+    /** 音源ごとの再生世代を進める（unlock() の後片付けを無効化する） */
+    _bumpPlayToken(audio) {
+      const token = (this._playTokens.get(audio) || 0) + 1;
+      this._playTokens.set(audio, token);
+      return token;
+    }
+
 
     /**
      * requestAnimationFrame で滑らかに音量を変化させる。
@@ -582,6 +670,8 @@
         this._timers[group] = [];
         return;
       }
+      // 合成キーの残り（coffee_brew の抽出音など）も一緒に破棄する
+      this._clearSequenceTimers();
       Object.keys(this._timers).forEach((key) => this._clearTimers(key));
     }
   }

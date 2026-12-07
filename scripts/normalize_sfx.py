@@ -42,7 +42,6 @@ TRACKS = [
     ("chair_pull", "pull-chair.mp3", "chair-pull.mp3", "oneshot", None, 0.0, -20.0),
     ("cup_put", "put-cup-on-saucer.mp3", "cup-put.mp3", "oneshot", None, 0.0, -20.0),
     ("cup_put_table", "put-cup-on-table.mp3", "cup-put-table.mp3", "oneshot", None, 0.0, -20.0),
-    ("cup_clink", "Empty Cup.mp3", "cup-clink.mp3", "oneshot", 3.2, 0.0, -20.0),
     ("pour_water", "Pour Hot Water In Cup.mp3", "pour-water.mp3", "oneshot", 7.0, 0.0, -20.0),
     ("page_turn", "Page flip ( smaller page ).mp3", "page-turn.mp3", "oneshot", None, 0.0, -20.0),
     ("typing", "Keyboard Typing Sound Effect.mp3", "typing.mp3", "oneshot", 6.0, 0.0, -22.0),
@@ -50,6 +49,10 @@ TRACKS = [
     ("ice_glass", "Ice Faling into Glass SFX.mp3", "ice-glass.mp3", "oneshot", None, 0.0, -20.0),
     ("footsteps", "Pasos (steps).mp3", "footsteps.mp3", "oneshot", None, 0.0, -20.0),
     ("coffee_grinder", "031079_Grannie's old coffee bean mill.mp3", "coffee-grinder.mp3", "oneshot", 8.0, 0.0, -20.0),
+    # マスターが淹れている音（`coffee_brew` = ミル → エスプレッソの 2 音）の後半。
+    # 以前ここには `Empty Cup.mp3`（食器が触れ合う音）を割り当てていたが、
+    # 試聴で「金属音が不快」との指摘があり、エスプレッソマシンに差し替えた。
+    ("espresso_machine", "Espresso Machine.mp3", "espresso-machine.mp3", "oneshot", None, 0.0, -20.0),
     ("rain_ambience", "dragon-studio-relaxing-rain-444802.mp3", "rain-ambience.mp3", "loop", 60.0, 60.0, -30.0),
     ("cafe_ambience", "environmenat-cafe.mp3", "cafe-ambience.mp3", "reexport", 60.7, 0.0, None),
 ]

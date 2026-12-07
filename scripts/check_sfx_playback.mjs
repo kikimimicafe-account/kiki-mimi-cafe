@@ -1,0 +1,192 @@
+#!/usr/bin/env node
+/* =========================================================
+ * 効果音の再生（合成キー・旧キー・音量・アンロック競合）の検証
+ * ---------------------------------------------------------
+ * 「一部の効果音が鳴らない」の原因になりやすい経路を、DOM の Audio と
+ * タイマーをスタブして確かめる。
+ *
+ *   ・coffee_brew（ミル → エスプレッソ）が 6.2 秒あけて順に鳴る
+ *   ・席を立つ／一時停止／環境音OFF で、あとから鳴る分の予約が破棄される
+ *   ・廃止した cup_clink は espresso_machine として鳴る（配信済みの枠のため）
+ *   ・unlock()（自動再生の解除）の後片付けが、始まったばかりの効果音を止めない
+ *   ・音源の読み込み失敗はコンソールに警告する（無音で見逃さない）
+ *
+ *   npm run check:sfx
+ * ========================================================= */
+
+class FakeAudio extends EventTarget {
+  constructor(src) {
+    super();
+    this._src = src || '';
+    this.paused = true;
+    this.currentTime = 0;
+    this.volume = 1;
+    this.loop = false;
+    this.preload = 'auto';
+    this.readyState = 0;
+    this.playCalls = 0;
+    this._pending = [];
+  }
+
+  get src() {
+    return this._src;
+  }
+
+  set src(value) {
+    this._src = value;
+    this.readyState = 0;
+  }
+
+  getAttribute(name) {
+    return name === 'src' ? this._src : null;
+  }
+
+  play() {
+    this.playCalls += 1;
+    this.paused = false;
+    return new Promise((resolve) => this._pending.push(resolve));
+  }
+
+  pause() {
+    this.paused = true;
+  }
+
+  load() {}
+
+  /** 再生開始（play() の Promise）を解決する */
+  resolvePlay() {
+    const pending = this._pending;
+    this._pending = [];
+    pending.forEach((resolve) => resolve());
+  }
+}
+
+// タイマーは仮想時計。6.2 秒待たずに合成キーの 2 音目を確かめる。
+let now = 0;
+const timers = [];
+const fakeSetTimeout = (fn, ms) => {
+  const timer = { at: now + Math.max(0, Number(ms) || 0), fn, cancelled: false };
+  timers.push(timer);
+  return timer;
+};
+const fakeClearTimeout = (timer) => {
+  if (timer) timer.cancelled = true;
+};
+const advance = (ms) => {
+  now += ms;
+  for (;;) {
+    const due = timers.filter((timer) => !timer.cancelled && timer.at <= now).sort((a, b) => a.at - b.at)[0];
+    if (!due) return;
+    due.cancelled = true;
+    due.fn();
+  }
+};
+
+let failed = 0;
+function check(label, ok, detail) {
+  if (ok) {
+    console.log(`[OK] ${label}`);
+  } else {
+    failed += 1;
+    console.log(`[NG] ${label}${detail === undefined ? '' : ` — ${detail}`}`);
+  }
+}
+
+const warnings = [];
+const win = {
+  Audio: FakeAudio,
+  setTimeout: fakeSetTimeout,
+  clearTimeout: fakeClearTimeout,
+  requestAnimationFrame: () => {}, // フェードは検証対象外（音量は直接見る）
+  console: { warn: (...args) => warnings.push(args.join(' ')) },
+};
+globalThis.window = win;
+globalThis.Audio = FakeAudio;
+const realWarn = console.warn;
+console.warn = (...args) => warnings.push(args.join(' '));
+
+await import('../public/js/audio-engine.js');
+const engine = win.cafeAudio;
+
+// 着席・環境音ON・音量 60%（既定）の状態にする
+engine.state.seated = true;
+engine.state.paused = false;
+engine.state.ambienceEnabled = true;
+engine.state.ambienceLevel = 0.6;
+engine._unlocked = true; // アンロック競合の検証だけ、あとで false に戻す
+
+const near = (a, b) => Math.abs(a - b) < 0.001;
+const grinder = engine.sfx.coffee_grinder;
+const espresso = engine.sfx.espresso_machine;
+
+// 1. 合成キー（coffee_brew = ミル → エスプレッソ）
+let grinderBefore = grinder.playCalls;
+let espressoBefore = espresso.playCalls;
+check('coffee_brew は再生したことを返す', engine.playSfx('coffee_brew') === true);
+check('coffee_brew でミルがすぐ鳴る', grinder.playCalls === grinderBefore + 1, `playCalls=${grinder.playCalls}`);
+check('coffee_brew の抽出はまだ鳴らない', espresso.playCalls === espressoBefore, `playCalls=${espresso.playCalls}`);
+advance(6200);
+check('6.2 秒後にエスプレッソの抽出が鳴る', espresso.playCalls === espressoBefore + 1, `playCalls=${espresso.playCalls}`);
+
+// 2. 席を立つと、あとから鳴る分の予約は破棄される
+grinderBefore = grinder.playCalls;
+espressoBefore = espresso.playCalls;
+engine.playSfx('coffee_brew');
+engine.leave();
+advance(20000);
+check('席を立つと抽出の予約は破棄される', espresso.playCalls === espressoBefore, `playCalls=${espresso.playCalls}`);
+
+// 3. 一時停止でも予約は破棄される
+engine.state.seated = true;
+engine.state.paused = false;
+espressoBefore = espresso.playCalls;
+engine.playSfx('coffee_brew');
+engine.setPaused(true);
+advance(20000);
+check('一時停止で抽出の予約は破棄される', espresso.playCalls === espressoBefore, `playCalls=${espresso.playCalls}`);
+engine.setPaused(false);
+
+// 4. 廃止キーの読み替え・未定義キー
+const espBefore = espresso.playCalls;
+check('旧キー cup_clink は espresso_machine として鳴る', engine.playSfx('cup_clink') === true && espresso.playCalls === espBefore + 1, `playCalls=${espresso.playCalls}`);
+check('未定義キーは false を返す（例外にしない）', engine.playSfx('chair_scrape') === false);
+
+// 5. 音量（SFX_GAIN）。0.5〜0.9 秒の短い音は会話に埋もれないよう持ち上げてある
+engine.playSfx('espresso_machine');
+check('espresso_machine は控えめ（1.4 倍）', near(espresso.volume, 0.6 * 0.4 * 1.4), `volume=${espresso.volume}`);
+engine.playSfx('cup_put');
+check('cup_put は聞こえる音量（3.0 倍）', near(engine.sfx.cup_put.volume, 0.6 * 0.4 * 3.0), `volume=${engine.sfx.cup_put.volume}`);
+
+// 6. アンロック（自動再生の解除）と入店のドア音の競合
+engine._unlocked = false;
+const doorOpen = engine.sfx.door_open;
+const pageTurn = engine.sfx.page_turn;
+engine.unlock(); // 全音源を 0 音量で再生開始（Promise は保留のまま）
+engine.playSfx('door_open'); // 同じタップの直後に本物の再生が始まる
+const doorVolume = doorOpen.volume;
+Object.keys(engine.sfx).forEach((key) => engine.sfx[key].resolvePlay());
+engine.ambience.resolvePlay();
+// Promise の then（アンロックの後片付け）が走るのを待つ
+await new Promise((resolve) => setImmediate(resolve));
+check('アンロックの後片付けでドア音が止まらない', doorOpen.paused === false, `paused=${doorOpen.paused}`);
+check('アンロックの後片付けでドア音の音量が戻らない', near(doorOpen.volume, doorVolume), `volume=${doorOpen.volume} / 期待 ${doorVolume}`);
+check('触っていない音源はアンロックで停止する', pageTurn.paused === true, `paused=${pageTurn.paused}`);
+
+// 7. 音源の読み込み失敗はコンソールに警告する
+engine.sfx.typing.dispatchEvent(new Event('error'));
+check(
+  '読み込み失敗を警告する',
+  warnings.some((line) => line.includes('効果音を読み込めませんでした') && line.includes('typing.mp3')),
+  warnings.join(' / ')
+);
+
+// 8. 環境音・効果音OFF のときは鳴らさない
+engine.state.ambienceEnabled = false;
+const callsWhenOff = espresso.playCalls;
+check('環境音OFFでは効果音を鳴らさない', engine.playSfx('coffee_grinder') === false && espresso.playCalls === callsWhenOff);
+engine.state.ambienceEnabled = true;
+
+console.warn = realWarn;
+console.log(failed === 0 ? '\nALL OK' : `\nFAILED ${failed}`);
+process.exit(failed === 0 ? 0 : 1);
+

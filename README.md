@@ -38,6 +38,9 @@ kikimimi/
 │   ├── check_audio_recovery.mjs  # メディアエラーからの復旧（位置復元・リトライ上限）＝npm run check:audio
 │   ├── check_clock.mjs           # 画面の時計が JST 固定か（端末 TZ 非依存か）を検証＝npm run check:clock
 │   ├── check_media_headers.mjs   # /api/media のヘッダ契約（音声に 304 を返さない）＝npm run check:media
+│   ├── check_sfx_map.mjs         # 効果音のキー・音源・生成契約・プロンプトの一致＝npm run check:sfxmap
+│   ├── check_sfx_playback.mjs    # 合成キー（coffee_brew）・旧キー・アンロック競合＝npm run check:sfx
+│   ├── check_schedule.mjs        # 字幕・効果音の進行（背面タブでの取りこぼし）＝npm run check:schedule
 │   ├── check_timeline.py         # 実測長での t 引き直し・速さ/会話量の判定を検証＝npm run check:timeline
 │   ├── r2_lifecycle.py         # R2 の自動削除ルール（容量対策）の確認・適用
 │   ├── normalize_sfx.py        # se/ の生素材を public/sounds/ 用に正規化
@@ -60,6 +63,21 @@ npm run sfx:normalize -- --only cup_put chair_pull
 変換後は `public/js/audio-engine.js` の `SFX_FILES`（キー → ファイル名）と
 `SFX_GAIN`（音量補正）に追記してください。キー一覧は `/internal/next-slot-config`
 の `metaContract.soundKeys` として生成側にも渡されます。
+
+複数の素材を決まった順番で鳴らす場合は `SFX_SEQUENCES` に合成キーを足します
+（例: `coffee_brew` = ミル → エスプレッソ。「背景でマスターがコーヒーを淹れている」）。
+合成キーは `functions/_lib/sfx.ts` の `SFX_KEYS` にも足すと、シナリオ側の
+`sound` として指定できるようになります。キー・ファイル・プロンプトの対応が
+ずれていないかは `npm run check:sfxmap` で検証できます。
+
+### 効果音が鳴らないとき
+
+| 症状 | 原因 | 対策（実装済み） |
+|---|---|---|
+| 字幕に `* 椅子を引く音 *` は出るが音がしない | `sound` のキーが `SFX_FILES` に無い／音源が 404 | 未定義キーは `console.warn`（`[kiki-mimi] 効果音を読み込めませんでした: …`）で分かる。`npm run check:sfxmap` がキーと音源の突き合わせを検証 |
+| 入店直後のドア音が鳴らないことがある | `unlock()`（自動再生の解除）の後片付けが、同じタップで始まった再生を止めていた | 音源ごとの世代番号（`_playTokens`）で、本物の再生が始まっていたら後片付けしない（`npm run check:sfx`） |
+| 背面タブ（別アプリを見ている間）だけ効果音が減る | ブラウザが `setInterval` を 1 秒〜1 分に間引き、その飛んだ分をまとめて捨てていた（効果音はセリフの 0.45 秒前にある） | 効果音は 3 秒まで遅れても鳴らし、それ以上遅れた分だけ捨てる（`nextIndexAfterGap` / `npm run check:schedule`） |
+| 特定の効果音がいつまでも出てこない | シナリオが同じ音（`cup_put` 等）に偏っている | プロンプトで動作音の分散を指示し、`validate_meta.py` が偏り・密度・背景の淹れる音の有無を警告 |
 
 ## シナリオ JSON の検証
 
@@ -84,7 +102,10 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
 |---|---|
 | 退場の効果音のあとにセリフ | `chair_pull` / `door_open` / `door_close` が枠の終盤（85% 以降）に鳴ったあと会話が続く |
 | 1人（電話）に屋内SE | `--phone` のとき `cup_put` / `page_turn` / `chair_pull` など屋外で鳴らない音が入っている |
-| 効果音がセリフから離れている | 鳴った前後 8 秒にセリフが無い（「鳴ったら誰かが反応する」形にする） |
+| 効果音がセリフから離れている | 鳴った前後 8 秒にセリフが無い（「鳴ったら誰かが反応する」形にする。背景の `coffee_brew` は対象外） |
+| 効果音の密度 | 1 時間あたり 20〜60 個の範囲外（少ないと「静かすぎる」、多いと耳につく） |
+| 効果音の偏り | 同じ音が SE 全体の 35% 超（`cup_put` ばかり等） |
+| 背景の淹れる音が無い | `coffee_brew`（ミル → エスプレッソ）が 0 回、または 1 時間あたり 3 回未満 |
 | 相槌が3回続く | 「うん」「はい」などだけの行が 3 連続（単調に聞こえる） |
 | 「……」が足りない | 記号だけの行（間）が 3 行未満 |
 | 「お会計」が早い | 会計・退場の宣言が枠の 90% より前にある |
@@ -103,6 +124,8 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
 - **【会話の呼吸】** 台詞の長さを不揃いにし、相槌の種類を混ぜ、感想の言い換えを禁じる。
   「間」は「……」の行か効果音で作る。
 - **【効果音の置き方】** 動作に紐づける／鳴った直後に反応する／退場の音のあとに新話題を出さない。
+  動作の音は偏らせず（`cup_put` ばかりにしない）、背景でマスターがコーヒーを淹れている音は
+  `coffee_brew`（ミル → エスプレッソの合成キー）を 1 時間に 3〜6 回、鳴ったことに誰も触れさせない。
   1人（電話）の枠では屋内の音を禁止し、足音・ドア・通知音に限定する。
 - **【直近の枠と重ならないようにする】** `/internal/next-slot-config` が返す直近 3 枠の
   `sceneNote`（`recent`）を渡し、同じ関係・同じ切り口の繰り返しを避けさせる。

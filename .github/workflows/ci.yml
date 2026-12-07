@@ -44,6 +44,15 @@ jobs:
       - name: 会話音声の復旧（メディアエラーからの立て直し）のセルフテスト
         run: node scripts/check_audio_recovery.mjs
 
+      - name: 効果音マッピング（キー・ファイル・プロンプト）のセルフテスト
+        run: node scripts/check_sfx_map.mjs
+
+      - name: 効果音の再生（合成キー・アンロック競合）のセルフテスト
+        run: node scripts/check_sfx_playback.mjs
+
+      - name: 字幕・効果音の進行（背面タブでの取りこぼし）のセルフテスト
+        run: node scripts/check_schedule.mjs
+
       - name: UI 時計（JST 固定）のセルフテスト
         run: node scripts/check_clock.mjs
 

@@ -1,0 +1,184 @@
+#!/usr/bin/env node
+/* =========================================================
+ * 効果音マッピングの検証（check_sfx_map.mjs）
+ * ---------------------------------------------------------
+ * 「字幕は出るのに音が鳴らない」は、キー・ファイル・プロンプトの対応が
+ * どこか 1 か所ずれたときに起きる。ここでは 4 つの層を突き合わせる。
+ *
+ *   1. 音源        public/sounds/*.mp3
+ *   2. 再生        public/js/audio-engine.js（SFX_FILES / SFX_GAIN / SFX_SEQUENCES / SFX_ALIASES）
+ *   3. 生成契約    functions/_lib/sfx.ts の SFX_KEYS（= metaContract.soundKeys）
+ *   4. シナリオ    scripts/generate.py / scripts/validate_meta.py の
+ *                  INDOOR_SFX / BACKGROUND_SFX / ACTION_SFX、seed/seed.sql のキー一覧
+ *
+ *   npm run check:sfxmap
+ * ========================================================= */
+
+import fs from 'node:fs';
+
+const ROOT = new URL('..', import.meta.url);
+const read = (rel) => fs.readFileSync(new URL(rel, ROOT), 'utf8').replace(/\r\n/g, '\n');
+
+let failed = 0;
+const ok = (label, extra = '') => console.log(`[OK] ${label}${extra ? ' = ' + extra : ''}`);
+const ng = (label, detail) => {
+  console.error(`[NG] ${label}: ${detail}`);
+  failed += 1;
+};
+const same = (a, b) => a.length === b.length && a.every((value, index) => value === b[index]);
+const sorted = (values) => [...values].sort();
+
+// ---------------------------------------------------------
+// 1. 再生層
+// ---------------------------------------------------------
+const engine = read('public/js/audio-engine.js');
+
+const block = (name) => {
+  const match = engine.match(new RegExp(`const ${name}\\s*=\\s*\\{([\\s\\S]*?)\\n  \\};`));
+  return match ? match[1] : null;
+};
+
+const filesBlock = block('SFX_FILES');
+const pairs = filesBlock
+  ? [...filesBlock.matchAll(/([A-Za-z0-9_]+)\s*:\s*'([^']+)'/g)].map((m) => ({ key: m[1], file: m[2] }))
+  : [];
+if (!pairs.length) ng('SFX_FILES を読めない', 'audio-engine.js の const SFX_FILES = { … }; を確認');
+
+const gainBlock = block('SFX_GAIN') || '';
+const gainKeys = [...gainBlock.matchAll(/([A-Za-z0-9_]+)\s*:\s*[\d.]+/g)].map((m) => m[1]);
+
+const seqBlock = block('SFX_SEQUENCES') || '';
+const seqKeys = [...seqBlock.matchAll(/([A-Za-z0-9_]+)\s*:\s*\[/g)].map((m) => m[1]);
+const seqSounds = [...seqBlock.matchAll(/sound:\s*'([^']+)'/g)].map((m) => m[1]);
+
+const aliasBlock = block('SFX_ALIASES') || '';
+const aliases = [...aliasBlock.matchAll(/([A-Za-z0-9_]+)\s*:\s*'([^']+)'/g)].map((m) => ({ from: m[1], to: m[2] }));
+
+// ---------------------------------------------------------
+// 2. 音源ファイル
+// ---------------------------------------------------------
+const soundDir = new URL('public/sounds/', ROOT);
+const soundFiles = fs.readdirSync(soundDir).filter((name) => name.endsWith('.mp3'));
+const AMBIENCE_FILES = ['cafe-ambience.mp3', 'rain-ambience.mp3'];
+
+for (const { key, file } of pairs) {
+  if (!soundFiles.includes(file)) {
+    ng(`${key} の音源が無い`, `public/sounds/${file}`);
+    continue;
+  }
+  const size = fs.statSync(new URL(file, soundDir)).size;
+  if (size < 1024) ng(`${key} の音源が小さすぎる`, `${file} ${size}B（空ファイルの疑い）`);
+}
+if (pairs.length && pairs.every(({ file }) => soundFiles.includes(file))) {
+  ok('SFX_FILES の音源が public/sounds/ に揃っている', `${pairs.length} ファイル`);
+}
+
+// 逆方向: どのキーからも参照されない mp3 は「鳴らない置き土産」
+const referenced = new Set(pairs.map(({ file }) => file));
+const orphans = soundFiles.filter((file) => !referenced.has(file) && !AMBIENCE_FILES.includes(file));
+if (orphans.length) ng('参照されていない音源がある', orphans.join(', '));
+else ok('未参照の音源なし（環境音を除く）');
+
+// 旧キーの置き土産（cup-clink.mp3 は 2026-12 に廃止）
+if (soundFiles.includes('cup-clink.mp3')) ng('廃止した cup-clink.mp3 が残っている', 'espresso-machine.mp3 に統合済み');
+
+// ---------------------------------------------------------
+// 3. 音量・合成キー・旧キー
+// ---------------------------------------------------------
+const missingGain = pairs.map(({ key }) => key).filter((key) => !gainKeys.includes(key));
+if (missingGain.length) ng('SFX_GAIN が無いキー', missingGain.join(', '));
+else ok('全キーに SFX_GAIN がある', `${gainKeys.length} キー`);
+
+const unknownSeq = seqSounds.filter((sound) => !pairs.some(({ key }) => key === sound));
+if (unknownSeq.length) ng('SFX_SEQUENCES が未定義キーを参照', unknownSeq.join(', '));
+else ok('SFX_SEQUENCES の参照先は実在', seqKeys.join(', '));
+
+const badAlias = aliases.filter(({ to }) => !pairs.some(({ key }) => key === to));
+if (badAlias.length) ng('SFX_ALIASES の読み替え先が無い', badAlias.map((a) => `${a.from}→${a.to}`).join(', '));
+else ok('SFX_ALIASES の読み替え先は実在', aliases.map((a) => `${a.from}→${a.to}`).join(', '));
+
+const aliasInCatalog = aliases.filter(({ from }) => pairs.some(({ key }) => key === from));
+if (aliasInCatalog.length) ng('旧キーが SFX_FILES に残っている', aliasInCatalog.map((a) => a.from).join(', '));
+else ok('旧キーは SFX_FILES に残っていない（alias のみ）');
+
+// ---------------------------------------------------------
+// 4. 生成契約（functions/_lib/sfx.ts の SFX_KEYS）
+// ---------------------------------------------------------
+const tsKeys = [...read('functions/_lib/sfx.ts').matchAll(/^\s*'([a-z0-9_]+)',/gm)].map((m) => m[1]);
+const engineKeys = [...pairs.map(({ key }) => key), ...seqKeys];
+if (!tsKeys.length) ng('SFX_KEYS を読めない', 'functions/_lib/sfx.ts');
+if (same(sorted(tsKeys), sorted(engineKeys))) {
+  ok('SFX_KEYS と audio-engine.js が一致', `${tsKeys.length} キー`);
+} else {
+  const onlyTs = tsKeys.filter((key) => !engineKeys.includes(key));
+  const onlyEngine = engineKeys.filter((key) => !tsKeys.includes(key));
+  ng('SFX_KEYS と audio-engine.js がずれている', `ts のみ: ${onlyTs.join(',') || 'なし'} / engine のみ: ${onlyEngine.join(',') || 'なし'}`);
+}
+
+// ---------------------------------------------------------
+// 5. シナリオ側（generate.py / validate_meta.py / seed.sql）
+// ---------------------------------------------------------
+const pyTuple = (source, name) => {
+  const match = source.match(new RegExp(`${name}\\s*=\\s*\\(([\\s\\S]*?)\\)`));
+  return match ? [...match[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]) : null;
+};
+
+const generatePy = read('scripts/generate.py');
+const validatePy = read('scripts/validate_meta.py');
+for (const group of ['INDOOR_SFX', 'BACKGROUND_SFX', 'ACTION_SFX', 'EXIT_SFX']) {
+  const inGenerate = pyTuple(generatePy, group);
+  const inValidate = pyTuple(validatePy, group);
+  if (!inGenerate || !inValidate) {
+    ng(`${group} を読めない`, 'generate.py / validate_meta.py の定義を確認');
+    continue;
+  }
+  if (!same(sorted(inGenerate), sorted(inValidate))) {
+    ng(
+      `${group} が generate.py と validate_meta.py でずれている`,
+      `generate=${inGenerate.join(',')} / validate=${inValidate.join(',')}`
+    );
+  } else {
+    ok(`${group} は生成側と検証側で一致`, `${inGenerate.length} キー`);
+  }
+  const unknown = inGenerate.filter((sound) => !tsKeys.includes(sound));
+  if (unknown.length) ng(`${group} に未定義の効果音キー`, unknown.join(', '));
+}
+
+// seed/seed.sql の base_prompt に載っているキー一覧
+const seedLine = read('seed/seed.sql')
+  .split('\n')
+  .find((line) => line.includes('se の sound は次のキーだけを使う'));
+const seedKeys = seedLine
+  ? seedLine.split(':').slice(1).join(':').trim().split(',').map((key) => key.trim()).filter(Boolean)
+  : [];
+if (!seedKeys.length) {
+  ng('seed/seed.sql の効果音キー一覧を読めない', '「se の sound は次のキーだけを使う」の行');
+} else if (same(sorted(seedKeys), sorted(tsKeys))) {
+  ok('seed/seed.sql のキー一覧が SFX_KEYS と一致', `${seedKeys.length} キー`);
+} else {
+  ng(
+    'seed/seed.sql のキー一覧が SFX_KEYS とずれている',
+    `seed のみ: ${seedKeys.filter((key) => !tsKeys.includes(key)).join(',') || 'なし'} / ` +
+      `SFX_KEYS のみ: ${tsKeys.filter((key) => !seedKeys.includes(key)).join(',') || 'なし'}`
+  );
+}
+
+// 廃止キーがプロンプト・検証・契約に残っていないこと（コメント中の言及は除く）
+const stale = [
+  ['scripts/generate.py', generatePy],
+  ['scripts/validate_meta.py', validatePy],
+  ['functions/_lib/sfx.ts', read('functions/_lib/sfx.ts')],
+  ['seed/seed.sql', read('seed/seed.sql')],
+  ['functions/internal/next-slot-config.ts', read('functions/internal/next-slot-config.ts')],
+].filter(([, source]) => /['"]cup_clink['"]/.test(source));
+if (stale.length) ng('廃止した cup_clink の参照が残っている', stale.map(([name]) => name).join(', '));
+else ok('廃止キー cup_clink の参照なし');
+
+// クレジット漏れ（配信する音源は CREDITS.md に載せる）
+const credits = read('public/sounds/CREDITS.md');
+const missingCredit = soundFiles.filter((file) => !AMBIENCE_FILES.includes(file) && !credits.includes(file));
+if (missingCredit.length) ng('CREDITS.md に無い音源', missingCredit.join(', '));
+else ok('CREDITS.md に全音源が載っている', `${soundFiles.length} ファイル`);
+
+console.log(failed === 0 ? '\nALL OK' : `\nFAILED ${failed}`);
+process.exit(failed === 0 ? 0 : 1);

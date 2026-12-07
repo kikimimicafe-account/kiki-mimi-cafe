@@ -25,14 +25,19 @@
 | `chair_pull` | `chair-pull.mp3` | 椅子を引く | `pull-chair.mp3` | [Pixabay](https://pixabay.com/) |
 | `cup_put` | `cup-put.mp3` | カップをソーサーに置く | `put-cup-on-saucer.mp3` | [Pixabay](https://pixabay.com/) |
 | `cup_put_table` | `cup-put-table.mp3` | カップをテーブルに置く | `put-cup-on-table.mp3` | [Pixabay](https://pixabay.com/) |
-| `cup_clink` | `cup-clink.mp3` | 食器が触れ合う | `Empty Cup.mp3` | [Pixabay](https://pixabay.com/) |
 | `pour_water` | `pour-water.mp3` | お湯を注ぐ | `Pour Hot Water In Cup.mp3` | [Pixabay](https://pixabay.com/) |
 | `page_turn` | `page-turn.mp3` | ページをめくる | `Page flip ( smaller page ).mp3` | [Pixabay](https://pixabay.com/) |
 | `typing` | `typing.mp3` | キーボード入力 | `Keyboard Typing Sound Effect.mp3` | [Pixabay](https://pixabay.com/) |
 | `phone_vibrate` | `phone-vibrate.mp3` | スマホの振動 | `mobile phone vibration.mp3` | [Pixabay](https://pixabay.com/) |
 | `ice_glass` | `ice-glass.mp3` | 氷がグラスに入る | `Ice Faling into Glass SFX.mp3` | [Pixabay](https://pixabay.com/) |
 | `footsteps` | `footsteps.mp3` | 足音（退店など） | `Pasos (steps).mp3` | [Pixabay](https://pixabay.com/) |
-| `coffee_grinder` | `coffee-grinder.mp3` | 豆を挽く | `031079_Grannie's old coffee bean mill.mp3` | [Pixabay](https://pixabay.com/) |
+| `coffee_grinder` | `coffee-grinder.mp3` | 豆を挽く（背景の淹れる音の前半） | `031079_Grannie's old coffee bean mill.mp3` | [Pixabay](https://pixabay.com/) |
+| `espresso_machine` | `espresso-machine.mp3` | エスプレッソの抽出（背景の淹れる音の後半） | `Espresso Machine.mp3` | [Pixabay](https://pixabay.com/) |
+| `coffee_brew` | `coffee-grinder.mp3` → `espresso-machine.mp3` | 背景でマスターがコーヒーを淹れている（合成キー。ミル→抽出を 6.2 秒あけて鳴らす） | 上記 2 素材 | [Pixabay](https://pixabay.com/) |
+
+- `cup_clink`（素材 `Empty Cup.mp3` の金属音）は試聴で「不快」との指摘があり 2026-12 に廃止し、
+  抽出音 `espresso_machine` へ差し替えた。配信済みの古い `meta/*.json` に `cup_clink` が残っていても、
+  `audio-engine.js` の `SFX_ALIASES` が `espresso_machine` として鳴らす。
 
 ## 共通事項
 

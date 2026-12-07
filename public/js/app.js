@@ -30,6 +30,12 @@
   // 大きく遅れたイベントを飛ばす猶予（効果音の連打を避けつつ、同時刻の行は落とさない）
   const CATCHUP_GRACE_MS = 600;
 
+  // 効果音は次のセリフの 0.45 秒前に置かれる（generate.py の retime_timeline）。
+  // そのため「1 秒ほど遅れた」だけで飛ばすと、鳴るはずの効果音が消える。
+  // 背面タブでは setInterval が 1 秒（5 分経過後は 1 分）に間引かれるので、
+  // 効果音だけはこの猶予まで遅れても鳴らし、それ以上遅れた分だけ捨てる。
+  const SFX_LATE_SKIP_MS = 3000;
+
   // 再生中も /api/current を見直す間隔（メンテナンス・休止・枠切り替えの検知）
   // E2E 検証では window.__KIKI_RECHECK_MS__ で短縮できる
   const RECHECK_INTERVAL_MS =
@@ -120,6 +126,7 @@
       { type: 'dialogue', speakerId: 'calm_woman', speaker: '落ち着いた女性', text: '……この時間になると、やっと通りの車の音も遠くなりますね。', delayMs: 3600, sponsor: null },
       { type: 'sfx', sound: 'cup_put', text: 'カップをソーサーに置く音', delayMs: 2400, sponsor: null },
       { type: 'dialogue', speakerId: 'office_man', speaker: '会社員の男性', text: 'ええ。雨が降り出しそうな湿気がある夜ほど、ここの深煎りは香りが立つ気がします。', delayMs: 4200, sponsor: null },
+      { type: 'sfx', sound: 'coffee_brew', text: 'カウンターの向こうでミルが回り、続けてエスプレッソが落ちる音', delayMs: 3000, sponsor: null },
       { type: 'dialogue', speakerId: 'calm_woman', speaker: '落ち着いた女性', text: 'さっきマスターが淹れていたの、どちらの豆でしょう。すごく甘い香りがしました。', delayMs: 4000, sponsor: 'PR: 琥珀堂珈琲店 提供' },
       { type: 'dialogue', speakerId: 'office_man', speaker: '会社員の男性', text: 'たしか、裏の棚にあるエチオピアの古いロットだと思いますよ。酸味が丸くて、夜にちょうどいい。', delayMs: 4500, sponsor: 'PR: 琥珀堂珈琲店 提供' },
       { type: 'sfx', sound: 'phone_vibrate', text: '小さな着信音（バイブレーション）', delayMs: 2200, sponsor: null },
@@ -716,6 +723,34 @@
   }
 
   /**
+   * 取りこぼしたイベントをどこまで飛ばすかを決める（次に出すイベントの添字を返す）。
+   *
+   * 背面タブでは setInterval が 1 秒（さらに 5 分経過後は 1 分）に間引かれ、
+   * 1 回の tick で再生位置が大きく飛ぶ。以前はその飛んだ分をまとめて捨てていたが、
+   * 効果音は「次のセリフの 0.45 秒前」に置かれるため、1 秒強の遅れで
+   * **鳴るはずの効果音が丸ごと消えていた**（セリフだけが進む）。
+   * 会話の行は飛ばしてよいが、効果音は `SFX_LATE_SKIP_MS` までは遅れても鳴らす。
+   *
+   * @param {Array} events イベント列
+   * @param {number[]} baseMs 各イベントの予定時刻（字幕開始からのミリ秒）
+   * @param {number} index 現在の添字
+   * @param {number} posMs 経過ミリ秒
+   * @returns {number} 次に表示するイベントの添字
+   */
+  function nextIndexAfterGap(events, baseMs, index, posMs) {
+    let next = index;
+    while (next + 1 < events.length) {
+      const following = baseMs[next + 1] || 0;
+      if (following > posMs - CATCHUP_GRACE_MS) break; // 次のイベントはまだ先 → 今のを出す
+      const current = events[next];
+      const late = posMs - (baseMs[next] || 0);
+      if (current && current.type === 'sfx' && late <= SFX_LATE_SKIP_MS) break; // 効果音は鳴らす
+      next += 1;
+    }
+    return next;
+  }
+
+  /**
    * 会話トラックの再生位置を「字幕の開始からの経過ミリ秒」で返す。
    * 音声が進んでいない（自動再生ブロック・シーク待ち・読み込み待ち・停止中）ときは null。
    *
@@ -755,13 +790,9 @@
       return;
     }
 
-    // 取りこぼしたイベントは飛ばす（復帰時に効果音がまとめて鳴るのを防ぐ）
-    while (
-      state.currentIndex + 1 < state.events.length &&
-      state.baseMs[state.currentIndex + 1] <= posMs - CATCHUP_GRACE_MS
-    ) {
-      state.currentIndex += 1;
-    }
+    // 取りこぼしたイベントは飛ばす（復帰時に効果音がまとめて鳴るのを防ぐ）。
+    // 効果音は遅れても鳴らす（背面タブで間引かれた tick でも消えない）→ nextIndexAfterGap
+    state.currentIndex = nextIndexAfterGap(state.events, state.baseMs, state.currentIndex, posMs);
 
     if (posMs < (state.baseMs[state.currentIndex] || 0)) return;
 

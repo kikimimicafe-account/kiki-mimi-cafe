@@ -22,6 +22,7 @@ import argparse
 import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -30,7 +31,10 @@ ENGINE_PATH = ROOT / "public" / "js" / "audio-engine.js"
 DEFAULT_DURATION_SEC = 3600
 SCENE_NOTE_LIMITS = (10, 80)  # これより短い/長いと脚注として不自然
 SCENE_NOTE_IDEAL = (20, 60)
-SFX_IDEAL = (10, 20)
+# 効果音の密度（1 時間あたり）。枠の長さに比例させて見る（30 分未満は判定しない）。
+# 実測（2026-12-07T08:00）は 43 個/時で、試聴では「効果音が少なく、鳴っても気づかない」
+# との指摘があった。下限は「隣の席が静かすぎない」、上限は「耳につかない」線。
+SFX_PER_HOUR = (20, 60)
 # 1 行の長さ（短すぎると相槌だけになり、長すぎると VOICEVOX が間延びする）
 LINE_TEXT_LIMITS = (2, 120)
 LINE_TEXT_IDEAL = (6, 45)
@@ -52,15 +56,25 @@ EXIT_SFX = ("chair_pull", "door_open", "door_close")
 INDOOR_SFX = (
     "cup_put",
     "cup_put_table",
-    "cup_clink",
     "pour_water",
     "ice_glass",
     "page_turn",
     "typing",
     "coffee_grinder",
+    "espresso_machine",
+    "coffee_brew",
     "chair_pull",
     "door_close",
 )
+# 背景の作業音（マスターがコーヒーを淹れている）。鳴ったことに誰も反応しなくてよい。
+# scripts/generate.py の BACKGROUND_SFX と同じ定義。
+BACKGROUND_SFX = ("coffee_brew",)
+# 客の動作として置く音。1 枠に 1 回も無い音があると「効果音が鳴っていない」と感じる。
+ACTION_SFX = ("cup_put", "cup_put_table", "pour_water", "page_turn", "typing", "phone_vibrate", "ice_glass", "footsteps")
+# 背景の淹れる音の目安（1 時間あたり）。generate.py の BREW_PER_HOUR と同じ。
+BREW_PER_HOUR = (3, 6)
+# 同じ効果音が SE 全体のこの割合を超えたら「偏り」とみなす
+SFX_DOMINANT_RATIO = 0.35
 # 退場の効果音とみなす位置（枠のこの割合以降に鳴ったもの）。途中の入店音と区別する。
 EXIT_SFX_RATIO = 0.85
 EXIT_TALK_GRACE_SEC = 2.0  # 効果音と同時に置いた「あ、すみません」等は許す
@@ -96,15 +110,21 @@ REPEATED_TOPIC_MAX_LINES = 2
 
 
 def load_sound_keys() -> set[str]:
-    """audio-engine.js の SFX_FILES（キー → ファイル名）から有効な sound 名を読む"""
+    """audio-engine.js の SFX_FILES（キー → ファイル名）と SFX_SEQUENCES（合成キー）から
+    有効な sound 名を読む。合成キー（coffee_brew = ミル → エスプレッソ）も
+    1 つの sound 名として scenario から使える。"""
     try:
         text = ENGINE_PATH.read_text(encoding="utf-8")
     except OSError:
         return set()
+    keys: set[str] = set()
     block = re.search(r"const SFX_FILES\s*=\s*\{(.*?)\};", text, re.S)
-    if not block:
-        return set()
-    return set(re.findall(r"([A-Za-z0-9_]+)\s*:\s*'", block.group(1)))
+    if block:
+        keys |= set(re.findall(r"([A-Za-z0-9_]+)\s*:\s*'", block.group(1)))
+    seq = re.search(r"const SFX_SEQUENCES\s*=\s*\{(.*?)\n  \};", text, re.S)
+    if seq:
+        keys |= set(re.findall(r"([A-Za-z0-9_]+)\s*:\s*\[", seq.group(1)))
+    return keys
 
 
 def parse_ng_words(args: argparse.Namespace) -> list[str]:
@@ -319,12 +339,49 @@ def main() -> int:
             errors.append(f"se[{index}] の sound（{sound}）が未定義です（有効: {', '.join(sorted(sound_keys))}）")
         if not 0 <= t <= duration:
             errors.append(f"se[{index}] の t（{t}）が枠外です（0〜{duration:.0f} 秒）")
-    if se and not SFX_IDEAL[0] <= len(se) <= SFX_IDEAL[1]:
-        warnings.append(f"se が {len(se)} 個。1時間あたり {SFX_IDEAL[0]}〜{SFX_IDEAL[1]} 個が目安")
 
-    # --- 効果音の位置と反応（唐突に鳴らないか）----------------------------
+    # --- se の密度・偏り・背景の淹れる音 ---------------------------------
     se_items = [item for item in se if isinstance(item, dict)]
     line_times = [as_number(line.get("t"), 0.0) for line in lines if isinstance(line, dict)]
+    sounds = [str(item.get("sound") or "") for item in se_items]
+    if se_items and duration >= 1800:  # 30 分未満は件数がぶれるので見ない
+        per_hour = len(se_items) * 3600.0 / duration
+        if not SFX_PER_HOUR[0] <= per_hour <= SFX_PER_HOUR[1]:
+            warnings.append(
+                f"se が 1 時間あたり {per_hour:.0f} 個。{SFX_PER_HOUR[0]}〜{SFX_PER_HOUR[1]} 個が目安"
+                "（少ないと『隣の席が静かすぎる』、多いと効果音が耳につく）"
+            )
+        # 同じ音ばかり鳴っていないか（cup_put / chair_pull に偏る事例があった）
+        counts = Counter(sounds)
+        top_sound, top_count = counts.most_common(1)[0]
+        if len(se_items) >= 8 and top_count / len(se_items) > SFX_DOMINANT_RATIO:
+            warnings.append(
+                f"効果音が {top_sound} に偏っています（{len(se_items)} 個中 {top_count} 個）。"
+                "場面に合う別の音（typing / ice_glass / page_turn など）も混ぜる"
+            )
+        # 客の動作音がまったく無い枠（「効果音の一部が鳴っていない」と感じられる）
+        if not args.phone:
+            missing = [sound for sound in ACTION_SFX if sound not in counts]
+            if len(missing) == len(ACTION_SFX):
+                warnings.append(
+                    "客の動作の効果音（cup_put / page_turn / typing など）が 1 つもありません。"
+                    "動作に紐づく音を入れる"
+                )
+            # 背景でマスターがコーヒーを淹れている音（ミル → エスプレッソ）
+            brew = counts.get("coffee_brew", 0) + counts.get("coffee_grinder", 0)
+            low, high = BREW_PER_HOUR
+            want = low * duration / 3600.0
+            if brew == 0:
+                warnings.append(
+                    "背景の淹れる音（coffee_brew = ミル → エスプレッソ）が 1 回もありません。"
+                    f"1 時間に {low}〜{high} 回、会話の途中に置く"
+                )
+            elif brew < want:
+                warnings.append(
+                    f"背景の淹れる音（coffee_brew）が {brew} 回。1 時間に {low}〜{high} 回が目安"
+                )
+
+    # --- 効果音の位置と反応（唐突に鳴らないか）----------------------------
 
     # 退場の効果音（枠の終盤の chair_pull / door_open 等）のあとに会話が続く
     exit_times = [
@@ -366,6 +423,9 @@ def main() -> int:
                 continue
             # 退場の音は「最後に鳴って終わる」ので、反応の行が無いのが正しい
             if str(item.get("sound") or "") in EXIT_SFX and t > last_line_t:
+                continue
+            # 背景の淹れる音（マスターの作業音）は店の空気なので、反応させないのが正しい
+            if str(item.get("sound") or "") in BACKGROUND_SFX:
                 continue
             if not any(t - 1.0 <= line_t <= t + SE_REACTION_SEC for line_t in line_times):
                 orphans.append(f"{item.get('sound')}(t={t:.0f})")

@@ -144,14 +144,37 @@ ENTRANCE_SFX = ("door_open", "door_bell")
 INDOOR_SFX = (
     "cup_put",
     "cup_put_table",
-    "cup_clink",
     "pour_water",
     "ice_glass",
     "page_turn",
     "typing",
     "coffee_grinder",
+    "espresso_machine",
+    "coffee_brew",
     "chair_pull",
     "door_close",
+)
+# 背景の作業音（マスターがコーヒーを淹れている）。
+# ミル → エスプレッソの順に鳴ると「1 杯ぶん」に聞こえるため、合成キー
+# `coffee_brew`（audio-engine.js の SFX_SEQUENCES）を 1 つ置けば足りる。
+# 客の動作音と違い、**誰も反応させない**（反応させると「唐突な効果音」になる）。
+BACKGROUND_SFX = ("coffee_brew",)
+# 背景の淹れる音を置く目安（1 時間あたり）。少なすぎると店内が無音に、
+# 多すぎると蒸気音が耳につく。generate.py は回数を指示し、
+# validate_meta.py は 0 回を警告する。
+BREW_PER_HOUR = (3, 6)
+# 客の動作として置く効果音（場面に合えば 1 枠で 1 回は使いたい音）。
+# 実測では cup_put / chair_pull / cup_clink に偏り、typing / ice_glass /
+# phone_vibrate がほぼ 0 回だった（「一部の効果音が鳴っていない」の一因）。
+ACTION_SFX = (
+    "cup_put",
+    "cup_put_table",
+    "pour_water",
+    "page_turn",
+    "typing",
+    "phone_vibrate",
+    "ice_glass",
+    "footsteps",
 )
 # 1 人枠を「電話（屋外）」とみなすかの手がかり。cast が 1 人なら相手
 # （電話の相手・マスター）は cast に居ない＝台詞を書けないため、原則は電話。
@@ -881,17 +904,28 @@ def rhythm_hint() -> str:
     )
 
 
-def sfx_hint(phone: bool = False) -> str:
-    """効果音の置き方（動作に紐づける・鳴ったら反応する・退場の音で終える）。"""
+def sfx_hint(phone: bool = False, span: float = 3600.0) -> str:
+    """効果音の置き方（動作に紐づける・鳴ったら反応する・背景の淹れる音）。"""
+    low = max(1, int(round(span / 3600.0 * BREW_PER_HOUR[0])))
+    high = max(low + 1, int(round(span / 3600.0 * BREW_PER_HOUR[1])))
     lines = [
         "【効果音の置き方（唐突にしない）】",
         "- 効果音は動作に紐づける（置く・めくる・立つ・歩く・ドア）。思いつきで置かない。",
         "- 効果音を置いたら、直後の 1〜2 行で誰かが反応する（「今の、常連さんかな」"
-        "「あ、すみません」）。反応させたくないなら、その効果音を置かない。",
+        "「あ、すみません」）。反応させたくないなら、その効果音を置かない。"
+        "（背景の淹れる音だけは例外。下記）",
         "- 入店の効果音（door_open / door_bell）は「客が増えた」という情報。"
         "会話の腰を折る一言を一度入れる。",
         f"- 退場の効果音（{' → '.join(EXIT_SFX)}）を置いたら、そのあとに新しい話題を出さない。",
         "- 同じ効果音を短い間に連続で置かない（金属音の連打は耳につく）。",
+        "- 客の動作の音は同じものに偏らせない（cup_put / chair_pull ばかりにしない）。"
+        "場面に合えば typing（ノート PC）・ice_glass（冷たい飲み物）・"
+        "phone_vibrate（スマホ）・page_turn（本）・pour_water も 1 枠で 1 回は使う。"
+        "音が鳴らない枠は「隣の席が静かすぎる」と感じられる。",
+        f"- 背景でマスターがコーヒーを淹れている音は `coffee_brew` を 1 時間に {low}〜{high} 回。"
+        "ミル→エスプレッソが自動で続くので、客の会話が続いている途中に置くだけでよい。"
+        "鳴ったことに誰も触れなくてよい（店の空気として鳴らす）。"
+        "抽出音だけを短く 1 回鳴らしたいときは espresso_machine を使う。",
     ]
     if phone:
         lines += [
@@ -1034,7 +1068,7 @@ def build_prompt(
     if ng_words:
         sections.append(f"【禁止（セリフ・sceneNote に含めない）】\n{ng_words}")
     # 効果音のルールはキー一覧の直前に置く（どの音を・どこに・鳴ったら何をする）。
-    sections.append(sfx_hint(phone_slot))
+    sections.append(sfx_hint(phone_slot, span_sec))
     if sound_keys:
         sections.append(f"【効果音キー（se[].sound はこの中からのみ）】\n{', '.join(sound_keys)}")
     if example:
