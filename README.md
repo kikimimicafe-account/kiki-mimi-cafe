@@ -631,6 +631,10 @@ npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote 
 
 - `scripts/asset_versions.py` が `public/*.html` の `./js/*.js` 参照に
   `?v=<内容ハッシュ8桁>` を付ける（JS が変われば URL も変わる＝必ず取り直される）
+- ハッシュは**改行コードを LF に揃えて**計算する。Windows の作業ツリーは CRLF、
+  CI（Linux）のチェックアウトは LF になるため、生のバイト列で取ると同じ内容でも
+  手元と CI で `?v=` が食い違い、`check:assets` が**CI だけ**落ちる（2026-12 に発生）。
+  `--check` は毎回この性質の自己テストも走らせる
 - `public/_headers` の `/js/*` はその前提で長めの `max-age`（24 時間）を明示する
   （URL が内容で変わるので、長く持たせても古い JS を掴まない）
 - 同じ理由で `/sounds/*`（`max-age=86400`）も、`audio-engine.js` の `SOUND_VERSION`

@@ -23,6 +23,10 @@ Cloudflare Pages の静的アセットは既定で
     python scripts/asset_versions.py --dry-run  # 書き込まずに結果だけ表示
 
 終了コードは 0（OK）/ 1（`--check` で差異あり）/ 2（参照先の欠落など入力エラー）。
+
+ハッシュは改行コードを LF に揃えて計算する（`normalize_newlines()`）。Windows の
+作業ツリーは CRLF、CI のチェックアウトは LF になるため、生のバイト列で取ると
+同じ内容でも手元と CI で `?v=` が食い違い、`--check` が CI だけ落ちる（2026-12）。
 """
 
 from __future__ import annotations
@@ -51,9 +55,39 @@ SOUND_VERSION_PLACEHOLDER = "00000000"
 SOUND_SUFFIXES = {".mp3", ".ogg", ".wav"}
 
 
+def normalize_newlines(data: bytes) -> bytes:
+    """改行コードを LF に揃える（ハッシュを OS・作業ツリーの状態に依存させない）。
+
+    Windows の作業ツリーは CRLF、CI（Linux）のチェックアウトは LF になる。生の
+    バイト列でハッシュを取ると、同じ内容でも手元と CI で `?v=` が食い違い、
+    `--check` が CI だけ落ちる（2026-12 に発生）。改行の違いはキャッシュを分ける
+    理由にならない（内容が同じなら同じ URL でよい）ので、ハッシュの前に揃える。
+    """
+    return data.replace(b"\r\n", b"\n")
+
+
+def content_hash(data: bytes) -> str:
+    """内容の先頭 8 桁のハッシュ（改行コードは LF に揃えてから計算する）。"""
+    return hashlib.sha256(normalize_newlines(data)).hexdigest()[:8]
+
+
 def file_version(path: Path) -> str:
     """ファイル内容の先頭 8 桁のハッシュ（内容が変われば必ず変わる）。"""
-    return hashlib.sha256(path.read_bytes()).hexdigest()[:8]
+    return content_hash(path.read_bytes())
+
+
+def self_test() -> list[str]:
+    """改行コードに依存しないことの自己テスト（`--check` でも必ず走らせる）。"""
+    failures: list[str] = []
+    lf = b'src="./js/app.js"\nconst a = 1;\n'
+    crlf = lf.replace(b"\n", b"\r\n")
+    if content_hash(lf) != content_hash(crlf):
+        failures.append("改行コード（LF / CRLF）でハッシュが変わる")
+    if content_hash(lf) == content_hash(lf + b"\n"):
+        failures.append("内容が変わってもハッシュが変わらない")
+    if len(content_hash(lf)) != 8:
+        failures.append("ハッシュが 8 桁でない")
+    return failures
 
 
 def sound_version(base: Path = PUBLIC) -> str:
@@ -158,6 +192,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", help="最新なら 0 / 要更新なら 1")
     parser.add_argument("--dry-run", action="store_true", help="書き込まずに表示だけ")
     args = parser.parse_args(argv)
+
+    # 改行コードでハッシュが変わらないこと（Windows の作業ツリーと CI で同じ値になる）
+    for failure in self_test():
+        print(f"[NG] {failure}", file=sys.stderr)
+        return 1
 
     stale, missing = scan()
     headers = HEADERS.read_text(encoding="utf-8") if HEADERS.is_file() else ""
