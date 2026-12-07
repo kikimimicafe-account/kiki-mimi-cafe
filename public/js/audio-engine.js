@@ -40,6 +40,20 @@
 
   var SOUND_BASE = 'sounds/';
 
+  // 効果音・環境音の URL に付ける内容ハッシュ（`npm run assets:stamp` が書き換える）。
+  // `/sounds/*` は `public/_headers` で `max-age=86400` を付けているため、ファイルを
+  // 差し替えても URL が同じままだと、**最大 1 日ぶん古い音が鳴る**（2026-12 に
+  // ドアベルの高音を直した版が edge のキャッシュに阻まれて届かなかった）。
+  // 音源が 1 つでも変わればこの値が変わり、URL ごと変わる＝取り直される。
+  const SOUND_VERSION = 'b5efa0a5';
+
+  /** 音源 URL（内容ハッシュ付き）。未 stamp（00000000）のときは付けない */
+  function soundUrl(file) {
+    if (!file) return '';
+    const versioned = SOUND_VERSION && SOUND_VERSION !== '00000000';
+    return versioned ? `${SOUND_BASE}${file}?v=${SOUND_VERSION}` : SOUND_BASE + file;
+  }
+
   // meta/{slot}.json の sound 名 → 実ファイル名
   const SFX_FILES = {
     door_open: 'door-open.mp3',
@@ -155,18 +169,20 @@
     const raw = String(value).trim();
     if (!raw) return null;
     if (/^(https?:)?\/\//i.test(raw) || raw.startsWith('/')) return raw;
-    return SOUND_BASE + raw.replace(/^sounds\//, '');
+    // ファイル名だけのときは効果音と同じく内容ハッシュを付ける（`/sounds/*` の
+    // キャッシュで差し替えが届かないのを防ぐ）。
+    return soundUrl(raw.replace(/^sounds\//, ''));
   }
 
   function createTrack(file, options) {
     const opts = options || {};
-    const audio = new Audio(SOUND_BASE + file);
+    const audio = new Audio(soundUrl(file));
     audio.loop = !!opts.loop;
     audio.preload = opts.preload || 'auto';
     // 読み込み失敗（404・デプロイ漏れ・文字化けしたファイル名）を無音で見逃さない。
     // 「一部の効果音が鳴らない」の原因をコンソールから特定できるようにする。
     audio.addEventListener('error', () => {
-      global.console.warn(`[kiki-mimi] 効果音を読み込めませんでした: ${SOUND_BASE}${file}`);
+      global.console.warn(`[kiki-mimi] 効果音を読み込めませんでした: ${soundUrl(file)}`);
     });
     return audio;
   }
@@ -454,10 +470,11 @@
      * @param {string|null} url
      */
     setAmbienceSource(url) {
-      const src = normalizeAmbienceUrl(url) || SOUND_BASE + 'cafe-ambience.mp3';
+      const src = normalizeAmbienceUrl(url) || soundUrl('cafe-ambience.mp3');
       if (this.ambience.getAttribute('src') === src) return;
 
-      const file = String(src).split('/').pop();
+      // 音量補正の表はファイル名で引く（`?v=` が付くのでクエリを落としてから見る）
+      const file = String(src).split('?')[0].split('/').pop();
       const wasPlaying = this.state.seated && this.state.ambienceEnabled && !this.ambience.paused;
 
       this.ambienceBoost = AMBIENCE_GAIN[file] || 1.0;

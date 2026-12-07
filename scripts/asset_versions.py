@@ -36,6 +36,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PUBLIC = ROOT / "public"
 HEADERS = PUBLIC / "_headers"
+SOUNDS = PUBLIC / "sounds"
+AUDIO_ENGINE = PUBLIC / "js" / "audio-engine.js"
 
 # src="./js/app.js" / src="./js/app.js?v=0123abcd" のどちらも拾う
 SRC_RE = re.compile(r'src="\./(js/[A-Za-z0-9_.-]+\.js)(?:\?v=[0-9a-f]{8})?"')
@@ -43,10 +45,37 @@ SRC_RE = re.compile(r'src="\./(js/[A-Za-z0-9_.-]+\.js)(?:\?v=[0-9a-f]{8})?"')
 # `/js/*` に求めるキャッシュ指定（長め＝URL が内容ハッシュで変わる前提）
 JS_CACHE_REQUIRED = "max-age="
 
+# audio-engine.js が持つ音源バージョンの行（この 8 桁だけを書き換える）
+SOUND_VERSION_RE = re.compile(r"(const SOUND_VERSION = ')[0-9a-f]{8}(';)")
+SOUND_VERSION_PLACEHOLDER = "00000000"
+SOUND_SUFFIXES = {".mp3", ".ogg", ".wav"}
+
 
 def file_version(path: Path) -> str:
     """ファイル内容の先頭 8 桁のハッシュ（内容が変われば必ず変わる）。"""
     return hashlib.sha256(path.read_bytes()).hexdigest()[:8]
+
+
+def sound_version(base: Path = PUBLIC) -> str:
+    """`public/sounds/*` の内容から 1 つのバージョンを作る（1 つでも変われば変わる）。
+
+    `/sounds/*` も `_headers` で `max-age=86400` を付けているため、URL が同じままだと
+    差し替えた効果音が edge（Cloudflare）のキャッシュに阻まれて届かない（2026-12 に
+    ドアベルの修正が反映されなかった）。音源のハッシュを `audio-engine.js` の
+    `SOUND_VERSION` へ焼き込み、`sounds/xxx.mp3?v=…` として参照させる。
+    """
+    digest = hashlib.sha256()
+    for path in sorted((base / "sounds").glob("*")):
+        if not path.is_file() or path.suffix.lower() not in SOUND_SUFFIXES:
+            continue
+        digest.update(path.name.encode("utf-8"))
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:8]
+
+
+def stamp_sound_version(text: str, version: str) -> str:
+    """`audio-engine.js` の `SOUND_VERSION` を今の音源ハッシュへ書き換える。"""
+    return SOUND_VERSION_RE.sub(lambda m: f"{m.group(1)}{version}{m.group(2)}", text)
 
 
 def stamp_html(html: str, base: Path, missing: list[str]) -> str:
@@ -74,9 +103,27 @@ def scan(base: Path = PUBLIC) -> tuple[list[Path], list[str]]:
     return stale, missing
 
 
+def audio_engine_stale(base: Path = PUBLIC) -> bool:
+    """`audio-engine.js` の `SOUND_VERSION` が今の音源と一致しない（または目印が無い）か。"""
+    engine = base / "js" / "audio-engine.js"
+    if not engine.is_file():
+        return False
+    text = engine.read_text(encoding="utf-8")
+    if not SOUND_VERSION_RE.search(text):
+        return True
+    return stamp_sound_version(text, sound_version(base)) != text
+
+
 def stamp_dir(base: Path = PUBLIC) -> list[Path]:
-    """`?v=` が古い HTML を書き換え、変更したファイルを返す。"""
+    """`?v=` が古い HTML と `SOUND_VERSION` を書き換え、変更したファイルを返す。"""
     changed: list[Path] = []
+    engine = base / "js" / "audio-engine.js"
+    if engine.is_file():
+        original = engine.read_text(encoding="utf-8")
+        updated = stamp_sound_version(original, sound_version(base))
+        if updated != original:
+            engine.write_text(updated, encoding="utf-8")
+            changed.append(engine)
     for path in sorted(base.glob("*.html")):
         original = path.read_text(encoding="utf-8")
         updated = stamp_html(original, base, [])
@@ -115,19 +162,25 @@ def main(argv: list[str] | None = None) -> int:
     stale, missing = scan()
     headers = HEADERS.read_text(encoding="utf-8") if HEADERS.is_file() else ""
     policy_ok = headers_policy_ok(headers)
+    sounds_stale = audio_engine_stale()
 
     if args.check:
         for rel in missing:
             print(f"[NG] 参照先が見つからない: ./{rel}")
         for path in stale:
             print(f"[NG] ?v= が古い: {path.relative_to(ROOT)}（npm run assets:stamp で更新）")
+        if sounds_stale:
+            print(
+                "[NG] SOUND_VERSION が古い（public/js/audio-engine.js）："
+                "`npm run assets:stamp` で音源の内容ハッシュへ更新する"
+            )
         if not policy_ok:
             print("[NG] public/_headers の /js/* に `Cache-Control: public, max-age=...` を明示する")
-        if missing or stale or not policy_ok:
+        if missing or stale or sounds_stale or not policy_ok:
             return 1
         print(
-            "[OK] JS 参照は内容ハッシュ付き（?v=）／/js/* の Cache-Control も明示されている"
-            "（デプロイ直後に古い JS を掴まない）"
+            "[OK] JS 参照は内容ハッシュ付き（?v=）／効果音も SOUND_VERSION 付き"
+            "／/js/* の Cache-Control も明示されている（デプロイ直後に古い JS・音源を掴まない）"
         )
         return 0
 

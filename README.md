@@ -36,7 +36,7 @@ kikimimi/
 ├── scripts/
 │   ├── generate.py             # 1枠の生成（Gemini → VOICEVOX → R2/D1）。--rebuild で音声復元
 │   ├── gen_pages.py            # about / terms / privacy / disclaimer の生成
-│   ├── asset_versions.py       # HTML が読む JS に内容ハッシュ ?v= を付ける＝npm run assets:stamp
+│   ├── asset_versions.py       # HTML が読む JS に内容ハッシュ ?v= を付け、効果音の SOUND_VERSION も更新＝npm run assets:stamp
 │   ├── check_audio_recovery.mjs  # メディアエラーからの復旧（位置復元・リトライ上限）＝npm run check:audio
 │   ├── check_clock.mjs           # 画面の時計が JST 固定か（端末 TZ 非依存か）を検証＝npm run check:clock
 │   ├── check_layout.mjs          # 字幕と「隣のテーブル」の位置（点灯と現在行を近づける）＝npm run check:layout
@@ -528,12 +528,17 @@ npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote 
   `?v=<内容ハッシュ8桁>` を付ける（JS が変われば URL も変わる＝必ず取り直される）
 - `public/_headers` の `/js/*` はその前提で長めの `max-age`（24 時間）を明示する
   （URL が内容で変わるので、長く持たせても古い JS を掴まない）
+- 同じ理由で `/sounds/*`（`max-age=86400`）も、`audio-engine.js` の `SOUND_VERSION`
+  （`public/sounds/*` 全体の内容ハッシュ）を `sounds/xxx.mp3?v=…` として付ける。
+  2026-12 にドアベルの音色を直したとき、**URL が同じままだと edge のキャッシュ
+  （`cf-cache-status: HIT`, `Age: 12 時間`）が古い音を返し続けた**ため追加した
 
-`?v=` は `npm run pages:build`（`gen_pages.py` の最後）と `npm run pages:deploy:*` でも
-自動で更新されます。JS を直したら手元で 1 回走らせ、`?v=` の差分も一緒にコミットします。
+`?v=` と `SOUND_VERSION` は `npm run pages:build`（`gen_pages.py` の最後）と
+`npm run pages:deploy:*` でも自動で更新されます。JS・効果音を直したら手元で 1 回走らせ、
+`?v=` / `SOUND_VERSION` の差分も一緒にコミットします。
 
 ```bash
-npm run assets:stamp         # public/*.html の ?v= を更新
+npm run assets:stamp         # public/*.html の ?v= と audio-engine.js の SOUND_VERSION を更新
 npm run check:assets         # 最新か（古ければ 1 で終了）
 ```
 

@@ -255,6 +255,40 @@ engine.state.ambienceEnabled = true;
   engine.setPaused(false);
 }
 
+// 15. 効果音・環境音の URL には内容ハッシュ（SOUND_VERSION）が付く（2026-12）
+//     `/sounds/*` は `_headers` で `max-age=86400`。URL が同じままだと、差し替えた
+//     音源が edge のキャッシュに阻まれて届かない（ドアベルの修正が反映されなかった）。
+{
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('../public/js/audio-engine.js', import.meta.url), 'utf8');
+  const version = source.match(/const SOUND_VERSION = '([0-9a-f]{8})';/)?.[1] || '';
+  check('音源バージョン（SOUND_VERSION）が焼き込まれている', version && version !== '00000000', version);
+  check(
+    '効果音の URL に ?v= が付く',
+    engine.sfx.door_bell.src === `sounds/door-bell.mp3?v=${version}`,
+    engine.sfx.door_bell.src
+  );
+
+  engine.setAmbienceSource('rain-ambience.mp3');
+  check(
+    '環境音（ファイル名だけ渡した場合）にも ?v= が付く',
+    engine.ambience.getAttribute('src') === `sounds/rain-ambience.mp3?v=${version}`,
+    engine.ambience.getAttribute('src')
+  );
+  check(
+    '?v= が付いても音量補正（AMBIENCE_GAIN）は引ける',
+    near(engine.ambienceBoost, 1.7),
+    `boost=${engine.ambienceBoost}`
+  );
+
+  engine.setAmbienceSource('https://cdn.example.com/rain-ambience.mp3');
+  check(
+    '外部 URL（R2 など）はそのまま使う',
+    engine.ambience.getAttribute('src') === 'https://cdn.example.com/rain-ambience.mp3',
+    engine.ambience.getAttribute('src')
+  );
+}
+
 console.warn = realWarn;
 console.log(failed === 0 ? '\nALL OK' : `\nFAILED ${failed}`);
 process.exit(failed === 0 ? 0 : 1);
