@@ -10,6 +10,8 @@
  *   ・廃止した cup_clink は espresso_machine として鳴る（配信済みの枠のため）
  *   ・unlock()（自動再生の解除）の後片付けが、始まったばかりの効果音を止めない
  *   ・音源の読み込み失敗はコンソールに警告する（無音で見逃さない）
+ *   ・再入店・休止明けで、同じ枠の音声を新しい「枠内の経過秒」へシークし直す
+ *     （字幕の基準 startOffsetSec と再生位置がずれたまま戻らなくなるのを防ぐ）
  *
  *   npm run check:sfx
  * ========================================================= */
@@ -180,7 +182,31 @@ check(
   warnings.join(' / ')
 );
 
-// 8. 環境音・効果音OFF のときは鳴らさない
+// 9. 途中入店・休止明け・再入店: 同じ枠の音声でも「枠内の経過秒」が進んでいれば合わせ直す。
+//    ここを省くと、字幕の基準（startOffsetSec）と会話音声の位置がその差だけずれたまま
+//    最後まで戻らない（＝字幕だけが先に進む）。
+{
+  const dialogue = engine.dialogue;
+  const url = '/audio/2026-12-07T09:00.mp3';
+
+  engine._dialogueUrl = null;
+  dialogue.currentTime = 0;
+  engine.setDialogueSource(url, 120);
+  dialogue.dispatchEvent(new Event('loadedmetadata')); // メタデータ到着（シーク実行）
+  dialogue.readyState = 1; // 以降は読み込み済みとして扱う
+  check('初回は枠の経過秒へシークする', near(dialogue.currentTime, 120), `currentTime=${dialogue.currentTime}`);
+
+  dialogue.currentTime = 420; // 5 分ほど聴いてから席を立つ
+  engine.leave();
+  engine.setDialogueSource(url, 600); // 再入店（枠内の経過秒は 600 秒）
+  check('再入店では新しい経過秒へシークし直す', near(dialogue.currentTime, 600), `currentTime=${dialogue.currentTime}`);
+
+  dialogue.currentTime = 601.2;
+  engine.setDialogueSource(url, 600.6); // 誤差 1 秒未満（/api/current の再取得など）
+  check('わずかな差ではシークし直さない', near(dialogue.currentTime, 601.2), `currentTime=${dialogue.currentTime}`);
+}
+
+// 10. 環境音・効果音OFF のときは鳴らさない
 engine.state.ambienceEnabled = false;
 const callsWhenOff = espresso.playCalls;
 check('環境音OFFでは効果音を鳴らさない', engine.playSfx('coffee_grinder') === false && espresso.playCalls === callsWhenOff);

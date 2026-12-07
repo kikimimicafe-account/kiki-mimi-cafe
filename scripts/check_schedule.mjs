@@ -8,6 +8,8 @@
  *
  * 効果音は「次のセリフの 0.45 秒前」に置かれる（generate.py の retime_timeline）。
  * 以前は飛んだ分をまとめて捨てていたので、**セリフだけ進んで効果音が消えて**いた。
+ * ただし鳴らしてよいのは tick が間引かれたときだけで、音声へ寄せ直して位置が
+ * 飛んだ直後（入店・休止明け・再入店）は鳴らさない（突然鳴り出すのを防ぐ）。
  * app.js の実装（nextIndexAfterGap）をそのまま読み出して、その挙動を固定する。
  *
  *   npm run check:schedule
@@ -90,6 +92,29 @@ const D = { type: 'dialogue' };
   const index = nextIndexAfterGap(events, baseMs, 0, 1500);
   if (index === 0) ok('通常の tick では飛ばさない', `index=${index}`);
   else ng('通常 tick の扱い', `index=${index}（期待 0）`);
+}
+
+// 6. 遅れた効果音を鳴らしてよいのは「tick が間引かれた」ときだけ。
+//    音声とのズレを合わせ直して再生位置が飛んだ直後（間引きなし）は、
+//    関係ない効果音が突然鳴らないよう捨てる。
+{
+  const events = [S, D];
+  const baseMs = [1000, 1200];
+  const allowed = nextIndexAfterGap(events, baseMs, 0, 2000, true); // 背面タブ相当（1 秒間隔）
+  const resynced = nextIndexAfterGap(events, baseMs, 0, 2000, false); // 音声へ寄せ直した直後
+  if (allowed === 0) ok('間引かれた tick では遅れた効果音を鳴らす', `index=${allowed}`);
+  else ng('間引き時の効果音', `index=${allowed}（期待 0）`);
+  if (resynced === 1) ok('合わせ直し直後は遅れた効果音を捨てる', `index=${resynced}`);
+  else ng('合わせ直し直後の効果音', `index=${resynced}（期待 1）`);
+}
+
+// 7. app.js の tick が「間引き判定」を nextIndexAfterGap へ渡している（実装の取り違え防止）
+{
+  const passesFlag =
+    /const allowLateSfx = tickGapMs > SFX_THROTTLE_GAP_MS;/.test(source) &&
+    /nextIndexAfterGap\(state\.events, state\.baseMs, state\.currentIndex, posMs, allowLateSfx\)/.test(source);
+  if (passesFlag) ok('tick は間引き判定を効果音の飛ばし方へ渡す');
+  else ng('tick の間引き判定', 'allowLateSfx を nextIndexAfterGap へ渡していない');
 }
 
 console.log(failed === 0 ? '\nALL OK' : `\nFAILED ${failed}`);

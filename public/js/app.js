@@ -36,10 +36,19 @@
   // 効果音だけはこの猶予まで遅れても鳴らし、それ以上遅れた分だけ捨てる。
   const SFX_LATE_SKIP_MS = 3000;
 
+  // tick の間隔がこれを超えたら「間引かれた」とみなす（通常は 200ms、背面タブは 1 秒以上）。
+  // 遅れた効果音を鳴らしてよいのはこのときだけ。音声とのズレを合わせ直した
+  // 直後（入店・休止明け・再入店）に、関係ない効果音が突然鳴るのを防ぐ。
+  const SFX_THROTTLE_GAP_MS = 600;
+
   // 再生中も /api/current を見直す間隔（メンテナンス・休止・枠切り替えの検知）
   // E2E 検証では window.__KIKI_RECHECK_MS__ で短縮できる
   const RECHECK_INTERVAL_MS =
     Number(window.__KIKI_RECHECK_MS__) > 0 ? Number(window.__KIKI_RECHECK_MS__) : 5 * 60 * 1000;
+
+  // 入店演出（2.8 秒）の裏で枠情報を取り直すときの上限。
+  // 間に合わなければ入店前に持っていた枠情報で始める（字幕を遅らせない）。
+  const ENTRANCE_REFRESH_TIMEOUT_MS = 2500;
 
   /** 音を出してよい status（'mock' は /api/current 不通時のフォールバック） */
   const PLAYABLE_STATUSES = ['live', 'mock'];
@@ -82,6 +91,8 @@
     audioBaseSec: null,
     // 冒頭の sceneNote を出している間は、音声との突き合わせを行わない
     holdUntil: 0,
+    // 直前の tick 時刻。間隔が長い＝背面タブで間引かれた（効果音を遅れて鳴らしてよい）判定に使う
+    lastTickAt: 0,
     tickId: null,
     refreshId: null,
     recheckId: null,
@@ -731,20 +742,26 @@
    * **鳴るはずの効果音が丸ごと消えていた**（セリフだけが進む）。
    * 会話の行は飛ばしてよいが、効果音は `SFX_LATE_SKIP_MS` までは遅れても鳴らす。
    *
+   * ただし「音声とのズレを合わせ直した」とき（入店直後・休止明け・再入店で
+   * 再生位置へ寄せた瞬間）は、間引きではなく飛ばしたことになるため、
+   * 遅れた効果音を**鳴らさない**（突然ブツッと鳴り出すのを防ぐ）。
+   * `allowLateSfx` は tick の間隔が空いた（＝間引きされた）ときだけ true になる。
+   *
    * @param {Array} events イベント列
    * @param {number[]} baseMs 各イベントの予定時刻（字幕開始からのミリ秒）
    * @param {number} index 現在の添字
    * @param {number} posMs 経過ミリ秒
+   * @param {boolean} [allowLateSfx] 遅れた効果音を鳴らしてよいか（間引き時のみ true）
    * @returns {number} 次に表示するイベントの添字
    */
-  function nextIndexAfterGap(events, baseMs, index, posMs) {
+  function nextIndexAfterGap(events, baseMs, index, posMs, allowLateSfx = true) {
     let next = index;
     while (next + 1 < events.length) {
       const following = baseMs[next + 1] || 0;
       if (following > posMs - CATCHUP_GRACE_MS) break; // 次のイベントはまだ先 → 今のを出す
       const current = events[next];
       const late = posMs - (baseMs[next] || 0);
-      if (current && current.type === 'sfx' && late <= SFX_LATE_SKIP_MS) break; // 効果音は鳴らす
+      if (current && current.type === 'sfx' && allowLateSfx && late <= SFX_LATE_SKIP_MS) break; // 効果音は鳴らす
       next += 1;
     }
     return next;
@@ -773,14 +790,20 @@
     if (!state.seated || state.paused || state.suspended) return;
     if (!state.events || !state.events.length) return;
 
-    let posMs = state.posMs + (Date.now() - state.posMarkAt);
+    // 直前の tick から間が空いている＝背面タブで setInterval が間引かれた。
+    // そのときだけ「遅れた効果音」を鳴らしてよい（音声との合わせ直しで飛ばした分は鳴らさない）
+    const now = Date.now();
+    const tickGapMs = state.lastTickAt ? now - state.lastTickAt : TICK_INTERVAL_MS;
+    state.lastTickAt = now;
+
+    let posMs = state.posMs + (now - state.posMarkAt);
 
     // 音声が進んでいるなら、その位置を正とする（冒頭の待ち時間で生じたズレもここで吸収）
-    const audioPosMs = Date.now() < state.holdUntil ? null : audioSchedulePosMs();
+    const audioPosMs = now < state.holdUntil ? null : audioSchedulePosMs();
     if (audioPosMs !== null && Math.abs(audioPosMs - posMs) > AUDIO_DRIFT_TOLERANCE_MS) {
       posMs = audioPosMs;
       state.posMs = audioPosMs;
-      state.posMarkAt = Date.now();
+      state.posMarkAt = now;
     }
 
     // 枠のイベントを使い切った: 同じ会話を繰り返さず、枠が変わるのを静かに待つ
@@ -792,7 +815,8 @@
 
     // 取りこぼしたイベントは飛ばす（復帰時に効果音がまとめて鳴るのを防ぐ）。
     // 効果音は遅れても鳴らす（背面タブで間引かれた tick でも消えない）→ nextIndexAfterGap
-    state.currentIndex = nextIndexAfterGap(state.events, state.baseMs, state.currentIndex, posMs);
+    const allowLateSfx = tickGapMs > SFX_THROTTLE_GAP_MS;
+    state.currentIndex = nextIndexAfterGap(state.events, state.baseMs, state.currentIndex, posMs, allowLateSfx);
 
     if (posMs < (state.baseMs[state.currentIndex] || 0)) return;
 
@@ -825,6 +849,7 @@
     state.posMs = -holdMs;
     state.posMarkAt = Date.now();
     state.holdUntil = holdMs > 0 ? Date.now() + holdMs : 0;
+    state.lastTickAt = 0; // 最初の tick は「間引きなし」として扱う
     startTicker();
   }
 
@@ -835,6 +860,7 @@
     state.posMs = 0;
     state.posMarkAt = 0;
     state.holdUntil = 0;
+    state.lastTickAt = 0;
   }
 
   /** 字幕・音声の一時停止／再開（経過位置を保ったまま再開する） */
@@ -851,6 +877,7 @@
     } else {
       state.posMarkAt = Date.now();
       state.holdUntil = 0;
+      state.lastTickAt = 0; // 再開直後は「間引きなし」として扱う（溜まった効果音を鳴らさない）
       // 再開時は音声の位置へ合わせ直す（停止中に読み込みが進んでいてもズレない）
       const audioPosMs = audioSchedulePosMs();
       if (audioPosMs !== null) state.posMs = audioPosMs;
@@ -1125,17 +1152,37 @@
     }
 
     // 会話トラック（生成音声）を先に差し込むと 2.8 秒でそのままフェードインできる
-    audio.setAmbienceSource(currentPayload.ambienceUrl || null);
-    audio.setDialogueSource(currentPayload.audioUrl, currentPayload.startOffsetSec || 0);
+    const primed = currentPayload;
+    audio.setAmbienceSource(primed.ambienceUrl || null);
+    audio.setDialogueSource(primed.audioUrl, primed.startOffsetSec || 0);
+
+    // 途中入店では、開店待ち画面にいた時間のぶん枠が進んでいる。
+    // 古い startOffsetSec のまま字幕を始めると、音声だけ前の位置のまま残るので、
+    // 入店演出（2.8 秒）の裏で /api/current を取り直してから始める。
+    const refreshed = refreshPayloadDuringEntrance();
 
     // 0.0s ドアが開く → 0.4s ベル → 0.6s 環境音 → 1.8s ドアが閉まる → 2.8s 会話
     const entranceDone = audio.playEntrance();
 
     // 入店演出の尺に合わせて字幕（疑似ライブ）を開始する
-    entranceDone.then(() => {
+    Promise.all([entranceDone, refreshed]).then(([, fresh]) => {
       if (!state.seated) return;
-      startStream(currentPayload);
+      // 取り直した結果が停止中（メンテナンス・休止）なら、音を出さずに告知へ切り替える
+      if (fresh && !isPlayable(fresh)) {
+        suspendForNotice(fresh);
+        return;
+      }
+      startStream(fresh && isPlayable(fresh) ? fresh : primed);
     });
+  }
+
+  /**
+   * 入店演出の裏で最新の枠情報を取り直す（演出を待たせない）。
+   * 失敗・応答なしは null（呼び出し側は入店前に持っていた枠情報を使う）。
+   */
+  function refreshPayloadDuringEntrance() {
+    const timeout = new Promise((resolve) => setTimeout(() => resolve(null), ENTRANCE_REFRESH_TIMEOUT_MS));
+    return Promise.race([fetchCurrentStream().catch(() => null), timeout]);
   }
 
   function leaveSeat() {

@@ -39,7 +39,7 @@ kikimimi/
 │   ├── check_clock.mjs           # 画面の時計が JST 固定か（端末 TZ 非依存か）を検証＝npm run check:clock
 │   ├── check_media_headers.mjs   # /api/media のヘッダ契約（音声に 304 を返さない）＝npm run check:media
 │   ├── check_sfx_map.mjs         # 効果音のキー・音源・生成契約・プロンプトの一致＝npm run check:sfxmap
-│   ├── check_sfx_playback.mjs    # 合成キー（coffee_brew）・旧キー・アンロック競合＝npm run check:sfx
+│   ├── check_sfx_playback.mjs    # 合成キー（coffee_brew）・旧キー・アンロック競合・途中入店のシーク＝npm run check:sfx
 │   ├── check_schedule.mjs        # 字幕・効果音の進行（背面タブでの取りこぼし）＝npm run check:schedule
 │   ├── check_timeline.py         # 実測長での t 引き直し・速さ/会話量の判定を検証＝npm run check:timeline
 │   ├── r2_lifecycle.py         # R2 の自動削除ルール（容量対策）の確認・適用
@@ -76,7 +76,8 @@ npm run sfx:normalize -- --only cup_put chair_pull
 |---|---|---|
 | 字幕に `* 椅子を引く音 *` は出るが音がしない | `sound` のキーが `SFX_FILES` に無い／音源が 404 | 未定義キーは `console.warn`（`[kiki-mimi] 効果音を読み込めませんでした: …`）で分かる。`npm run check:sfxmap` がキーと音源の突き合わせを検証 |
 | 入店直後のドア音が鳴らないことがある | `unlock()`（自動再生の解除）の後片付けが、同じタップで始まった再生を止めていた | 音源ごとの世代番号（`_playTokens`）で、本物の再生が始まっていたら後片付けしない（`npm run check:sfx`） |
-| 背面タブ（別アプリを見ている間）だけ効果音が減る | ブラウザが `setInterval` を 1 秒〜1 分に間引き、その飛んだ分をまとめて捨てていた（効果音はセリフの 0.45 秒前にある） | 効果音は 3 秒まで遅れても鳴らし、それ以上遅れた分だけ捨てる（`nextIndexAfterGap` / `npm run check:schedule`） |
+| 背面タブ（別アプリを見ている間）だけ効果音が減る | ブラウザが `setInterval` を 1 秒〜1 分に間引き、その飛んだ分をまとめて捨てていた（効果音はセリフの 0.45 秒前にある） | 効果音は 3 秒まで遅れても鳴らし、それ以上遅れた分だけ捨てる（`nextIndexAfterGap` / `npm run check:schedule`）。ただし tick が間引かれたときだけで、音声へ寄せ直して位置が飛んだ直後は鳴らさない（`SFX_THROTTLE_GAP_MS`） |
+| 途中入店・再入店で字幕と音声がずれる／効果音が突然鳴る | 同じ枠の音声を「読み込み済み」と判断してシークし直さず、字幕の基準（`startOffsetSec`）だけが進んでいた（席を立っていた時間・開店待ちの時間・休止明けのぶん） | `setDialogueSource()` は同じ URL でも基準が 1 秒以上進んでいればシークし直す（`DIALOGUE_RESYNC_TOLERANCE_SEC`）。入店時は入店演出の裏で `/api/current` を取り直してから字幕を始める（`npm run check:sfx`） |
 | 特定の効果音がいつまでも出てこない | シナリオが同じ音（`cup_put` 等）に偏っている | プロンプトで動作音の分散を指示し、`validate_meta.py` が偏り・密度・背景の淹れる音の有無を警告 |
 
 ## シナリオ JSON の検証

@@ -76,6 +76,12 @@
     cup_clink: 'espresso_machine',
   };
 
+  // 会話トラックの再生位置を合わせ直す許容差（秒）。
+  // 同じ枠の音声でも、途中入店・休止明け・再入店では「枠内の経過秒」が進む。
+  // シークし直さないと、字幕の基準（startOffsetSec）と実際の再生位置が
+  // その差だけずれたまま最後まで戻らない（字幕だけ先に進む）。
+  const DIALOGUE_RESYNC_TOLERANCE_SEC = 1;
+
   // 効果音の音量倍率（環境音スライダーの実音量に対する掛け率）
   // 素材ごとの実測ラウドネス差（-20〜-30 LUFS）を打ち消して体感音量を揃えている。
   // 0.5〜0.9 秒の「置く・めくる」系は、会話（voiceGain 0.8）に埋もれないよう
@@ -298,33 +304,51 @@
 
     /**
      * 会話トラック（audio/{slot}.mp3）を差し込む。
+     *
+     * 同じ枠の音声でも `offsetSeconds` が進んでいればシークし直す。
+     * 途中入店（開店待ち画面にいた時間）・休止明け・再入店では「枠内の経過秒」が
+     * 進むため、ここで合わせ直さないと **字幕だけが先に進み、会話音声は
+     * 前の位置のまま** になる（`app.js` は `currentTime - startOffsetSec` を
+     * 字幕の基準にするので、その差がそのまま最後まで残る）。
+     *
      * @param {string} url
      * @param {number} [offsetSeconds] 疑似ライブ同期用のシーク位置
      */
     setDialogueSource(url, offsetSeconds) {
       if (!url) return;
-      if (this._dialogueUrl === url) return; // 同じ枠の音声（読み込み済み）
 
       const offset = typeof offsetSeconds === 'number' && offsetSeconds > 0 ? offsetSeconds : 0;
+      const sameUrl = this._dialogueUrl === url;
+
       this._dialogueUrl = url;
       this._dialogueOffset = offset;
       this._dialogueRetry = 0;
       this._dialogueGaveUp = false;
 
+      if (sameUrl) {
+        // 準備済みの音声。基準が進んでいる（＝途中入店・休止明け・再入店）ときだけ合わせ直す
+        const drift = Math.abs(this.dialogue.currentTime - offset);
+        if (offset > 0 && drift > DIALOGUE_RESYNC_TOLERANCE_SEC) this._seekDialogue(offset);
+        return;
+      }
+
       this.dialogue.preload = 'auto';
       this.dialogue.src = url;
 
-      if (offset > 0) {
-        const seek = () => {
-          try {
-            this.dialogue.currentTime = offset;
-          } catch (err) {
-            /* シーク不可の場合は先頭から再生 */
-          }
-        };
-        if (this.dialogue.readyState >= 1) seek();
-        else this.dialogue.addEventListener('loadedmetadata', seek, { once: true });
-      }
+      if (offset > 0) this._seekDialogue(offset);
+    }
+
+    /** 会話トラックを指定秒へシークする（メタデータ待ちの場合は読み込み後に実行） */
+    _seekDialogue(offset) {
+      const seek = () => {
+        try {
+          this.dialogue.currentTime = offset;
+        } catch (err) {
+          /* シーク不可の場合は先頭から再生 */
+        }
+      };
+      if (this.dialogue.readyState >= 1) seek();
+      else this.dialogue.addEventListener('loadedmetadata', seek, { once: true });
     }
 
     /**
