@@ -21,6 +21,9 @@ class FakeAudio extends EventTarget {
     this.loop = false;
     this.preload = 'auto';
     this.readyState = 0;
+    // 実機の <audio> と同じく、終端では ended になり duration が入る
+    this.duration = NaN;
+    this.ended = false;
     this.playCalls = 0;
   }
 
@@ -124,6 +127,43 @@ const pausedPlayCalls = engine.dialogue.playCalls;
 engine.setDialogueSource('https://kikimimi.lifewarelab.com/api/media/audio/2026-12-07T09:00.mp3', 0);
 engine.dialogue.dispatchEvent(new Event('error'));
 check('停止中は読み直すが再生はしない', engine.dialogue.playCalls === pausedPlayCalls, `playCalls=${engine.dialogue.playCalls}`);
+
+// ---- 枠の終わり際のループ対策（2026-12） -------------------------------
+// 1) 同じ枠の音声を、古い startOffsetSec で「大きく巻き戻す」シークは無視する
+//    （そのまま実行すると同じ会話がもう一度流れる）
+engine.state.paused = false;
+const URL_LATE = 'https://kikimimi.lifewarelab.com/api/media/audio/2026-12-07T10:00.mp3';
+engine.setDialogueSource(URL_LATE, 300); // 途中入店（前方シーク）
+engine.dialogue.readyState = 4; // 読み込み完了・シーク可能
+engine.dialogue.duration = 3600;
+engine.dialogue.currentTime = 300;
+engine.dialogue.paused = false;
+
+engine.setDialogueSource(URL_LATE, 120); // 古い情報（2 分前）で上書きされた
+check(
+  '大きく巻き戻すシークは無視する（会話のループ防止）',
+  Math.abs(engine.dialogue.currentTime - 300) < 0.001,
+  engine.dialogue.currentTime
+);
+
+engine.setDialogueSource(URL_LATE, 900); // 前方（＝時間が進んだ）は合わせ直す
+check(
+  '前方へのシークは合わせ直す',
+  Math.abs(engine.dialogue.currentTime - 900) < 0.001,
+  engine.dialogue.currentTime
+);
+
+// 2) 終端では play() しない（ブラウザは ended の要素を先頭から鳴らし直す）
+engine.dialogue.currentTime = 3599.9;
+engine.dialogue.ended = true;
+engine.dialogue.paused = true;
+const beforeEndPlayCalls = engine.dialogue.playCalls;
+engine.resumeTracks(600);
+check(
+  '終端では鳴らし直さない（会話のループ防止）',
+  engine.dialogue.playCalls === beforeEndPlayCalls,
+  `playCalls=${engine.dialogue.playCalls}`
+);
 
 console.warn = realWarn;
 console.log(failed === 0 ? '\nALL OK' : `\nFAILED ${failed}`);

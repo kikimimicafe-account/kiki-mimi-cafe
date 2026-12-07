@@ -86,6 +86,12 @@
   // その差だけずれたまま最後まで戻らない（字幕だけ先に進む）。
   const DIALOGUE_RESYNC_TOLERANCE_SEC = 1;
 
+  // 同じ枠の音声で「後ろへ巻き戻す」シークを許す上限（秒）。
+  // 枠の終わり際に `/api/current` の取得が前後すると、古い `startOffsetSec` で
+  // 数分前へ巻き戻り、**同じ会話がもう一度流れる**（ループして聞こえる）。
+  // 前方へのシーク（途中入店・休止明け・再入店）は常に許す。
+  const DIALOGUE_REWIND_GUARD_SEC = 30;
+
   // 効果音の音量倍率（環境音スライダーの実音量に対する掛け率）
   // 素材ごとの実測ラウドネス差（-20〜-30 LUFS）を打ち消して体感音量を揃えている。
   // 0.5〜0.9 秒の「置く・めくる」系は、会話（voiceGain 0.8）に埋もれないよう
@@ -349,8 +355,14 @@
 
       if (sameUrl) {
         // 準備済みの音声。基準が進んでいる（＝途中入店・休止明け・再入店）ときだけ合わせ直す
-        const drift = Math.abs(this.dialogue.currentTime - offset);
-        if (offset > 0 && drift > DIALOGUE_RESYNC_TOLERANCE_SEC) this._seekDialogue(offset);
+        const current = this.dialogue.currentTime || 0;
+        const drift = Math.abs(current - offset);
+        // 大きく後ろへ戻すシークは、古い枠の情報で上書きされた可能性が高いので無視する
+        // （そのまま実行すると同じ会話がもう一度流れ、ループして聞こえる）
+        const rewinding = offset < current - DIALOGUE_REWIND_GUARD_SEC;
+        if (offset > 0 && drift > DIALOGUE_RESYNC_TOLERANCE_SEC && !rewinding) {
+          this._seekDialogue(offset);
+        }
         return;
       }
 
@@ -421,6 +433,7 @@
       if (!this.state.seated || this.state.paused) return;
       if (!this.state.voiceEnabled || !this._entranceDone) return;
       if (!this.dialogue.paused) return;
+      if (this._dialogueAtEnd()) return; // 終端で鳴らし直すと先頭へ戻る（ループ）
       this.dialogue.volume = 0;
       const started = this.dialogue.play();
       if (started && typeof started.catch === 'function') started.catch(() => {});
@@ -635,6 +648,9 @@
     _startDialogue(fadeMs) {
       if (!this.state.seated || !this.state.voiceEnabled || this.state.paused) return;
       if (!this.dialogue.getAttribute('src')) return; // 生成音声が未設定（モック動作）
+      // 終端で play() するとブラウザは**先頭から鳴らし直す**（同じ会話がループする）。
+      // 枠の最後は音声が尽きているので、何も鳴らさずに字幕だけ待たせる。
+      if (this._dialogueAtEnd()) return;
       if (this.dialogue.paused) {
         this.dialogue.volume = 0;
         const started = this.dialogue.play();
@@ -642,6 +658,22 @@
       }
       this._fade(this.dialogue, this.voiceGain, fadeMs);
     }
+
+    /**
+     * 会話トラックが終端（＝鳴らすものが残っていない）に居るか。
+     *
+     * `ended` の要素に `play()` すると、ブラウザは再生位置を先頭へ戻して鳴らし直す。
+     * 枠の終わり際に「鳴らし直し」が走ると、会話が最初からもう一度流れて
+     * ループしたように聞こえるため、呼び出し側で止める。
+     */
+    _dialogueAtEnd() {
+      const el = this.dialogue;
+      if (el.ended) return true;
+      const duration = Number(el.duration);
+      if (!Number.isFinite(duration) || duration <= 0) return false;
+      return Number(el.currentTime) >= duration - 0.35;
+    }
+
 
     _playOneShot(name) {
       const audio = this.sfx[name];
