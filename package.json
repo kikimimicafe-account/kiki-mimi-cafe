@@ -10,6 +10,7 @@
     "config:sync": "python scripts/sync_wrangler.py",
     "config:check": "python scripts/sync_wrangler.py --check",
     "pages:build": "python scripts/gen_pages.py",
+    "assets:stamp": "python scripts/asset_versions.py",
     "icons:build": "node scripts/build_icons.mjs",
     "check:clock": "node scripts/check_clock.mjs",
     "check:audio": "node scripts/check_audio_recovery.mjs",
@@ -25,6 +26,7 @@
     "readings:export": "python scripts/audit_readings.py --export-dict",
     "check:generate": "python scripts/check_generate_resilience.py",
     "check:timeline": "python scripts/check_timeline.py",
+    "check:assets": "python scripts/asset_versions.py --check",
     "sfx:normalize": "python scripts/normalize_sfx.py",
     "r2:lifecycle": "python scripts/r2_lifecycle.py --check",
     "r2:lifecycle:apply": "python scripts/r2_lifecycle.py --apply",
@@ -36,8 +38,8 @@
     "db:seed:local": "python scripts/sync_wrangler.py && wrangler d1 execute kiki-mimi --local --file=./seed/seed.sql",
     "db:seed:remote": "python scripts/sync_wrangler.py --require-id && wrangler d1 execute kiki-mimi --remote --file=./seed/seed.sql",
     "pages:project:create": "wrangler pages project create kiki-mimi-cafe --production-branch=main",
-    "pages:deploy:closed": "python scripts/sync_wrangler.py --require-id && wrangler pages deploy ./public --project-name kiki-mimi-cafe --branch=closed-test --commit-dirty=true",
-    "pages:deploy:prod": "python scripts/sync_wrangler.py --require-id && wrangler pages deploy ./public --project-name kiki-mimi-cafe --branch=main --commit-dirty=true"
+    "pages:deploy:closed": "python scripts/asset_versions.py && python scripts/sync_wrangler.py --require-id && wrangler pages deploy ./public --project-name kiki-mimi-cafe --branch=closed-test --commit-dirty=true",
+    "pages:deploy:prod": "python scripts/asset_versions.py && python scripts/sync_wrangler.py --require-id && wrangler pages deploy ./public --project-name kiki-mimi-cafe --branch=main --commit-dirty=true"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261203.1",

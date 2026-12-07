@@ -2,7 +2,10 @@
 # Cloudflare Pages の静的配信ヘッダ
 # ------------------------------------------------------------
 # * 効果音・画像は内容が変わらない前提でキャッシュを長めに取る
-# * HTML / JS はキャッシュ指定をせず、常に最新を返す
+# * 指定の無いファイルは Pages 既定の `max-age=14400, must-revalidate`（4時間）に
+#   なる。つまり **JS も 4 時間そのまま使われる**ため、デプロイ直後に
+#   「HTML は新しいのに JS だけ古い」画面が起きる。JS は毎回再検証させ、
+#   参照 URL 側にも内容ハッシュ（`?v=…` / `npm run assets:stamp`）を付ける
 # * noindex はホスト判定つきで functions/_middleware.ts が担当
 # ============================================================
 
@@ -11,6 +14,10 @@
 
 /sounds/*
   Cache-Control: public, max-age=86400
+
+# 画面の挙動を持つ JS は常に最新を取り直す（4 時間のキャッシュを掴ませない）
+/js/*
+  Cache-Control: public, max-age=0, must-revalidate
 
 /favicon.ico
   Cache-Control: public, max-age=86400

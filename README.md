@@ -36,6 +36,7 @@ kikimimi/
 ├── scripts/
 │   ├── generate.py             # 1枠の生成（Gemini → VOICEVOX → R2/D1）。--rebuild で音声復元
 │   ├── gen_pages.py            # about / terms / privacy / disclaimer の生成
+│   ├── asset_versions.py       # HTML が読む JS に内容ハッシュ ?v= を付ける＝npm run assets:stamp
 │   ├── check_audio_recovery.mjs  # メディアエラーからの復旧（位置復元・リトライ上限）＝npm run check:audio
 │   ├── check_clock.mjs           # 画面の時計が JST 固定か（端末 TZ 非依存か）を検証＝npm run check:clock
 │   ├── check_layout.mjs          # 字幕と「隣のテーブル」の位置（点灯と現在行を近づける）＝npm run check:layout
@@ -488,6 +489,29 @@ npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote 
 > デプロイ直後は、ブラウザや CDN が以前の `ETag` を掴んでいる間だけ同じ症状が
 > 残ることがあります（CDN の TTL は最大 4 時間）。その間は上記の読み直しが効きます。
 
+## 画面の JS のキャッシュ（`?v=` を付ける理由）
+
+`public/_headers` で指定していないファイルには、Cloudflare Pages の既定で
+`Cache-Control: public, max-age=14400, must-revalidate`（4時間）が付きます。
+`must-revalidate` は「期限内なら**再検証せず**キャッシュを使ってよい」という意味なので、
+**デプロイ直後でもブラウザは最大 4 時間ぶん古い JS を使い続けます**。HTML は
+`max-age=0` で毎回取り直されるため、「HTML は新しいのに JS だけ古い」画面が起きます。
+
+実際にこれで「隣のテーブルはヘッダー直下へ移ったのに、字幕の履歴だけ以前の
+底上げ（下から積み上がる）表示のまま」という食い違いが出ました。対策は 2 つです。
+
+- `public/_headers` で `/js/*` を `Cache-Control: public, max-age=0, must-revalidate` にする
+- `scripts/asset_versions.py` が `public/*.html` の `./js/*.js` 参照に
+  `?v=<内容ハッシュ8桁>` を付ける（JS が変われば URL も変わる＝必ず取り直される）
+
+`?v=` は `npm run pages:build`（`gen_pages.py` の最後）と `npm run pages:deploy:*` でも
+自動で更新されます。JS を直したら手元で 1 回走らせ、`?v=` の差分も一緒にコミットします。
+
+```bash
+npm run assets:stamp         # public/*.html の ?v= を更新
+npm run check:assets         # 最新か（古ければ 1 で終了）
+```
+
 ## セットアップ
 
 ```bash
@@ -835,8 +859,12 @@ curl -s  https://closed-test.kiki-mimi-cafe.pages.dev/robots.txt
 **本番公開時の手順**
 
 ```bash
-npm run pages:deploy:prod      # branch=main → 本番デプロイ
+npm run pages:deploy:prod      # 中で assets:stamp → branch=main へ本番デプロイ
 ```
+
+> デプロイのたびに `scripts/asset_versions.py` が走り、`public/*.html` の `?v=` を
+> 最新の内容ハッシュへ更新します（古い JS を掴ませないため。詳細は
+> 「画面の JS のキャッシュ（`?v=` を付ける理由）」）。
 
 1. Pages のカスタムドメインに `kikimimi.lifewarelab.com` を追加（DNS は同アカウントの `lifewarelab.com` ゾーン）
 2. `PRODUCTION_HOST` が実際のドメインと一致していることを確認（一致しないと本番でも noindex になる）
@@ -896,7 +924,8 @@ npm run icons:build   # = node scripts/build_icons.mjs（sharp を使用）
   <link rel="manifest" href="/site.webmanifest">
   <meta name="theme-color" content="#18120D">
   ```
-- キャッシュは `public/_headers` で指定（`/favicon.ico`・`/apple-touch-icon.png`・`/img/*` は 24 時間、`/site.webmanifest` は 1 時間＋`application/manifest+json`）
+- キャッシュは `public/_headers` で指定（`/favicon.ico`・`/apple-touch-icon.png`・`/img/*` は 24 時間、`/site.webmanifest` は 1 時間＋`application/manifest+json`、`/js/*` は `max-age=0, must-revalidate`＝毎回再検証）
+- JS は参照 URL に内容ハッシュ（`?v=…`）を付ける（`npm run assets:stamp` / `gen_pages.py` / デプロイ時に自動更新）。理由は「画面の JS のキャッシュ（`?v=` を付ける理由）」を参照
 - アイコンを差し替えるときは元ファイルを置き換えて `npm run icons:build` → `git status` で `public/` の生成物を確認 → コミット（生成物もリポジトリに含めます）
 
 ## アクセス解析（Google Analytics 4）

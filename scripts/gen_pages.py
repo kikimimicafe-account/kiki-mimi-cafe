@@ -14,6 +14,8 @@
 from pathlib import Path
 from textwrap import indent
 
+from asset_versions import stamp_dir
+
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "public"
 
@@ -628,6 +630,11 @@ page(
     sections=disclaimer_sections,
     active="disclaimer.html",
 )
+
+# 生成した HTML が参照する JS にも内容ハッシュ（?v=）を付ける。
+# テンプレートは素の `./js/analytics.js` を書くので、書き出したあとに揃える。
+for changed in stamp_dir(OUT):
+    print(f"stamped {changed.relative_to(ROOT)}")
 
 
 
