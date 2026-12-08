@@ -103,8 +103,10 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     TIME_OF_DAY_TOPICS,
     apply_readings,
     brand_name_findings,
+    ensure_switch_pauses,
     exit_resume_findings,
     farewell_greeting_findings,
+    group_segment_findings,
     group_swap_findings,
     is_ambience_se,
     is_pause_text,
@@ -121,6 +123,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     sfx_fit_finding,
     sfx_fit_label,
     strip_scene_annotations,
+    switch_pause_findings,
     tail_pause_findings,
     topic_concentration,
     topic_slot_findings,
@@ -1498,10 +1501,11 @@ def plan_hint(duration: float, phone: bool = False) -> str:
         "- 人数は固定しない。途中で席に加わる／先に帰るのは可。"
         "その場合は `lines[].present` を変えた行で更新し、加わった最初の発話の前に着席/入店の音、"
         "抜ける最後の発話の後に椅子の音を置く（全員退店は最後だけ）。",
-        "- 1 時間を 8〜10 分の小話 5〜6 本で組む（1 本＝1 話題）。1 つの話題を 12 分以上"
+        "- 1 時間を 6〜8 分の小話 7〜9 本で組む（1 本＝1 話題）。1 つの話題を 10 分以上"
         "引っぱらない（間延びとネタ切れの予防。短く着地させて次へ移る）。"
         "小話の切り替えでは「……。」を 2〜3 行挟み、間を置いてから次の話題に入る。",
-        "- 席の組を丸ごと入れ替えるのは 1 枠に 2 回まで（＝回転を上げる）。"
+        "- 席の組を丸ごと入れ替えるのは 1 枠に 2〜3 回（15〜25 分ごと＝回転を上げる）。"
+        "同じ組が 20 分を超えて居続けない（中盤の間延びとネタ切れの合図）。"
         "入れ替える前に同じやり取りをループさせない（直前 5 分で同じ話を繰り返したら、"
         "それはもう交代の合図）。全員が退店するのは枠の最後の 1 回だけ。"
         "新しい組は到着から始める（入店の音 → 着席 → 注文か挨拶の一言 → 本題）。"
@@ -1908,6 +1912,27 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             f"[WARN] topic_switch={first['term']} lines={int(first['lines'])}"
             f" per_hour={float(first['per_hour']):.1f}"
             "（話題の入り方を変える）"
+        )
+
+    # 話題・席の組が変わるところに「間」が無い（唐突な切り替え）
+    beats = switch_pause_findings(lines, meta.get("se") or [])
+    if beats:
+        first = beats[0]
+        kind = "組の入れ替え" if first.get("kind") == "group" else "話題の切り替え"
+        print(
+            f"[WARN] switch_pause={len(beats)}（t={to_float(first.get('t'), 0.0):.0f} の"
+            f"{kind}の前に「……。」が {int(first['pauses'])} 行だけ）"
+            "。切り替えの前は「……。」だけの行を 2〜3 行置く"
+        )
+
+    # 同じ組が居続ける時間が長すぎないか（回転率の低下＝中盤の間延び）
+    segments = group_segment_findings(lines)
+    if segments:
+        first = segments[0]
+        print(
+            f"[WARN] group_segment={int(first['sec'])}秒"
+            f"（t={to_float(first.get('t'), 0.0):.0f} から同じ組が居続けています）"
+            "。1 組の連続は 20 分までにして、椅子・入店の音を挟んで組を入れ替える"
         )
 
     # 行間（無言）が長すぎないか（「喋る→数分黙る」の山）。
@@ -3445,11 +3470,13 @@ def coverage_hint(audit: dict, min_lines: int, duration: float) -> str:
 
 
 def clean_dialogue_lines(lines: list[dict], duration: float) -> list[dict]:
-    """括弧書きの演出・読み・笑いを落とし、「……」の連続を 1 行にまとめる。
+    """括弧書きの演出・読み・笑いを落とし、「……」の連続を 3 行までに削る。
 
     LLM は `（ドアが開く）` のような演出や `積読（つんどく）` の読みを
     セリフ欄へ書き、TTS がそのまま読むことがある。字幕にも出したくないため、
     正規化の時点で両方から落とす（`synth_line` でも二重に落とす）。
+    「……」だけの行は話題の切り替えで 2〜3 行続けて使うので 1 行にはまとめない
+    （`MAX_CONSECUTIVE_PAUSES` 行を超えた分だけ落とす）。
     """
     cleaned: list[dict] = []
     for line in sorted(lines, key=lambda item: to_float(item.get("t"), 0.0)):
@@ -3922,6 +3949,9 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
             item.pop("label", None)
     # 人数（present）を全行へ配ってから退店まわりを見る（顔ぶれの比較に使う）
     lines = apply_present_timeline(lines, cast_ids)
+    # 話題・席の組が変わるところに「間」が無ければ「……。」を差し込む
+    # （2026-12-08 の試聴: 同じ組のまま話題がいきなり変わり「唐突」に聞こえた）。
+    lines, switch_pauses = ensure_switch_pauses(lines, se)
     se, sfx_fixed, sfx_silent = repair_sfx_fit(lines, se, duration)
     lines, se, repaired_exit = repair_exit_flow(lines, se, duration)
     se, cue_moves = align_sfx_cues(lines, se, duration)
@@ -3932,6 +3962,11 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
             f"[INFO] scenario repair sfx_fit={sfx_fixed} sfx_silent={sfx_silent} "
             f"exit_flow={repaired_exit} sfx_cue={cue_moves} tail_pause={tail_pauses} "
             f"sfx_label={labels_fixed}"
+        )
+    if switch_pauses:
+        print(
+            f"[INFO] scenario repair switch_pause={switch_pauses}"
+            "（切り替えの前に「……。」を差し込みました）"
         )
 
     lines, se, spread_scale = spread_timeline(lines, se, duration)

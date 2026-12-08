@@ -51,6 +51,7 @@ from scenario_quality import (  # noqa: E402
     exit_linger_findings,
     exit_resume_findings,
     farewell_greeting_findings,
+    group_segment_findings,
     group_swap_findings,
     is_ambience_se,
     is_pause_text,
@@ -64,6 +65,7 @@ from scenario_quality import (  # noqa: E402
     season_term_count,
     sfx_fit_finding,
     sfx_label_findings,
+    switch_pause_findings,
     tail_pause_findings,
     topic_concentration,
     topic_slot_findings,
@@ -904,6 +906,27 @@ def main() -> int:
         warnings.append(
             f"話題の切り替えが定型句に寄っています（{detail}）。"
             "相手の発言・効果音・目の前の物から入る切り替えも混ぜる"
+        )
+
+    # --- 話題・組の切り替えの直前に「間」が無い（唐突な切り替え）--------
+    beats = switch_pause_findings(
+        [line for line in lines if isinstance(line, dict)], se_items
+    )
+    if beats:
+        first = beats[0]
+        kind = "組の入れ替え" if first.get("kind") == "group" else "話題の切り替え"
+        warnings.append(
+            f"t={float(first['t']):.0f} の{kind}の前に「……」が {int(first['pauses'])} 行しかありません"
+            f"（同種 {len(beats)} か所）。切り替えの前は「……。」だけの行を 2〜3 行置く"
+        )
+
+    # --- 同じ組が居続ける（席の回転率）----------------------------------
+    segments = group_segment_findings([line for line in lines if isinstance(line, dict)])
+    if segments:
+        first = segments[0]
+        warnings.append(
+            f"t={float(first['t']):.0f} から同じ組が {int(first['sec']) // 60} 分居続けています。"
+            "組の入れ替えは 1 枠 2〜3 回（15〜25 分ごと）にし、20 分を超えたら椅子・入店の音で交代する"
         )
 
     # --- 行間（無言）が長すぎないか -------------------------------------

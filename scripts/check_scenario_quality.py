@@ -17,10 +17,13 @@ from scenario_quality import (
     brand_name_findings,
     contact_findings,
     door_pair_findings,
+    ensure_switch_pauses,
     exit_linger_findings,
     exit_resume_findings,
     farewell_greeting_findings,
+    group_segment_findings,
     group_swap_findings,
+    is_pause_text,
     long_gap_findings,
     merge_readings,
     most_similar_scene_note,
@@ -38,6 +41,7 @@ from scenario_quality import (
     sfx_cue,
     sfx_fit_finding,
     sfx_label_findings,
+    switch_pause_findings,
     tail_pause_findings,
     topic_concentration,
     topic_slot_findings,
@@ -254,6 +258,12 @@ check(
     apply_readings("席が空いちゃったね。", DEFAULT_READINGS),
     "席が空いちゃったね。",
 )
+# 「ごちそうさました」は縮約形（ごちそうさまでした）。読みが揺れるので形ごと固定する。
+check(
+    "readings ごちそうさました",
+    apply_readings("ごちそうさました、美味しかったね。", DEFAULT_READINGS),
+    "ゴチソウサマシタ、美味しかったね。",
+)
 
 # 3. 置換の連鎖をしない（A→B, B→C で A が C にならない）
 check(
@@ -377,6 +387,18 @@ check(
     "proofread 無生物の が忘れ",
     [item["kind"] for item in proofread_issues("ペースが忘れたって。")],
     ["grammar"],
+)
+# 「ごちそうさましたかった」は縮約形に「かった」を足した崩れ（2026-12-08 の試聴で実出）。
+# 縮約形そのもの（ごちそうさました）は話し言葉として成立するので拾わない。
+check(
+    "proofread ごちそうさましたかった",
+    [item["kind"] for item in proofread_issues("はい、ごちそうさましたかったですね。")],
+    ["grammar"],
+)
+check(
+    "proofread ごちそうさましたは拾わない",
+    proofread_issues("ごちそうさました、美味しかったね。"),
+    [],
 )
 # 畳語・実在する語は拾わない（誤検知しない）
 for ok_text in (
@@ -914,6 +936,109 @@ check(
 check(
     "brand 架空の店名は拾わない",
     brand_name_findings([{"t": 0.0, "text": "隣の喫茶店、レシピアプリの話だった。"}]),
+    [],
+)
+
+# 21. 話題・席の組が変わるところの「間」（2026-12-08 の試聴: 同じ組のまま話題が
+#     いきなり変わると唐突。切り替えの前に「……。」を 2〜3 行置く）
+switch_plain = [
+    {"t": 0.0, "text": "今日は寒いね。"},
+    {"t": 6.0, "text": "手袋してきた。"},
+    {"t": 12.0, "text": "そういえば、昨日さ。"},
+]
+check(
+    "switch_pause 間の無い話題転換を拾う",
+    [(item["kind"], item["pauses"]) for item in switch_pause_findings(switch_plain)],
+    [("topic", 0)],
+)
+switch_paused = [
+    {"t": 0.0, "text": "今日は寒いね。"},
+    {"t": 6.0, "text": "……。"},
+    {"t": 8.0, "text": "……。"},
+    {"t": 10.0, "text": "そういえば、昨日さ。"},
+]
+check("switch_pause 間があれば警告しない", switch_pause_findings(switch_paused), [])
+check(
+    "switch_pause 1 行だけでは足りない",
+    len(
+        switch_pause_findings(
+            [
+                {"t": 0.0, "text": "今日は寒いね。"},
+                {"t": 6.0, "text": "……。"},
+                {"t": 8.0, "text": "そういえば、昨日さ。"},
+            ]
+        )
+    ),
+    1,
+)
+switch_group = [
+    {"t": 0.0, "text": "寒いね。", "present": ["young_man", "young_woman"]},
+    {"t": 6.0, "text": "ね。", "present": ["young_man", "young_woman"]},
+    {"t": 12.0, "text": "お待たせしました。", "present": ["office_lady", "student"]},
+]
+check(
+    "switch_pause 組の入れ替えも拾う",
+    [(item["kind"], item["t"]) for item in switch_pause_findings(switch_group)],
+    [("group", 12.0)],
+)
+check(
+    "switch_pause 効果音があれば代用できる",
+    switch_pause_findings(switch_group, [{"t": 9.0, "sound": "door_bell"}]),
+    [],
+)
+# 自動修復: 間の無い切り替えに「……。」を差し込む（前の行の話者・人数を引き継ぐ）
+fixed_lines, fixed_count = ensure_switch_pauses(switch_group)
+check("switch_pause 自動修復の行数", fixed_count, 2)
+check(
+    "switch_pause 自動修復で警告が消える",
+    switch_pause_findings(fixed_lines), []
+)
+check(
+    "switch_pause 差し込む行は無音の行",
+    [is_pause_text(line["text"]) for line in fixed_lines[2:4]],
+    [True, True],
+)
+check(
+    "switch_pause 人数は前の組を引き継ぐ",
+    fixed_lines[2].get("present"),
+    ["young_man", "young_woman"],
+)
+check(
+    "switch_pause 上限を超えて差し込まない",
+    ensure_switch_pauses(switch_group, limit=1)[1],
+    1,
+)
+
+# 22. 席の回転（同じ組が 20 分を超えて居続けない）
+one_group = [
+    {"t": float(minute * 60), "text": "……。", "present": ["young_man", "young_woman"]}
+    for minute in range(0, 40, 5)
+]
+check(
+    "group_segment 長すぎる組を拾う",
+    [(item["members"], item["sec"]) for item in group_segment_findings(one_group)],
+    [(2, 2100)],
+)
+two_groups = [
+    {"t": 0.0, "text": "……。", "present": ["young_man"]},
+    {"t": 600.0, "text": "……。", "present": ["young_man"]},
+    {"t": 630.0, "text": "……。", "present": ["office_lady"]},
+    {"t": 1200.0, "text": "……。", "present": ["office_lady"]},
+]
+check("group_segment 20 分以内は警告しない", group_segment_findings(two_groups), [])
+check(
+    "group_segment 1 人枠（電話）は回転を求めない",
+    group_segment_findings(
+        [
+            {"t": 0.0, "text": "……。", "present": ["soft_woman"]},
+            {"t": 3000.0, "text": "……。", "present": ["soft_woman"]},
+        ]
+    ),
+    [],
+)
+check(
+    "group_segment 人数が無い枠は判定しない",
+    group_segment_findings([{"t": 0.0, "text": "……。"}, {"t": 3000.0, "text": "……。"}]),
     [],
 )
 

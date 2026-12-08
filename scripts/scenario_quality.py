@@ -249,6 +249,10 @@ DEFAULT_READINGS: dict[str, str] = {
     "盛り上がり": "モリアガリ",
     "お腹空いちゃった": "オナカスイチャッタ",
     "お腹すいちゃった": "オナカスイチャッタ",
+    # 「ごちそうさました」は口語の縮約（ごちそうさまでした）。VOICEVOX は「で」を
+    # 補ったり「さますした」に寄せたりするので、縮約の形ごと固定する
+    # （2026-12-08 の試聴で「ごちそうさました」の読みが揺れた）。
+    "ごちそうさました": "ゴチソウサマシタ",
 }
 
 READINGS_LIMIT = 500
@@ -866,6 +870,11 @@ _GRAMMAR_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         "が忘れ",
     ),
+    # 「ごちそうさましたかった」: 縮約形に「かった」を足した形（正しくは
+    # 「ごちそうさまでした」か「ごちそうさまでしたかった」）。2026-12-08 の試聴で
+    # 実際に 1 行出た。縮約形そのもの（ごちそうさました）は話し言葉として成立する
+    # ため拾わない。
+    (re.compile(r"ごちそうさましたかっ"), "ごちそうさましたかっ"),
 )
 _BRACKET_PAIRS = (("「", "」"), ("『", "』"), ("（", "）"), ("(", ")"))
 _TERMINAL_PUNCT = "、，,"
@@ -1875,6 +1884,218 @@ def topic_switch_findings(
         if count / hours > per_hour_max
     ]
     found.sort(key=lambda item: (-int(item["lines"]), str(item["term"])))
+    return found[:limit]
+
+
+# ---------------------------------------------------------------
+# 話題・席の組が変わるところの「間」
+# ---------------------------------------------------------------
+# 実測（2026-12-08 の試聴）: 同じ組のまま話題だけが切り替わり「唐突」に聞こえた。
+# 生成側の指示（「……。」だけの行を 2〜3 行挟む）はあったが、機械側の検査が無く、
+# 枠ごとに守られたり守られなかったりしていた。切り替えの直前に「間」か
+# 効果音（椅子・カップ・ドア）が無ければ警告する。
+SWITCH_PAUSE_WINDOW_LINES = 3  # 切り替えの直前、何行さかのぼって見るか
+SWITCH_PAUSE_MIN_LINES = 2  # そのうち「間」の行が何行あれば足りるか（生成側の指示は 2〜3 行）
+SWITCH_SFX_BEAT_SEC = 12.0  # 「間」の代わりに鳴っていればよい効果音の範囲（秒）
+# 話題の切り替えとみなす入り方（行頭の定型句）。文中の「そういえば」は相槌の
+# 一部として使われることが多く（実測 728 行中 573 行が文中）、切り替えの合図には
+# ならない。行頭に来たときだけ「新しい話題に入った」と見る。
+SWITCH_LEAD_INS: tuple[str, ...] = (
+    "あ、",
+    "あっ、",
+    "うん、",
+    "ねえ、",
+    "ね、",
+    "えっと、",
+    "えーと、",
+    "はい、",
+    "そして、",
+    "じゃあ、",
+    "あの、",
+    "その、",
+    "いや、",
+)
+
+
+def starts_with_topic_term(text: object) -> bool:
+    """行頭（軽い呼びかけを除く）が話題の切り替え定型句で始まるか。"""
+    body = str(text or "").lstrip(" 　「『（(【*")
+    for lead in SWITCH_LEAD_INS:
+        if body.startswith(lead):
+            body = body[len(lead) :].lstrip(" 　「『（(【*")
+    return any(body.startswith(term) for term in TOPIC_SWITCH_TERMS)
+
+
+def switch_pause_findings(
+    lines: list[dict], se: list[dict] | None = None, limit: int = 4
+) -> list[dict[str, object]]:
+    """話題・席の組が変わるところに「間」が無い箇所を返す（唐突な切り替え）。
+
+    戻り値は `[{"t", "kind", "pauses", "sfx"}]`（早い順・`limit` 件まで）。
+    `kind` は `group`（`present` が変わる＝組の入れ替え）か `topic`
+    （「そういえば」等の定型句で入る話題の切り替え）。`pauses` は直前
+    `SWITCH_PAUSE_WINDOW_LINES` 行のうち「間」の行数、`sfx` は直前
+    `SWITCH_SFX_BEAT_SEC` 秒に鳴った効果音（無ければ空文字）。
+    枠の冒頭（入店直後）は切り替えではないので見ない。
+    """
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    if len(rows) < 3:
+        return []
+    effects = sorted(
+        (to_sec(item.get("t")), str(item.get("sound") or ""))
+        for item in (se or [])
+        if isinstance(item, dict)
+    )
+
+    def sfx_before(at: float) -> str:
+        for when, name in reversed(effects):
+            if when > at:
+                continue
+            if at - when <= SWITCH_SFX_BEAT_SEC:
+                return name
+            break
+        return ""
+
+    found: list[dict[str, object]] = []
+    previous_present: set[str] | None = None
+    seen: set[float] = set()
+    for index, line in enumerate(rows):
+        present = line.get("present")
+        current = (
+            {str(item) for item in present if isinstance(item, str) and item}
+            if isinstance(present, list)
+            else None
+        )
+        kind = ""
+        if previous_present is not None and current and current != previous_present:
+            kind = "group"
+        if current:
+            previous_present = current
+        text = str(line.get("text") or "")
+        if not kind and text and not is_pause_text(text):
+            if starts_with_topic_term(text):
+                kind = "topic"
+        if not kind or index == 0:
+            continue
+        at = to_sec(line.get("t"))
+        if at in seen:
+            continue
+        window = rows[max(0, index - SWITCH_PAUSE_WINDOW_LINES) : index]
+        pauses = sum(1 for item in window if is_pause_text(item.get("text")))
+        if pauses >= SWITCH_PAUSE_MIN_LINES:
+            continue
+        sfx = sfx_before(at)
+        if sfx:
+            continue
+        seen.add(at)
+        found.append(
+            {"t": round(at, 2), "kind": kind, "pauses": pauses, "sfx": sfx}
+        )
+        if len(found) >= limit:
+            break
+    return found
+
+
+SWITCH_PAUSE_TEXT = "……。"  # 自動で足す「間」の行（既存の台本と同じ表記）
+SWITCH_PAUSE_INSERT_MAX = 8  # 1 枠で自動挿入する上限（間で尺を埋めない）
+
+
+def ensure_switch_pauses(
+    lines: list[dict],
+    se: list[dict] | None = None,
+    limit: int = SWITCH_PAUSE_INSERT_MAX,
+) -> tuple[list[dict], int]:
+    """唐突な切り替えの直前に「……。」だけの行を足す（決定的な修復）。
+
+    `switch_pause_findings()` が見つけた箇所へ、`SWITCH_PAUSE_MIN_LINES` 行に
+    届くまで間の行を差し込む。`t` は並び順のためだけに置き、実際の時刻は
+    呼び出し側の `lay_out_timeline()` が割り直す（間の行は TTS せず無音）。
+    戻り値は (差し込んだ後の lines, 差し込んだ行数)。本文は変えない。
+    """
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    if len(rows) < 3:
+        return list(rows), 0
+    found = switch_pause_findings(rows, se, limit=len(rows))
+    if not found:
+        return rows, 0
+    targets = {round(to_sec(item["t"]), 2) for item in found}
+    out: list[dict] = []
+    inserted = 0
+    for index, line in enumerate(rows):
+        at = round(to_sec(line.get("t")), 2)
+        if at in targets and index and inserted < limit:
+            window = rows[max(0, index - SWITCH_PAUSE_WINDOW_LINES) : index]
+            pauses = sum(1 for item in window if is_pause_text(item.get("text")))
+            need = min(
+                max(0, SWITCH_PAUSE_MIN_LINES - pauses), limit - inserted
+            )
+            prev = out[-1] if out else {}
+            for step in range(need):
+                pause = {
+                    "t": round(to_sec(prev.get("t")) + 0.01 * (step + 1), 2),
+                    "text": SWITCH_PAUSE_TEXT,
+                }
+                if isinstance(prev.get("speaker_id"), str):
+                    pause["speaker_id"] = prev["speaker_id"]
+                if isinstance(prev.get("present"), list):
+                    pause["present"] = list(prev["present"])
+                out.append(pause)
+                inserted += 1
+        out.append(line)
+    return out, inserted
+
+
+# ---------------------------------------------------------------
+# 席の回転（同じ組が居続ける時間）
+# ---------------------------------------------------------------
+# 実測（2026-12-08 の 36 枠）は組の連続が中央値 50 分・最長 59 分で、実質 1 枠 1 組
+# だった（`present` の入れ替えは 22 枠だけで計 58 回）。同じ組が 1 時間喋り続けると
+# 中盤が間延びし、ネタ切れの言い換えで埋まる。20 分を超えたら警告する。
+GROUP_SEGMENT_MAX_SEC = 1200.0
+
+
+def group_segment_findings(
+    lines: list[dict], max_sec: float = GROUP_SEGMENT_MAX_SEC, limit: int = 3
+) -> list[dict[str, object]]:
+    """同じ組が席に居続ける時間が長すぎる箇所を返す（回転率の低下）。
+
+    戻り値は `[{"t", "sec", "members"}]`（長い順・`limit` 件まで）。`t` は区間の
+    始まり、`members` はその区間の人数。`present` が無い枠（1 人枠など）と
+    **1 人だけの枠（電話）は交代できない**ので判定しない。
+    """
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    marks: list[tuple[float, int]] = []
+    previous: set[str] | None = None
+    for line in rows:
+        present = line.get("present")
+        if not isinstance(present, list):
+            continue
+        current = {str(item) for item in present if isinstance(item, str) and item}
+        if not current:
+            continue
+        if previous is None or current != previous:
+            marks.append((to_sec(line.get("t")), len(current)))
+            previous = current
+    if len(marks) < 1 or not rows:
+        return []
+    end = to_sec(rows[-1].get("t"))
+    found: list[dict[str, object]] = []
+    for index, (start, members) in enumerate(marks):
+        stop = marks[index + 1][0] if index + 1 < len(marks) else end
+        sec = stop - start
+        if members <= 1 or sec <= max_sec:
+            continue
+        found.append({"t": round(start, 1), "sec": round(sec), "members": members})
+    found.sort(key=lambda item: -int(item["sec"]))
     return found[:limit]
 
 

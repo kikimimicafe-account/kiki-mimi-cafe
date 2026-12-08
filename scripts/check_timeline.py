@@ -588,8 +588,23 @@ def main() -> int:
         3600.0,
     )
     check("括弧書きの読みを落とす", cleaned[0]["text"], "積読ってやつですね。")
-    check("括弧だけの行は落とす", len(cleaned), 2)
-    check("「……」の連続を 1 行に", cleaned[1]["text"], "……")
+    # 「……」の連続は話題の切り替えで 2〜3 行使うため、1 行にまとめず 3 行まで残す
+    # （`MAX_CONSECUTIVE_PAUSES`）。4 行以上は落とす。
+    check("括弧だけの行は落とす", len(cleaned), 3)
+    check(
+        "「……」の連続は 3 行まで残す",
+        [item["text"] for item in cleaned[1:]],
+        ["……", "……"],
+    )
+    check(
+        "「……」が 4 行以上続いたら 3 行に削る",
+        len(
+            clean_dialogue_lines(
+                [{"t": float(index * 5), "text": "……"} for index in range(6)], 3600.0
+            )
+        ),
+        3,
+    )
 
     # 17. 動作に合わない効果音を直す（差し替え／無音）
     fixed_se, fixed_count, silent_count = repair_sfx_fit(
