@@ -157,6 +157,10 @@
     muted: false,
     currentIndex: 0,
     events: [],
+    // いま席に居る cast の id（`lines[].present` は人数が変わった最初の行にしか
+    // 入らないので、その値を保持して効果音の行・省略された行にも引き継ぐ。
+    // 毎回 null に戻すと、抜けた人が一瞬だけ復帰して見える（2026-12-08 の観察）。
+    presentIds: null,
     // 字幕の進行位置（ミリ秒）。posMarkAt 時点の経過を posMs に持ち、そこからの実時間を足す
     posMs: 0,
     posMarkAt: 0,
@@ -838,6 +842,7 @@
       subtitleCurrent.dataset.hasContent = 'false';
       subtitleCurrent.innerHTML = PENDING_SUBTITLE;
     }
+    state.presentIds = null;
     renderRoster([], null);
     updatePrBanner(null);
   }
@@ -852,6 +857,7 @@
     stopSchedule();
     clearHistory();
     renderNotice(subtitleCurrent, payload, 'stage');
+    state.presentIds = null;
     renderRoster([], null);
     updatePrBanner(null);
     setMuteEnabled(false);
@@ -871,6 +877,15 @@
       (event) => event && event.type === 'dialogue' && event.presentIds && event.presentIds.length
     );
     return first ? first.presentIds : null;
+  }
+
+  /**
+   * 席の人数（state.presentIds）を台本の先頭に合わせる。
+   * 枠の切り替え・入店時に呼ぶ（`payload` が無いときは「全員」に戻す）。
+   */
+  function resetPresentIds(payload) {
+    state.presentIds = payload ? firstPresentIds(payload.events) : null;
+    return state.presentIds;
   }
 
   /** 隣のテーブルの着席メンバー（属性名のみ・最大4名を2行2列で）描き直す */
@@ -901,6 +916,19 @@
       (activeIds ? activeIds.join(',') : 'all');
     if (rosterEl.dataset.rosterKey === rosterKey) return;
     rosterEl.dataset.rosterKey = rosterKey;
+
+    // 席の組が変わった（人が入れ替わった）ときだけ、入店時と同じように
+    // フェード＋せり上がりで見せる。話者が変わるたびに動かすと落ち着かない。
+    const memberSignature = members.map((member) => member.id).join(',');
+    const groupChanged =
+      rosterEl.dataset.memberSignature !== undefined &&
+      rosterEl.dataset.memberSignature !== memberSignature;
+    rosterEl.dataset.memberSignature = memberSignature;
+    if (groupChanged) {
+      rosterSection.classList.remove('animate-dialogue-in');
+      void rosterSection.offsetWidth; // アニメーションを再生し直すためのリフロー
+      rosterSection.classList.add('animate-dialogue-in');
+    }
 
     rosterEl.innerHTML = members
       .map((member) => {
@@ -996,10 +1024,13 @@
     // presentIds が付いた行では、その時点の人数へ更新する（途中参加・退席）。
     // 空配列（= 旧台本で人数情報が無い）は「全員」として扱う。空配列をそのまま渡すと
     // フィルタで 0 人になり、メンバー欄が消えてしまう。
+    // `present` は人数が変わった最初の行にしか入らないため、無い行では直前の人数を
+    // 引き継ぐ（毎回 null に戻すと、抜けた人が効果音の行で一瞬だけ復帰して見える）。
+    if (event.presentIds && event.presentIds.length) {
+      state.presentIds = event.presentIds;
+    }
     const presentIds =
-      event.type === 'dialogue' && event.presentIds && event.presentIds.length
-        ? event.presentIds
-        : null;
+      event.presentIds && event.presentIds.length ? event.presentIds : state.presentIds;
     renderRoster(
       currentPayload.cast,
       event.type === 'dialogue' ? event.speakerId : null,
@@ -1387,7 +1418,7 @@
     audio.setAmbienceSource(payload.ambienceUrl || null);
     audio.setDialogueSource(payload.audioUrl, payload.startOffsetSec || 0);
     updatePrBanner(payload.prLabel || null);
-    renderRoster(payload.cast, null, firstPresentIds(payload.events));
+    renderRoster(payload.cast, null, resetPresentIds(payload));
 
     if (!payload.events || !payload.events.length) {
       showPending();
@@ -1646,6 +1677,7 @@
     // アラートで「入れない理由」と再開予定を伝える（音も字幕も無い席に通さない）。
     if (currentPayload && NOTICE_STATUSES.includes(currentPayload.status)) {
       showEntranceAlert(currentPayload, 'closed');
+      state.presentIds = null;
       renderRoster([], null);
       return;
     }
@@ -1687,7 +1719,7 @@
     renderRoster(
       playable ? currentPayload.cast : [],
       null,
-      playable ? firstPresentIds(currentPayload.events) : null
+      playable ? resetPresentIds(currentPayload) : resetPresentIds(null)
     );
 
     // 現在のトグル・音量をエンジンへ反映
@@ -1761,6 +1793,7 @@
       subtitleCurrent.dataset.hasContent = 'false';
       subtitleCurrent.innerHTML = IDLE_SUBTITLE;
     }
+    state.presentIds = null;
     renderRoster([], null);
     updateMuteButton();
     if (prBanner) prBanner.classList.add('hidden');
@@ -1899,7 +1932,7 @@
     .then((payload) => {
       currentPayload = payload;
       renderEntranceNotice(payload);
-      renderRoster(payload.cast, null, firstPresentIds(payload.events));
+      renderRoster(payload.cast, null, resetPresentIds(payload));
       audio.setAmbienceSource(payload.ambienceUrl || null);
       audio.setDialogueSource(payload.audioUrl, payload.startOffsetSec || 0);
     })

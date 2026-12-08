@@ -1,0 +1,265 @@
+#!/usr/bin/env node
+/* =========================================================
+ * 運用コンソール（/admin）のセルフテスト
+ * ---------------------------------------------------------
+ * コンソールは「会話テーマの予約・時間指定・停止（中断）のオン/オフ・
+ * 再開予定のセット」をブラウザから行う画面。ここでは次を固定する。
+ *
+ *   - public/js/admin.js の JST 変換が端末 TZ に依存しない（+9h 固定）
+ *   - 入力の組み立て（未入力＝既定文 / 休止はお題を持たない など）
+ *   - 状態の見出し（停止中／休止中／開店中／準備中）
+ *   - API（functions/internal/admin.ts）が
+ *       * Bearer 認証・no-store を必ず通す
+ *       * 書き込むのは system_configs と slot_plans だけ（秘匿プロンプトに触れない）
+ *       * 予約は 31 日先まで（誤操作で遠い未来を潰さない）
+ *   - 画面（public/admin.html）と JS の id が一致する
+ *   - /admin は noindex・no-store、トークンは URL に出さない
+ *   - レート制限・package.json・CI に組み込まれている
+ *
+ *   npm run check:admin
+ * ========================================================= */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+
+// admin.js は window に生える（ブラウザと同じ形で読み込む）
+globalThis.window = globalThis;
+await import('../public/js/admin.js');
+const A = globalThis.cafeAdmin;
+
+let failed = 0;
+function check(label, ok, detail) {
+  if (ok) {
+    console.log(`[OK] ${label}`);
+  } else {
+    failed += 1;
+    console.log(`[NG] ${label}${detail === undefined ? '' : ` — ${detail}`}`);
+  }
+}
+const eq = (label, actual, expected) =>
+  check(label, actual === expected, `actual=${JSON.stringify(actual)} expected=${JSON.stringify(expected)}`);
+
+/* --- 1. JST 変換（端末 TZ に依存しない） --- */
+eq('JST 09:00 → UTC 00:00', A.jstInputToIso('2026-12-08T09:00'), '2026-12-08T00:00:00.000Z');
+eq('JST 23:00 → UTC 14:00（日付跨ぎ）', A.jstInputToIso('2026-12-08T23:00'), '2026-12-08T14:00:00.000Z');
+eq('JST 00:00 → 前日 UTC 15:00', A.jstInputToIso('2026-12-08T00:00'), '2026-12-07T15:00:00.000Z');
+eq('実在しない日（2/30）は null', A.jstInputToIso('2026-02-30T09:00'), null);
+eq('区切りが違えば null', A.jstInputToIso('2026-12-08 09:00'), null);
+eq('空文字は null', A.jstInputToIso(''), null);
+eq('ISO → JST 入力値', A.isoToJstInput('2026-12-08T00:00:00.000Z'), '2026-12-08T09:00');
+eq('epoch ms → JST 入力値', A.isoToJstInput(Date.UTC(2026, 11, 7, 15, 5)), '2026-12-08T00:05');
+eq('読めない値は空文字', A.isoToJstInput('n/a'), '');
+eq(
+  'JST 変換の往復（分まで）',
+  A.isoToJstInput(A.jstInputToIso('2026-12-08T09:30')),
+  '2026-12-08T09:30'
+);
+
+/* --- 2. 入力の組み立て --- */
+eq('空白を潰す', A.cleanText('  雨の  日の\u0000珈琲豆 '), '雨の 日の 珈琲豆');
+eq('空だけなら null', A.cleanText('   \n '), null);
+eq('長すぎれば切る', A.cleanText('あ'.repeat(300), 200).length, 200);
+
+const on = A.buildMaintenancePayload({ mode: 'on', message: '', untilMode: 'none' });
+check('中断（解除予定なし）は until: null', on.ok && on.payload.until === null, JSON.stringify(on));
+eq('中断の既定文は null（＝DB から消して既定へ）', on.payload.message, null);
+
+const scheduleNoUntil = A.buildMaintenancePayload({ mode: 'schedule', untilMode: 'none' });
+check('「再開予定だけ更新」は解除予定が必須', !scheduleNoUntil.ok && scheduleNoUntil.error === 'until_required');
+
+const scheduleAtSlot = A.buildMaintenancePayload({
+  mode: 'schedule',
+  untilMode: 'slot',
+  untilSlot: '2026-12-08T09:00',
+});
+eq('解除予定（枠）は ISO8601（UTC）で送る', scheduleAtSlot.payload.until, '2026-12-08T00:00:00.000Z');
+
+const badUntil = A.buildMaintenancePayload({ mode: 'on', untilMode: 'custom', untilCustom: '2026-02-30T09:00' });
+check('読めない解除予定は送らない', !badUntil.ok && badUntil.error === 'until_required');
+
+const off = A.buildMaintenancePayload({ mode: 'off' });
+check('解除は mode だけ送る（メッセージを消さない）', off.ok && !('message' in off.payload), JSON.stringify(off));
+check('未知のモードは拒否', !A.buildMaintenancePayload({ mode: 'stop' }).ok);
+
+const themeMissing = A.buildPlanPayload({ slot: '2026-12-08T09:00', kind: 'theme', theme: '  ' });
+check('テーマ予約はお題が必須', !themeMissing.ok && themeMissing.error === 'theme_required');
+const badSlot = A.buildPlanPayload({ slot: '2026-12-08 09:00', kind: 'theme', theme: '雨' });
+check('枠は YYYY-MM-DDTHH:00 のみ', !badSlot.ok && badSlot.error === 'invalid_slot');
+const rest = A.buildPlanPayload({
+  slot: '2026-12-08T09:00',
+  kind: 'rest',
+  theme: '無視される',
+  brief: '無視される',
+  message: '休止の一文',
+});
+check(
+  '休止はお題・ねらいを持たない（メッセージだけ）',
+  rest.ok && rest.payload.theme === null && rest.payload.brief === null && rest.payload.prLabel === null,
+  JSON.stringify(rest.payload)
+);
+eq('休止のメッセージは残す', rest.payload.message, '休止の一文');
+const themed = A.buildPlanPayload({ slot: '2026-12-08T09:00', kind: 'theme', theme: '雨の日の珈琲豆' });
+check('テーマ予約に休止メッセージは入れない', themed.ok && themed.payload.message === null);
+
+/* --- 3. 状態の見出し --- */
+const slotBase = { slot: '2026-12-08T09:00', startMs: Date.UTC(2026, 11, 8, 0, 0) };
+const now = slotBase.startMs + 5 * 60 * 1000;
+eq(
+  '停止中は「停止中」',
+  A.describeStatus({ maintenance: { active: true }, slots: [slotBase] }).label,
+  '停止中'
+);
+eq(
+  'この枠が休止なら「休止中」',
+  A.describeStatus({ maintenance: { active: false }, slots: [{ ...slotBase, plan: { kind: 'rest' } }] }).label,
+  '休止中（この枠）'
+);
+eq(
+  '音声ありは「開店中」',
+  A.describeStatus({ maintenance: { active: false }, slots: [{ ...slotBase, ready: true }] }).label,
+  '開店中'
+);
+eq(
+  '音声が無ければ「準備中」',
+  A.describeStatus({ maintenance: { active: false }, slots: [{ ...slotBase, ready: false }] }).label,
+  '準備中'
+);
+eq(
+  '枠の状態（テーマ＋案件＋音声）',
+  A.describeSlot({ ...slotBase, ready: true, isSponsor: true, plan: { kind: 'theme' } }, now),
+  'テーマ予約・案件・音声あり'
+);
+eq(
+  '枠の状態（未生成・まもなく）',
+  A.describeSlot({ ...slotBase, ready: false, logStatus: null }, now),
+  '未生成・まもなく開始'
+);
+eq(
+  '枠の状態（生成中）',
+  A.describeSlot({ ...slotBase, ready: false, logStatus: 'pending' }, now - 7200 * 1000),
+  '生成中'
+);
+
+/* --- 4. エラー表示 --- */
+check('401 はトークンの案内', A.errorText('', 401).includes('INTERNAL_TOKEN'));
+check('429 は待つ案内', A.errorText('', 429).includes('多すぎます'));
+check('未知のコードはコード付きで出す', A.errorText('weird_code', 500).includes('weird_code'));
+check('HTTP 0 は通信の案内', A.errorText('network', 0).includes('つながりませんでした'));
+
+
+/* --- 5. API（functions/internal/admin.ts） --- */
+const apiSource = read('functions/internal/admin.ts');
+check('onRequest を公開している', /export const onRequest: PagesFunction<Env>/.test(apiSource));
+check(
+  'Bearer 認証を通す',
+  /isAuthorized\(request, env\)/.test(apiSource) && /unauthorizedResponse\(\)/.test(apiSource)
+);
+check('GET / POST 以外は 405', /methodNotAllowed\('GET, POST'\)/.test(apiSource));
+check(
+  '応答は no-store（状態をブラウザに残さない）',
+  (apiSource.match(/'cache-control': NO_STORE/g) || []).length >= 3
+);
+const writtenTables = [
+  ...apiSource.matchAll(/(?:INSERT INTO|UPDATE|DELETE FROM)\s+([a-z_]+)/g),
+].map((matched) => matched[1]);
+check(
+  '書き込むのは system_configs と slot_plans だけ',
+  writtenTables.length > 0 &&
+    writtenTables.every((table) => table === 'system_configs' || table === 'slot_plans'),
+  writtenTables.join(', ')
+);
+check('秘匿プロンプト（base_prompt 等）を読み書きしない', !/['"]base_prompt['"]|['"]prompt_/.test(apiSource));
+check(
+  '3 つの操作（停止／枠プラン／取消）を持つ',
+  /'maintenance'/.test(apiSource) && /'cancel-plan'/.test(apiSource)
+);
+check('予約は 31 日先まで', /const MAX_PLAN_DAYS = 31;/.test(apiSource));
+check('解除予定も 31 日先まで', /const MAX_UNTIL_DAYS = 31;/.test(apiSource));
+check('枠の形式を検証する', /isValidSlot\(slot\)/.test(apiSource));
+check('終わった枠への予約を弾く', /'slot_in_past'/.test(apiSource));
+check(
+  '案件枠・生成済みの枠は注意を返す',
+  /isSponsor[\s\S]{0,200}案件枠/.test(apiSource) && /ready[\s\S]{0,200}反映されません/.test(apiSource)
+);
+
+/* --- 6. レート制限（コンソールは別枠） --- */
+const ratelimit = read('functions/_lib/ratelimit.ts');
+check(
+  'コンソールは 60 回/分の別枠',
+  /scope: 'admin'/.test(ratelimit) && /limit: 60, windowMs: 60_000/.test(ratelimit)
+);
+check(
+  'コンソールの枠を /internal/ より先に見る',
+  ratelimit.indexOf("scope: 'admin'") > 0 &&
+    ratelimit.indexOf("scope: 'admin'") < ratelimit.indexOf("scope: 'internal'")
+);
+
+/* --- 7. 画面（public/admin.html）と JS の結線 --- */
+const html = read('public/admin.html');
+const adminJs = read('public/js/admin.js');
+
+const ids = [...adminJs.matchAll(/byId\('([A-Za-z0-9_-]+)'\)/g)].map((matched) => matched[1]);
+const missingIds = ids.filter((id) => !html.includes(`id="${id}"`));
+check(`admin.html が JS の id をすべて持つ（${ids.length} 個）`, missingIds.length === 0, missingIds.join(', '));
+check(
+  '停止の 3 操作（中断・再開予定の更新・解除）がボタンにある',
+  ['on', 'schedule', 'off'].every((mode) => new RegExp(`data-maintenance-mode="${mode}"`).test(html))
+);
+check(
+  'JS を相対パスで読み込む（?v= を付けられる）',
+  /src="\.\/js\/notice-time\.js(\?v=[0-9a-f]+)?"/.test(html) &&
+    /src="\.\/js\/admin\.js(\?v=[0-9a-f]+)?"/.test(html)
+);
+check(
+  'notice-time.js を admin.js より先に読む（時刻表記を共有）',
+  html.indexOf('js/notice-time.js') < html.indexOf('js/admin.js')
+);
+check('外部 CDN を読まない', !/<script src="https?:/.test(html));
+check('検索結果に出さない（meta robots）', /<meta name="robots" content="noindex, nofollow">/.test(html));
+check('トークンを URL に載せない', !/[?&](token|key)=/.test(html) && !/[?&](token|key)=/.test(adminJs));
+check(
+  'トークンは sessionStorage だけ（localStorage に残さない）',
+  /sessionStorage/.test(adminJs) && !/localStorage/.test(adminJs)
+);
+check(
+  'JST 変換に端末のローカル時刻を使わない',
+  !/\.getHours\(|\.getDate\(|\.getMonth\(|\.getFullYear\(/.test(adminJs)
+);
+
+/* --- 8. /admin は noindex・no-store --- */
+// 作業ツリーは CRLF になりうるので、ブロックの区切りは LF に揃えてから見る
+const headers = read('public/_headers').replace(/\r\n/g, '\n');
+const headerBlocks = headers.split(/\n\n+/);
+const blockFor = (target) =>
+  headerBlocks.find((block) => block.split('\n').includes(target)) || '';
+const adminBlock = blockFor('/admin');
+const adminHtmlBlock = blockFor('/admin.html');
+check(
+  '/admin と /admin.html の 2 ブロックを持つ',
+  Boolean(adminBlock) && Boolean(adminHtmlBlock)
+);
+check(
+  '/admin は noindex・no-store',
+  [adminBlock, adminHtmlBlock].every(
+    (block) => /X-Robots-Tag: noindex, nofollow/.test(block) && /Cache-Control: no-store/.test(block)
+  )
+);
+
+/* --- 9. 実行経路（npm scripts / CI） --- */
+const pkg = JSON.parse(read('package.json'));
+eq('npm run check:admin', pkg.scripts['check:admin'], 'node scripts/check_admin.mjs');
+eq('npm run check:admin:api', pkg.scripts['check:admin:api'], 'node scripts/check_admin_api.mjs');
+const ci = read('.github/workflows/ci.yml');
+check('CI で構文チェックする', /node --check public\/js\/admin\.js/.test(ci));
+check('CI でセルフテストを回す', /node scripts\/check_admin\.mjs/.test(ci));
+check('CI で API のセルフテストも回す', /node scripts\/check_admin_api\.mjs/.test(ci));
+
+if (failed) {
+  console.error(`\n${failed} 件の NG`);
+  process.exit(1);
+}
+console.log('\nadmin checks passed');

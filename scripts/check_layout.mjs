@@ -212,6 +212,20 @@ if (/event\.presentIds && event\.presentIds\.length/.test(appSource)) {
   ng('人数表示のフォールバック', 'renderSubtitleStage は空の presentIds を null として扱う');
 }
 
+// `present` は人数が変わった行にしか入らない。無い行（効果音など）で直前の人数を
+// 引き継がないと、抜けた人が一瞬だけ復帰して見える（2026-12-08 の観察）。
+if (
+  /if \(event\.presentIds && event\.presentIds\.length\) \{/.test(appSource) &&
+  /: state\.presentIds;/.test(appSource)
+) {
+  ok('人数は効果音の行でも保持（抜けた人が復帰しない）');
+} else {
+  ng(
+    '人数の保持',
+    'renderSubtitleStage は event.presentIds が無い行で state.presentIds を引き継ぐ'
+  );
+}
+
 if (/\bid="slider-ambience"[^>]*\bvalue="30"/.test(html)) {
   ok('音量スライダーの初期値も 30%');
 } else {

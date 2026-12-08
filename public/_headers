@@ -37,6 +37,18 @@
   Content-Type: application/manifest+json
   Cache-Control: public, max-age=3600
 
+# 運用コンソール（/admin）は検索結果に出さない・キャッシュしない。
+# トークン（INTERNAL_TOKEN）を入れないと何も操作・表示できないが、URL を
+# 知られても拾われないよう noindex を明示する（本番ホストでは
+# functions/_middleware.ts の noindex は付かないため、ここで付ける）。
+/admin
+  X-Robots-Tag: noindex, nofollow
+  Cache-Control: no-store
+
+/admin.html
+  X-Robots-Tag: noindex, nofollow
+  Cache-Control: no-store
+
 /*
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin

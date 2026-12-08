@@ -38,6 +38,7 @@ jobs:
           node --check public/js/app.js
           node --check public/js/audio-engine.js
           node --check public/js/notice-time.js
+          node --check public/js/admin.js
 
       - name: メディア配信ヘッダ（音声に 304 を返さない）のセルフテスト
         run: node scripts/check_media_headers.mjs
@@ -62,6 +63,12 @@ jobs:
 
       - name: 停止・準備中の告知（次に開く時刻・カウントダウン）のセルフテスト
         run: node scripts/check_notice.mjs
+
+      - name: 運用コンソール（テーマ予約・停止／再開予定）のセルフテスト
+        run: node scripts/check_admin.mjs
+
+      - name: 運用コンソール API（停止／枠プラン／取消）のセルフテスト
+        run: node scripts/check_admin_api.mjs
 
       - name: UI 時計（JST 固定）のセルフテスト
         run: node scripts/check_clock.mjs

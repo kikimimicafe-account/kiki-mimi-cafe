@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>運用コンソール｜KIKI-MIMI</title>
+  <meta name="description" content="KIKI-MIMI の運用コンソール（関係者専用）。">
+  <!-- 検索結果に出さない（public/_headers の X-Robots-Tag と二重に指定） -->
+  <meta name="robots" content="noindex, nofollow">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <meta name="theme-color" content="#18120D">
+  <style>
+    /* 管理画面はブランドの色だけ合わせた素の CSS（CDN を読まない＝オフラインでも開ける） */
+    :root {
+      --bg: #18120D;
+      --surface: #251E19;
+      --surface-high: #302923;
+      --on-surface: #EEE0D7;
+      --on-surface-variant: #D7C3B4;
+      --outline: #524439;
+      --primary: #FFB778;
+      --on-primary: #4C2700;
+      --error: #FFB4AB;
+      --ok: #9BD5A8;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--on-surface);
+      font-family: "Noto Sans JP", system-ui, -apple-system, "Hiragino Sans", "Yu Gothic UI", sans-serif;
+      font-size: 15px;
+      line-height: 1.7;
+    }
+    code { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 12.5px; }
+    .wrap { max-width: 880px; margin: 0 auto; padding: 24px 16px 64px; }
+    header.page { padding: 8px 0 20px; border-bottom: 1px solid var(--outline); margin-bottom: 24px; }
+    header.page h1 { font-size: 20px; margin: 0 0 4px; letter-spacing: 0.04em; }
+    header.page p { margin: 0; color: var(--on-surface-variant); font-size: 13px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--outline);
+      border-radius: 14px;
+      padding: 20px;
+      margin-bottom: 20px;
+    }
+    .card h2 { font-size: 16px; margin: 0 0 4px; }
+    .card > p.lead { margin: 0 0 16px; color: var(--on-surface-variant); font-size: 13px; }
+    .grid { display: grid; gap: 12px; }
+    @media (min-width: 640px) { .grid.two { grid-template-columns: 1fr 1fr; } }
+    .field { display: block; }
+    .field > span { display: block; font-size: 12.5px; letter-spacing: 0.04em; color: var(--on-surface-variant); margin-bottom: 6px; }
+    input[type="text"], input[type="password"], input[type="datetime-local"], select, textarea {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--outline);
+      background: var(--surface-high);
+      color: var(--on-surface);
+      font: inherit;
+      font-size: 14px;
+    }
+    textarea { min-height: 76px; resize: vertical; }
+    input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
+    }
+    .hint { margin: 6px 0 0; font-size: 12px; color: var(--on-surface-variant); }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+    button {
+      font: inherit;
+      font-size: 14px;
+      padding: 10px 18px;
+      border-radius: 999px;
+      border: 1px solid var(--outline);
+      background: var(--surface-high);
+      color: var(--on-surface);
+      cursor: pointer;
+    }
+    button.primary { background: var(--primary); border-color: var(--primary); color: var(--on-primary); font-weight: 600; }
+    button.danger { border-color: var(--error); color: var(--error); }
+    button[disabled] { opacity: 0.5; cursor: progress; }
+    .badge {
+      display: inline-block;
+      padding: 2px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      border: 1px solid var(--outline);
+      background: var(--surface-high);
+    }
+    .badge.live { border-color: var(--ok); color: var(--ok); }
+    .badge.stop { border-color: var(--error); color: var(--error); }
+    .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; font-size: 13.5px; }
+    .kv dt { color: var(--on-surface-variant); }
+    .kv dd { margin: 0; }
+    #admin-error, .warnings {
+      border-left: 3px solid var(--error);
+      padding: 8px 12px;
+      margin: 12px 0 0;
+      font-size: 13px;
+      background: rgba(255, 180, 171, 0.08);
+      border-radius: 0 8px 8px 0;
+    }
+    #admin-error[hidden], .warnings[hidden] { display: none; }
+    .warnings { border-left-color: var(--primary); background: rgba(255, 183, 120, 0.08); }
+    #admin-result { margin: 12px 0 0; font-size: 13.5px; color: var(--on-surface-variant); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--outline); vertical-align: top; }
+    th { color: var(--on-surface-variant); font-weight: 500; font-size: 12px; }
+    .nowrap { white-space: nowrap; }
+    .muted { color: var(--on-surface-variant); }
+    footer.page { margin-top: 32px; font-size: 12px; color: var(--on-surface-variant); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="page">
+      <h1>運用コンソール</h1>
+      <p>KIKI-MIMI（聞き耳カフェ メアリー）／関係者専用。会話テーマの予約・枠の休止・停止（メンテナンス）の切り替えを行います。</p>
+    </header>
+
+    <p id="admin-error" role="alert" hidden></p>
+
+    <main>
+      <!-- 1. 接続 -->
+      <section class="card" id="connect-card">
+        <h2>接続</h2>
+        <p class="lead">内部 API のトークン（<code>INTERNAL_TOKEN</code>）を入れて接続します。トークンはこのタブのメモリ（sessionStorage）にだけ置き、URL やログには残しません。</p>
+        <form id="token-form" class="grid" autocomplete="off">
+          <label class="field">
+            <span>トークン</span>
+            <input type="password" id="admin-token" name="token" autocomplete="current-password" spellcheck="false" required>
+          </label>
+          <div class="actions">
+            <button type="submit" class="primary" id="admin-connect">接続する</button>
+            <button type="button" id="admin-forget">トークンを忘れる</button>
+          </div>
+        </form>
+        <p class="hint" id="admin-conn">未接続です。</p>
+      </section>
+
+      <!-- 2. いまの状態 -->
+      <section class="card" id="state-card" aria-labelledby="state-heading">
+        <h2 id="state-heading">いまの状態</h2>
+        <p class="lead">
+          <span class="badge" id="admin-status-badge">未接続</span>
+          <span class="muted" id="admin-status-note"></span>
+        </p>
+        <dl class="kv">
+          <dt>現在の枠</dt><dd id="admin-current-slot">—</dd>
+          <dt>停止の状態</dt><dd id="admin-maintenance-view">—</dd>
+          <dt>店内アナウンス</dt><dd id="admin-message-view">—</dd>
+          <dt>最終更新</dt><dd id="admin-updated">—</dd>
+        </dl>
+        <div class="actions">
+          <button type="button" id="admin-refresh">最新の状態を読む</button>
+        </div>
+        <p id="admin-result" role="status" aria-live="polite"></p>
+        <ul class="warnings" id="admin-warnings" hidden></ul>
+      </section>
+
+      <!-- 3. 停止（メンテナンス） -->
+      <section class="card" id="maintenance-card" aria-labelledby="maintenance-heading">
+        <h2 id="maintenance-heading">停止（メンテナンス）</h2>
+        <p class="lead">止めると再生中の客は席を立たされ、入店前画面に「お席のご案内を中断しました」＋下の一文＋再開予定が出ます。解除すると「ただいま開店しました」に変わり、押せば入店できます（自動では戻しません）。</p>
+        <form id="maintenance-form" class="grid">
+          <label class="field">
+            <span>店内アナウンス（空にすると既定文）</span>
+            <textarea id="maintenance-message" rows="2" maxlength="200" placeholder="* 本日は店内の調整のため、隣の席はお休みしています *"></textarea>
+          </label>
+          <div class="grid two">
+            <label class="field">
+              <span>再開予定</span>
+              <select id="maintenance-until-mode">
+                <option value="none">設定しない（手動で解除するまで）</option>
+                <option value="slot">枠の頭に合わせる（おすすめ）</option>
+                <option value="custom">日時を指定する</option>
+              </select>
+            </label>
+            <label class="field" id="maintenance-until-slot-field" hidden>
+              <span>再開する枠（JST）</span>
+              <select id="maintenance-until-slot"></select>
+            </label>
+            <label class="field" id="maintenance-until-custom-field" hidden>
+              <span>再開する日時（JST）</span>
+              <input type="datetime-local" id="maintenance-until-custom">
+            </label>
+          </div>
+          <p class="hint" id="maintenance-until-note"></p>
+          <div class="actions">
+            <button type="submit" class="danger" data-maintenance-mode="on">中断する</button>
+            <button type="submit" data-maintenance-mode="schedule">再開予定だけ更新</button>
+            <button type="submit" data-maintenance-mode="off">解除する</button>
+          </div>
+        </form>
+        <p class="hint">解除予定を過ぎると、配信は自動で通常に戻ります（フラグの戻し忘れ防止）。再開の枠は、その音声が用意できていれば枠の頭から、間に合わなければ次の用意済みの枠から開きます。</p>
+      </section>
+
+
+      <!-- 4. 会話テーマのリクエスト（時間指定） -->
+      <section class="card" id="plan-card" aria-labelledby="plan-heading">
+        <h2 id="plan-heading">会話テーマのリクエスト</h2>
+        <p class="lead">枠を選んでお題を渡すと、その枠はお題に沿って自由に喋ります（一字一句の台本は SQL で登録）。生成は毎時 10 分なので、<strong>対象枠の 1 時間前まで</strong>に登録してください。</p>
+        <form id="plan-form" class="grid">
+          <label class="field">
+            <span>対象の枠（JST）</span>
+            <select id="plan-slot"></select>
+          </label>
+          <fieldset class="grid" style="border: 0; padding: 0; margin: 0;">
+            <legend class="field"><span>種類</span></legend>
+            <label class="field"><span><input type="radio" name="plan-kind" value="theme" checked> テーマをお願いする（お題に沿って喋る）</span></label>
+            <label class="field"><span><input type="radio" name="plan-kind" value="rest"> この枠は休止する（配信しない）</span></label>
+          </fieldset>
+          <label class="field" id="plan-theme-field">
+            <span>お題（必須）</span>
+            <input type="text" id="plan-theme" maxlength="200" placeholder="雨の日の珈琲豆">
+          </label>
+          <label class="field" id="plan-brief-field">
+            <span>ねらい・触れてほしい話題・避けたい話題（任意）</span>
+            <textarea id="plan-brief" rows="2" maxlength="500" placeholder="焙煎の話は軽く触れる程度。商品紹介にはしない"></textarea>
+          </label>
+          <label class="field" id="plan-rest-message-field" hidden>
+            <span>休止中に出す一文（空にすると既定文）</span>
+            <textarea id="plan-rest-message" rows="2" maxlength="200" placeholder="* この時間帯の席は少し静かにしております *"></textarea>
+          </label>
+          <div class="grid two">
+            <label class="field">
+              <span>PR 表記（任意）</span>
+              <input type="text" id="plan-pr-label" maxlength="60" placeholder="PR：琥珀堂珈琲店 提供">
+            </label>
+            <label class="field">
+              <span>運用メモ（任意・公開しない）</span>
+              <input type="text" id="plan-note" maxlength="200" placeholder="企画回">
+            </label>
+          </div>
+          <div class="actions">
+            <button type="submit" class="primary" id="plan-submit">この枠に登録する</button>
+          </div>
+        </form>
+        <p class="hint" id="plan-hint"></p>
+      </section>
+
+      <!-- 5. 予約の一覧 -->
+      <section class="card" id="plans-card" aria-labelledby="plans-heading">
+        <h2 id="plans-heading">予約の一覧</h2>
+        <p class="lead">これから先の枠に登録されているテーマ・休止です。取り消すと通常の生成に戻ります。</p>
+        <table>
+          <thead>
+            <tr><th scope="col">枠</th><th scope="col">種類</th><th scope="col">内容</th><th scope="col">操作</th></tr>
+          </thead>
+          <tbody id="plan-rows"></tbody>
+        </table>
+        <p class="hint" id="plans-empty">予約はありません。</p>
+      </section>
+    </main>
+
+    <footer class="page">
+      <p>このページは noindex・no-store です。操作はすべて D1（system_configs / slot_plans）に記録され、解除予定は「過ぎたら自動で通常配信へ戻る」ため、止めっぱなしになりません。</p>
+    </footer>
+  </div>
+
+  <script src="./js/notice-time.js?v=d116190e"></script>
+  <script src="./js/admin.js?v=c80f205d"></script>
+</body>
+</html>
+

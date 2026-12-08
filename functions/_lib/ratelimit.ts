@@ -43,6 +43,10 @@ export interface RateVerdict {
  * 配信を止めずに待てる（docs/OVERVIEW.md §7.3.1）。
  */
 const ROUTE_POLICIES: Array<{ scope: string; pattern: RegExp; policy: RatePolicy }> = [
+  // 運用コンソール（/admin）専用。画面を開いたまま 60 秒ごとに状態を読み直すので、
+  // 生成バッチ用の /internal/（30 回/5 分）とは別枠にする。それでも WAF の
+  // しきい値（60 req / 10 秒）より十分小さいので、過剰アクセスはアプリ側の 429 が先に返る。
+  { scope: 'admin', pattern: /^\/internal\/admin$/, policy: { limit: 60, windowMs: 60_000 } },
   // 生成バッチ専用。正規の呼び出しは 1 枠あたり数回なので、総当たりは即座に止める
   { scope: 'internal', pattern: /^\/internal\//, policy: { limit: 30, windowMs: 5 * 60_000 } },
   // 音声・メタ配信。通常は 1 枠 1 回（Range シークで数回）なので 40 回/分で十分。
