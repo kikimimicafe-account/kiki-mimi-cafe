@@ -121,11 +121,23 @@ check(
     : adminTitle
 );
 
-/* --- 3. /admin のヘッダ（public/_headers） --- */
+/* --- 3. /admin のヘッダ（public/_headers + functions/_middleware.ts） --- */
 const robots = admin.headers.get('x-robots-tag') || '';
 check('/admin に X-Robots-Tag: noindex', robots.includes('noindex'), robots || '(無し)');
 const cache = (admin.headers.get('cache-control') || '').toLowerCase();
 check('/admin がキャッシュされない（no-store）', cache.includes('no-store'), cache || '(無し)');
+// CSP はミドルウェアが上書きで入れる（_headers に書くとカンマ連結で壊れる）
+const adminCsp = admin.headers.get('content-security-policy') || '';
+check(
+  '/admin の CSP が default-src none（外部スクリプトを読まない）',
+  adminCsp.includes("default-src 'none'") && adminCsp.includes("script-src 'self'"),
+  adminCsp || '(無し: 未デプロイか middleware 未反映)'
+);
+check(
+  '/admin は referrer を送らない',
+  (admin.headers.get('referrer-policy') || '').toLowerCase() === 'no-referrer',
+  admin.headers.get('referrer-policy') || '(無し)'
+);
 
 /* --- 4. 画面の JS も配信されている（200 + index.html ではない） --- */
 const adminJs = await get('/js/admin.js');

@@ -669,6 +669,7 @@ npm run check:layout         # 字幕と「隣のテーブル」の位置（点�
 npm run check:mute           # ミュート／解除（音量だけ 0・再生は止めない）
 npm run check:notice         # 準備中・停止中の告知（次に開く時刻・カウントダウン）
 npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote の重複
+npm run check:security       # /admin の CSP・referrer・no-store・レート制限（ハンドラごと）
 ```
 
 > デプロイ直後は、ブラウザや CDN が以前の `ETag` を掴んでいる間だけ同じ症状が
@@ -749,7 +750,7 @@ npm run dev     # http://localhost:8788
 | `npm run config:sync` | `.env` の `D1_DATABASE_ID` / `D1_DATABASE_NAME` を差し込んで `wrangler.toml` を生成（`npm run dev` などの前に自動実行される） |
 | `npm run config:check` | 生成物が最新かを検査（0=最新 / 1=要再生成） |
 | `npm run pages:deploy:*` / `db:*:remote` | `--require-id` 付きで生成するため、ID 未設定なら**その場で停止**（誤デプロイ防止） |
-| `npm run check:deploy` | 配信後の確認。`/` がプレイヤー・`/admin` が運用コンソール・`/admin` の `no-store` / `noindex`・`/internal/admin` が 401・**配信中の `js/*.js` が手元と同じ**（HTML の `?v=` を全部拾って内容ハッシュを照合）を GET だけで見る。`.env` を自動で読むので、`INTERNAL_TOKEN` があれば API 通し確認、`CLOUDFLARE_API_TOKEN` があれば **Pages 権限（＝次にデプロイできるか）** まで判定。`--base` でローカルやプレビュー |
+| `npm run check:deploy` | 配信後の確認。`/` がプレイヤー・`/admin` が運用コンソール・`/admin` の `no-store` / `noindex` / **CSP（`default-src 'none'`）/ `Referrer-Policy: no-referrer`**・`/internal/admin` が 401・**配信中の `js/*.js` が手元と同じ**（HTML の `?v=` を全部拾って内容ハッシュを照合）を GET だけで見る。`.env` を自動で読むので、`INTERNAL_TOKEN` があれば API 通し確認、`CLOUDFLARE_API_TOKEN` があれば **Pages 権限（＝次にデプロイできるか）** まで判定。`--base` でローカルやプレビュー |
 
 - `npx wrangler d1 execute kiki-mimi --remote ...` のように **データベース名で解決**されるため、D1 の参照・更新に `database_id` は不要です。
 - `database_id` が要るのは **Pages へのデプロイ（本番の D1 バインディング）だけ**。`wrangler.toml` は `.gitignore` 済みなので、生成してもコミットされません。
@@ -955,12 +956,34 @@ TTS → ミックス → R2 アップロード → `complete-slot` をやり直�
   テーマ・休止の予約と 24 時間より先の予約も同じ並びに入り、時間が来た枠から消えて自然に消化されていく。
 - **全枠の停止**: 停止（解除予定は JST で入力）／解除／解除予定だけ更新。メッセージは空なら既定文。
 - **枠の予約**: `theme`（お題＋ひとことメモ）か `rest`（休止の一文）を登録・取消。有効な予約 50 件を一覧。
-- **トークンは `sessionStorage` だけ**（タブを閉じれば消える。URL・localStorage・Cookie には残さない）。`/admin` は `noindex, nofollow` ＋ `no-store`。
+- **トークンは `sessionStorage` だけ**（タブを閉じれば消える。URL・localStorage・Cookie には残さない）。`/admin` は `noindex, nofollow` ＋ `no-store` ＋ `Referrer-Policy: no-referrer` ＋ CSP `default-src 'none'`（外部スクリプトを 1 本も読まない）。
 - 触れるのは `system_configs`（停止の 3 キー）と `slot_plans` だけ。`base_prompt` 等の秘匿キーと
   `script_text`（一字一句固定の告知）はコンソールからは変更できない＝SQL のみ（下の 3) の注記）。
 - 期限は 31 日先まで、過去の枠・過去の解除予定は 400。レート制限は `/internal/admin` だけ 60 回 / 分
   （画面は 60 秒ごとに自動更新する。`/internal/*` の 30 回 / 5 分とは別枠）。
 - アクセス手順の詳細（URL・トークンの用意／ローテーション・うまくいかないとき）は **`docs/ADMIN.md`**（Git 管理外・push しない）。
+
+#### 誰でもアクセスできませんか（`/admin` の守り）
+
+**画面（HTML/JS）は公開**です。URL を知っていれば誰でも開けます。ただし**中身は 1 件も出ず、操作もできません**。
+
+| 層 | 動き |
+| --- | --- |
+| データ | `/internal/*` は `Authorization: Bearer <INTERNAL_TOKEN>` が無いと 401。未設定なら**全拒否**（fail-closed）、比較は長さ・内容とも定時間（`functions/_lib/auth.ts`） |
+| 画面 | `/admin` の CSP は `default-src 'none'; script-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'`（外部オリジンを 1 つも許さない）＋ `Referrer-Policy: no-referrer` ＋ `Cache-Control: no-store` ＋ `noindex, nofollow`。トークンは sessionStorage のみ |
+| 連打 | IP ごとに `/internal/admin` 60 回/分、その他 `/internal/*` 30 回/5 分で 429（`Retry-After` 付き）。256bit のトークンに総当たりは意味を持たない |
+| CSRF / CORS | Cookie を使わず Bearer だけなので **CSRF は成立しない**。`Access-Control-Allow-Origin` を返さないので他サイトの JS からは読めない・操作できない |
+| 権限 | 触れるのは `system_configs` の 3 キーと `slot_plans` だけ（秘匿プロンプト・`script_text` は変更不可） |
+
+- 無認証の `GET /internal/admin` が **401** であることは `npm run check:deploy` が毎回確かめます。画面側のヘッダは
+  `npm run check:security`（ハンドラを直接呼ぶ自己テスト）が確かめます。
+- **トークンは「合鍵」**です。漏れると `/internal/*` 全体（秘匿プロンプトの取得＝`next-slot-config`、音声・メタの差し替え＝`save-script`）が開きます。
+  `openssl rand -hex 32`（32 バイト＝64 桁）で作り、パスワードマネージャで管理し、スクショ・チャット・URL に貼らないこと。
+  漏れた疑いがあれば Pages の Secret と GitHub Secrets を**同じ新しい値**に更新してください（旧トークンはその瞬間から 401）。
+- さらに絞りたい場合は **Cloudflare Zero Trust の Access** を `/admin` に付けるのが最短です（コード変更なし・無料枠 50 ユーザー）。
+  Zero Trust → Access → Applications → Add（Self-hosted）→ 本番ホストのパス `/admin` → ポリシー `Allow` + `Emails`（自分のメールだけ）。
+  `/internal` まで Access で囲うと GitHub Actions の生成バッチが Service Token を要求されるため、**まずは `/admin` だけ**を対象にします
+  （データ側は Bearer のまま守られています）。
 
 ### 1) 全枠を緊急停止する（メンテナンス）
 

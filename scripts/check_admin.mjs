@@ -322,14 +322,52 @@ check(
   )
 );
 
+/* --- 8b. /admin の CSP はミドルウェア 1 か所だけで決める --- */
+// Pages は **同じヘッダを 2 か所に書くとカンマで連結**するため、
+// `_headers` と middleware の両方に CSP を置くと 1 本の壊れた
+// ポリシーになる（＝CSP が効かない）。CSP は middleware だけ。
+const middleware = read('functions/_middleware.ts').replace(/\r\n/g, '\n');
+check(
+  '/admin（拡張子あり・なし・末尾スラッシュ）を CSP の対象にしている',
+  /ADMIN_PATHS = new Set\(\[[^\]]*'\/admin'[^\]]*'\/admin\.html'[^\]]*\]\)/.test(middleware) &&
+    /ADMIN_PATHS = new Set\(\[[^\]]*'\/admin\/'/.test(middleware)
+);
+const adminCsp =
+  (middleware.match(/const ADMIN_CSP = \[([\s\S]*?)\]\.join/) || [])[1] || '';
+check(
+  '/admin の CSP は default-src none・同一オリジンだけを許す',
+  [
+    "default-src 'none'",
+    "script-src 'self'",
+    "connect-src 'self'",
+    "frame-ancestors 'none'",
+    "form-action 'none'",
+  ].every((directive) => adminCsp.includes(directive))
+);
+check(
+  '/admin の CSP は上書きで入れる（_headers と二重にしない）',
+  /headers\.set\('content-security-policy', ADMIN_CSP\)/.test(middleware)
+);
+check(
+  '/admin のブロックには CSP を書かない（カンマ連結で壊れるため）',
+  !/content-security-policy/i.test(adminBlock + adminHtmlBlock)
+);
+check(
+  '/admin は referrer を送らず・権限 API を閉じる',
+  /'referrer-policy', 'no-referrer'/.test(middleware) &&
+    /'permissions-policy', 'camera=\(\), microphone=\(\), geolocation=\(\)'/.test(middleware)
+);
+
 /* --- 9. 実行経路（npm scripts / CI） --- */
 const pkg = JSON.parse(read('package.json'));
 eq('npm run check:admin', pkg.scripts['check:admin'], 'node scripts/check_admin.mjs');
 eq('npm run check:admin:api', pkg.scripts['check:admin:api'], 'node scripts/check_admin_api.mjs');
+eq('npm run check:security', pkg.scripts['check:security'], 'node scripts/check_security.mjs');
 const ci = read('.github/workflows/ci.yml');
 check('CI で構文チェックする', /node --check public\/js\/admin\.js/.test(ci));
 check('CI でセルフテストを回す', /node scripts\/check_admin\.mjs/.test(ci));
 check('CI で API のセルフテストも回す', /node scripts\/check_admin_api\.mjs/.test(ci));
+check('CI でミドルウェアのセルフテストも回す', /node scripts\/check_security\.mjs/.test(ci));
 
 if (failed) {
   console.error(`\n${failed} 件の NG`);

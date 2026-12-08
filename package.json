@@ -23,6 +23,7 @@
     "check:notice": "node scripts/check_notice.mjs",
     "check:admin": "node scripts/check_admin.mjs",
     "check:admin:api": "node scripts/check_admin_api.mjs",
+    "check:security": "node scripts/check_security.mjs",
     "check:deploy": "node scripts/check_deploy.mjs",
     "check:quality": "python scripts/check_scenario_quality.py",
     "check:readings": "python scripts/audit_readings.py --self-test",

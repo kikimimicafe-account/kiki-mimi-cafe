@@ -70,6 +70,9 @@ jobs:
       - name: 運用コンソール API（停止／枠プラン／取消）のセルフテスト
         run: node scripts/check_admin_api.mjs
 
+      - name: ミドルウェア（/admin の CSP・レート制限・no-store）のセルフテスト
+        run: node scripts/check_security.mjs
+
       - name: UI 時計（JST 固定）のセルフテスト
         run: node scripts/check_clock.mjs
 
