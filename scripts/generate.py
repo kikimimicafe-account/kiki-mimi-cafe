@@ -985,9 +985,17 @@ def reset_gemini_usage() -> None:
 
 
 def gemini_model_pool() -> tuple[str, ...]:
-    """`GEMINI_MODEL_POOL`（カンマ区切り・重複なし）。未設定なら空。"""
+    """`GEMINI_MODEL_POOL`（カンマ区切り・重複なし）。未設定なら空。
+
+    ワークフロー側は Variables 未設定でも 2 本プールを既定にしているため、
+    「巡回させたくない」ときは `GEMINI_MODEL_POOL=none`（`off` / `-` / `0` も同じ）で
+    明示的に無効化できる。空文字は「未設定」と同じ扱い。
+    """
+    raw_value = env("GEMINI_MODEL_POOL")
+    if raw_value.strip().lower() in {"none", "off", "-", "0", "false"}:
+        return ()
     names: list[str] = []
-    for raw in env("GEMINI_MODEL_POOL").split(","):
+    for raw in raw_value.split(","):
         name = raw.strip()
         if name and name not in names:
             names.append(name)

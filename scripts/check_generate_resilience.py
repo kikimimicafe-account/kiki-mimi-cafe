@@ -637,6 +637,14 @@ def main() -> int:
         ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"),
     )
     check("pool enabled", generate.gemini_pool_enabled(), True)
+    # ワークフローは Variables 未設定でも 2 本プールを既定にするので、
+    # 「1 モデルに戻す」手段（none）が効くことを固定する。
+    for off_value in ("none", "NONE", "off", "-", "0", "false"):
+        os.environ["GEMINI_MODEL_POOL"] = off_value
+        check(f"pool off via {off_value!r}", generate.gemini_model_pool(), ())
+    os.environ["GEMINI_MODEL_POOL"] = (
+        "gemini-3.5-flash-lite, gemini-3.1-flash-lite,gemini-3.5-flash-lite"
+    )
 
     # 巡回: 1 回成功するごとに次のモデルへ進む（同じモデルに連続で当たらない）
     generate.reset_gemini_pool_cursor()

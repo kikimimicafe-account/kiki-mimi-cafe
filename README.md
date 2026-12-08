@@ -874,7 +874,7 @@ npm run dev     # http://localhost:8788
 | `SITE_BASE_URL` | （必須） | 例 `https://kikimimi.pages.dev`。`/internal/*` の呼び出し先 |
 | `VOICEVOX_ENGINE_URL` | `http://127.0.0.1:50021` | VOICEVOX ENGINE の接続先。既定はジョブ内サービスコンテナ（＝GitHub のランナー上で起動）。常時起動のサーバーに置く場合はその URL を設定（下記「VOICEVOX ENGINE の置き場所」） |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | 使用モデル。404（提供終了）・503（高需要 = `UNAVAILABLE`）・429・応答なし（タイムアウト）の場合は `gemini-3.1-flash-lite` → `gemini-flash-lite-latest` 等へ自動フォールバック（生成中も切替） |
-| `GEMINI_MODEL_POOL` | （未設定） | 無料枠の負担分散。カンマ区切りで並べたモデルへ **枠ごとに開始位置をずらして巡回**させる（例 `gemini-3.5-flash-lite,gemini-3.1-flash-lite`）。未設定なら従来どおり `GEMINI_MODEL`（＋代替）だけを使う。下記「Gemini 無料枠の配分」を参照 |
+| `GEMINI_MODEL_POOL` | `gemini-3.5-flash-lite,gemini-3.1-flash-lite`（Actions の既定） | 無料枠の負担分散。カンマ区切りで並べたモデルへ **枠ごとに開始位置をずらして巡回**させる。**Variables 未設定でもワークフローが 2 本プールを既定にする**ので設定は任意。`none`（`off` / `0`）で 1 モデルに戻せる。ローカルの `.env` では未設定＝従来どおり `GEMINI_MODEL`（＋代替）だけ。下記「Gemini 無料枠の配分」を参照 |
 | `GEMINI_QUOTA_RATIO` | `0.75` | 1 回の実行で、そのモデルの **日次上限の何割まで**使うか。残りは安全マージン（上限を超えると自然回復しないため）。日次上限（429 `PerDay`）に当たったモデルはその実行では使わない |
 | `GEMINI_PACE_FACTOR` | `1.0` | `GEMINI_MODEL_POOL` 使用時、同じモデルへの連続呼び出しの間隔（RPM から逆算）に掛ける倍率。`0` で無効 |
 | `GEMINI_SHORT_FILL_MAX` | `3` | 無音の穴を埋める小話（入店→会話→退店）の上限。枠が苦しいときは `1`〜`2` に下げる |
@@ -895,6 +895,8 @@ npm run dev     # http://localhost:8788
 1 枠（1 時間）で Gemini を呼ぶ回数は、分割生成（60 分枠 = 本編 4 回＋ショート）・行数不足の作り直し・無音の穴埋め（最大 3 回）・校正パス・疎通で **8〜12 回**。24 枠/日だと **200〜290 回/日** になり、500 RPD のモデル 1 本では余裕が残りません（実測でも 500/500 に到達して枯れました）。
 
 `GEMINI_MODEL_POOL` を設定すると、並べたモデルへ **枠ごとに開始位置をずらして巡回**します（同じ枠を作り直すと同じ順＝再現可能）。1 本あたりの負担は 1/N になり、`GEMINI_QUOTA_RATIO`（既定 0.75）に届きそうなモデルはその実行では使わず、別モデルへ回します。
+
+**設定は任意です。** `hourly-generate.yml` が Variables 未設定でも 2 本プールを既定にしているため、push した時点で配分が効きます（`GEMINI_QUOTA_RATIO` は未設定なら既定 0.75）。1 モデルに戻したいときだけ、Variables に `GEMINI_MODEL_POOL=none` を入れてください。
 
 ```bash
 # 推奨（どちらも 15 RPM / 250K TPM / 500 RPD の無料枠）

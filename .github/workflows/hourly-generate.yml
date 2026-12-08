@@ -165,8 +165,8 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
           GEMINI_MODEL_FALLBACKS: ${{ vars.GEMINI_MODEL_FALLBACKS }}
-          # 無料枠の負担分散（未設定なら従来どおり 1 モデル）
-          GEMINI_MODEL_POOL: ${{ vars.GEMINI_MODEL_POOL }}
+          # 無料枠の負担分散。Variables 未設定でも 2 本プールで動く（`none` で 1 モデルに戻す）。
+          GEMINI_MODEL_POOL: ${{ vars.GEMINI_MODEL_POOL || 'gemini-3.5-flash-lite,gemini-3.1-flash-lite' }}
           GEMINI_QUOTA_RATIO: ${{ vars.GEMINI_QUOTA_RATIO }}
         run: |
           python scripts/generate.py --self-check
@@ -196,8 +196,9 @@ jobs:
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
           GEMINI_MODEL_FALLBACKS: ${{ vars.GEMINI_MODEL_FALLBACKS }}
           # 無料枠の配分: 複数モデルを巡回させ、日次上限の手前で別モデルへ回す。
-          # 未設定なら今までどおり 1 モデル（＋代替）だけで動く。
-          GEMINI_MODEL_POOL: ${{ vars.GEMINI_MODEL_POOL }}
+          # Variables 未設定でも 2 本プール（3.5 / 3.1 flash-lite）で動く。
+          # 1 モデルに戻したいときは GEMINI_MODEL_POOL=none を設定する。
+          GEMINI_MODEL_POOL: ${{ vars.GEMINI_MODEL_POOL || 'gemini-3.5-flash-lite,gemini-3.1-flash-lite' }}
           GEMINI_QUOTA_RATIO: ${{ vars.GEMINI_QUOTA_RATIO }}
           GEMINI_PACE_FACTOR: ${{ vars.GEMINI_PACE_FACTOR }}
           GEMINI_SHORT_FILL_MAX: ${{ vars.GEMINI_SHORT_FILL_MAX }}
