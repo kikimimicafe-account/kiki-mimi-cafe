@@ -984,6 +984,13 @@ TTS → ミックス → R2 アップロード → `complete-slot` をやり直�
   Zero Trust → Access → Applications → Add（Self-hosted）→ 本番ホストのパス `/admin` → ポリシー `Allow` + `Emails`（自分のメールだけ）。
   `/internal` まで Access で囲うと GitHub Actions の生成バッチが Service Token を要求されるため、**まずは `/admin` だけ**を対象にします
   （データ側は Bearer のまま守られています）。
+- **ローカルの HTML にトークンを埋めたり、Electron で管理用 UI だけを作るのは？** → そのままは**動きません**（動かすには守りを壊す）。
+  - 本番の `/internal/*` は **CORS ヘッダを返さない**ので、`file://`（`Origin: null`）や `http://127.0.0.1:xxxx` のページから `fetch` しても応答を読めません。JSON の POST はプリフライト（`OPTIONS`）が **405** で止まり、送信すらされません。
+  - 回避策は `--disable-web-security` / Electron の `webSecurity: false` / 本番に `Access-Control-Allow-Origin` を足す、のどれか＝**守りを壊すこと**になります。
+  - トークンを HTML に直書きすると、そのファイルがクラウド同期・共有・誤コミットで漏れた瞬間に「合鍵」（GitHub Actions と共用）ごと漏れます。
+- **ローカル専用にしたいとき**（本番の URL を外から触らせたくない／手元だけで操作したい）は、UI を複製せずに次のどちらかで足ります。
+  - `npm run dev`（`wrangler pages dev`）＋ `.dev.vars` の `INTERNAL_TOKEN` → `http://localhost:8788/admin` がそのまま使えます（ローカルの D1/R2 を操作。トークンは HTML ではなく `.dev.vars`＝Git 管理外）。
+  - 本番を相手にするなら **Cloudflare Access**（すぐ上の箇条書き）で `/admin` の入口を閉じる＝コード変更ゼロ。Electron は「レンダラは同じ CORS で動かない／メインプロセスなら動くが、配布・更新・署名の手間が増えるだけで守りは変わらない」ので、費用対効果は良くありません。
 
 ### 1) 全枠を緊急停止する（メンテナンス）
 

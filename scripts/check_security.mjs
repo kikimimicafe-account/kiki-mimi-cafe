@@ -225,6 +225,47 @@ for (const pathname of ['/admin', '/admin/', '/admin.html']) {
   );
 }
 
+/* --- 8. 別オリジンの画面（ローカルの HTML・Electron）からは叩けない ---
+ * CORS ヘッダを返さないので、`file://` や `http://127.0.0.1:xxxx` のページから
+ * `/internal/*` を fetch しても読めない（JSON の POST はプリフライトで止まる）。
+ * ここが崩れると「URL を知った人がトークンを総当たりできる」状態になるため、
+ * 応答ヘッダとソースの両方で固定しておく。 */
+{
+  const { response } = await call('/internal/admin', { ip: '203.0.113.30' });
+  const corsHeaders = [...response.headers.keys()].filter((name) =>
+    name.toLowerCase().startsWith('access-control-')
+  );
+  check(
+    'ミドルウェアは CORS ヘッダを付け足さない',
+    corsHeaders.length === 0,
+    corsHeaders.join(', ') || '(無し)'
+  );
+
+  const sourceFiles = fs
+    .readdirSync(path.join(ROOT, 'functions'), { recursive: true })
+    .map((file) => String(file).replace(/\\/g, '/'))
+    .filter((file) => file.endsWith('.ts'))
+    .map((file) => path.join(ROOT, 'functions', file));
+  const read = (file) => fs.readFileSync(file, 'utf8');
+  const withCors = sourceFiles.filter((file) => /access-control/i.test(read(file)));
+  check(
+    'functions に Access-Control-* を書かない（別オリジンから読めなくする）',
+    withCors.length === 0,
+    withCors.map((file) => path.relative(ROOT, file)).join(', ') || '(無し)'
+  );
+  const withPreflight = sourceFiles.filter((file) => /onRequestOptions/.test(read(file)));
+  check(
+    'functions に OPTIONS（プリフライト）応答を置かない',
+    withPreflight.length === 0,
+    withPreflight.map((file) => path.relative(ROOT, file)).join(', ') || '(無し)'
+  );
+  const headersFile = read(path.join(ROOT, 'public', '_headers'));
+  check(
+    'public/_headers に Access-Control-* を書かない',
+    !/access-control/i.test(headersFile)
+  );
+}
+
 if (failed) {
   console.error(`\n${failed} 件の NG`);
   process.exit(1);
