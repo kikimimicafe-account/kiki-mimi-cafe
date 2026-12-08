@@ -507,8 +507,9 @@ def http_json(url: str, **kwargs: object) -> dict:
 
 DISCORD_MAX_LEN = 1900  # Discord の 2000 文字制限に対する安全マージン
 
-# クォータ（429）で止まったと判断するコード
-QUOTA_CODES = ("gemini_http_429",)
+# クォータ（429）で止まったと判断するコード。
+# `gemini_quota_day` は「429 のうち日次上限（PerDay）」＝その日はもう戻らない状態。
+QUOTA_CODES = ("gemini_http_429", "gemini_quota_day")
 
 # クォータ枯渇で自動停止したときの一文（functions/_lib/config.ts と同文）
 AUTO_STOP_MESSAGE = "* 本日は臨時休業とさせていただきます *"
@@ -556,12 +557,40 @@ def mark_alert_sent() -> None:
         pass
 
 
+def set_github_env(name: str, value: str) -> bool:
+    """Actions の後続ステップへ値を渡す（`GITHUB_ENV` が無ければ何もしない）。
+
+    self-check で確定したモデルを生成ステップへ渡し、疎通 ping の 2 回目を省くために使う。
+    """
+    path = os.environ.get("GITHUB_ENV", "").strip()
+    if not path:
+        return False
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(f"{name}={value}\n")
+        return True
+    except OSError:  # 書けなくても本処理は続ける
+        return False
+
+
 def quota_kind(detail: str) -> str:
-    """Gemini の 429 詳細から「日次（PerDay）」と「毎分（PerMinute）」を判別する"""
-    text = detail or ""
-    if "PerDay" in text or "per_day" in text:
+    """Gemini の 429 詳細から「日次（PerDay）」と「毎分（PerMinute）」を判別する
+
+    実応答は `"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"` のように
+    空白無しの CamelCase で来るが、`per day` / `daily limit` のような表記揺れでも
+    取りこぼさないよう、小文字化してから見る（日次を毎分と誤ると「待てば直る」と
+    判断して同じ 429 を踏み直し、逆も「その日はもう無理」と早合点して止めてしまう）。
+    """
+    text = (detail or "").lower()
+    if (
+        "perday" in text
+        or "per day" in text
+        or "per-day" in text
+        or "daily limit" in text
+        or "daily quota" in text
+    ):
         return "daily_quota"
-    if "PerMinute" in text or "per_minute" in text:
+    if "perminute" in text or "per minute" in text or "per-minute" in text:
         return "rate_limit"
     return "quota_unknown"
 
@@ -802,6 +831,13 @@ def self_check_gemini(args: argparse.Namespace) -> int:
         return 1
     print(f"[INFO] self-check gemini requested={requested} resolved={model}")
     print(f"[OK] self-check Gemini 疎通成功（model={model} modelVersion={version}）")
+    # 生成ステップは同じキーで走るので、確定したモデルを渡して ping を 1 回節約する。
+    # 日次上限に当たったモデルも渡し、生成側で同じ 429 を踏み直さないようにする。
+    if set_github_env("GEMINI_MODEL_RESOLVED", model):
+        print(f"[INFO] self-check の結果を後続ステップへ渡しました（{model}）")
+    skipped = ",".join(sorted(_MODEL_EXHAUSTED))
+    if skipped and set_github_env("GEMINI_MODEL_SKIP", skipped):
+        print(f"[INFO] self-check で日次上限を検出したモデル: {skipped}（生成側では使いません）")
     return 0
 
 
@@ -837,6 +873,255 @@ GEMINI_MODEL_FALLBACKS = (
     "gemini-flash-latest",
 )
 
+# =========================================================
+# 無料枠の配分（GEMINI_MODEL_POOL）
+# =========================================================
+# Gemini の無料枠の上限は **プロジェクト × モデル** ごとに決まる。同じプロジェクトで
+# キーを増やしても枠は増えない（`GEMINI_API_KEY` をカンマ区切りにすると、別プロジェクト
+# のキーを混ぜたときだけ効く）。1 枠では Gemini を 8〜12 回呼ぶため（分割生成 6 +
+# 行数不足の作り直し + 小話の差し込み + 校正 + 疎通 1〜2）、1 モデルに寄せると
+# 24 枠/日で 200〜290 回になり、500 RPD のモデルでも余裕が消える。
+#
+# そこで `GEMINI_MODEL_POOL` に並べたモデルへ **枠ごとに開始位置をずらして** 巡回させ、
+# 負担を配る（例: 3.5-flash-lite と 3.1-flash-lite の 2 本 → 1 本あたり 100〜145 回/日）。
+# 1 回の実行で日次上限の `GEMINI_QUOTA_RATIO`（既定 0.75）に届きそうなら、そのモデルは
+# その実行では使わない（安全マージン。上限を超えると自然回復しないため）。
+#
+# 値は 2026-12 時点の AI Studio 無料枠（1 プロジェクト・1 モデルあたり）。
+# 不明なモデルは保守的に 20 RPD とみなす（使いすぎて枯らすより、早めに別モデルへ回す）。
+GEMINI_MODEL_QUOTAS: dict[str, dict[str, int]] = {
+    "gemini-3.8-flash": {"rpm": 5, "tpm": 250_000, "rpd": 20},
+    "gemini-3.6-flash": {"rpm": 5, "tpm": 250_000, "rpd": 20},
+    "gemini-3-flash": {"rpm": 5, "tpm": 250_000, "rpd": 20},
+    "gemini-flash-latest": {"rpm": 5, "tpm": 250_000, "rpd": 20},
+    "gemini-3.5-flash-lite": {"rpm": 15, "tpm": 250_000, "rpd": 500},
+    "gemini-3.1-flash-lite": {"rpm": 15, "tpm": 250_000, "rpd": 500},
+    "gemini-flash-lite-latest": {"rpm": 15, "tpm": 250_000, "rpd": 500},
+    "gemini-2.5-flash-lite": {"rpm": 10, "tpm": 250_000, "rpd": 20},
+}
+DEFAULT_MODEL_QUOTA = {"rpm": 5, "tpm": 250_000, "rpd": 20}
+DEFAULT_QUOTA_RATIO = 0.75
+
+# プロセス内の使用量（calls / tokens）と、その実行で使わないと決めたモデル。
+_MODEL_USAGE: dict[str, dict[str, float]] = {}
+_MODEL_EXHAUSTED: dict[str, str] = {}
+# 巡回の開始位置（`reset_gemini_pool_cursor()` が枠ごとにずらす）。
+_POOL_CURSOR = 0
+
+
+def gemini_quota_ratio() -> float:
+    """日次上限に対して使ってよい割合（`GEMINI_QUOTA_RATIO`・0.1〜1.0）。"""
+    ratio = to_float(env("GEMINI_QUOTA_RATIO"), DEFAULT_QUOTA_RATIO)
+    return min(1.0, max(0.1, ratio))
+
+
+def model_quota(model: str) -> dict[str, int]:
+    """モデルの無料枠（rpm / tpm / rpd）。未知のモデルは保守的な既定値。"""
+    name = (model or "").strip()
+    for key, quota in GEMINI_MODEL_QUOTAS.items():
+        if name == key or name.startswith(f"{key}-"):
+            return dict(quota)
+    return dict(DEFAULT_MODEL_QUOTA)
+
+
+def model_known(model: str) -> bool:
+    """無料枠の表に載っているモデルか（架空の名前で回数制限を掛けないための判定）。"""
+    name = (model or "").strip()
+    return any(name == key or name.startswith(f"{key}-") for key in GEMINI_MODEL_QUOTAS)
+
+
+def model_run_cap(model: str) -> int:
+    """1 回の実行でそのモデルに許す呼び出し回数（日次上限 × 安全マージン）。"""
+    return max(1, int(to_float(model_quota(model).get("rpd"), 20) * gemini_quota_ratio()))
+
+
+def model_usage(model: str) -> dict[str, float]:
+    """モデル別の使用量（この実行ぶん）。無ければ作って返す。"""
+    return _MODEL_USAGE.setdefault(model, {"calls": 0, "prompt": 0, "output": 0, "failed": 0})
+
+
+def touch_gemini_model(model: str) -> None:
+    """呼び出し 1 回ぶんを記録する（回数・最終呼び出し時刻）。"""
+    usage = model_usage(model)
+    usage["calls"] = usage.get("calls", 0) + 1
+    usage["last_at"] = time.monotonic()
+
+
+def record_gemini_tokens(model: str, data: object) -> None:
+    """応答の `usageMetadata` からトークン数を足す（配分の判断材料・ログ用）。"""
+    if not isinstance(data, dict):
+        return
+    meta = data.get("usageMetadata") or {}
+    usage = model_usage(model)
+    usage["prompt"] = usage.get("prompt", 0) + to_float(meta.get("promptTokenCount"), 0)
+    usage["output"] = (
+        usage.get("output", 0)
+        + to_float(meta.get("candidatesTokenCount"), 0)
+        + to_float(meta.get("thoughtsTokenCount"), 0)
+    )
+
+
+def mark_model_exhausted(model: str, reason: str = "") -> None:
+    """この実行ではもうそのモデルを使わない（日次上限・実行内の回数上限）。"""
+    if model in _MODEL_EXHAUSTED:
+        return
+    _MODEL_EXHAUSTED[model] = reason or "quota"
+    print(f"[WARN] gemini model={model} はこの実行では使いません（{reason or 'quota'}）")
+
+
+def model_exhausted(model: str) -> bool:
+    """そのモデルをこの実行で諦めたか（日次上限 or 実行内の回数上限）。"""
+    if model in _MODEL_EXHAUSTED:
+        return True
+    if not model_known(model):
+        return False
+    return to_float(model_usage(model).get("calls"), 0) >= model_run_cap(model)
+
+
+def reset_gemini_usage() -> None:
+    """使用量と枯渇の記録を消す（テストと 1 プロセス内のやり直し用）。"""
+    _MODEL_USAGE.clear()
+    _MODEL_EXHAUSTED.clear()
+
+
+def gemini_model_pool() -> tuple[str, ...]:
+    """`GEMINI_MODEL_POOL`（カンマ区切り・重複なし）。未設定なら空。"""
+    names: list[str] = []
+    for raw in env("GEMINI_MODEL_POOL").split(","):
+        name = raw.strip()
+        if name and name not in names:
+            names.append(name)
+    return tuple(names)
+
+
+def gemini_pool_enabled() -> bool:
+    """負担分散（巡回・呼び出し間隔の調整）が有効か。"""
+    return bool(gemini_model_pool())
+
+
+def reset_gemini_pool_cursor(seed: str = "") -> None:
+    """巡回の開始位置を枠ごとにずらす（同じ枠なら毎回同じ順＝再現できる）。"""
+    global _POOL_CURSOR
+    if not seed:
+        _POOL_CURSOR = 0
+        return
+    digest = hashlib.sha256(f"pool:{seed}".encode("utf-8")).hexdigest()
+    _POOL_CURSOR = int(digest[:8], 16)
+
+
+def gemini_pool_start() -> int:
+    """今の巡回の開始位置（プールが空なら 0）。"""
+    pool = gemini_model_pool()
+    return _POOL_CURSOR % len(pool) if pool else 0
+
+
+def advance_gemini_pool(used: str) -> None:
+    """次は別のモデルから始める（巡回を 1 つ進める）。"""
+    global _POOL_CURSOR
+    pool = gemini_model_pool()
+    if not pool:
+        return
+    if used in pool:
+        _POOL_CURSOR = (pool.index(used) + 1) % len(pool)
+    else:
+        _POOL_CURSOR = (_POOL_CURSOR + 1) % len(pool)
+
+
+def gemini_pace_sec(model: str) -> float:
+    """同じモデルへの連続呼び出しの最小間隔（RPM から逆算・`GEMINI_PACE_FACTOR` 倍）。"""
+    rpm = max(1, int(to_float(model_quota(model).get("rpm"), 5)))
+    factor = to_float(env("GEMINI_PACE_FACTOR"), 1.0)
+    return (60.0 / rpm) * max(0.0, factor)
+
+
+def pace_gemini_model(model: str) -> None:
+    """RPM を超えないよう、同じモデルへの連続呼び出しを少し空ける。
+
+    分散（`GEMINI_MODEL_POOL`）が無いときは何もしない（単発の生成やテストを遅らせない）。
+    """
+    if not gemini_pool_enabled():
+        return
+    interval = gemini_pace_sec(model)
+    last = to_float(model_usage(model).get("last_at"), 0.0)
+    if interval <= 0 or not last:
+        return
+    wait = interval - (time.monotonic() - last)
+    if wait > 0.05:
+        time.sleep(min(wait, interval))
+
+
+def gemini_call_chain(requested: str) -> tuple[str, ...]:
+    """この呼び出しで試すモデルの並び（枯渇したモデルは除く）。
+
+    `GEMINI_MODEL_POOL` があれば、プールを巡回する順（開始位置は枠ごとにずらす）。
+    無ければ従来どおり「要求モデル → 代替モデル」。どちらの場合も、日次上限に
+    達したモデル（`mark_model_exhausted`）は飛ばす。
+    """
+    pool = gemini_model_pool()
+    if not pool:
+        chain = list(gemini_model_chain(requested))
+    else:
+        start = gemini_pool_start()
+        chain = [pool[(start + index) % len(pool)] for index in range(len(pool))]
+        for name in gemini_model_chain(requested):
+            if name not in chain:
+                chain.append(name)
+    return tuple(name for name in chain if not model_exhausted(name))
+
+
+def gemini_usage_summary() -> str:
+    """この実行のモデル別使用量（1 行・ログ用）。"""
+    parts: list[str] = []
+    for model, usage in sorted(_MODEL_USAGE.items()):
+        calls = int(to_float(usage.get("calls"), 0))
+        if not calls:
+            continue
+        piece = f"{model}:calls={calls}"
+        if model_known(model):
+            piece += f"/{model_run_cap(model)}"
+        tokens = int(to_float(usage.get("prompt"), 0) + to_float(usage.get("output"), 0))
+        piece += f",tokens={tokens}"
+        failed = int(to_float(usage.get("failed"), 0))
+        if failed:
+            piece += f",failed={failed}"
+        if model in _MODEL_EXHAUSTED:
+            piece += ",exhausted"
+        parts.append(piece)
+    return " ".join(parts)
+
+
+def log_gemini_usage(stage: str = "") -> None:
+    """使用量をログに残す（無料枠の残りを CI のログから逆算できるようにする）。"""
+    summary = gemini_usage_summary()
+    if summary:
+        suffix = f" stage={stage}" if stage else ""
+        print(f"[INFO] gemini usage{suffix} {summary}")
+
+
+def gemini_quota_tight() -> bool:
+    """枠が残り少ないか（「全部作り直し」を控える判断に使う）。
+
+    日次上限に当たったモデルがある、または実行内の上限の 8 割に達したモデルがある。
+    """
+    if _MODEL_EXHAUSTED:
+        return True
+    for model in gemini_model_pool() or gemini_model_chain(
+        env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+    ):
+        if not model_known(model):
+            continue
+        usage = _MODEL_USAGE.get(model) or {}
+        if to_float(usage.get("calls"), 0) >= model_run_cap(model) * 0.8:
+            return True
+    return False
+
+
+def split_api_keys(value: str) -> tuple[str, ...]:
+    """`GEMINI_API_KEY` のカンマ区切りを配列へ（別プロジェクトのキーを混ぜられる）。"""
+    keys = [chunk.strip() for chunk in (value or "").split(",") if chunk.strip()]
+    return tuple(keys) if keys else ("",)
+
+
 # 「そのモデルでは今さばけない」＝別モデルなら通る可能性があるコード。
 # 429 はモデル単位のレート制限、5xx（503 UNAVAILABLE 等）は高需要。
 # 401/403（キー不正）と 400（リクエスト不正）は切り替えても直らないので含めない。
@@ -844,6 +1129,8 @@ GEMINI_MODEL_FALLBACKS = (
 GEMINI_SWITCHABLE_CODES = (
     "gemini_model_not_found",
     "gemini_http_429",
+    # 429 のうち「日次上限（PerDay）」は待っても戻らないので、専用コードで別モデルへ回す
+    "gemini_quota_day",
     "gemini_http_500",
     "gemini_http_502",
     "gemini_http_503",
@@ -2099,6 +2386,30 @@ def build_prompt(
 
 
 def call_gemini(prompt: str, model: str, api_key: str, retries: int = 3) -> dict:
+    """`GEMINI_API_KEY` に複数キー（カンマ区切り）があれば、枠切れ・拒否で次のキーへ回す。
+
+    無料枠は **プロジェクト単位** なので、別プロジェクトのキーを混ぜたときだけ効く
+    （同じプロジェクトの 2 本目のキーは同じ枠を共有するだけで、枠は増えない）。
+    """
+    keys = split_api_keys(api_key)
+    last_error: GenerateError | None = None
+    for index, key in enumerate(keys):
+        try:
+            return gemini_request(prompt, model, key, retries)
+        except GenerateError as err:
+            switchable = err.code in ("gemini_unauthorized", "gemini_quota_day", "gemini_http_429")
+            if not switchable or index + 1 >= len(keys):
+                raise
+            last_error = err
+            print(
+                f"[WARN] gemini key={index + 1}/{len(keys)} を切り替えます（{err.code}）。"
+                "別プロジェクトのキーなら枠が別に数えられます"
+            )
+    raise last_error or GenerateError("gemini_failed")
+
+
+def gemini_request(prompt: str, model: str, api_key: str, retries: int = 3) -> dict:
+    """1 つのキーで 1 回の生成を行う（同じモデルで最大 `retries` 回）。"""
     url = f"{GEMINI_ENDPOINT}/{urllib.parse.quote(model)}:generateContent"
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -2121,6 +2432,7 @@ def call_gemini(prompt: str, model: str, api_key: str, retries: int = 3) -> dict
                 f"生成の時間予算（{gemini_budget_sec():.0f} 秒）を使い切りました",
             )
         wait = request_timeout if left is None else min(request_timeout, max(1.0, left))
+        touch_gemini_model(model)
         try:
             data = http_json(url, method="POST", payload=payload, headers=headers, timeout=wait)
         except ApiError as err:
@@ -2130,6 +2442,12 @@ def call_gemini(prompt: str, model: str, api_key: str, retries: int = 3) -> dict
                 raise GenerateError(
                     "gemini_model_not_found",
                     f"GEMINI_MODEL={model} が見つかりません（{err.detail[:200]}）",
+                ) from None
+            if err.status == 429 and quota_kind(err.detail) == "daily_quota":
+                # 日次上限は待っても戻らない（その日はもう使えない）。すぐ別モデルへ回す。
+                # ここで粘ると 5 秒 + 10 秒を捨てたうえで結局同じ 429 になる。
+                raise GenerateError(
+                    "gemini_quota_day", f"{model} の日次上限（{err.detail[:200]}）"
                 ) from None
             if err.status in (HTTP_STATUS_TIMEOUT, HTTP_STATUS_NETWORK):
                 # 応答が返らない・切れた。同じモデルで待っても直りにくいので 1 回で打ち切り、
@@ -2148,6 +2466,7 @@ def call_gemini(prompt: str, model: str, api_key: str, retries: int = 3) -> dict
             time.sleep(5 * attempt)
             continue
 
+        record_gemini_tokens(model, data)
         text = extract_gemini_text(data)
         if not text:
             last_error = GenerateError("gemini_empty", "応答が空でした")
@@ -2179,17 +2498,31 @@ def call_gemini_any(
     切り替えた結果は `_MODEL_SWITCHES` に覚え、同じプロセスの以後の呼び出し
     （分割生成の残り・校正パス）でも同じモデルを使う。
     401/403（キー不正）・JSON 不正などモデル起因でない失敗は切り替えずに投げる。
+
+    `GEMINI_MODEL_POOL` を設定すると、その並びを巡回して呼ぶ（負担分散）。巡回は
+    1 回成功するごとに次へ進み、枠ごとの開始位置は `reset_gemini_pool_cursor()` が決める。
+    日次上限（`gemini_quota_day`）に当たったモデルは、その実行ではもう使わない。
     """
     origin = model
     preferred = _MODEL_SWITCHES.get(model, model)
-    chain = gemini_model_chain(preferred)
+    chain = gemini_call_chain(preferred)
+    if not chain:
+        pool = gemini_model_pool() or gemini_model_chain(preferred)
+        raise GenerateError(
+            "gemini_quota_day",
+            "全モデルが日次上限に達しました（" + " / ".join(pool) + "）",
+        )
     last_error: GenerateError | None = None
     for candidate in chain:
         try:
+            pace_gemini_model(candidate)
             data = call_gemini(prompt, candidate, api_key, retries)
         except GenerateError as err:
+            model_usage(candidate)["failed"] = model_usage(candidate).get("failed", 0) + 1
             if err.code not in GEMINI_SWITCHABLE_CODES:
                 raise
+            if err.code == "gemini_quota_day":
+                mark_model_exhausted(candidate, err.detail[:120])
             last_error = err
             print(
                 f"[WARN] gemini model={candidate} 失敗（{err.code}）。"
@@ -2199,6 +2532,7 @@ def call_gemini_any(
         if candidate != preferred:
             _MODEL_SWITCHES[origin] = candidate
             print(f"[WARN] gemini model={origin} → {candidate} に切り替えました")
+        advance_gemini_pool(candidate)
         return data, candidate
     raise GenerateError(
         last_error.code if last_error else "gemini_failed",
@@ -2239,8 +2573,16 @@ def probe_gemini_model(requested: str, api_key: str) -> tuple[str, str]:
     `GEMINI_MODEL_FALLBACKS` の次の候補へ回す。
     2026-12-07T22:00 は `gemini-3.5-flash-lite` が 503 UNAVAILABLE で、
     self-check の疎通確認だけ通って生成が全滅した（モデルを変えれば通る種類の障害）。
+
+    日次上限に当たったモデル（`gemini_quota_day`）は、その実行では以後の候補から外す。
     """
-    chain = gemini_model_chain(requested)
+    requested = requested or DEFAULT_GEMINI_MODEL
+    chain = gemini_call_chain(requested)
+    if not chain:
+        raise GenerateError(
+            "gemini_quota_day",
+            "全モデルが日次上限に達しました（" + " / ".join(gemini_model_chain(requested)) + "）",
+        )
     first_error: GenerateError | None = None
     for candidate in chain:
         try:
@@ -2248,6 +2590,8 @@ def probe_gemini_model(requested: str, api_key: str) -> tuple[str, str]:
         except GenerateError as err:
             if err.code not in GEMINI_SWITCHABLE_CODES:
                 raise
+            if err.code == "gemini_quota_day":
+                mark_model_exhausted(candidate, err.detail[:120])
             first_error = first_error or err
             print(f"[WARN] gemini model={candidate} は今は使えません（{err.code}）")
             continue
@@ -2280,6 +2624,7 @@ def ping_gemini(model: str, api_key: str, retries: int = 3) -> str:
     }
     last_error: GenerateError | None = None
     for attempt in range(1, retries + 1):
+        touch_gemini_model(model)
         try:
             data = http_json(
                 url,
@@ -2298,6 +2643,11 @@ def ping_gemini(model: str, api_key: str, retries: int = 3) -> str:
                 raise GenerateError(
                     "gemini_model_not_found",
                     f"GEMINI_MODEL={model} が見つかりません（{err.detail[:200]}）",
+                ) from None
+            if err.status == 429 and quota_kind(err.detail) == "daily_quota":
+                # 日次上限。待っても戻らないので、そのモデルはこの実行では使わない。
+                raise GenerateError(
+                    "gemini_quota_day", f"{model} の日次上限（{err.detail[:200]}）"
                 ) from None
             if err.status in (HTTP_STATUS_TIMEOUT, HTTP_STATUS_NETWORK):
                 # 応答なし・切断は ping でも同じ扱い（代替モデルへ回す）
@@ -3160,6 +3510,9 @@ def fill_short_episodes(
         and gap["end"] <= span * 0.90
     ]
     limit = SHORT_FILL_MAX_PER_SLOT if max_scenes is None else max(0, int(max_scenes))
+    if max_scenes is None:
+        # 無料枠の配分: 差し込みの本数を `GEMINI_SHORT_FILL_MAX` で下げられる（既定 3）
+        limit = max(0, int(to_float(env("GEMINI_SHORT_FILL_MAX"), SHORT_FILL_MAX_PER_SLOT)))
     if not gaps or not limit:
         return meta, 0
     chosen = sorted(
@@ -4542,6 +4895,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--llm-attempts", type=int, default=2, help="Gemini の試行回数（既定: 2）")
     parser.add_argument(
+        "--force-retry",
+        action="store_true",
+        help="Gemini の枠が残り少なくても、会話量が足りない台本を作り直す（既定は 1 回目で進める）",
+    )
+    parser.add_argument(
         "--no-proofread",
         action="store_true",
         help="誤字脱字の校正パス（Gemini を最大 1 回呼ぶ）を行わない",
@@ -4612,10 +4970,30 @@ def resolve_meta(
         return write_and_validate(meta), "manual"
 
     api_key = require_env("GEMINI_API_KEY")
-    model, _version = probe_gemini_model(
-        args.model or env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL), api_key
-    )
-    print(f"[INFO] gemini model={model}")
+    requested = args.model or env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+    # self-check（同じジョブの前ステップ）が 429 PerDay を検出したモデルは、
+    # 生成でも同じ 429 を踏み直さないよう最初から候補から外す。
+    for name in env("GEMINI_MODEL_SKIP").split(","):
+        name = name.strip()
+        if name:
+            mark_model_exhausted(name, "self-check で日次上限（429 PerDay）を検出")
+    resolved = env("GEMINI_MODEL_RESOLVED")
+    if resolved and resolved in gemini_model_chain(requested) and not model_exhausted(resolved):
+        # self-check（同じキー・同じジョブ）が確定したモデル。疎通 ping を 1 回節約する。
+        model = resolved
+        print(f"[INFO] gemini model={model}（self-check の疎通結果を再利用）")
+    else:
+        model, _version = probe_gemini_model(requested, api_key)
+        print(f"[INFO] gemini model={model}")
+    # 無料枠の配分: 巡回の開始位置を枠ごとにずらす（同じ枠を作り直すと同じ順になる）
+    reset_gemini_pool_cursor(str(config.get("slot") or args.slot or ""))
+    if gemini_pool_enabled():
+        pool = gemini_model_pool()
+        print(
+            f"[INFO] gemini pool={','.join(pool)} start={gemini_pool_start()}"
+            f" ratio={gemini_quota_ratio():.2f}"
+            f" cap={','.join(str(model_run_cap(name)) for name in pool)}"
+        )
     # 枠を「本編 + ショートエピソード」の並びへ分ける（同じ枠なら毎回同じ並び）。
     # --no-episodes のときは従来の 15 分等分割へ戻せるようにしておく。
     if getattr(args, "no_episodes", False):
@@ -4653,6 +5031,20 @@ def resolve_meta(
     # 「無音の枠」よりは「薄いが成立している枠」を配信する（D1 の 11:00 失敗対策）。
     best_valid: tuple[dict, int, float] | None = None
     for attempt in range(1, attempts + 1):
+        if (
+            attempt > 1
+            and best_valid is not None
+            and not getattr(args, "force_retry", False)
+            and gemini_quota_tight()
+        ):
+            # 枠が残り少ない／全部作り直すと枠を超えそうなときは、1 回目の台本で進める。
+            # （作り直しは 6 範囲ぶん＝10 回前後の呼び出しを追加で使うため）
+            print(
+                "[WARN] Gemini の枠が残り少ないため、作り直しを止めて"
+                "今の台本で進めます（無料枠を枯らさないため）"
+            )
+            log_gemini_usage("script")
+            break
         try:
             meta = normalize_meta(
                 generate_raw_meta(prompt, model, api_key, duration, dense_hint, episode_list),
@@ -4866,6 +5258,8 @@ def handle_failure(
     print(f"[ERROR] slot={slot or '-'} status=failed code={err.code}", file=sys.stderr)
     if err.detail:
         print(f"[ERROR] detail={err.detail[:200]}", file=sys.stderr)
+    # 失敗したときも、どのモデルに何回使ったかを残す（無料枠の残りの手がかり）
+    log_gemini_usage("failed")
     # 復元（--rebuild）の失敗で、配信中の枠を failed に落とさない
     if api is not None and slot and not args.no_complete and not args.rebuild:
         try:
@@ -4877,8 +5271,12 @@ def handle_failure(
         except Exception:  # 失敗通知自体の失敗は握りつぶす
             pass
 
-    # クォータ枯渇は「毎分（次枠で自然回復）」と「日次（その日はもう無理）」で扱いを分ける
-    kind = quota_kind(err.detail) if err.code in QUOTA_CODES else "error"
+    # クォータ枯渇は「毎分（次枠で自然回復）」と「日次（その日はもう無理）」で扱いを分ける。
+    # `gemini_quota_day` は日次上限そのもの（本文に PerDay が無い場合もある）ので明示的に扱う。
+    if err.code == "gemini_quota_day":
+        kind = "daily_quota"
+    else:
+        kind = quota_kind(err.detail) if err.code in QUOTA_CODES else "error"
     stopped = False
     until = ""
     if kind == "daily_quota" and api is not None and slot and not args.no_auto_stop:
@@ -5006,6 +5404,8 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         meta, source = resolve_meta(args, config, work)
+        # 無料枠の使用量を 1 行残す（どのモデルに何回・何トークン使ったかを CI から確認できる）
+        log_gemini_usage("script")
         # 行数が目安の半分未満（ほぼ無音）なら、通知だけでなく Actions のログにも残す
         # （Discord を見落としても `status=thin` で検索できるようにする）。
         meta_duration = to_float(meta.get("durationSec"), 0.0) or 3600.0

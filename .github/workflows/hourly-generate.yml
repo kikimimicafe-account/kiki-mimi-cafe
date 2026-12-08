@@ -6,7 +6,8 @@ name: Hourly generate
 # ログには slot / status のみを出し、プロンプト・人格・案件内容は出力しない。
 #
 # 必要な GitHub Secrets / Variables は README「GitHub Actions の設定」を参照。
-# scripts/generate.py が未実装の間は自動でスキップする（赤いバッチを出さない）。
+# 生成は scripts/generate.py が担当する（未実装だった頃のスキップ用ガードは 2026-12 に撤去）。
+# Gemini の無料枠は GEMINI_MODEL_POOL（カンマ区切りのモデル一覧）で分散できる。
 
 on:
   schedule:
@@ -164,6 +165,9 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
           GEMINI_MODEL_FALLBACKS: ${{ vars.GEMINI_MODEL_FALLBACKS }}
+          # 無料枠の負担分散（未設定なら従来どおり 1 モデル）
+          GEMINI_MODEL_POOL: ${{ vars.GEMINI_MODEL_POOL }}
+          GEMINI_QUOTA_RATIO: ${{ vars.GEMINI_QUOTA_RATIO }}
         run: |
           python scripts/generate.py --self-check
 
@@ -182,7 +186,7 @@ jobs:
           echo "::error::VOICEVOX ENGINE が起動しませんでした"
           exit 1
 
-      - name: 生成（scripts/generate.py 未実装ならスキップ）
+      - name: 生成（台本 + 音声 + アップロード）
         if: env.SKIP_GENERATE != '1'
         env:
           SITE_BASE_URL: ${{ vars.SITE_BASE_URL || secrets.SITE_BASE_URL }}
@@ -191,6 +195,12 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
           GEMINI_MODEL_FALLBACKS: ${{ vars.GEMINI_MODEL_FALLBACKS }}
+          # 無料枠の配分: 複数モデルを巡回させ、日次上限の手前で別モデルへ回す。
+          # 未設定なら今までどおり 1 モデル（＋代替）だけで動く。
+          GEMINI_MODEL_POOL: ${{ vars.GEMINI_MODEL_POOL }}
+          GEMINI_QUOTA_RATIO: ${{ vars.GEMINI_QUOTA_RATIO }}
+          GEMINI_PACE_FACTOR: ${{ vars.GEMINI_PACE_FACTOR }}
+          GEMINI_SHORT_FILL_MAX: ${{ vars.GEMINI_SHORT_FILL_MAX }}
           # 応答が返らないときの待ち時間と、生成フェーズ全体の予算（未設定なら既定 300 / 1200 秒）
           GEMINI_TIMEOUT_SEC: ${{ vars.GEMINI_TIMEOUT_SEC }}
           GEMINI_BUDGET_SEC: ${{ vars.GEMINI_BUDGET_SEC }}
@@ -203,10 +213,6 @@ jobs:
           DISCORD_WEBHOOK_ALERT: ${{ secrets.DISCORD_WEBHOOK_ALERT }}
           DISCORD_WEBHOOK_SCENARIO: ${{ secrets.DISCORD_WEBHOOK_SCENARIO }}
         run: |
-          if [ ! -f scripts/generate.py ]; then
-            echo "::notice::scripts/generate.py が未実装のため生成をスキップしました"
-            exit 0
-          fi
           if [ "$REBUILD" = "1" ]; then
             if [ -z "$TARGET_SLOT" ]; then
               echo "::error::復元（rebuild=1）には slot の指定が必要です（例: 2026-12-06T18:00）"

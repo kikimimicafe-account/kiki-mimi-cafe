@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -497,6 +498,53 @@ def main() -> int:
     check("unexpected alert shows reason", "想定外のエラー" in unexpected_alert, True)
     check("unexpected alert hides traceback", "Traceback" in unexpected_alert, False)
 
+    # プールの全モデルが日次上限に達したときだけ「臨時休業」へ切り替える
+    # （1 モデル尽きても他で生成を続けるので、その場合は handle_failure まで来ない）
+    quota_api = FakeApi()
+    quota_args = generate.parse_args([])
+    quota_args.no_notify = True
+    quota_fail_code = generate.handle_failure(
+        quota_args,
+        quota_api,  # type: ignore[arg-type]
+        "2026-12-08T10:00",
+        generate.GenerateError(
+            "gemini_quota_day",
+            "全モデルが日次上限に達しました（gemini-3.5-flash-lite / gemini-3.1-flash-lite）",
+        ),
+    )
+    maintenance = [
+        payload.get("updates") or {}
+        for endpoint, payload in quota_api.posts
+        if endpoint == "system-config"
+    ]
+    check("daily quota failure exit", quota_fail_code, 1)
+    check("daily quota stops all slots", len(maintenance), 1)
+    check(
+        "daily quota sets maintenance_mode",
+        (maintenance[0].get("maintenance_mode") if maintenance else None),
+        "true",
+    )
+
+    # 429 の本文から日次（PerDay）と毎分（PerMinute）を判別する。
+    # 日次を毎分と読み違えると「待てば直る」と判断して同じ 429 を踏み直し、
+    # 毎分を日次と読み違えると 1 時間で臨時休業にしてしまう。
+    for detail, expected in (
+        (
+            '{"error":{"code":429,"details":[{"quotaId":"GenerateRequestsPerDay'
+            'PerProjectPerModel-FreeTier"}]}}',
+            "daily_quota",
+        ),
+        ("Quota exceeded: requests per day (free tier)", "daily_quota"),
+        ("429 Daily Limit Exceeded", "daily_quota"),
+        (
+            '{"error":{"details":[{"quotaId":"GenerateRequestsPerMinute'
+            'PerProjectPerModel-FreeTier"}]}}',
+            "rate_limit",
+        ),
+        ("Resource has been exhausted (e.g. check quota).", "quota_unknown"),
+    ):
+        check(f"quota_kind → {expected}", generate.quota_kind(detail), expected)
+
     # 「ほぼ無音の枠」の判定（60 分枠の目安は 600 行、しきい値は 300 行）
     check("thin 28 lines", generate.is_thin_script(28, 3600), True)
     check("thin 117 lines", generate.is_thin_script(117, 3600), True)
@@ -556,6 +604,168 @@ def main() -> int:
         [],
     )
     check("readings audit without queries", generate.readings_audit_findings([], {}, {}), [])
+
+    # ---------------------------------------------------------------------
+    # 無料枠の配分（GEMINI_MODEL_POOL）
+    # 枠は「プロジェクト × モデル」単位。1 モデルに寄せると 1 日 200〜290 回に
+    # なって 500 RPD のモデルでも余裕が消えるため、複数モデルへ巡回させて配る。
+    # ---------------------------------------------------------------------
+    os.environ.pop("GEMINI_MODEL_POOL", None)
+    os.environ.pop("GEMINI_QUOTA_RATIO", None)
+    generate.reset_gemini_usage()
+    generate.reset_gemini_pool_cursor()
+
+    check("quota lite model", generate.model_quota("gemini-3.5-flash-lite")["rpd"], 500)
+    check("quota flash model", generate.model_quota("gemini-3.8-flash")["rpd"], 20)
+    check("quota unknown is conservative", generate.model_quota("unknown-model")["rpd"], 20)
+    check("quota versioned name", generate.model_quota("gemini-3.5-flash-lite-001")["rpd"], 500)
+    # 1 回の実行で日次上限の全部は使わない（安全マージン 25%）
+    check("run cap keeps margin", generate.model_run_cap("gemini-3.5-flash-lite"), 375)
+    check("run cap small model", generate.model_run_cap("gemini-3.8-flash"), 15)
+    os.environ["GEMINI_QUOTA_RATIO"] = "0.5"
+    check("quota ratio from env", generate.model_run_cap("gemini-3.5-flash-lite"), 250)
+    os.environ.pop("GEMINI_QUOTA_RATIO", None)
+
+    check("pool empty by default", generate.gemini_model_pool(), ())
+    check("pool disabled by default", generate.gemini_pool_enabled(), False)
+    os.environ["GEMINI_MODEL_POOL"] = (
+        "gemini-3.5-flash-lite, gemini-3.1-flash-lite,gemini-3.5-flash-lite"
+    )
+    check(
+        "pool parses and dedupes",
+        generate.gemini_model_pool(),
+        ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"),
+    )
+    check("pool enabled", generate.gemini_pool_enabled(), True)
+
+    # 巡回: 1 回成功するごとに次のモデルへ進む（同じモデルに連続で当たらない）
+    generate.reset_gemini_pool_cursor()
+    first = generate.gemini_call_chain("gemini-3.5-flash-lite")[0]
+    generate.advance_gemini_pool(first)
+    second = generate.gemini_call_chain("gemini-3.5-flash-lite")[0]
+    generate.advance_gemini_pool(second)
+    third = generate.gemini_call_chain("gemini-3.5-flash-lite")[0]
+    check(
+        "pool round robin",
+        (first, second, third),
+        ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"),
+    )
+
+    # 枠ごとに開始位置がずれる（24 枠で両方のモデルが使われる＝負担が偏らない）
+    starts = set()
+    for hour in range(24):
+        generate.reset_gemini_pool_cursor(f"2026-12-08T{hour:02d}:00")
+        starts.add(generate.gemini_call_chain("gemini-3.5-flash-lite")[0])
+    check("slots spread across pool", len(starts), 2)
+
+    # 日次上限に当たったモデルは、その実行の候補から外れる
+    generate.mark_model_exhausted("gemini-3.5-flash-lite", "429 PerDay")
+    check(
+        "exhausted model skipped",
+        "gemini-3.5-flash-lite" in generate.gemini_call_chain("gemini-3.5-flash-lite"),
+        False,
+    )
+    check("quota tight after exhaustion", generate.gemini_quota_tight(), True)
+
+    # 同じモデルへの連続呼び出しは RPM から逆算した間隔を空ける（15 RPM → 4 秒）
+    generate.reset_gemini_usage()
+    generate.touch_gemini_model("gemini-3.5-flash-lite")
+    slept: list[float] = []
+    original_sleep = generate.time.sleep
+    generate.time.sleep = lambda sec: slept.append(sec)  # type: ignore[assignment]
+    try:
+        generate.pace_gemini_model("gemini-3.5-flash-lite")
+        generate.pace_gemini_model("gemini-3.1-flash-lite")  # 別モデルは待たない
+    finally:
+        generate.time.sleep = original_sleep  # type: ignore[assignment]
+    check("pace waits on same model", len(slept), 1)
+    check("pace uses rpm interval", round(slept[0]) if slept else 0, 4)
+
+    # 429（PerDay）は待っても戻らないので、同じモデルで再試行せず専用コードで返す
+    daily_calls: list[str] = []
+
+    def daily_quota_http(*args, **kwargs) -> dict:
+        daily_calls.append(str(args[0] if args else ""))
+        raise generate.ApiError(
+            429, "quota exceeded: GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+        )
+
+    generate.http_json = daily_quota_http  # type: ignore[assignment]
+    try:
+        try:
+            generate.call_gemini("p", "gemini-3.5-flash-lite", "key")
+            daily_code = "no-error"
+        except generate.GenerateError as err:
+            daily_code = err.code
+    finally:
+        generate.http_json = original_http  # type: ignore[assignment]
+    check("daily quota has own code", daily_code, "gemini_quota_day")
+    check("daily quota is not retried", len(daily_calls), 1)
+
+    # 日次上限のモデルは `call_gemini_any` が飛ばし、以後の呼び出しでも使わない
+    os.environ["GEMINI_MODEL_POOL"] = "gemini-3.5-flash-lite,gemini-3.1-flash-lite"
+    generate.reset_gemini_usage()
+    generate.reset_gemini_pool_cursor()
+    pooled_calls: list[str] = []
+
+    def pooled_http(url: str, **kwargs) -> dict:
+        if "gemini-3.5-flash-lite" in url:
+            pooled_calls.append("gemini-3.5-flash-lite")
+            raise generate.ApiError(429, "GenerateRequestsPerDayPerProjectPerModel")
+        pooled_calls.append("gemini-3.1-flash-lite")
+        return {
+            "candidates": [{"content": {"parts": [{"text": '{"ok": 1}'}]}}],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+        }
+
+    generate.http_json = pooled_http  # type: ignore[assignment]
+    try:
+        _data, used_model = generate.call_gemini_any("p", "gemini-3.5-flash-lite", "key")
+        generate.call_gemini_any("p", "gemini-3.5-flash-lite", "key")
+    finally:
+        generate.http_json = original_http  # type: ignore[assignment]
+    check("pool switches on daily quota", used_model, "gemini-3.1-flash-lite")
+    check(
+        "pool skips exhausted next time",
+        pooled_calls,
+        ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.1-flash-lite"],
+    )
+    usage = generate.gemini_usage_summary()
+    check("usage summary counts calls", "gemini-3.1-flash-lite:calls=2/375" in usage, True)
+    check("usage summary counts tokens", ",tokens=30" in usage, True)
+    check("usage summary marks exhausted", ",exhausted" in usage, True)
+
+    # キーを複数（カンマ区切り）持つときは、拒否・枠切れで次のキーへ回す。
+    # 無料枠はプロジェクト単位なので、別プロジェクトのキーを混ぜたときだけ効く。
+    os.environ.pop("GEMINI_MODEL_POOL", None)
+    generate.reset_gemini_usage()
+    check("split api keys", generate.split_api_keys(" a , b ,, "), ("a", "b"))
+    check("split api keys keeps empty", generate.split_api_keys(""), ("",))
+    key_calls: list[str] = []
+
+    def key_http(url: str, **kwargs) -> dict:
+        key = str((kwargs.get("headers") or {}).get("x-goog-api-key"))
+        key_calls.append(key)
+        if key == "bad":
+            raise generate.ApiError(403, "API key not valid")
+        return {"candidates": [{"content": {"parts": [{"text": '{"ok": 1}'}]}}]}
+
+    generate.http_json = key_http  # type: ignore[assignment]
+    try:
+        rotated = generate.call_gemini("p", "model-a", "bad,good")
+        try:
+            generate.call_gemini("p", "model-a", "bad")
+            single_key_code = "no-error"
+        except generate.GenerateError as err:
+            single_key_code = err.code
+    finally:
+        generate.http_json = original_http  # type: ignore[assignment]
+    check("key rotation uses next key", key_calls, ["bad", "good", "bad"])
+    check("key rotation returns json", rotated, {"ok": 1})
+    check("single bad key raises", single_key_code, "gemini_unauthorized")
+
+    generate.reset_gemini_usage()
+    generate.reset_gemini_pool_cursor()
 
     if failed:
         print(f"結果: NG（{failed} 件）")
