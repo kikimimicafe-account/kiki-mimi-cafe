@@ -15,7 +15,17 @@ const CLOSED = [
   '',
 ].join('\n');
 
-const OPEN = ['User-agent: *', 'Allow: /', ''].join('\n');
+const OPEN = [
+  'User-agent: *',
+  'Allow: /',
+  // 運用コンソール（/admin）は配信しない（本番は middleware が 404 で返す）。
+  // 念のためクロールも明示的に断る（404 でも URL を拾わせない）。
+  'Disallow: /admin',
+  'Disallow: /admin.html',
+  // 生成バッチ用の内部 API（トークン必須）。クロール対象にしない。
+  'Disallow: /internal/',
+  '',
+].join('\n');
 
 export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   const body = isProductionRequest(request, env) ? OPEN : CLOSED;

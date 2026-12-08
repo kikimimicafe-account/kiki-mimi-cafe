@@ -499,12 +499,87 @@ python scripts/audit_readings.py --slot 2026-12-07T15:00
 # SudachiPy を使わず、辞書に登録済みの語だけを監査する
 python scripts/audit_readings.py --slot 2026-12-07T15:00 --no-sudachi
 
+# IPADic（MeCab 辞書）を第 2 の基準として足す（任意）
+python scripts/audit_readings.py --slot 2026-12-07T15:00 --ipadic-dir ipadic
+
+# 固定した読みと参照辞書（SudachiPy / IPADic）の食い違いだけを見る（VOICEVOX 不要）
+python scripts/audit_readings.py --slot 2026-12-07T15:00 --check-pins
+
 # ネットワークなしのセルフテスト
 npm run check:readings
+npm run check:dictlicense   # 辞書を同梱していないことの検査
 ```
+
+#### IPADic を読みの第 2 基準にする（任意）
+
+YukkuriMovieMaker_ipadic（ゆっくりMovieMaker の「漢字→読み変換」を IPADic で行う
+パッチ。配布物は各自で入手）と同じ考え方で、**IPADic の読み**も参照できます。
+VOICEVOX（OpenJTalk）と完全には一致しないため、SudachiPy と同じく**候補出し専用**です
+（辞書への自動登録はしません）。SudachiPy と併用するときは、同じ位置の語は
+SudachiPy の読みを優先し、IPADic にしか無い語（固有名詞・複合名詞）だけを足します。
+
+```bash
+# 1) MeCab バインディング（任意依存・MIT ライセンス）
+python -m pip install fugashi
+
+# 2) 辞書フォルダを指定する（sys.dic / unk.dic / char.bin / matrix.bin が揃った階層）
+#    YukkuriMovieMaker_ipadic を展開した場合の例
+#    .env に書く（毎時生成・日次レポートでも効く）
+IPADIC_DIR=C:/Users/<you>/Downloads/YukkuriMovieMaker_ipadic/dic/ipadic
+```
+
+- 辞書の探索順は **`--ipadic-dir` → 環境変数 `IPADIC_DIR` → リポジトリ直下の
+  `ipadic/` `tools/ipadic/` `YukkuriMovieMaker_ipadic/ipadic/`**。辞書一式が揃って
+  いるフォルダだけを使います（`sys.dic` だけの壊れたフォルダでは落ちません）。
+- IPADic の `sys.dic` は fugashi 同梱の MeCab とは辞書形式が違うため、通常の
+  `fugashi.Tagger` では `Unknown dictionary format` になります。`scripts/audit_readings.py`
+  は自動で `fugashi.GenericTagger`（辞書の素の CSV を返す MeCab）へ切り替えます。
+- MeCab は `-d` を指定しても既定の `c:/mecab/mecabrc` を探すため、空の rc を
+  `.tmp/mecabrc.empty` に用意して渡します（設定は辞書側の `dicrc` が持ちます）。
+- 使わないときは `--no-ipadic`。`fugashi` が無い環境では
+  `[WARN] IPADic を使うには fugashi が要ります` を出して SudachiPy だけで続行します
+  （毎時生成のワークフローは `continue-on-error` なので生成は止まりません）。
+- **辞書は同梱しません**（下の「ライセンス」）。`npm run check:dictlicense` が
+  辞書の実体（`sys.dic` / `unk.dic` / `char.bin` / `matrix.bin` / `dicrc`）や
+  辞書フォルダが git 管理下に入っていないこと、`.gitignore` の除外と本節の注意書きが
+  残っていることを CI で検査します。
+
+**ライセンス（同梱しない理由）**
+
+IPADic は奈良先端科学技術大学院大学（NAIST）と ICOT の成果物で、
+`dic/ipadic/COPYING` の条件は「**再配布は可能。ただし複製物には著作権表示と
+無保証条項を必ず添える**」です（BSD 系に近いが表示義務が明確）。したがって
+
+- 辞書そのものは**このリポジトリに置きません**（配ると COPYING の同梱義務と
+  メンテナンス責任が発生し、約 50MB のバイナリを CI に載せる意味もありません）。
+  各自が入手し、`.env` の `IPADIC_DIR` でローカルの場所を指すだけにします。
+- 参照するのは**語と読みの対応（事実）だけ**で、そこから採るのは
+  「VOICEVOX が読み間違えた語を、耳で確認して `DEFAULT_READINGS` に固定する」
+  ためのヒントです（辞書の語彙を丸ごと取り込むことはしません）。
+- 将来どうしても辞書を配る場合は、`COPYING`（NAIST の著作権表示＋無保証条項＋
+  ICOT Free Software の条項）を配布物に同梱し、本節と `CREDITS.md` に
+  出典を書いてください。`check_dictionary_license.py` はその状態を検出できます。
 
 `--slot` の実行には `.env` の `SITE_BASE_URL` / `INTERNAL_TOKEN` と、起動中の
 VOICEVOX ENGINE（既定 `http://127.0.0.1:50021`）が必要です。
+
+#### 固定した読みの裏取り（`--check-pins`、VOICEVOX 不要）
+
+`DEFAULT_READINGS` と D1 `tts_readings` に固定した読みが、参照辞書（SudachiPy /
+IPADic）と食い違っていないかだけを見ます。VOICEVOX を起動しないので速く、
+台本の取得（`SITE_BASE_URL` / `INTERNAL_TOKEN`）だけで動きます。
+
+```bash
+python scripts/audit_readings.py --slot 2026-12-08T17:00 --check-pins
+# [INFO] slot=... stage=check-pins pinned=170 conflicts=0 words=0 references=SudachiReference,IpadicReference
+```
+
+- 参照辞書は語の切り方が違うため、**固定した語が 1 トークンとして現れた箇所だけ**を
+  比べます（部分一致から読みを推測しない）。長音・連濁の揺れは一致扱いです。
+- 出力は語・固定した読み・参照辞書の読み・出現回数・行番号（`t`）だけ。
+  **台詞の本文は出しません**（ログや Discord に流しても本文が漏れない）。
+- `conflicts` が 0 なら「辞書の読みは 2 つの辞書と矛盾していない」という確認になります。
+  1 件でも出たら、その語だけ耳で聞き直して直します（自動では書き換えません）。
 
 - 辞書に無い語の候補出しには **SudachiPy** を使います（任意依存）。
   `python -m pip install sudachipy sudachidict_core` で有効になります。
@@ -669,7 +744,10 @@ npm run check:layout         # 字幕と「隣のテーブル」の位置（点�
 npm run check:mute           # ミュート／解除（音量だけ 0・再生は止めない）
 npm run check:notice         # 準備中・停止中の告知（次に開く時刻・カウントダウン）
 npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote の重複
-npm run check:security       # /admin の CSP・referrer・no-store・レート制限（ハンドラごと）
+npm run check:security       # 本番 /admin が 404・no-store・レート制限（ハンドラごと）
+npm run check:admin          # 運用コンソールの画面・JS の結線・ローカル配信の配線
+npm run check:admin:local    # admin.bat のローカル配信と中継（127.0.0.1・トークン注入）
+npm run check:admin:api      # /internal/admin の通し試験
 ```
 
 > デプロイ直後は、ブラウザや CDN が以前の `ETag` を掴んでいる間だけ同じ症状が
@@ -750,7 +828,7 @@ npm run dev     # http://localhost:8788
 | `npm run config:sync` | `.env` の `D1_DATABASE_ID` / `D1_DATABASE_NAME` を差し込んで `wrangler.toml` を生成（`npm run dev` などの前に自動実行される） |
 | `npm run config:check` | 生成物が最新かを検査（0=最新 / 1=要再生成） |
 | `npm run pages:deploy:*` / `db:*:remote` | `--require-id` 付きで生成するため、ID 未設定なら**その場で停止**（誤デプロイ防止） |
-| `npm run check:deploy` | 配信後の確認。`/` がプレイヤー・`/admin` が運用コンソール・`/admin` の `no-store` / `noindex` / **CSP（`default-src 'none'`）/ `Referrer-Policy: no-referrer`**・`/internal/admin` が 401・**配信中の `js/*.js` が手元と同じ**（HTML の `?v=` を全部拾って内容ハッシュを照合）を GET だけで見る。`.env` を自動で読むので、`INTERNAL_TOKEN` があれば API 通し確認、`CLOUDFLARE_API_TOKEN` があれば **Pages 権限（＝次にデプロイできるか）** まで判定。`--base` でローカルやプレビュー |
+| `npm run check:deploy` | 配信後の確認。`/` がプレイヤー・**`/admin`・`/admin/`・`/admin.html` が 404（JSON）**・その 404 の `no-store` / `noindex`・`/js/admin.js` が JS として配られていない・`/internal/admin` が 401・**配信中の `js/*.js` が手元と同じ**（HTML の `?v=` を全部拾って内容ハッシュを照合）を GET だけで見る。`.env` を自動で読むので、`INTERNAL_TOKEN` があれば API 通し確認、`CLOUDFLARE_API_TOKEN` があれば **Pages 権限（＝次にデプロイできるか）** まで判定。`--base` でローカルやプレビュー |
 
 - `npx wrangler d1 execute kiki-mimi --remote ...` のように **データベース名で解決**されるため、D1 の参照・更新に `database_id` は不要です。
 - `database_id` が要るのは **Pages へのデプロイ（本番の D1 バインディング）だけ**。`wrangler.toml` は `.gitignore` 済みなので、生成してもコミットされません。
@@ -917,6 +995,34 @@ python scripts/generate.py --rebuild 2026-12-06T18:00
 TTS → ミックス → R2 アップロード → `complete-slot` をやり直します。
 失敗しても配信中の枠を `failed` に落としません（`--no-complete` 相当の扱い）。
 
+### 毎時生成の枠が丸ごと抜けたとき（スケジュールが落ちた）
+
+2026-12-08 の 16:00 枠は、`broadcast_logs` にも `slot_scripts` にも行が無く、
+**生成そのものが走っていませんでした**。原因はコードではなく GitHub Actions の
+スケジューラで、`06:10Z`（＝16:00 枠の生成）と `06:25Z`（予備）の実行が
+**記録ごと作られず**、次の実行は `07:22Z`（16:22 JST。この時点の「次の正時」＝
+17:00 枠）でした。Actions の実行履歴が飛んでいるかどうかで見分けられます。
+
+```bash
+# 実行履歴（記録が飛んでいれば スケジューラの取りこぼし）
+https://github.com/<owner>/<repo>/actions/workflows/hourly-generate.yml
+
+# D1 に枠の行があるか（無ければ生成が一度も走っていない）
+npx wrangler d1 execute kiki-mimi --remote --command \
+  "SELECT slot, status, attempts FROM broadcast_logs WHERE slot = '2026-12-08T16:00'"
+```
+
+- **対策（実装済み）:** `.github/workflows/hourly-generate.yml` の発火口を
+  `:10` / `:25` に加えて **`:40` / `:55`** へ増やした。生成済みの枠なら
+  `alreadyGenerated` で数分で終わるため、増やしてもコストはほぼ変わらない。
+- **抜けた枠をあとから埋める:** すでに終わった枠は
+  `python scripts/generate.py --slot 2026-12-08T16:00`（または Actions →
+  Hourly generate → Run workflow で `slot` 指定）。ただし TTS に 30 分前後かかる
+  ため、**枠の終了間際に埋めても配信には間に合いません**（アーカイブ目的）。
+- **気づくための見張り:** 日次レポート（`scripts/scenario_report.py`）は
+  台本が無い枠を `status=missing` として一覧に残す（§7.5）。時間単位で気づきたい
+  ときは `/api/current` の `status` が `pending` のまま正時を過ぎていないかを見る。
+
 ### 毎時生成が `validate_failed` になったとき
 
 `validate_failed` は「警告が多い」ではなく、**契約エラー**（cast / attributes /
@@ -943,54 +1049,66 @@ TTS → ミックス → R2 アップロード → `complete-slot` をやり直�
 デプロイもワークフロー停止もせず、**D1 の 1〜2 行だけ**で配信を止める／差し込める。
 反映は `/api/current` のキャッシュ（最大15秒）＋プレイヤーの見直し（最大5分）。
 
-### 0) 運用コンソール `/admin`（まずこちら）
+### 0) 運用コンソール（`admin.bat`。本番の `/admin` は 404）
 
-`https://<本番ホスト>/admin` を開き、`INTERNAL_TOKEN` を貼って「つなぐ」と、下の 1)〜3) を画面から操作できる
-（`public/admin.html` ＋ `public/js/admin.js` ＋ `functions/internal/admin.ts`）。SQL を打たずに済み、
+リポジトリ直下の **`admin.bat` をダブルクリック**（＝`npm run admin:local`）すると、
+`http://127.0.0.1:8789/` に運用コンソールが開きます。下の 1)〜3) を画面から操作でき
+（`tools/admin/admin.html` ＋ `tools/admin/admin.js` ＋ `functions/internal/admin.ts`）、SQL を打たずに済み、
 **書いた直後に「危ないところ」を警告で返す**（解除予定の枠にまだ音声が無い / スポンサー枠を休止しようとしている /
-開始まで 1 時間を切っている / 停止中に予約した）。**初回は `npm run pages:deploy:prod` で配信**する
-（未配信のあいだ `/admin` はトップページを返す）。
+開始まで 1 時間を切っている / 停止中に予約した）。
+
+- 画面は `public/` に置いていません（＝Cloudflare に上がらない）。本番・プレビューの `/admin` は
+  `functions/_middleware.ts` が **404** を返します（`npm run check:security`・`npm run check:deploy` が毎回確認）。
+- `admin.bat` は `127.0.0.1` だけで待ち受け、`/internal/*` を本番へ中継します。トークンは `.env` / `.dev.vars` から
+  **サーバー側で**付けます（画面の JS には渡しません）。画面には **伏字（`••••••••`）と読み込み元だけ**を出します。
+  手元で別トークンを試すときだけ画面に貼ります（貼った値も伏字のままで、入力を確定すると欄から消えます）。
 
 - **いまの状態**: 現在枠・停止中か・解除予定・次の開店時刻・24 枠の見込み（配信済み／案件／台本と音声が揃ったか／予約）。
 - **配信キュー**: いまの枠から 24 時間ぶんを上から順に並べる（いまの枠は経過バーと「残り◯分」、次以降は「あと◯時間◯分」）。
   テーマ・休止の予約と 24 時間より先の予約も同じ並びに入り、時間が来た枠から消えて自然に消化されていく。
 - **全枠の停止**: 停止（解除予定は JST で入力）／解除／解除予定だけ更新。メッセージは空なら既定文。
 - **枠の予約**: `theme`（お題＋ひとことメモ）か `rest`（休止の一文）を登録・取消。有効な予約 50 件を一覧。
-- **トークンは `sessionStorage` だけ**（タブを閉じれば消える。URL・localStorage・Cookie には残さない）。`/admin` は `noindex, nofollow` ＋ `no-store` ＋ `Referrer-Policy: no-referrer` ＋ CSP `default-src 'none'`（外部スクリプトを 1 本も読まない）。
+- **トークンは画面に置きません**（`admin.bat` の中継がサーバー側で付けます）。手元で貼った場合だけ `sessionStorage`（タブを閉じれば消える。URL・localStorage・Cookie には残さない）。**欄は `type="password"` の伏字で、保存した値は入力欄に書き戻しません**（`••••••••` と読み込み元だけを表示。ブラウザの「表示」ボタン・パスワード保存の誘いも出しません）。ローカル配信も `noindex, nofollow` ＋ `no-store` ＋ `Referrer-Policy: no-referrer` ＋ CSP `default-src 'none'`（外部スクリプトを 1 本も読まない）。
 - 触れるのは `system_configs`（停止の 3 キー）と `slot_plans` だけ。`base_prompt` 等の秘匿キーと
   `script_text`（一字一句固定の告知）はコンソールからは変更できない＝SQL のみ（下の 3) の注記）。
 - 期限は 31 日先まで、過去の枠・過去の解除予定は 400。レート制限は `/internal/admin` だけ 60 回 / 分
   （画面は 60 秒ごとに自動更新する。`/internal/*` の 30 回 / 5 分とは別枠）。
 - アクセス手順の詳細（URL・トークンの用意／ローテーション・うまくいかないとき）は **`docs/ADMIN.md`**（Git 管理外・push しない）。
 
-#### 誰でもアクセスできませんか（`/admin` の守り）
+#### 誰でもアクセスできませんか（管理画面の守り）
 
-**画面（HTML/JS）は公開**です。URL を知っていれば誰でも開けます。ただし**中身は 1 件も出ず、操作もできません**。
+**本番には画面がありません。** `/admin`・`/admin/`・`/admin.html` は `functions/_middleware.ts` が
+**404（JSON・`noindex`・`no-store`）** を返します（ループバックのホストだけは素通し＝ローカル開発を壊さない）。
+画面（HTML/JS）は `tools/admin/` にあり、Cloudflare Pages には上がりません。
 
 | 層 | 動き |
 | --- | --- |
 | データ | `/internal/*` は `Authorization: Bearer <INTERNAL_TOKEN>` が無いと 401。未設定なら**全拒否**（fail-closed）、比較は長さ・内容とも定時間（`functions/_lib/auth.ts`） |
-| 画面 | `/admin` の CSP は `default-src 'none'; script-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'`（外部オリジンを 1 つも許さない）＋ `Referrer-Policy: no-referrer` ＋ `Cache-Control: no-store` ＋ `noindex, nofollow`。トークンは sessionStorage のみ |
+| 画面 | 本番は 404。ローカル配信は `127.0.0.1` にだけ bind し、`Host` と `Origin` を検証（一致しなければ 403/421）、`/internal/*` 以外は中継しない。CSP `default-src 'none'; script-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'` ＋ `Referrer-Policy: no-referrer` ＋ `Cache-Control: no-store` ＋ `noindex, nofollow` |
+| トークン | `.env` / `.dev.vars` から**中継サーバーだけ**が読み、上流へ付ける（画面の JS・HTML には出さない）。画面は**伏字（`••••••••`）と読み込み元だけ**（`/local/status` は真偽と出どころを返すだけで、値も桁数も返さない）。手元で貼った場合のみ `sessionStorage` |
 | 連打 | IP ごとに `/internal/admin` 60 回/分、その他 `/internal/*` 30 回/5 分で 429（`Retry-After` 付き）。256bit のトークンに総当たりは意味を持たない |
-| CSRF / CORS | Cookie を使わず Bearer だけなので **CSRF は成立しない**。`Access-Control-Allow-Origin` を返さないので他サイトの JS からは読めない・操作できない |
+| CSRF / CORS | Cookie を使わず Bearer だけなので **CSRF は成立しない**。`Access-Control-Allow-Origin` を返さないので他サイトの JS からは読めない・操作できない（ローカル配信も CORS ヘッダを付けない） |
 | 権限 | 触れるのは `system_configs` の 3 キーと `slot_plans` だけ（秘匿プロンプト・`script_text` は変更不可） |
 
-- 無認証の `GET /internal/admin` が **401** であることは `npm run check:deploy` が毎回確かめます。画面側のヘッダは
-  `npm run check:security`（ハンドラを直接呼ぶ自己テスト）が確かめます。
+- 本番 `/admin` が **404** であること・無認証の `GET /internal/admin` が **401** であることは `npm run check:deploy` が毎回確かめます。
+  ハンドラを直接呼ぶ自己テスト（`npm run check:security`）と、ローカル配信の中継（`npm run check:admin:local`）も CI で回ります。
 - **トークンは「合鍵」**です。漏れると `/internal/*` 全体（秘匿プロンプトの取得＝`next-slot-config`、音声・メタの差し替え＝`save-script`）が開きます。
   `openssl rand -hex 32`（32 バイト＝64 桁）で作り、パスワードマネージャで管理し、スクショ・チャット・URL に貼らないこと。
   漏れた疑いがあれば Pages の Secret と GitHub Secrets を**同じ新しい値**に更新してください（旧トークンはその瞬間から 401）。
-- さらに絞りたい場合は **Cloudflare Zero Trust の Access** を `/admin` に付けるのが最短です（コード変更なし・無料枠 50 ユーザー）。
-  Zero Trust → Access → Applications → Add（Self-hosted）→ 本番ホストのパス `/admin` → ポリシー `Allow` + `Emails`（自分のメールだけ）。
-  `/internal` まで Access で囲うと GitHub Actions の生成バッチが Service Token を要求されるため、**まずは `/admin` だけ**を対象にします
-  （データ側は Bearer のまま守られています）。
+- さらに絞りたい場合は **Cloudflare Zero Trust の Access** を `/internal` に付けるのが最短です（コード変更なし・無料枠 50 ユーザー）。
+  Zero Trust → Access → Applications → Add（Self-hosted）→ 本番ホストのパス `/internal` → ポリシー `Allow` + `Emails`（自分のメールだけ）＋ Actions 用に Service Token。
+  `/internal` まで Access で囲うと GitHub Actions の生成バッチが Service Token を要求されるため、付けるときは
+  `.github/workflows/` 側にもヘッダを足してください（付けないなら Bearer のままでも守られています）。
 - **ローカルの HTML にトークンを埋めたり、Electron で管理用 UI だけを作るのは？** → そのままは**動きません**（動かすには守りを壊す）。
   - 本番の `/internal/*` は **CORS ヘッダを返さない**ので、`file://`（`Origin: null`）や `http://127.0.0.1:xxxx` のページから `fetch` しても応答を読めません。JSON の POST はプリフライト（`OPTIONS`）が **405** で止まり、送信すらされません。
   - 回避策は `--disable-web-security` / Electron の `webSecurity: false` / 本番に `Access-Control-Allow-Origin` を足す、のどれか＝**守りを壊すこと**になります。
   - トークンを HTML に直書きすると、そのファイルがクラウド同期・共有・誤コミットで漏れた瞬間に「合鍵」（GitHub Actions と共用）ごと漏れます。
-- **ローカル専用にしたいとき**（本番の URL を外から触らせたくない／手元だけで操作したい）は、UI を複製せずに次のどちらかで足ります。
-  - `npm run dev`（`wrangler pages dev`）＋ `.dev.vars` の `INTERNAL_TOKEN` → `http://localhost:8788/admin` がそのまま使えます（ローカルの D1/R2 を操作。トークンは HTML ではなく `.dev.vars`＝Git 管理外）。
-  - 本番を相手にするなら **Cloudflare Access**（すぐ上の箇条書き）で `/admin` の入口を閉じる＝コード変更ゼロ。Electron は「レンダラは同じ CORS で動かない／メインプロセスなら動くが、配布・更新・署名の手間が増えるだけで守りは変わらない」ので、費用対効果は良くありません。
+- **手元から本番を操作したいとき**は `admin.bat`（`npm run admin:local`）を使います。`127.0.0.1` の中継サーバーが
+  トークンを付けて `/internal/*` へ流すので、CORS を緩めずに（＝本番の守りを壊さずに）操作できます。
+  - `ADMIN_UPSTREAM` で中継先（既定は本番ホスト）、`--port` で待ち受けポートを変えられます。
+- **ローカルの D1/R2 を相手にしたいとき**（本番は触らない）は、`npm run dev` を起動してから
+  `ADMIN_UPSTREAM=http://127.0.0.1:8788 npm run admin:local` で中継先を切り替えます（画面は同じ `tools/admin/`）。
+  `npm run dev` の `/admin` は画面を配らない（`public/` に置いていない）ため、UI を複製する必要はありません。
 
 ### 1) 全枠を緊急停止する（メンテナンス）
 

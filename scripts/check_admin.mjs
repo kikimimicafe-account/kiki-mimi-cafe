@@ -5,15 +5,16 @@
  * コンソールは「会話テーマの予約・時間指定・停止（中断）のオン/オフ・
  * 再開予定のセット」をブラウザから行う画面。ここでは次を固定する。
  *
- *   - public/js/admin.js の JST 変換が端末 TZ に依存しない（+9h 固定）
+ *   - tools/admin/admin.js の JST 変換が端末 TZ に依存しない（+9h 固定）
  *   - 入力の組み立て（未入力＝既定文 / 休止はお題を持たない など）
  *   - 状態の見出し（停止中／休止中／開店中／準備中）
  *   - API（functions/internal/admin.ts）が
  *       * Bearer 認証・no-store を必ず通す
  *       * 書き込むのは system_configs と slot_plans だけ（秘匿プロンプトに触れない）
  *       * 予約は 31 日先まで（誤操作で遠い未来を潰さない）
- *   - 画面（public/admin.html）と JS の id が一致する
- *   - /admin は noindex・no-store、トークンは URL に出さない
+ *   - 画面（tools/admin/admin.html）と JS の id が一致する
+ *   - **公開サイト（public/）には置かない**（本番の /admin は 404・fail-closed）
+ *   - ローカル配信（scripts/admin_local.mjs ＋ admin.bat）が揃っている
  *   - レート制限・package.json・CI に組み込まれている
  *
  *   npm run check:admin
@@ -25,10 +26,11 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+const exists = (rel) => fs.existsSync(path.join(ROOT, rel));
 
 // admin.js は window に生える（ブラウザと同じ形で読み込む）
 globalThis.window = globalThis;
-await import('../public/js/admin.js');
+await import('../tools/admin/admin.js');
 const A = globalThis.cafeAdmin;
 
 let failed = 0;
@@ -271,9 +273,9 @@ check(
     ratelimit.indexOf("scope: 'admin'") < ratelimit.indexOf("scope: 'internal'")
 );
 
-/* --- 7. 画面（public/admin.html）と JS の結線 --- */
-const html = read('public/admin.html');
-const adminJs = read('public/js/admin.js');
+/* --- 7. 画面（tools/admin）と JS の結線 --- */
+const html = read('tools/admin/admin.html');
+const adminJs = read('tools/admin/admin.js');
 
 const ids = [...adminJs.matchAll(/byId\('([A-Za-z0-9_-]+)'\)/g)].map((matched) => matched[1]);
 const missingIds = ids.filter((id) => !html.includes(`id="${id}"`));
@@ -283,7 +285,7 @@ check(
   ['on', 'schedule', 'off'].every((mode) => new RegExp(`data-maintenance-mode="${mode}"`).test(html))
 );
 check(
-  'JS を相対パスで読み込む（?v= を付けられる）',
+  'JS を相対パスで読み込む（ローカル配信が /js/* を差し替える）',
   /src="\.\/js\/notice-time\.js(\?v=[0-9a-f]+)?"/.test(html) &&
     /src="\.\/js\/admin\.js(\?v=[0-9a-f]+)?"/.test(html)
 );
@@ -302,72 +304,166 @@ check(
   'JST 変換に端末のローカル時刻を使わない',
   !/\.getHours\(|\.getDate\(|\.getMonth\(|\.getFullYear\(/.test(adminJs)
 );
+check('ローカル配信なので ?v=（内容ハッシュ）を要求しない', !/\?v=[0-9a-f]{8}/.test(html));
 
-/* --- 8. /admin は noindex・no-store --- */
+/* --- 7b. 公開サイト（public/）には置かない＝本番の /admin は 404 --- */
+check('public/admin.html を置かない', !exists('public/admin.html'));
+check('public/js/admin.js を置かない', !exists('public/js/admin.js'));
+check(
+  'tools/admin に画面と JS がある',
+  exists('tools/admin/admin.html') && exists('tools/admin/admin.js')
+);
+
+/* --- 7c. ローカル中継モード（admin.bat）の配線 --- */
+check(
+  'ADMIN_LOCAL_PROXY を見て中継モードを判定する',
+  /global\.ADMIN_LOCAL_PROXY === true/.test(adminJs)
+);
+check(
+  '空トークンで繋がるのはローカル中継のときだけ',
+  A.canConnect('', false) === false && A.canConnect('', true) === true && A.canConnect('x', false) === true
+);
+check(
+  'トークンが無ければ Authorization を付けない（空の Bearer を送らない）',
+  JSON.stringify(A.authHeaders('')) === '{}' && A.authHeaders(' t ').authorization === 'Bearer t'
+);
+check(
+  '接続中の表示にトークンの置き場所を出す',
+  A.connectionNote('', true).includes('.dev.vars') && A.connectionNote('t', false).includes('このタブ')
+);
+
+/* --- 7c-2. トークンは「伏字」で見せる（.env から読んだ値は画面に出さない） --- */
+const tokenInput = (/<input[^>]*id="admin-token"[^>]*>/.exec(html) || [''])[0];
+check('トークン欄を伏字にする（type="password"）', /type="password"/.test(tokenInput), tokenInput);
+check(
+  'ブラウザの「表示」ボタン・パスワード保存を誘わない',
+  /autocomplete="off"/.test(tokenInput) && !/current-password/.test(html) && /::-ms-reveal/.test(html),
+  tokenInput
+);
+check('伏字の案内（読み込み元）を画面に出す', /id="admin-token-status"/.test(html) && /••••/.test(html));
+check(
+  '保存したトークンを入力欄の value に書き戻さない',
+  !/ui\.token\.value = state\.token/.test(adminJs) && /ui\.token\.placeholder = state\.token/.test(adminJs)
+);
+check('中継のときは /local/status で読み込み元を聞く', adminJs.includes("'/local/status'"));
+check(
+  '設定状況の 1 行は伏字＋読み込み元で出す（値は出さない）',
+  (() => {
+    const label = A.tokenStatusLabel({ tokenConfigured: true, tokenSource: '.env' }, '');
+    return label.includes(A.TOKEN_MASK) && label.includes('.env') && !label.includes('Bearer');
+  })()
+);
+check(
+  '未設定のときは入れ方を案内する',
+  A.tokenStatusLabel({ tokenConfigured: false }).includes('未設定') &&
+    A.tokenStatusLabel(null).includes('.env')
+);
+check(
+  '素の HTML では保存済みかどうかだけ出す（値は出さない）',
+  (() => {
+    const label = A.tokenStatusLabel(null, 'pasted-token');
+    return label.includes(A.TOKEN_MASK) && !label.includes('pasted-token');
+  })()
+);
+check(
+  '中継だが状況不明のときは「サーバー側で付く」と出し、未設定と誤解させない',
+  (() => {
+    const label = A.tokenStatusLabel(null, '', true);
+    return label.includes(A.TOKEN_MASK) && !label.includes('未設定');
+  })()
+);
+check(
+  'api() は authHeaders を通す（Bearer を直書きしない）',
+  /const headers = authHeaders\(state\.token\)/.test(adminJs) &&
+    !/authorization: `Bearer \$\{state\.token\}`/.test(adminJs)
+);
+check(
+  '接続可否は canConnect で判定する（state.token を直接見ない）',
+  !/if \(!state\.token\)/.test(adminJs) &&
+    (adminJs.match(/canConnect\(state\.token, LOCAL_PROXY\)/g) || []).length >= 3
+);
+
+/* --- 8. /admin を「配らない」（_headers に守りの記述を残さない） --- */
 // 作業ツリーは CRLF になりうるので、ブロックの区切りは LF に揃えてから見る
 const headers = read('public/_headers').replace(/\r\n/g, '\n');
 const headerBlocks = headers.split(/\n\n+/);
 const blockFor = (target) =>
-  headerBlocks.find((block) => block.split('\n').includes(target)) || '';
-const adminBlock = blockFor('/admin');
-const adminHtmlBlock = blockFor('/admin.html');
+  headerBlocks.find((block) => block.split('\n').map((line) => line.trim()).includes(target)) || '';
 check(
-  '/admin と /admin.html の 2 ブロックを持つ',
-  Boolean(adminBlock) && Boolean(adminHtmlBlock)
+  '_headers に /admin・/admin.html のブロックを置かない（配らないファイルのヘッダは意味がない）',
+  !blockFor('/admin') && !blockFor('/admin.html')
 );
 check(
-  '/admin は noindex・no-store',
-  [adminBlock, adminHtmlBlock].every(
-    (block) => /X-Robots-Tag: noindex, nofollow/.test(block) && /Cache-Control: no-store/.test(block)
-  )
+  'その理由が _headers に書いてある（公開しない・middleware が 404）',
+  /運用コンソール（\/admin）は公開しない/.test(headers) && /404/.test(headers)
 );
 
-/* --- 8b. /admin の CSP はミドルウェア 1 か所だけで決める --- */
-// Pages は **同じヘッダを 2 か所に書くとカンマで連結**するため、
-// `_headers` と middleware の両方に CSP を置くと 1 本の壊れた
-// ポリシーになる（＝CSP が効かない）。CSP は middleware だけ。
+/* --- 8b. 本番の /admin は 404・ローカルは素通し（middleware） --- */
 const middleware = read('functions/_middleware.ts').replace(/\r\n/g, '\n');
 check(
-  '/admin（拡張子あり・なし・末尾スラッシュ）を CSP の対象にしている',
+  '/admin（拡張子あり・なし・末尾スラッシュ）を対象にしている',
   /ADMIN_PATHS = new Set\(\[[^\]]*'\/admin'[^\]]*'\/admin\.html'[^\]]*\]\)/.test(middleware) &&
     /ADMIN_PATHS = new Set\(\[[^\]]*'\/admin\/'/.test(middleware)
 );
-const adminCsp =
-  (middleware.match(/const ADMIN_CSP = \[([\s\S]*?)\]\.join/) || [])[1] || '';
 check(
-  '/admin の CSP は default-src none・同一オリジンだけを許す',
-  [
-    "default-src 'none'",
-    "script-src 'self'",
-    "connect-src 'self'",
-    "frame-ancestors 'none'",
-    "form-action 'none'",
-  ].every((directive) => adminCsp.includes(directive))
+  '本番・プレビューの /admin は 404（fail-closed）',
+  /isAdminPath && !isLoopbackHostname\(url\.hostname\)/.test(middleware) &&
+    /errorResponse\(404, 'not_found'/.test(middleware)
 );
 check(
-  '/admin の CSP は上書きで入れる（_headers と二重にしない）',
-  /headers\.set\('content-security-policy', ADMIN_CSP\)/.test(middleware)
+  'ローカル（localhost / 127.0.0.1 / ::1）は素通しする',
+  ['localhost', '127.0.0.1', '::1'].every((host) => middleware.includes(host))
 );
 check(
-  '/admin のブロックには CSP を書かない（カンマ連結で壊れるため）',
-  !/content-security-policy/i.test(adminBlock + adminHtmlBlock)
+  'その 404 にも noindex を付ける',
+  /errorResponse\(404, 'not_found', \{ 'x-robots-tag': NOINDEX \}\)/.test(middleware)
 );
 check(
-  '/admin は referrer を送らず・権限 API を閉じる',
-  /'referrer-policy', 'no-referrer'/.test(middleware) &&
-    /'permissions-policy', 'camera=\(\), microphone=\(\), geolocation=\(\)'/.test(middleware)
+  'CSP は middleware で持たない（画面はローカル配信側が付ける）',
+  !/ADMIN_CSP/.test(middleware) && !/'permissions-policy'/.test(middleware)
 );
 
 /* --- 9. 実行経路（npm scripts / CI） --- */
 const pkg = JSON.parse(read('package.json'));
+eq('npm run admin:local', pkg.scripts['admin:local'], 'node scripts/admin_local.mjs --open');
 eq('npm run check:admin', pkg.scripts['check:admin'], 'node scripts/check_admin.mjs');
 eq('npm run check:admin:api', pkg.scripts['check:admin:api'], 'node scripts/check_admin_api.mjs');
+eq('npm run check:admin:local', pkg.scripts['check:admin:local'], 'node scripts/check_admin_local.mjs');
 eq('npm run check:security', pkg.scripts['check:security'], 'node scripts/check_security.mjs');
 const ci = read('.github/workflows/ci.yml');
-check('CI で構文チェックする', /node --check public\/js\/admin\.js/.test(ci));
+check('CI で構文チェックする（tools/admin/admin.js）', /node --check tools\/admin\/admin\.js/.test(ci));
 check('CI でセルフテストを回す', /node scripts\/check_admin\.mjs/.test(ci));
 check('CI で API のセルフテストも回す', /node scripts\/check_admin_api\.mjs/.test(ci));
+check('CI でローカル配信のセルフテストも回す', /node scripts\/check_admin_local\.mjs/.test(ci));
 check('CI でミドルウェアのセルフテストも回す', /node scripts\/check_security\.mjs/.test(ci));
+
+/* --- 10. ローカル配信（admin.bat / scripts/admin_local.mjs） --- */
+const local = read('scripts/admin_local.mjs');
+const bat = read('admin.bat');
+check('127.0.0.1 にだけ bind する', /const BIND_HOST = '127\.0\.0\.1'/.test(local));
+check(
+  'Host ヘッダを検証する（DNS リバインディング対策）',
+  /isLoopbackHostname\(hostnameOf\(req\.headers\.host\)\)/.test(local)
+);
+check('Origin を検証する（他サイトのページから叩かせない）', /!origins\.has\(origin\)/.test(local));
+check(
+  'プリフライトは 405・中継先の CORS ヘッダを素通ししない',
+  /req\.method === 'OPTIONS'/.test(local) && !/['"]access-control-[a-z-]+['"]/i.test(local)
+);
+check(
+  '中継するのは /internal/* だけ（オープンプロキシにしない）',
+  /url\.pathname\.startsWith\('\/internal\/'\)/.test(local)
+);
+check(
+  '画面を配るときも CSP は厳しくする',
+  /default-src 'none'/.test(local) && /frame-ancestors 'none'/.test(local)
+);
+check(
+  'tools/admin を配る（public/ を見ない）',
+  /path\.join\(root, 'tools', 'admin', 'admin\.html'\)/.test(local) &&
+    /path\.join\(root, 'tools', 'admin', 'admin\.js'\)/.test(local)
+);
+check('admin.bat が scripts\\admin_local.mjs を起動する', /node scripts\\admin_local\.mjs --open/.test(bat));
 
 if (failed) {
   console.error(`\n${failed} 件の NG`);

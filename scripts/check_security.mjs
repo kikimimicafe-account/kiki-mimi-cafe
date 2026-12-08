@@ -2,10 +2,14 @@
 /* =========================================================
  * ミドルウェア（functions/_middleware.ts）のセルフテスト
  * ---------------------------------------------------------
- * `/admin` は「画面は公開・データはトークン必須」なので、画面側の
- * 守り（CSP / referrer / no-store / 権限 API）が本当に付いているかを
- * 実際のハンドラを呼んで確かめる。あわせて L3 防御（レート制限）と
- * `_headers` との二重指定（カンマ連結で CSP が壊れる）も見る。
+ * `/admin` は **公開しない**（画面は tools/admin/ にあり、本番・プレビューは
+ * ミドルウェアが 404 で返す）。ここでは実際のハンドラを呼んで、
+ *   - 本番・プレビューの /admin が 404（fail-closed）で、静的アセットへ届かない
+ *   - ローカル（localhost / 127.0.0.1）は素通しし、noindex だけ付く
+ *   - プレイヤー（/）のヘッダを壊していない
+ *   - L3 防御（レート制限・413）と CORS を足していない
+ *   - `_headers` に /admin のブロック（配らないものの守り）を残していない
+ * を確かめる。
  *
  *   npm run check:security
  * ========================================================= */
@@ -46,12 +50,16 @@ function check(label, ok, detail) {
   }
 }
 
+/** `next()`（＝静的アセット配信）に到達した回数。404 で止まっているかを見る */
+let nextCalls = 0;
+
 /**
  * 1 往復させる。`next` の応答は Pages の静的アセット相当
  * （`public/_headers` の CSP / no-store が既に付いた状態）にして、
  * ミドルウェアが **上書き**できるかを見る。
  */
 async function call(pathname, { host = PROD, ip = '203.0.113.10', method = 'GET', staticAsset = false } = {}) {
+  nextCalls = 0;
   const request = new Request(`https://${host}${pathname}`, {
     method,
     headers: { 'cf-connecting-ip': ip },
@@ -59,8 +67,9 @@ async function call(pathname, { host = PROD, ip = '203.0.113.10', method = 'GET'
   const response = await onRequest({
     request,
     env: prodEnv,
-    next: async () =>
-      new Response(staticAsset ? '<!DOCTYPE html>' : 'ok', {
+    next: async () => {
+      nextCalls += 1;
+      return new Response(staticAsset ? '<!DOCTYPE html>' : 'ok', {
         status: 200,
         headers: {
           'content-type': 'text/html; charset=utf-8',
@@ -68,54 +77,57 @@ async function call(pathname, { host = PROD, ip = '203.0.113.10', method = 'GET'
           'content-security-policy': "frame-ancestors 'none'",
           'cache-control': 'no-store',
         },
-      }),
+      });
+    },
   });
   return { response, text: await response.text() };
 }
 
-/* --- 1. /admin は厳しめの CSP で配る --- */
+/* --- 1. 本番の /admin は存在しない（404・fail-closed） --- */
 for (const pathname of ['/admin', '/admin/', '/admin.html']) {
   const { response, text } = await call(pathname, { staticAsset: true });
-  const csp = response.headers.get('content-security-policy') || '';
-  check(`${pathname} が 200 のまま`, response.status === 200, `status=${response.status}`);
-  check(`${pathname} の本文が消えない`, text.startsWith('<!DOCTYPE html>'), text.slice(0, 20));
+  check(`${pathname} は 404（画面を配らない）`, response.status === 404, `status=${response.status}`);
+  check(`${pathname} は静的アセットまで届かない`, nextCalls === 0, `next()=${nextCalls} 回`);
   check(
-    `${pathname} の CSP は default-src none / script-src self`,
-    csp.includes("default-src 'none'") && csp.includes("script-src 'self'"),
-    csp || '(無し)'
+    `${pathname} の 404 は JSON（not_found）`,
+    text === '{"ok":false,"error":"not_found"}',
+    text.slice(0, 60)
   );
   check(
-    `${pathname} の CSP に外部オリジンを許さない`,
-    !/https?:\/\//.test(csp),
-    csp
+    `${pathname} の 404 にも noindex（本番ホストでも）`,
+    (response.headers.get('x-robots-tag') || '').includes('noindex'),
+    response.headers.get('x-robots-tag') || '(無し)'
   );
   check(
-    `${pathname} の CSP は 1 本（カンマ連結していない）`,
-    !csp.includes(', ') && csp.split(';').length >= 8,
-    csp
-  );
-  check(
-    `${pathname} は referrer を送らない`,
-    response.headers.get('referrer-policy') === 'no-referrer',
-    response.headers.get('referrer-policy') || '(無し)'
-  );
-  check(
-    `${pathname} はキャッシュされない`,
+    `${pathname} の 404 はキャッシュされない`,
     (response.headers.get('cache-control') || '').includes('no-store'),
     response.headers.get('cache-control') || '(無し)'
   );
   check(
-    `${pathname} は権限 API を閉じる`,
-    (response.headers.get('permissions-policy') || '').includes('camera=()'),
-    response.headers.get('permissions-policy') || '(無し)'
-  );
-  check(
-    `${pathname} に nosniff / X-Frame-Options`,
+    `${pathname} の 404 にも nosniff / X-Frame-Options / referrer`,
     response.headers.get('x-content-type-options') === 'nosniff' &&
-      response.headers.get('x-frame-options') === 'DENY'
+      response.headers.get('x-frame-options') === 'DENY' &&
+      response.headers.get('referrer-policy') === 'strict-origin-when-cross-origin',
+    `${response.headers.get('x-content-type-options')} / ${response.headers.get('x-frame-options')} / ${response.headers.get('referrer-policy')}`
   );
   check(
-    `${pathname}（本番ホストでも）noindex を付ける`,
+    `${pathname} の 404 は JSON なので画面用の CSP を盛らない`,
+    !(response.headers.get('content-security-policy') || '').includes("default-src 'none'"),
+    response.headers.get('content-security-policy') || '(無し)'
+  );
+}
+
+/* --- 1b. ローカルは素通し（開発中の確認を妨げない・noindex だけ付く） --- */
+for (const host of ['localhost', '127.0.0.1']) {
+  const { response, text } = await call('/admin', { host, staticAsset: true });
+  check(
+    `${host} の /admin は 404 にしない（素通し）`,
+    response.status === 200 && nextCalls === 1,
+    `status=${response.status} next()=${nextCalls}`
+  );
+  check(`${host} の /admin の本文は消えない`, text.startsWith('<!DOCTYPE html>'), text.slice(0, 20));
+  check(
+    `${host} の /admin も noindex`,
     (response.headers.get('x-robots-tag') || '').includes('noindex'),
     response.headers.get('x-robots-tag') || '(無し)'
   );
@@ -137,22 +149,19 @@ for (const pathname of ['/admin', '/admin/', '/admin.html']) {
   );
 }
 
-/* --- 3. 本番以外のホストは noindex（クローズドテストの安全策） --- */
+/* --- 3. プレビュー URL（*.pages.dev）も本番と同じ扱い（404 + noindex） --- */
 {
-  const { response } = await call('/admin', {
+  const { response, text } = await call('/admin', {
     host: 'closed-test.kiki-mimi-cafe.pages.dev',
     staticAsset: true,
   });
+  check('プレビュー URL の /admin は 404', response.status === 404, `status=${response.status}`);
+  check('プレビュー URL の /admin は静的アセットに届かない', nextCalls === 0, `next()=${nextCalls} 回`);
+  check('プレビュー URL でも本文は JSON（画面を漏らさない）', text.includes('not_found'), text.slice(0, 60));
   check(
     'プレビュー URL の /admin は noindex',
     (response.headers.get('x-robots-tag') || '').includes('noindex'),
     response.headers.get('x-robots-tag') || '(無し)'
-  );
-  const csp = response.headers.get('content-security-policy') || '';
-  check(
-    'プレビュー URL でも /admin の CSP は同じ',
-    csp.includes("default-src 'none'"),
-    csp || '(無し)'
   );
 }
 
@@ -201,7 +210,7 @@ for (const pathname of ['/admin', '/admin/', '/admin.html']) {
   check('/internal/* の 2MB は 413', response.status === 413, `status=${response.status}`);
 }
 
-/* --- 7. _headers と二重に CSP を書かない（Pages はカンマで連結する） --- */
+/* --- 7. _headers に「配らないもの」の守りを残さない --- */
 {
   const headersFile = fs
     .readFileSync(path.join(ROOT, 'public', '_headers'), 'utf8')
@@ -212,10 +221,18 @@ for (const pathname of ['/admin', '/admin/', '/admin.html']) {
     const lines = block.split('\n').map((line) => line.trim());
     return lines.includes('/admin') || lines.includes('/admin.html');
   });
-  check('_headers に /admin のブロックがある', adminBlocks.length === 2, `${adminBlocks.length} 個`);
   check(
-    '_headers の /admin には CSP を書かない（ミドルウェアが上書きする）',
-    adminBlocks.every((block) => !/content-security-policy/i.test(block))
+    '_headers に /admin のブロックを置かない（配らないファイルのヘッダは意味がない）',
+    adminBlocks.length === 0,
+    `${adminBlocks.length} 個`
+  );
+  check(
+    'その理由が _headers に書いてある（公開しない・middleware が 404）',
+    /運用コンソール（\/admin）は公開しない/.test(headersFile) && /404/.test(headersFile)
+  );
+  check(
+    '_headers に画面用の CSP を書かない（プレイヤーの CSP は 1 本だけ）',
+    !/default-src 'none'/.test(headersFile)
   );
   const siteWide = blocks.find((block) => block.split('\n')[0].trim() === '/*') || '';
   check(

@@ -235,6 +235,20 @@ DEFAULT_READINGS: dict[str, str] = {
     # （台本側でも「楽みたい」と書かせない。意味が「楽しい」なら「楽しいみたい」）。
     "楽みたい": "ラクミタイ",
     "楽すぎ": "ラクスギ",
+    # 誤読（2026-12-08 の第 2 回試聴で確認）。「宝物」をホウモツ、「お家」をオイエ、
+    # 「オレンジ色」をオレンジショク、「盛り上がる」をジョウリアガル、
+    # 「お腹空いちゃった」をオハラアイチャッタと読む（漢語読み・名詞読みに引っ張られる）。
+    # 「空いちゃった」単独は「席が空いちゃった（アいちゃった）」が正しいので置かない
+    # （お腹と分かる形だけを固定する）。「盛り上がる」は「ジョウ」と読む漢語が無いので
+    # 送り仮名まで含めた形をそのまま固定してよい。
+    "宝物": "タカラモノ",
+    "お家": "オウチ",
+    "オレンジ色": "オレンジイロ",
+    "盛り上がる": "モリアガル",
+    "盛り上がっ": "モリアガッ",
+    "盛り上がり": "モリアガリ",
+    "お腹空いちゃった": "オナカスイチャッタ",
+    "お腹すいちゃった": "オナカスイチャッタ",
 }
 
 READINGS_LIMIT = 500
@@ -318,9 +332,11 @@ def apply_readings(text: str, readings: dict[str, str] | None = None) -> str:
 _PAREN_RE = re.compile(r"[（(][^（）()]{0,80}[）)]")
 _NOTE_RE = re.compile(r"^[※＊*]\s*[^。\n]{0,80}$")
 PAUSE_TEXT_RE = re.compile(r"^[\s…‥。、，．,.・！？!?ー~〜\-—―:;：；「」『』（）()]*$")
-# 「……」だけの行は 1 枠に 10 回まで、かつ連続させない（間を記号で埋めすぎない）。
-PAUSE_LINES_PER_HOUR_MAX = 10
-MAX_CONSECUTIVE_PAUSES = 1
+# 「……」だけの行は 1 枠に 18 回まで。**話題・組の切り替えでは 2〜3 行続けてよい**
+# （2026-12-08 の試聴: 同じ組のまま話題が変わると唐突。切り替えの前に「……。」を
+# 3 回ほど挟むと、隣の席の会話として自然に聞こえる）。連続は 3 行まで・それ以外は 1 行。
+PAUSE_LINES_PER_HOUR_MAX = 18
+MAX_CONSECUTIVE_PAUSES = 3
 
 
 def strip_scene_annotations(text: object) -> str:
@@ -1705,6 +1721,89 @@ def repeated_line_findings(
     found = [row for row in rows.values() if int(row["count"]) >= min_count]
     found.sort(key=lambda item: (-int(item["count"]), float(item["first_t"])))
     return found[:limit]
+
+
+# ---------------------------------------------------------------
+# 実在の企業・店・サービス名（WARN）
+# ---------------------------------------------------------------
+# 2026-12-08 の試聴で「クックパッド」という実名が台詞に出た。実名を出すと、
+# 実在企業を会話の題材にしたことになり、商標・誹謗中傷の面で扱いづらい。
+# 生成は止めず WARN で件数と t だけを出し、台本は架空の名前に置き換える
+# （プロンプト側の禁止も併用する。docs/OVERVIEW.md §4.4）。
+REAL_BRAND_NAMES: tuple[str, ...] = (
+    # 日本で日常会話に出やすい実名（レシピ・通販・チェーン・SNS）
+    "クックパッド",
+    "楽天",
+    "メルカリ",
+    "食べログ",
+    "ホットペッパー",
+    "スターバックス",
+    "スタバ",
+    "ドトール",
+    "タリーズ",
+    "コメダ",
+    "サンマルク",
+    "プロント",
+    "マクドナルド",
+    "モスバーガー",
+    "ケンタッキー",
+    "吉野家",
+    "すき家",
+    "サイゼリヤ",
+    "ガスト",
+    "デニーズ",
+    "ファミリーマート",
+    "セブンイレブン",
+    "ローソン",
+    "無印良品",
+    "ユニクロ",
+    "ニトリ",
+    "ドン・キホーテ",
+    "ヨドバシ",
+    "ビックカメラ",
+    # 英字は大文字小文字を区別して照合する（"line" / "amazon" のような普通名詞を避ける）
+    "Amazon",
+    "Google",
+    "YouTube",
+    "Twitter",
+    "Instagram",
+    "Facebook",
+    "Netflix",
+    "Spotify",
+    "Uber",
+    "LINE",
+)
+
+
+def brand_name_findings(
+    lines: list[dict], limit: int = 8
+) -> list[dict[str, object]]:
+    """実在の企業・サービス名が台詞に出ていないかを返す（WARN 用）。
+
+    戻り値は `[{"t", "name"}]`（早い順・`limit` 件）。台詞本文は返さない
+    （ログに会話を出さない方針）。英字の名前は**大文字小文字を区別**して探し、
+    `line` / `amazon` のような普通の英単語を巻き込まない。
+    """
+    found: list[dict[str, object]] = []
+    seen: set[str] = set()
+    ordered = sorted(
+        (item for item in (lines or []) if isinstance(item, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    for line in ordered:
+        text = str(line.get("text") or "")
+        if not text:
+            continue
+        for name in REAL_BRAND_NAMES:
+            if name in seen:
+                continue
+            if name not in text:
+                continue
+            seen.add(name)
+            found.append({"t": round(to_sec(line.get("t")), 1), "name": name})
+            if len(found) >= limit:
+                return found
+    return found
 
 
 def farewell_greeting_findings(

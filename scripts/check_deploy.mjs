@@ -8,13 +8,14 @@
  *   1) `curl -sI` は HEAD。Pages の Functions には届かず、静的配信の
  *      index.html が 200 で返る（`/api/current` でも HTML が返った）
  *   2) 存在しないパスは **200 + index.html**（プロジェクト側の SPA
- *      フォールバック）。`/admin` が 200 でも「配信済み」ではない
+ *      フォールバック）。200 だけでは「配信済み」を判断できない
+ *      （`/admin` だけは middleware が 404 にする＝画面は public/ に無い）
  *   3) `/js/*` は `public/_headers` で 1 日キャッシュ。`?v=` を付けずに
  *      取り直すと**古い中身**が返り、差分があるように見える
  *
  * ここでは GET だけで確かめ、`?v=` 付きで取った中身のハッシュまで
  * 突き合わせる（＝キャッシュに騙されない）。HTML に書かれた `?v=` は
- * 全部拾うので、`app.js` だけでなく `admin.js` / `audio-engine.js` も
+ * 全部拾うので、`app.js` だけでなく `audio-engine.js` なども
  * 手元と一致しているかを見る。SPA フォールバックを検出したら警告する
  * （200 を「配信済み」と読み違えないため）。
  *
@@ -109,43 +110,39 @@ if (top) {
   check('トップのタイトルがプレイヤー', titleOf(top.body).includes('聞き耳カフェ'), titleOf(top.body));
 }
 
-/* --- 2. /admin が運用コンソール（未デプロイの見分け） --- */
+/* --- 2. /admin は本番に存在しない（404・fail-closed。画面は tools/admin） --- */
 const admin = await get('/admin');
-check('/admin が 200', admin.status === 200, `status=${admin.status}`);
-const adminTitle = titleOf(admin.body);
 check(
-  '/admin が運用コンソールを返す',
-  adminTitle.includes('運用コンソール'),
-  adminTitle === titleOf(top?.body ?? '')
-    ? 'トップページが返っている（未デプロイ: npm run pages:deploy:prod）'
-    : adminTitle
+  '/admin は 404（画面を配らない）',
+  admin.status === 404,
+  `status=${admin.status}${
+    admin.status === 200
+      ? '（未デプロイ: 古い public/admin.html がまだ配信されています。npm run pages:deploy:prod）'
+      : ''
+  }`
+);
+check(
+  '/admin の本文は JSON（index.html へフォールバックしない）',
+  /"error"\s*:\s*"not_found"/.test(admin.body),
+  admin.body.slice(0, 60)
 );
 
-/* --- 3. /admin のヘッダ（public/_headers + functions/_middleware.ts） --- */
+/* --- 3. /admin の 404 にも守りを付ける（noindex・no-store） --- */
 const robots = admin.headers.get('x-robots-tag') || '';
-check('/admin に X-Robots-Tag: noindex', robots.includes('noindex'), robots || '(無し)');
+check('/admin の 404 にも X-Robots-Tag: noindex', robots.includes('noindex'), robots || '(無し)');
 const cache = (admin.headers.get('cache-control') || '').toLowerCase();
-check('/admin がキャッシュされない（no-store）', cache.includes('no-store'), cache || '(無し)');
-// CSP はミドルウェアが上書きで入れる（_headers に書くとカンマ連結で壊れる）
-const adminCsp = admin.headers.get('content-security-policy') || '';
-check(
-  '/admin の CSP が default-src none（外部スクリプトを読まない）',
-  adminCsp.includes("default-src 'none'") && adminCsp.includes("script-src 'self'"),
-  adminCsp || '(無し: 未デプロイか middleware 未反映)'
-);
-check(
-  '/admin は referrer を送らない',
-  (admin.headers.get('referrer-policy') || '').toLowerCase() === 'no-referrer',
-  admin.headers.get('referrer-policy') || '(無し)'
-);
+check('/admin の 404 はキャッシュされない（no-store）', cache.includes('no-store'), cache || '(無し)');
+for (const alias of ['/admin/', '/admin.html']) {
+  const response = await get(alias);
+  check(`${alias} も 404`, response.status === 404, `status=${response.status}`);
+}
 
-/* --- 4. 画面の JS も配信されている（200 + index.html ではない） --- */
+/* --- 4. 画面の JS も配らない（tools/admin はローカル配信だけで読む） --- */
 const adminJs = await get('/js/admin.js');
-check('/js/admin.js が 200', adminJs.status === 200, `status=${adminJs.status}`);
 check(
-  '/js/admin.js が JS（HTML ではない）',
-  (adminJs.headers.get('content-type') || '').includes('javascript') && !adminJs.body.startsWith('<!DOCTYPE'),
-  `${adminJs.headers.get('content-type')} / ${adminJs.body.slice(0, 15)}`
+  '/js/admin.js は JavaScript として配信されない',
+  adminJs.status === 404 || !(adminJs.headers.get('content-type') || '').includes('javascript'),
+  `status=${adminJs.status} / ${adminJs.headers.get('content-type') || '(無し)'}`
 );
 
 /* --- 5. 未認証の /internal/admin は 401（Function が居る証拠） --- */
@@ -196,7 +193,7 @@ async function verifyStampedScripts(label, body) {
 }
 
 await verifyStampedScripts('/', top?.body ?? '');
-await verifyStampedScripts('/admin', admin.body);
+// 画面（tools/admin）は配信しないので、照合するのはプレイヤーの HTML だけ
 
 /* --- 8. トークンがあれば API まで通しで見る（読み取りのみ） --- */
 if (TOKEN) {

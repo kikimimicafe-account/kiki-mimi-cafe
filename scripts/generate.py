@@ -102,6 +102,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     SHORT_EPISODE_GAP_SEC,
     TIME_OF_DAY_TOPICS,
     apply_readings,
+    brand_name_findings,
     exit_resume_findings,
     farewell_greeting_findings,
     group_swap_findings,
@@ -1497,8 +1498,12 @@ def plan_hint(duration: float, phone: bool = False) -> str:
         "- 人数は固定しない。途中で席に加わる／先に帰るのは可。"
         "その場合は `lines[].present` を変えた行で更新し、加わった最初の発話の前に着席/入店の音、"
         "抜ける最後の発話の後に椅子の音を置く（全員退店は最後だけ）。",
-        "- 席の組を丸ごと入れ替えるのは 1 枠に 1 回まで。入れ替える前に同じやり取りを"
-        "ループさせない（直前 5 分で同じ話を繰り返したら、それはもう交代の合図）。"
+        "- 1 時間を 8〜10 分の小話 5〜6 本で組む（1 本＝1 話題）。1 つの話題を 12 分以上"
+        "引っぱらない（間延びとネタ切れの予防。短く着地させて次へ移る）。"
+        "小話の切り替えでは「……。」を 2〜3 行挟み、間を置いてから次の話題に入る。",
+        "- 席の組を丸ごと入れ替えるのは 1 枠に 2 回まで（＝回転を上げる）。"
+        "入れ替える前に同じやり取りをループさせない（直前 5 分で同じ話を繰り返したら、"
+        "それはもう交代の合図）。全員が退店するのは枠の最後の 1 回だけ。"
         "新しい組は到着から始める（入店の音 → 着席 → 注文か挨拶の一言 → 本題）。"
         "前の組の話題を新しい組に引き継がない。",
         "- 話題の切り替えで席を立たせない。15 分ごとに場面を完結させず、同じ席の会話を続ける。"
@@ -1607,9 +1612,11 @@ def rhythm_hint() -> str:
             "（「お疲れ様でした。」を並べて尺を埋めない）。",
             "- 話題の切り替えは「そういえば」だけに頼らない（1 時間に 8 回まで）。"
             "相手の発言を受ける・効果音に反応する・目の前の物に触れる、などで入る。",
-            "- 「間」は無音ではなく、記号だけの行（「……」）か効果音で作る。"
+            "- 「間」は無音ではなく、記号だけの行（「……。」）か効果音で作る。"
             f"1 枠に 3〜{PAUSE_LINES_PER_HOUR_MAX} 回まで。"
-            "「……」だけの行を 2 行続けない（ひたすら連続させない）。"
+            "**話題（小話）や席の組が変わるときは「……。」だけの行を 2〜3 行続けて間を置く**"
+            f"（{MAX_CONSECUTIVE_PAUSES} 行まで。同じ組のまま喋り続けたまま話題が変わると唐突に聞こえる）。"
+            "切り替え以外では 1 行まで（ひたすら連続させない）。"
             "枠の最後は記号で終えない（会話か退店の一言で締める）。",
         ]
     )
@@ -1841,7 +1848,7 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
         first = slot_topics[0]
         print(
             f"[WARN] topic={first['word']} lines={first['lines']}"
-            f"（枠全体で同じ語が繰り返されています。話題は 3〜5 分で着地させる）"
+            f"（枠全体で同じ語が繰り返されています。1 つの話題は 8〜10 分で着地させる）"
         )
 
     # 退店した組が同じ枠で会話を再開していないか（チャンク境界の名残）
@@ -1863,6 +1870,15 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             f"[WARN] group_swap={len(swaps)}（t={to_float(first.get('t'), 0.0):.0f} で "
             f"{kind} +{int(first['added'])}/-{int(first['removed'])} 人、動作の音なし）"
             "。`present` を変える行の前後に入店（door_bell/door_open）か椅子（chair_pull）の音を置く"
+        )
+
+    # 実在の企業・店・サービス名（商標・誹謗中傷を避ける。2026-12-08 にクックパッドが出た）
+    brands = brand_name_findings(lines)
+    if brands:
+        names = ", ".join(str(item["name"]) for item in brands[:3])
+        print(
+            f"[WARN] real_brand={len(brands)}（{names}）。実名は架空の名前に置き換える"
+            "（例: レシピアプリ・近所の喫茶店・動画サイト）"
         )
 
     # 同じ一文の繰り返し（別れの挨拶ループ）。本文は出さず、回数と t だけ。
@@ -3351,8 +3367,9 @@ def readings_audit_findings(
 
     戻り値は `audit_readings.build_candidates` の候補（語・期待読み・実際のカナ・
     件数）。セリフ本文は `sample` に 1 行だけ入るので、ログには出さず Discord へ送る。
-    SudachiPy が無い環境では辞書の語だけを監査する（誤った読みを固定しないため、
-    候補を辞書へ自動登録はしない）。
+    読みの参照は SudachiPy（任意）と IPADic（任意・YukkuriMovieMaker_ipadic と同じ
+    考え方）を順に使い、どちらも無い環境では辞書の語だけを監査する（誤った読みを
+    固定しないため、候補を辞書へ自動登録はしない）。
     """
     if not queries:
         return []
@@ -3364,8 +3381,13 @@ def readings_audit_findings(
         return []
     reference = None
     try:
-        reference = readings_audit.SudachiReference()
-    except Exception:  # SudachiPy 未導入・辞書なし
+        # SudachiPy（任意）＋ IPADic（任意）。どちらも無ければ辞書語だけを監査する。
+        reference = readings_audit.make_reference(
+            use_sudachi=True,
+            ipadic_dir=env("IPADIC_DIR", "") or None,
+            use_ipadic=True,
+        )
+    except Exception:  # 参照の初期化失敗で本番の生成を止めない
         reference = None
     rows: list[tuple[int, str, list]] = []
     for index, line in enumerate(lines or []):

@@ -1,8 +1,19 @@
 /* =========================================================
- * 運用コンソール（/admin）の画面ロジック（admin.js）
+ * 運用コンソール（ローカル専用）の画面ロジック（admin.js）
  * ---------------------------------------------------------
- * ・トークン（INTERNAL_TOKEN）は sessionStorage にだけ置き、
- *   `Authorization: Bearer` で /internal/admin に送る（URL・Cookie には出さない）
+ * ★ この画面は公開サイトには配信しない（public/ ではなく tools/admin）。
+ *   `admin.bat` / `npm run admin:local`（scripts/admin_local.mjs）が
+ *   127.0.0.1 で配り、`/internal/*` へ中継する。
+ *   本番の /admin は存在しない（404）。
+ *
+ * ・トークン（INTERNAL_TOKEN）の扱いは 2 通り
+ *     1) admin.bat から開いたとき … サーバー側が `Authorization` を付ける
+ *        （画面には出さない・sessionStorage にも入れない。`ADMIN_LOCAL_PROXY`）
+ *        `.env` / `.dev.vars` のどちらから読んだかだけを `/local/status` で受け取り、
+ *        画面は **伏字（••••••••）＋読み込み元** を出す（値は受け取らない）
+ *     2) この HTML を直接開いたとき … 画面の欄に貼る
+ *        （伏字のまま・sessionStorage にだけ置き、URL・Cookie には出さない）
+ *        保存した値は入力欄に書き戻さない（placeholder で「保存済み」だけ示す）
  * ・画面は「読む → 描く」だけ。判断はしない（正しさは API 側の検証に寄せる）
  * ・日時は端末のタイムゾーンに依存させず、常に JST で扱う
  *   （海外の端末・時計ずれで「枠の頭」がずれる事故を防ぐ）
@@ -26,6 +37,13 @@
   const MAX_BRIEF = 500;
   const MAX_PR_LABEL = 60;
   const MAX_NOTE = 200;
+
+  /**
+   * ローカル中継モードか（`scripts/admin_local.mjs` が HTML に差し込む）。
+   * true なら `Authorization` はサーバー側が付けるので、画面は
+   * トークン無しで `/internal/admin` を叩ける（本番には存在しない値）。
+   */
+  const LOCAL_PROXY = global.ADMIN_LOCAL_PROXY === true;
 
   /* ---------------------------------------------------------
    * 純粋関数（テスト対象）
@@ -74,6 +92,60 @@
       .trim();
     if (!text) return null;
     return typeof max === 'number' ? text.slice(0, max) : text;
+  }
+
+  /**
+   * `/internal/admin` に送る認証ヘッダ。
+   * トークンが無ければ **何も付けない**（＝ローカル中継がサーバー側で付ける）。
+   * 空の `Bearer ` を送ると、中継側で「クライアントが指定した」と見えてしまうため、
+   * ヘッダの有無で意図を表す。
+   */
+  function authHeaders(token) {
+    const value = String(token ?? '').trim();
+    return value ? { authorization: `Bearer ${value}` } : {};
+  }
+
+  /**
+   * 接続に必要な材料が揃っているか。
+   * ローカル中継（`admin.bat`）はトークンをサーバー側が付けるので、空でも接続できる。
+   * 素の HTML を直接開いたときは、欄に貼るまで接続しない（従来どおり）。
+   */
+  function canConnect(token, localProxy) {
+    return Boolean(String(token ?? '').trim()) || localProxy === true;
+  }
+
+  /** 接続中の 1 行（トークンをどこに置いているかを偽らない） */
+  function connectionNote(token, localProxy) {
+    if (String(token ?? '').trim()) return '接続中（トークンはこのタブのメモリだけ）';
+    if (localProxy === true) return '接続中（ローカル中継。トークンはサーバー側 = .dev.vars / .env）';
+    return '未接続です。上の欄にトークンを入れて「接続する」を押してください。';
+  }
+
+  /** 画面に出す伏字（長さは値に依存させない＝桁数も漏らさない） */
+  const TOKEN_MASK = '••••••••';
+
+  /**
+   * トークン欄の下に出す 1 行。値は絶対に出さず、**設定済みか・どこから読んだか**だけを出す。
+   * `status` は `scripts/admin_local.mjs` の `/local/status`（`{ tokenConfigured, tokenSource }`）か null。
+   * `status` が null のときは「分からない」と正直に書く（中継の旧版・通信失敗）。
+   */
+  function tokenStatusLabel(status, token, localProxy) {
+    const info = status || {};
+    if (info.tokenConfigured === true) {
+      const source = String(info.tokenSource || 'サーバー側');
+      return `トークン: ${TOKEN_MASK}（${source} から読み込み済み・値は画面に出しません）`;
+    }
+    if (String(token ?? '').trim()) {
+      return `トークン: ${TOKEN_MASK}（このタブのメモリにだけ保存。入れ直すときだけ上の欄へ）`;
+    }
+    if (status) {
+      return 'トークン: 未設定（.env / .dev.vars の INTERNAL_TOKEN を入れると、欄は空のままで繋がります）';
+    }
+    if (localProxy === true) {
+      // 中継は生きているが `/local/status` が無い（admin.bat を起動し直す前の版）
+      return `トークン: ${TOKEN_MASK}（ローカル中継がサーバー側で付けます。値は画面に出しません）`;
+    }
+    return 'トークン: 未設定（admin.bat から開くと .env / .dev.vars から読み込みます）';
   }
 
   /** 枠の状態を短い 1 行で（プルダウンと予約一覧に出す） */
@@ -186,6 +258,13 @@
     internal_error: 'サーバー側で失敗しました。少し置いて再度お試しください',
     rate_limited: '操作が多すぎます。少し待ってからお試しください',
     network: 'つながりませんでした（通信環境を確認してください）',
+    local_token_missing: 'ローカル中継のトークンが未設定です（.env / .dev.vars の INTERNAL_TOKEN）',
+    upstream_unreachable: '本番 API に届きませんでした（通信環境と本番ホスト名を確認してください）',
+    upstream_timeout: '本番 API の応答がありませんでした。少し置いて再度お試しください',
+    upstream_unset: 'ローカル中継の接続先が未設定です（PRODUCTION_HOST を確認してください）',
+    forbidden_origin: 'この画面のオリジンからは操作できません（admin.bat から開き直してください）',
+    host_not_allowed: 'ローカル中継は 127.0.0.1 / localhost からのみ使えます',
+    local_only: 'ローカル中継は、この PC からだけ使えます',
   };
 
   /** エラーコード（HTTP ステータスも見る）→ 表示文 */
@@ -311,6 +390,12 @@
     buildMaintenancePayload,
     buildPlanPayload,
     errorText,
+    authHeaders,
+    canConnect,
+    connectionNote,
+    tokenStatusLabel,
+    TOKEN_MASK,
+    LOCAL_PROXY,
   };
   if (typeof document === 'undefined') return;
 
@@ -324,6 +409,7 @@
   const ui = {
     tokenForm: byId('token-form'),
     token: byId('admin-token'),
+    tokenStatus: byId('admin-token-status'),
     forget: byId('admin-forget'),
     conn: byId('admin-conn'),
     error: byId('admin-error'),
@@ -362,7 +448,7 @@
     plansEmpty: byId('plans-empty'),
   };
 
-  const state = { token: '', data: null, busy: false, prefilled: false };
+  const state = { token: '', data: null, busy: false, prefilled: false, localStatus: null };
 
   /** 失敗を「コード + HTTP ステータス」で持ち回す（表示文は errorText が決める） */
   class AdminError extends Error {
@@ -438,9 +524,44 @@
     ui.conn.textContent = text;
   }
 
+  /**
+   * トークン欄の下の 1 行を描く（伏字＋読み込み元だけ。値は絶対に入れない）。
+   * 中継のときは `/local/status` の結果、素の HTML のときは保存済みかどうか。
+   */
+  function renderTokenStatus() {
+    if (!ui.tokenStatus) return;
+    ui.tokenStatus.textContent =
+      LOCAL_PROXY === true
+        ? tokenStatusLabel(state.localStatus, state.token, true)
+        : tokenStatusLabel(null, state.token, false);
+    // 保存済みの値は入力欄に書き戻さない（伏字のままでも DOM に置かない）
+    ui.token.placeholder = state.token ? `${TOKEN_MASK}（このタブに保存済み。入れ直すときだけ入力）` : '';
+  }
+
+  /**
+   * 中継サーバーがトークンを読めているか（`{ tokenConfigured, tokenSource }`）だけ聞く。
+   * 値は返らないので、失敗しても「未設定」と表示するだけ（接続自体は試す）。
+   */
+  async function loadLocalStatus() {
+    if (LOCAL_PROXY !== true) return null;
+    try {
+      const response = await global.fetch('/local/status', {
+        cache: 'no-store',
+        headers: { accept: 'application/json' },
+      });
+      state.localStatus = response.ok ? await response.json() : null;
+    } catch (error) {
+      state.localStatus = null;
+    }
+    renderTokenStatus();
+    return state.localStatus;
+  }
+
   /** API 呼び出し（失敗は AdminError で投げる） */
   async function api(method, payload) {
-    const headers = { authorization: `Bearer ${state.token}` };
+    // トークンが無いときは Authorization を付けない
+    // （ローカル中継がサーバー側で付ける。空の `Bearer ` を送ると意図が伝わらない）
+    const headers = authHeaders(state.token);
     const init = { method, headers, cache: 'no-store' };
     if (payload) {
       headers['content-type'] = 'application/json';
@@ -704,22 +825,30 @@
   /* --- 操作 --- */
 
   async function load() {
-    if (!state.token) {
-      setConn('未接続です。上の欄にトークンを入れて「接続する」を押してください。');
+    if (!canConnect(state.token, LOCAL_PROXY)) {
+      setConn(connectionNote('', LOCAL_PROXY));
       return;
     }
     clearError();
     try {
       const data = await api('GET');
       render(data);
-      setConn('接続中（トークンはこのタブのメモリだけ）');
+      setConn(connectionNote(state.token, LOCAL_PROXY));
     } catch (error) {
       if (error.status === 401) {
-        state.token = '';
-        sessionWrite('');
-        ui.token.value = '';
         resetView();
-        setConn('未接続です（トークンが一致しませんでした）。');
+        if (LOCAL_PROXY && !state.token) {
+          // サーバー側が付けたトークンが本番に受け付けられていない（値の写し間違い・未設定）
+          setConn(
+            'ローカル中継のトークンが受け付けられません（.env / .dev.vars の INTERNAL_TOKEN を確認してください）。'
+          );
+        } else {
+          state.token = '';
+          sessionWrite('');
+          ui.token.value = '';
+          renderTokenStatus();
+          setConn('未接続です（トークンが一致しませんでした）。');
+        }
       }
       showError(errorText(error.code, error.status));
     }
@@ -727,7 +856,7 @@
 
   /** 書き込み（成功したら true）。共通の後始末をここに集める */
   async function apply(payload, okText) {
-    if (!state.token) {
+    if (!canConnect(state.token, LOCAL_PROXY)) {
       showError(errorText('not_connected'));
       return false;
     }
@@ -830,13 +959,19 @@
 
   ui.tokenForm.addEventListener('submit', (event) => {
     event.preventDefault();
-    const token = ui.token.value.trim();
-    if (!token) {
+    const typed = ui.token.value.trim();
+    // 欄が空なら、このタブに保存したトークンをそのまま使う（伏字の値を書き戻さないため）
+    const token = typed || state.token;
+    // ローカル中継（admin.bat）は空のままで接続できる（トークンはサーバー側）
+    if (!token && LOCAL_PROXY !== true) {
       showError('トークンを入れてください');
       return;
     }
     state.token = token;
-    sessionWrite(token);
+    if (typed) sessionWrite(typed);
+    // 貼った値はすぐ欄から消す（伏せ字のまま画面に残さない）
+    ui.token.value = '';
+    renderTokenStatus();
     clearError();
     load();
   });
@@ -845,8 +980,15 @@
     state.token = '';
     sessionWrite('');
     ui.token.value = '';
+    renderTokenStatus();
     resetView();
-    setConn('未接続です。上の欄にトークンを入れて「接続する」を押してください。');
+    if (LOCAL_PROXY === true) {
+      // 中継がサーバー側のトークンを使うので、消したあともそのまま繋がる
+      setConn('欄のトークンを消しました（ローカル中継なので、このまま接続できます）。');
+      load();
+      return;
+    }
+    setConn(connectionNote('', LOCAL_PROXY));
   });
 
   ui.refresh.addEventListener('click', () => load());
@@ -873,18 +1015,25 @@
 
   // 画面を開いている間だけ、60 秒ごとに状態を取り直す（別の人の操作も見える）
   global.setInterval(() => {
-    if (!state.token || state.busy) return;
+    if (!canConnect(state.token, LOCAL_PROXY) || state.busy) return;
     if (document.visibilityState && document.visibilityState !== 'visible') return;
     load();
   }, REFRESH_MS);
 
   state.token = sessionRead();
+  renderTokenStatus();
   if (state.token) {
-    ui.token.value = state.token;
+    // 保存した値は入力欄に書き戻さない（placeholder と伏字の 1 行だけ）
     setConn('このタブに保存したトークンで接続します…');
     load();
+  } else if (LOCAL_PROXY === true) {
+    // admin.bat から開いたとき: トークンはサーバー側（.dev.vars / .env）が付ける
+    setConn('ローカル中継で接続します（トークンはサーバー側 = .dev.vars / .env）…');
+    // 読み込み元（.env か .dev.vars か）だけ聞いて、伏字の 1 行に出す
+    loadLocalStatus();
+    load();
   } else {
-    setConn('未接続です。上の欄にトークンを入れて「接続する」を押してください。');
+    setConn(connectionNote('', LOCAL_PROXY));
   }
 })(typeof window !== 'undefined' ? window : globalThis);
 

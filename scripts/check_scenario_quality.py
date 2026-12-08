@@ -14,6 +14,7 @@ from scenario_quality import (
     DEFAULT_READINGS,
     LINE_GAP_WARN_SEC,
     apply_readings,
+    brand_name_findings,
     contact_findings,
     door_pair_findings,
     exit_linger_findings,
@@ -217,6 +218,41 @@ check(
     "readings 楽しい（他の語）",
     apply_readings("一番楽しいみたい。楽しそうだね", DEFAULT_READINGS),
     "一番楽しいみたい。楽しそうだね",
+)
+
+# 2d. 2026-12-08 の第 2 回試聴で見つかった誤読
+# 「宝物」は ホウモツ、「お家」は オイエ、「オレンジ色」は オレンジショク、
+# 「盛り上がる」は ジョウリアガル、「お腹空いちゃった」は オハラアイチャッタ。
+check(
+    "readings 宝物",
+    apply_readings("宝物みたいな話だね。", DEFAULT_READINGS),
+    "タカラモノみたいな話だね。",
+)
+check(
+    "readings お家",
+    apply_readings("お家に帰ったら寝るだけ。", DEFAULT_READINGS),
+    "オウチに帰ったら寝るだけ。",
+)
+check(
+    "readings オレンジ色",
+    apply_readings("オレンジ色の夕焼けだった。", DEFAULT_READINGS),
+    "オレンジイロの夕焼けだった。",
+)
+check(
+    "readings 盛り上がる",
+    apply_readings("昨日の話、盛り上がったね。", DEFAULT_READINGS),
+    "昨日の話、モリアガッたね。",
+)
+check(
+    "readings お腹空いちゃった",
+    apply_readings("なんか、お腹空いちゃった。", DEFAULT_READINGS),
+    "なんか、オナカスイチャッタ。",
+)
+# 「空いちゃった」は席が空く意味（アいちゃった）が正しいので単独では置換しない
+check(
+    "readings 席が空いちゃった（空く）",
+    apply_readings("席が空いちゃったね。", DEFAULT_READINGS),
+    "席が空いちゃったね。",
 )
 
 # 3. 置換の連鎖をしない（A→B, B→C で A が C にならない）
@@ -839,6 +875,47 @@ check(
     ["wording"],
 )
 check("proofread 楽しいは拾わない", proofread_issues("一番楽しいみたい。"), [])
+
+# 20. 実在の企業・サービス名（2026-12-08 に「クックパッド」が出た）
+check(
+    "brand 実在の社名を拾う",
+    brand_name_findings(
+        [
+            {"t": 0.0, "text": "それ、クックパッドで見たやつだ。"},
+            {"t": 40.0, "text": "そのあとAmazonで買った。"},
+        ]
+    ),
+    [{"t": 0.0, "name": "クックパッド"}, {"t": 40.0, "name": "Amazon"}],
+)
+# 同じ社名は 1 回だけ（件数を水増ししない）
+check(
+    "brand 同じ社名は 1 回",
+    len(
+        brand_name_findings(
+            [
+                {"t": 0.0, "text": "クックパッドのレシピ。"},
+                {"t": 30.0, "text": "クックパッド、便利だよね。"},
+            ]
+        )
+    ),
+    1,
+)
+# 英字は大文字小文字を区別する（普通名詞の line / uber を巻き込まない）
+check(
+    "brand 英字の普通名詞は拾わない",
+    brand_name_findings(
+        [
+            {"t": 0.0, "text": "この line の先に席がある。"},
+            {"t": 10.0, "text": "uber っぽい移動だった。"},
+        ]
+    ),
+    [],
+)
+check(
+    "brand 架空の店名は拾わない",
+    brand_name_findings([{"t": 0.0, "text": "隣の喫茶店、レシピアプリの話だった。"}]),
+    [],
+)
 
 if failed:
     print(f"\n{failed} 件の NG")

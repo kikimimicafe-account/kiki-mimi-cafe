@@ -4,8 +4,14 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>運用コンソール｜KIKI-MIMI</title>
-  <meta name="description" content="KIKI-MIMI の運用コンソール（関係者専用）。">
-  <!-- 検索結果に出さない（public/_headers の X-Robots-Tag と二重に指定） -->
+  <meta name="description" content="KIKI-MIMI の運用コンソール（関係者専用・ローカル専用）。">
+  <!--
+    ★ このファイルは公開サイト（public/）には置かない。
+      tools/ 配下は Cloudflare Pages にアップロードされないため、
+      本番の /admin は存在しない（＝画面そのものを配らない）。
+      ローカルでの開き方は admin.bat（または npm run admin:local）。
+  -->
+  <!-- 万一この HTML がどこかに置かれても拾われないようにしておく -->
   <meta name="robots" content="noindex, nofollow">
   <link rel="icon" href="/favicon.ico" sizes="any">
   <meta name="theme-color" content="#18120D">
@@ -60,6 +66,11 @@
       font: inherit;
       font-size: 14px;
     }
+    /* トークン欄は最後まで伏せ字（ブラウザの「表示」ボタン・自動保存の誘いを出さない） */
+    #admin-token { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; letter-spacing: 0.12em; }
+    #admin-token::-ms-reveal, #admin-token::-ms-clear { display: none; }
+    #admin-token::-webkit-credentials-auto-fill-button,
+    #admin-token::-webkit-textfield-decoration-container { display: none; visibility: hidden; }
     textarea { min-height: 76px; resize: vertical; }
     input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible {
       outline: 2px solid var(--primary);
@@ -140,17 +151,33 @@
       <!-- 1. 接続 -->
       <section class="card" id="connect-card">
         <h2>接続</h2>
-        <p class="lead">内部 API のトークン（<code>INTERNAL_TOKEN</code>）を入れて接続します。トークンはこのタブのメモリ（sessionStorage）にだけ置き、URL やログには残しません。</p>
+        <p class="lead">
+          <strong>admin.bat から開いたとき</strong>は、トークン（<code>INTERNAL_TOKEN</code>）をサーバー側
+          （<code>scripts/admin_local.mjs</code>）が <code>.env</code> / <code>.dev.vars</code> から読んで付けます。
+          画面には<strong>伏字（••••••••）と読み込み元だけ</strong>を出し、値そのものは表示しません。
+          <strong>この HTML を直接開いたとき</strong>は、下の欄にトークンを貼ってください（貼った値も伏字のまま）。
+          貼ったトークンはこのタブのメモリ（sessionStorage）にだけ置き、URL やログには残しません。
+        </p>
         <form id="token-form" class="grid" autocomplete="off">
           <label class="field">
-            <span>トークン</span>
-            <input type="password" id="admin-token" name="token" autocomplete="current-password" spellcheck="false" required>
+            <span>トークン（admin.bat から開いたときは空のままで可）</span>
+            <input
+              type="password"
+              id="admin-token"
+              name="token"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              data-lpignore="true"
+              data-1p-ignore
+            >
           </label>
           <div class="actions">
             <button type="submit" class="primary" id="admin-connect">接続する</button>
             <button type="button" id="admin-forget">トークンを忘れる</button>
           </div>
         </form>
+        <p class="hint" id="admin-token-status">トークン: 未設定（admin.bat から開くと .env / .dev.vars から読み込みます）。</p>
         <p class="hint" id="admin-conn">未接続です。</p>
       </section>
 
@@ -283,12 +310,18 @@
     </main>
 
     <footer class="page">
-      <p>このページは noindex・no-store です。操作はすべて D1（system_configs / slot_plans）に記録され、解除予定は「過ぎたら自動で通常配信へ戻る」ため、止めっぱなしになりません。</p>
+      <p>この画面は公開サイトには置いていません（<code>tools/admin</code> / ローカル配信のみ）。操作はすべて D1（system_configs / slot_plans）に記録され、解除予定は「過ぎたら自動で通常配信へ戻る」ため、止めっぱなしになりません。</p>
     </footer>
   </div>
 
-  <script src="./js/notice-time.js?v=d116190e"></script>
-  <script src="./js/admin.js?v=09ce7265"></script>
+  <!--
+    admin.bat（scripts/admin_local.mjs）は、この 2 本をこう配る:
+      ./js/notice-time.js → public/js/notice-time.js（プレイヤーと共通）
+      ./js/admin.js       → tools/admin/admin.js
+    ローカル配信なので `?v=`（キャッシュ避け）は付けない。
+  -->
+  <script src="./js/notice-time.js"></script>
+  <script src="./js/admin.js"></script>
 </body>
 </html>
 

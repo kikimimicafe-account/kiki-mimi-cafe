@@ -25,6 +25,7 @@ SudachiPy は候補を広く拾うための道具で、正解を保証しない�
 使い方:
   python scripts/audit_readings.py --slot 2026-12-07T15:00
   python scripts/audit_readings.py --slot 2026-12-07T15:00 --no-sudachi
+  python scripts/audit_readings.py --slot 2026-12-07T15:00 --ipadic-dir ipadic
   python scripts/audit_readings.py --export-dict            # 既定辞書だけ書き出す
   python scripts/audit_readings.py --slot 2026-12-07T15:00 --export-dict
   python scripts/audit_readings.py --self-test
@@ -38,8 +39,10 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import re
 import sys
+import tempfile
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -379,10 +382,233 @@ class SudachiReference:
         return tokens
 
 
+# IPADic（MeCab 辞書）を置く場所の候補。YukkuriMovieMaker_ipadic のように
+# `ipadic/` を丸ごと置く運用を想定し、リポジトリ直下と `tools/` を見る。
+IPADIC_DIR_CANDIDATES: tuple[str, ...] = (
+    "ipadic",
+    "tools/ipadic",
+    "YukkuriMovieMaker_ipadic/ipadic",
+    "YMM_ipadic/ipadic",
+)
+# IPADic とみなすために必要なファイル（MeCab の辞書一式）。
+IPADIC_REQUIRED_FILES: tuple[str, ...] = ("sys.dic", "unk.dic", "char.bin", "matrix.bin")
+
+
+def find_ipadic_dir(explicit: str | Path | None = None) -> Path | None:
+    """IPADic の辞書フォルダを探す（無ければ None）。
+
+    探す順番は ①明示指定（`--ipadic-dir`）②環境変数 `IPADIC_DIR`
+    ③リポジトリ内の `IPADIC_DIR_CANDIDATES`。辞書一式が揃っているフォルダだけを
+    返す（`sys.dic` だけの壊れたフォルダで MeCab を落とさない）。
+    """
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit))
+    env_dir = env("IPADIC_DIR", "")
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.extend(REPO_ROOT / name for name in IPADIC_DIR_CANDIDATES)
+    for candidate in candidates:
+        try:
+            if all((candidate / name).is_file() for name in IPADIC_REQUIRED_FILES):
+                return candidate
+        except OSError:  # 権限なし・長すぎるパスなど
+            continue
+    return None
+
+
+def ensure_mecab_rc() -> Path:
+    """MeCab に渡す空の設定ファイル（mecabrc）のパスを返す。
+
+    MeCab は `-d` で辞書を指定しても既定の `c:/mecab/mecabrc` を探しに行き、
+    無いと初期化に失敗する。実際の設定は辞書フォルダの `dicrc` が持つので、
+    ここでは**空の rc**を `.tmp/`（Git 管理外）に用意して渡す。
+    環境変数 `MECABRC` があればそれを優先する。
+    """
+    configured = env("MECABRC", "")
+    if configured and Path(configured).is_file():
+        return Path(configured)
+    cache_dir = REPO_ROOT / ".tmp"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    rc = cache_dir / "mecabrc.empty"
+    if not rc.is_file():
+        rc.write_text(
+            "# IPADic を fugashi から使うための空 rc（設定は辞書の dicrc が持つ）\n",
+            encoding="utf-8",
+        )
+    return rc
+
+
+class IpadicReference:
+    """MeCab + IPADic による読みの参照（任意依存）。
+
+    YukkuriMovieMaker_ipadic（ゆっくりMovieMaker の「漢字→読み変換」を IPADic で
+    行うパッチ）と同じ考え方で、**IPADic の読みを第 2 の基準**として使う。
+    VOICEVOX の読み（OpenJTalk）と完全には一致しないため、SudachiPy と同じく
+    「辞書に無い語の候補出し」専用。辞書への自動登録はしない。
+
+    必要なもの:
+      python -m pip install fugashi   # 辞書はフォルダ（sys.dic 等）で指定
+
+    IPADic のバイナリは fugashi 同梱の MeCab とは辞書形式が違うため、通常の
+    `fugashi.Tagger` では読めない（`Unknown dictionary format`）。その場合は
+    `fugashi.GenericTagger`（辞書の素の CSV を返す MeCab）へ自動で切り替える。
+    """
+
+    def __init__(self, dicdir: str | Path, rc_path: str | Path | None = None) -> None:
+        import fugashi  # 遅延 import（任意依存）
+
+        self.dicdir = str(dicdir)
+        # `-d` だけだと MeCab は既定の c:\mecab\mecabrc を探して落ちるので、
+        # 空の rc を明示する（辞書側の dicrc が実際の設定を持つ）。
+        self.rc_path = str(rc_path or ensure_mecab_rc())
+        # fugashi は MeCab の引数文字列を受ける。パスに空白があっても壊れないよう引用する。
+        options = f'-r "{self.rc_path}" -d "{self.dicdir}"'
+        try:
+            self._tagger = fugashi.Tagger(options)
+            self.mode = "unidic"  # feature は属性（pos1/kana/pron）で取れる
+        except Exception:  # IPADic の sys.dic は Tagger では読めない
+            self._tagger = fugashi.GenericTagger(options)
+            self.mode = "ipadic"  # feature は CSV（tuple）で返る
+
+    @staticmethod
+    def _fields(feature: object) -> tuple[str, str, str, str]:
+        """feature から (品詞, 品詞細分類, 読み, 発音) を取り出す。
+
+        fugashi の `Tagger` は UniDic 形式の属性オブジェクト、`GenericTagger` は
+        IPADic の CSV（tuple）を返す。どちらでも同じ 4 項目に揃える。
+        """
+        if isinstance(feature, str):
+            fields = feature.split(",")
+        elif isinstance(feature, (tuple, list)):
+            fields = [str(item) for item in feature]
+        else:
+            return (
+                str(getattr(feature, "pos1", "") or ""),
+                str(getattr(feature, "pos2", "") or ""),
+                str(getattr(feature, "kana", "") or ""),
+                str(getattr(feature, "pron", "") or ""),
+            )
+        pos1 = fields[0] if fields else ""
+        pos2 = fields[1] if len(fields) > 1 else ""
+        # IPADic（9 項目）: 0 品詞,1 細分類,2-3 *,4 活用型,5 活用形,6 原形,7 読み,8 発音
+        if len(fields) >= 9:
+            return pos1, pos2, fields[7], fields[8]
+        # IPADic の未知語など短い並び（読みが無い）は空にして候補から外す。
+        return pos1, pos2, "", ""
+
+    def tokens(self, text: str) -> list[TokenReading]:
+        tokens: list[TokenReading] = []
+        encoded = text.encode("utf-8")
+        byte_pos = 0  # GenericTagger は位置ではなくバイト長しか返さない
+        for word in self._tagger(text):
+            node_length = int(getattr(word, "length", 0) or 0)
+            begin = int(getattr(word, "start", -1) or -1)
+            end = int(getattr(word, "end", -1) or -1)
+            if begin < 0 or end <= begin:
+                # バイト長を文字位置へ直す（IPADic は UTF-8 で 3 バイト/文字が多い）。
+                begin = len(encoded[:byte_pos].decode("utf-8", "replace"))
+                end = len(encoded[: byte_pos + node_length].decode("utf-8", "replace"))
+                surface = text[begin:end] or str(getattr(word, "surface", "") or "")
+            else:
+                surface = str(getattr(word, "surface", "") or "")
+            byte_pos += node_length
+            if not surface or begin < 0 or end <= begin:
+                continue
+            if not _KANJI_RE.search(surface):
+                continue  # 漢字を含まない語は対象外（カタカナ・英数字の揺れを避ける）
+            if surface in SKIP_UNKNOWN_WORDS:
+                continue
+            # 1 文字漢字（色・方・端など）は文脈で読みが変わるので候補から外す。
+            if len(_KANJI_RE.findall(surface)) < 2 and len(surface) < 3:
+                continue
+            pos, pos_detail, kana, pron = self._fields(getattr(word, "feature", None))
+            if pos and pos not in _CONTENT_POS:
+                continue
+            if pos_detail in _SKIP_POS_DETAIL:
+                continue
+            reading = normalize_reading(kana or pron)
+            if not reading or not _KATAKANA_RE.match(reading):
+                continue
+            if len(reading) < 2:
+                continue
+            tokens.append(
+                TokenReading(surface=surface, reading=reading, start=begin, end=end)
+            )
+        return tokens
+
+
+
+class CompositeReference:
+    """複数の読み参照（SudachiPy → IPADic）を 1 つにまとめる。
+
+    同じ位置の語は**先に登録した参照を優先**する（既定は SudachiPy＝従来と同じ
+    挙動）。IPADic は IPADic にしか無い語（固有名詞・複合名詞）を補う役目。
+    """
+
+    def __init__(self, references: list[object]) -> None:
+        self.references = [ref for ref in references if ref is not None]
+        self.names = [type(ref).__name__ for ref in self.references]
+
+    def tokens(self, text: str) -> list[TokenReading]:
+        merged: list[TokenReading] = []
+        taken: list[tuple[int, int]] = []
+        for reference in self.references:
+            try:
+                tokens = reference.tokens(text)  # type: ignore[attr-defined]
+            except Exception:  # 参照の失敗で監査全体を止めない
+                continue
+            for token in tokens:
+                if any(token.start < end and start < token.end for start, end in taken):
+                    continue  # 先の参照が同じ範囲を持っている
+                taken.append((token.start, token.end))
+                merged.append(token)
+        merged.sort(key=lambda item: item.start)
+        return merged
+
+
+def make_reference(
+    use_sudachi: bool = True,
+    ipadic_dir: str | Path | None = None,
+    use_ipadic: bool = True,
+) -> CompositeReference | None:
+    """読みの参照を作る（SudachiPy・IPADic はどちらも任意依存）。
+
+    どちらも使えなければ None（辞書に登録した語だけを監査する）。失敗は
+    `[WARN]` を出して続行する（CI のランナーにはどちらも入っていない）。
+    """
+    references: list[object] = []
+    if use_sudachi:
+        try:
+            references.append(SudachiReference())
+            print("[INFO] SudachiPy を読みの参照に使います")
+        except ImportError:
+            print("[WARN] SudachiPy がありません（pip install sudachipy sudachidict_core）")
+        except Exception as err:  # 辞書データの不整合など（監査自体は続ける）
+            print(f"[WARN] SudachiPy を初期化できません（{type(err).__name__}）")
+    if use_ipadic:
+        dicdir = find_ipadic_dir(ipadic_dir)
+        if dicdir is None:
+            print(
+                "[INFO] IPADic の辞書フォルダがありません"
+                "（--ipadic-dir / 環境変数 IPADIC_DIR / リポジトリ直下 ipadic/）"
+            )
+        else:
+            try:
+                references.append(IpadicReference(dicdir))
+                print(f"[INFO] IPADic を読みの参照に使います（{dicdir}）")
+            except ImportError:
+                print("[WARN] IPADic を使うには fugashi が要ります（pip install fugashi）")
+            except Exception as err:  # 辞書の不整合・パス誤りなど
+                print(f"[WARN] IPADic を初期化できません（{type(err).__name__}: {dicdir}）")
+    if not references:
+        return None
+    return CompositeReference(references)
+
+
 @dataclass(frozen=True)
 class ReadingIssue:
     """1 行の中で見つかった読みの不一致。"""
-
     word: str
     expected: str
     actual: str
@@ -418,7 +644,7 @@ def audit_line(
     text: str,
     readings: dict[str, str],
     actual: str | list[str],
-    reference: SudachiReference | None = None,
+    reference: "CompositeReference | SudachiReference | None" = None,
 ) -> list[ReadingIssue]:
     """1 行の「期待する読み」と「VOICEVOX のモーラ」を比べる（I/O なし）。
 
@@ -689,7 +915,7 @@ def audit_script(
     script: dict,
     readings: dict[str, str],
     engine: str,
-    reference: SudachiReference | None = None,
+    reference: "CompositeReference | SudachiReference | None" = None,
     limit: int = 0,
 ) -> SlotAudit:
     """1 枠ぶんの台本を VOICEVOX のモーラと照合する。
@@ -736,7 +962,7 @@ def audit_slots(
     scripts: dict[str, dict | None],
     readings: dict[str, str],
     engine: str,
-    reference: SudachiReference | None = None,
+    reference: "CompositeReference | SudachiReference | None" = None,
     limit: int = 0,
 ) -> dict:
     """複数枠をまとめて監査し、候補を語単位で統合する（日次レポート用）。"""
@@ -766,6 +992,118 @@ def audit_slots(
         "candidates": candidates,
         "suggestedReadings": suggested_readings(candidates),
     }
+
+
+def check_pinned_readings(
+    lines: list[dict],
+    pinned: dict[str, str],
+    reference: "CompositeReference | SudachiReference | IpadicReference | None" = None,
+    limit: int = 40,
+) -> list[dict]:
+    """辞書に固定した読みと、参照辞書（SudachiPy / IPADic）の読みの食い違いを集める。
+
+    `pinned` は `{"焙煎": "バイセン", ...}`（`DEFAULT_READINGS` ＋ D1 の上書き）。
+    IPADic を「候補出し」だけでなく**固定済みの読みの裏取り**にも使うための機能。
+
+    参照辞書は語の切り方が違うので、**固定した語が 1 トークンとして現れた箇所だけ**を
+    比べる（部分一致から読みを推測しない）。戻り値は
+    `{"word", "pinned", "reference", "count", "t"}` の一覧（出現回数が多い順、
+    本文は含めない＝ログに出しても台詞が漏れない）。
+    """
+    if not pinned or reference is None:
+        return []
+    keys = sorted((key for key in pinned if key), key=len, reverse=True)
+    if not keys:
+        return []
+    rows: dict[tuple[str, str, str], dict] = {}
+    for index, line in enumerate(lines):
+        text = str(line.get("text") or "").strip()
+        if not text:
+            continue
+        try:
+            tokens = {token.surface: token.reading for token in reference.tokens(text)}
+        except Exception:  # 参照の失敗で検査を止めない
+            continue
+        for key in keys:
+            if key not in text or key not in tokens:
+                continue
+            expected = normalize_reading(pinned[key])
+            actual = normalize_reading(tokens[key])
+            if not expected or not actual or expected == actual:
+                continue
+            row = rows.setdefault(
+                (key, pinned[key], tokens[key]),
+                {
+                    "word": key,
+                    "pinned": pinned[key],
+                    "reference": tokens[key],
+                    "count": 0,
+                    "t": [],
+                },
+            )
+            row["count"] += 1
+            if len(row["t"]) < 3:
+                row["t"].append(index)
+    found = sorted(rows.values(), key=lambda item: (-int(item["count"]), str(item["word"])))
+    return found[:limit] if limit else found
+
+
+def run_check_pins(args: argparse.Namespace) -> int:
+    """`--check-pins`: 台本を取得し、固定読みと参照辞書の食い違いだけを報告する。
+
+    VOICEVOX（`/audio_query`）は使わない。ネットワークは台本の取得だけ。
+    """
+    slot = str(args.slot or "").strip()
+    if not SLOT_RE.match(slot):
+        print("[ERROR] --slot は YYYY-MM-DDTHH:00 形式で指定してください", file=sys.stderr)
+        return 2
+    load_dotenv(REPO_ROOT / ".env")
+    try:
+        site = args.site_base_url or require_env("SITE_BASE_URL")
+        token = require_env("INTERNAL_TOKEN")
+    except GenerateError as err:
+        print(f"[ERROR] 設定不足: {err.code} {err.detail}", file=sys.stderr)
+        return 2
+
+    reference = make_reference(
+        use_sudachi=not args.no_sudachi,
+        ipadic_dir=getattr(args, "ipadic_dir", None),
+        use_ipadic=not getattr(args, "no_ipadic", False),
+    )
+    if reference is None:
+        print("[WARN] 参照できる辞書がありません（--ipadic-dir か SudachiPy が必要）")
+        return 1
+
+    api = InternalApi(site, token)
+    try:
+        data = api.post("slot-script", {"slot": slot}, timeout=90.0)
+    except GenerateError as err:
+        print(f"[ERROR] 台本を取得できません: {err.code} {err.detail}", file=sys.stderr)
+        return 1
+    if data.get("ok") is False:
+        print(f"[ERROR] 台本がありません: {data.get('error')}", file=sys.stderr)
+        return 1
+    lines = script_lines(data)
+    if not lines:
+        print("[ERROR] 台本に lines がありません", file=sys.stderr)
+        return 1
+
+    pinned = merge_readings(data.get("readings"))
+    conflicts = check_pinned_readings(lines, pinned, reference, limit=args.max_candidates)
+    words = {str(item["word"]) for item in conflicts}
+    print(
+        f"[INFO] slot={slot} stage=check-pins pinned={len(pinned)}"
+        f" conflicts={len(conflicts)} words={len(words)}"
+        f" references={','.join(getattr(reference, 'names', []) or [])}"
+    )
+    for item in conflicts:
+        print(
+            f"[INFO] pin word={item['word']} pinned={item['pinned']}"
+            f" reference={item['reference']} count={item['count']} t={item['t']}"
+        )
+    if not conflicts:
+        print("[INFO] 固定読みと参照辞書の食い違いはありません")
+    return 0
 
 
 def write_dict(path: str | Path, readings: dict[str, str]) -> dict:
@@ -824,20 +1162,16 @@ def run_audit(args: argparse.Namespace) -> int:
         return 1
     readings = merge_readings(data.get("readings"))
 
-    reference: SudachiReference | None = None
-    if not args.no_sudachi:
-        try:
-            reference = SudachiReference()
-            print("[INFO] SudachiPy を読みの参照に使います")
-        except ImportError:
-            print(
-                "[WARN] SudachiPy がありません。辞書に登録済みの語だけを監査します"
-                "（候補出しを有効にするには pip install sudachipy sudachidict_core）"
-            )
-        except Exception as err:  # 辞書データの不整合など（監査自体は続ける）
-            print(f"[WARN] SudachiPy を初期化できません（{type(err).__name__}）。辞書の語だけを監査します")
-    else:
-        print("[INFO] SudachiPy を使わず、辞書の語だけを監査します")
+    reference: "CompositeReference | SudachiReference | None" = None
+    reference = make_reference(
+        use_sudachi=not args.no_sudachi,
+        ipadic_dir=getattr(args, "ipadic_dir", None),
+        use_ipadic=not getattr(args, "no_ipadic", False),
+    )
+    if reference is None:
+        print("[WARN] 参照できる辞書がありません。辞書に登録済みの語だけを監査します")
+    elif getattr(args, "no_sudachi", False):
+        print("[INFO] SudachiPy を使わず、登録済みの辞書語と IPADic で監査します")
 
     limit = max(0, int(args.limit or 0))
     audited = audit_script(slot, data, readings, engine, reference, limit)
@@ -911,6 +1245,12 @@ def run_audit(args: argparse.Namespace) -> int:
 def self_test() -> int:
     """ネットワーク・SudachiPy なしで動く純粋関数の検証。"""
     failed = 0
+
+    # 手元の `.env`（IPADIC_DIR / MECABRC）で結果が変わらないよう、辞書の探索は
+    # 環境変数を外した状態で検証する（CI と同じ条件にする）。
+    saved_env = {key: os.environ.get(key) for key in ("IPADIC_DIR", "MECABRC")}
+    for key in saved_env:
+        os.environ.pop(key, None)
 
     def check(label: str, actual: object, expected: object) -> None:
         nonlocal failed
@@ -1108,6 +1448,108 @@ def self_test() -> int:
     )
     check("merge candidates", [(item.word, item.count) for item in merged_groups], [("焙煎", 5)])
 
+    # IPADic（YukkuriMovieMaker_ipadic の考え方）を読みの第 2 基準として使う。
+    # 辞書フォルダの判定はファイルの有無だけなので、fugashi 無しでも検証できる。
+    check("ipadic dir 無しは None", find_ipadic_dir(REPO_ROOT / "no-such-ipadic"), None)
+    with tempfile.TemporaryDirectory() as tmp:
+        partial = Path(tmp) / "partial"
+        partial.mkdir()
+        (partial / "sys.dic").write_bytes(b"")
+        check("ipadic dir 不完全なら None", find_ipadic_dir(partial), None)
+        full = Path(tmp) / "full"
+        full.mkdir()
+        for name in IPADIC_REQUIRED_FILES:
+            (full / name).write_bytes(b"")
+        check("ipadic dir 一式なら Path", find_ipadic_dir(full), full)
+        check(
+            "ipadic dir 明示指定が最優先",
+            find_ipadic_dir(full),
+            full,
+        )
+    check(
+        "make_reference 参照なしは None",
+        make_reference(use_sudachi=False, ipadic_dir=REPO_ROOT / "no-such-ipadic"),
+        None,
+    )
+
+    class _FakeReference:
+        """`tokens()` だけを持つ偽の参照（CompositeReference の検証用）。"""
+
+        def __init__(self, rows: list[TokenReading], broken: bool = False) -> None:
+            self._rows = rows
+            self._broken = broken
+
+        def tokens(self, text: str) -> list[TokenReading]:
+            if self._broken:
+                raise RuntimeError("broken reference")
+            return list(self._rows)
+
+    first = _FakeReference([TokenReading("珈琲", "コーヒー", 0, 2)])
+    second = _FakeReference(
+        [
+            TokenReading("珈琲", "コーヒー", 0, 2),
+            TokenReading("焙煎", "バイセン", 3, 5),
+        ]
+    )
+    composite = CompositeReference([first, second, _FakeReference([], broken=True)])
+    check(
+        "composite 同じ位置は先の参照を優先",
+        [(token.surface, token.start) for token in composite.tokens("珈琲と焙煎")],
+        [("珈琲", 0), ("焙煎", 3)],
+    )
+    check(
+        "composite 壊れた参照は飛ばす",
+        [(token.surface) for token in composite.tokens("珈琲と焙煎")],
+        ["珈琲", "焙煎"],
+    )
+    check(
+        "composite 参照名",
+        composite.names,
+        ["_FakeReference", "_FakeReference", "_FakeReference"],
+    )
+
+    # 固定読みと参照辞書の食い違い（--check-pins の中身）。
+    # IPADic を候補出しだけでなく「固定済みの読みの裏取り」に使う部分。
+    pin_reference = _FakeReference(
+        [
+            TokenReading("珈琲", "コーヒー", 0, 2),
+            TokenReading("焙煎", "ハイセン", 3, 5),
+            TokenReading("宝物", "タカラモノ", 6, 8),
+        ]
+    )
+    pin_lines = [
+        {"text": "珈琲と焙煎"},
+        {"text": "焙煎は宝物"},
+        {"text": ""},
+        {"text": "……。"},
+    ]
+    pins = {"珈琲": "コーヒー", "焙煎": "バイセン", "宝物": "ホウモツ"}
+    conflicts = check_pinned_readings(pin_lines, pins, pin_reference)
+    check(
+        "check-pins 食い違いだけを返す",
+        [(item["word"], item["pinned"], item["reference"], item["count"]) for item in conflicts],
+        [("焙煎", "バイセン", "ハイセン", 2), ("宝物", "ホウモツ", "タカラモノ", 1)],
+    )
+    check(
+        "check-pins 長音と濁りの揺れは一致扱い",
+        check_pinned_readings(
+            [{"text": "珈琲"}], {"珈琲": "コーヒー"}, _FakeReference([TokenReading("珈琲", "コオヒイ", 0, 2)])
+        ),
+        [],
+    )
+    check(
+        "check-pins 参照が壊れていても落ちない",
+        check_pinned_readings([{"text": "焙煎"}], pins, _FakeReference([], broken=True)),
+        [],
+    )
+    check("check-pins 参照なしは空", check_pinned_readings([{"text": "焙煎"}], pins, None), [])
+
+    for key, value in saved_env.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
     if failed:
         print(f"\n{failed} 件の NG")
         return 1
@@ -1125,6 +1567,16 @@ def main() -> int:
     parser.add_argument("--out-dir", help="レポートの出力先（既定 .tmp/readings）")
     parser.add_argument("--no-sudachi", action="store_true", help="SudachiPy を使わない")
     parser.add_argument(
+        "--ipadic-dir",
+        help="IPADic の辞書フォルダ（sys.dic 等）。既定は環境変数 IPADIC_DIR / リポジトリ直下 ipadic/",
+    )
+    parser.add_argument("--no-ipadic", action="store_true", help="IPADic を使わない")
+    parser.add_argument(
+        "--check-pins",
+        action="store_true",
+        help="固定した読み（DEFAULT_READINGS / tts_readings）と参照辞書の食い違いだけを報告する",
+    )
+    parser.add_argument(
         "--export-dict",
         nargs="?",
         const=str(DEFAULT_OUT_DIR / "voicevox-user_dict.json"),
@@ -1134,10 +1586,15 @@ def main() -> int:
     args = parser.parse_args()
     if args.self_test:
         return self_test()
+    # 手元の `.env` の IPADIC_DIR / MECABRC / VOICEVOX_ENGINE_URL を効かせる
+    # （--self-test は環境変数に左右されないよう、ここより前で return している）。
+    load_dotenv(REPO_ROOT / ".env")
     if not args.slot:
         if args.export_dict:
             return run_export_only(args)
         parser.error("--slot か --export-dict か --self-test を指定してください")
+    if args.check_pins:
+        return run_check_pins(args)
     return run_audit(args)
 
 

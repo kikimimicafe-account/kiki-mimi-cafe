@@ -53,11 +53,11 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
 )
 from audit_readings import (  # noqa: E402
     Candidate,
-    SudachiReference,
     audit_slots,
     count_unpinned,
     dictionary_usage,
     engine_available,
+    make_reference,
     polyphonic_kanji,
     write_voicevox_dict,
 )
@@ -364,6 +364,8 @@ def gather_readings(
     engine: str = DEFAULT_ENGINE,
     use_engine: bool = True,
     use_sudachi: bool = True,
+    use_ipadic: bool = True,
+    ipadic_dir: str | Path | None = None,
     limit: int = 0,
     candidates_path: Path | None = None,
 ) -> tuple[str, dict]:
@@ -391,14 +393,12 @@ def gather_readings(
     elif not engine_available(engine):
         engine_note = f"エンジンに接続できません: {engine}"
     else:
-        reference = None
-        if use_sudachi:
-            try:
-                reference = SudachiReference()
-            except ImportError:
-                print("[WARN] SudachiPy がありません。辞書の語だけを照合します")
-            except Exception as err:  # 辞書データの不整合など（レポートは続ける）
-                print(f"[WARN] SudachiPy を初期化できません（{type(err).__name__}）")
+        # SudachiPy（任意）＋ IPADic（任意）。どちらも無ければ辞書語だけを照合する。
+        reference = make_reference(
+            use_sudachi=use_sudachi,
+            ipadic_dir=ipadic_dir or env("IPADIC_DIR", "") or None,
+            use_ipadic=use_ipadic,
+        )
         audit = audit_slots(found_scripts, merged, engine, reference, limit)
         if candidates_path is not None:
             write_candidates(candidates_path, audit, unpinned)
@@ -663,6 +663,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--no-sudachi", action="store_true", help="SudachiPy を読みの参照に使わない"
     )
     parser.add_argument(
+        "--ipadic-dir",
+        help="IPADic の辞書フォルダ（sys.dic 等）。既定は環境変数 IPADIC_DIR / リポジトリ直下 ipadic/",
+    )
+    parser.add_argument(
+        "--no-ipadic", action="store_true", help="IPADic を読みの参照に使わない"
+    )
+    parser.add_argument(
         "--export-dict",
         nargs="?",
         const=str(DEFAULT_READINGS_OUT),
@@ -723,6 +730,8 @@ def main(argv: list[str] | None = None) -> int:
             scripts,
             engine=engine,
             use_sudachi=not args.no_sudachi,
+            use_ipadic=not args.no_ipadic,
+            ipadic_dir=(args.ipadic_dir or "").strip() or None,
             limit=max(0, int(args.readings_lines or 0)),
             candidates_path=DEFAULT_READINGS_CANDIDATES,
         )

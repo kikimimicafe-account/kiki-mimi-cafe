@@ -51,6 +51,25 @@ build/
 Thumbs.db
 *.log
 
+# --- 形態素解析辞書（同梱しない）-----------------------------
+# IPADic（NAIST/ICOT）は再配布自体は可能だが、配布物に著作権表示と無保証条項
+# （dic/ipadic/COPYING）を必ず添える必要がある。このリポジトリは辞書を配らず、
+# .env の IPADIC_DIR でローカルの辞書を指すだけにする（README「IPADic を読みの
+# 第 2 基準にする」）。誤ってコミットしないための保険。
+/ipadic/
+/ipadic-*/
+/tools/ipadic/
+/YukkuriMovieMaker_ipadic/
+/YMM_ipadic/
+**/sys.dic
+**/unk.dic
+**/char.bin
+**/matrix.bin
+**/dicrc
+**/mecabrc
+**.dic.da
+**.dic.voc
+
 # --- 一時作業ファイル ---------------------------------------
 .tmp/
 
