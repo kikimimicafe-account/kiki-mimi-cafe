@@ -25,6 +25,7 @@ import {
 } from '../_lib/config';
 import { memo } from '../_lib/edge-cache';
 import { errorResponse, jsonResponse } from '../_lib/http';
+import { sfxCaption } from '../_lib/sfx';
 import {
   elapsedSeconds,
   jstDateTimeLabel,
@@ -504,7 +505,9 @@ function buildEvents(
     const sound = typeof se.sound === 'string' ? se.sound : '';
     if (!sound) continue;
     const label = typeof se.label === 'string' ? se.label.trim() : '';
-    events.push({ type: 'sfx', sound, text: label || FALLBACK_SFX_LABEL, delayMs });
+    // 字幕は `* … *` でそのまま出る。「背景音」「環境音」のような制作側の
+    // 言葉はキーの既定文（「コーヒーを淹れる音」など）へ置き換える。
+    events.push({ type: 'sfx', sound, text: sfxCaption(sound, label) || FALLBACK_SFX_LABEL, delayMs });
   }
 
   return events;

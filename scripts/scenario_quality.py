@@ -218,6 +218,23 @@ DEFAULT_READINGS: dict[str, str] = {
     # 含めた形だけを置く（「歩こう」「入ろう」は正しく読めるので固定しない）。
     "歩こっか": "アルコッカ",
     "入ろっか": "ハイロッカ",
+    # 誤読（2026-12-07 の試聴で確認）。「カップも空になりそう」を「カップもソラに…」、
+    # 「一番楽みたい」を「イチバンタノシみたい」と読む（「空」＝ソラ、「楽」＝タノシ の
+    # 名詞・形容詞の読みに引っ張られる）。「空に」単独は「空（そら）に浮かぶ」と紛れる
+    # ので置かず、器が空く形と「空にな（＝そらになる、とは言わない）」だけを固定する。
+    "カップも空": "カップモカラ",
+    "カップが空": "カップガカラ",
+    "カップは空": "カップハカラ",
+    "グラスも空": "グラスモカラ",
+    "グラスが空": "グラスガカラ",
+    "お皿も空": "オサラモカラ",
+    "空にな": "カラニナ",
+    "空っぽ": "カラッポ",
+    # 「楽みたい」「楽すぎ」は「楽しい」の語幹ではなく「楽（らく）＋みたい／すぎ」。
+    # VOICEVOX は「たのしみたい」と読むため送り仮名まで含めた形を固定する
+    # （台本側でも「楽みたい」と書かせない。意味が「楽しい」なら「楽しいみたい」）。
+    "楽みたい": "ラクミタイ",
+    "楽すぎ": "ラクスギ",
 }
 
 READINGS_LIMIT = 500
@@ -353,6 +370,23 @@ OUTDOOR_SCENE_TERMS: tuple[str, ...] = (
     "歩道",
     "踏切",
     "道路の向こう",
+    # 実測（2026-12-07T08:00〜09:00 / meta-13）の追加分。店内の会話なのに
+    # 「駅前を歩いてきた」「遠くで電車の音が聞こえる」「窓の外を眺めていると、
+    # 通学途中の学生さんたちが足早に歩いていくのが見えます」のような
+    # **店の外の情景描写**が入り込んでいた。窓の外は「雨・灯り・人の気配」まで。
+    "駅前",
+    "駅を出",
+    "駅まで",
+    "一駅",
+    "電車の音",
+    "バス停",
+    "街の音",
+    "街路樹",
+    "街の景色",
+    "窓の外を眺",
+    "足早に歩いて",
+    "駐車場",
+    "コンビニの前",
 )
 
 # 実際には流していない BGM・店内音楽を話題にしない（鳴っている音と食い違う）
@@ -558,6 +592,63 @@ def sfx_fit_label(keys: tuple[str, ...]) -> str:
     """差し替え先のキーから、`se[].label` に置く短い説明を返す（無音なら空）。"""
     return SFX_FIT_LABELS.get(keys[0], "") if keys else ""
 
+
+# 字幕にそのまま出る「* … *」の説明（`functions/api/current.ts` が `se[].label` を
+# そのまま表示する）。「背景音」「環境音」「BGM」のような**制作側の言葉**は、
+# 台本の演出指示に見えて、隣の席の会話の字幕としては浮く。
+# 実測（2026-12-07 の配信）は「コーヒーを淹れる背景音」が字幕に出ていた。
+SFX_META_LABEL_TERMS: tuple[str, ...] = (
+    "背景音",
+    "背景",
+    "環境音",
+    "環境",
+    "BGM",
+    "店内音",
+    "店内の音",
+)
+
+
+def sfx_label_findings(se: list[dict], limit: int = 4) -> list[dict[str, object]]:
+    """制作側の言葉（背景音・環境音など）が `se[].label` に残っていないか。
+
+    戻り値は `[{"t", "sound", "label"}]`（早い順・`limit` 件まで）。
+    """
+    found: list[dict[str, object]] = []
+    for item in sorted(
+        (entry for entry in (se or []) if isinstance(entry, dict)),
+        key=lambda entry: to_sec(entry.get("t")),
+    ):
+        label = str(item.get("label") or "")
+        if not label:
+            continue
+        if not any(word in label for word in SFX_META_LABEL_TERMS):
+            continue
+        found.append(
+            {
+                "t": round(to_sec(item.get("t")), 1),
+                "sound": str(item.get("sound") or ""),
+                "label": label[:24],
+            }
+        )
+        if len(found) >= limit:
+            break
+    return found
+
+
+def natural_sfx_label(sound: object, label: object = "") -> str:
+    """字幕に出す効果音の説明を、短い「〜音」へ直す（メタ表現なら既定の説明）。
+
+    「コーヒーを淹れる背景音」→「コーヒーを淹れる音」。元の説明が自然なら
+    そのまま返す（生成側の言い回しを消さない）。
+    """
+    text = str(label or "").strip()
+    if not text:
+        return ""
+    if not any(word in text for word in SFX_META_LABEL_TERMS):
+        return text
+    return SFX_FIT_LABELS.get(str(sound or ""), "")
+
+
 # 時間帯ごとの話題プール（同じ話題が短時間に重なるのを避ける）
 TIME_OF_DAY_TOPICS: dict[str, tuple[str, ...]] = {
     "morning": (
@@ -762,6 +853,12 @@ _GRAMMAR_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 _BRACKET_PAIRS = (("「", "」"), ("『", "』"), ("（", "）"), ("(", ")"))
 _TERMINAL_PUNCT = "、，,"
+# 語の選び方の崩れ（2026-12-07 の聞き取り）。「一番楽みたい」は「楽しい」の語幹を
+# 使った形で、VOICEVOX は「たのしみたい」と読み、意味が「楽しみたい」に化ける
+# （読み辞書でも ラクミタイ に固定するが、字幕も「楽しいみたい／楽しそう」に直す）。
+_WORDING_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"楽みたい"), "楽みたい"),
+)
 
 
 def proofread_issues(text: object) -> list[dict[str, str]]:
@@ -773,6 +870,7 @@ def proofread_issues(text: object) -> list[dict[str, str]]:
     - `brackets`: 括弧の開閉が合っていない
     - `particle`: 助詞の重複（「をを」「がが」「にに」「でで」「へへ」）
     - `grammar`: 接続の重なり（「ないだけど」）・無生物の「が忘れ」
+    - `wording`: 形容詞の語幹だけの「楽みたい」（正しくは「楽しいみたい」）
     """
     body = str(text or "")
     findings: list[dict[str, str]] = []
@@ -801,6 +899,10 @@ def proofread_issues(text: object) -> list[dict[str, str]]:
         match = pattern.search(body)
         if match:
             findings.append({"kind": "grammar", "sample": sample})
+    for pattern, sample in _WORDING_PATTERNS:
+        match = pattern.search(body)
+        if match:
+            findings.append({"kind": "wording", "sample": sample})
     return findings
 
 
@@ -1083,6 +1185,183 @@ def outdoor_scene_findings(lines: list[dict], limit: int = 4) -> list[dict[str, 
         if len(found) >= limit:
             break
     return found
+
+
+# ---------------------------------------------------------------
+# セリフに混ざる「地の文」（情景の描写）
+# ---------------------------------------------------------------
+# 実測（2026-12-07T08:00〜09:00 / meta-13）は、話者が誰も居ない情景描写
+# （「冷たい空気が入ってくる。」「風が通り過ぎる。」「遠くで電車の音がかすかに
+# 聞こえる。」「静かな店内に、穏やかな風が通り抜ける。」）が**セリフとして**
+# 並んだ。字幕で読むと、登場人物が口にした言葉と区別が付かない。
+# 「いい匂いがする」のような普通の感想まで巻き込まないよう、
+# **情景動詞で文が終わり、終助詞・一人称・問いかけが無い行**だけを拾う。
+NARRATION_TAILS: tuple[str, ...] = (
+    "聞こえる。",
+    "聞こえてくる。",
+    "見える。",
+    "見えてくる。",
+    "入ってくる。",
+    "入ってきた。",
+    "通り過ぎる。",
+    "通り抜ける。",
+    "漂う。",
+    "漂ってくる。",
+    "広がる。",
+    "包み込む。",
+    "近づいてくる。",
+    "遠ざかる。",
+    "立ちのぼる。",
+    "降りそそぐ。",
+    "残っている。",
+)
+# 話し言葉の手がかり（終助詞・呼びかけ・問いかけ）。1 つでもあれば会話とみなす。
+_SPOKEN_TAIL_RE = re.compile(
+    r"(ね|よ|な|か|さ|ねえ|よね|かな|けど|のに|だよ|ですよ|ますよ|っけ|でしょ|もん)[。！？!?」]?$"
+)
+_FIRST_PERSON_RE = re.compile(r"(私|わたし|俺|僕|ぼく|自分|こちら)")
+NARRATION_MAX_LEN = 40
+
+
+def narration_findings(lines: list[dict], limit: int = 4) -> list[dict[str, object]]:
+    """地の文（情景の描写）がセリフとして混ざっていないか。
+
+    戻り値は `[{"t", "tail"}]`（早い順・`limit` 件まで）。本文は持ち出さない。
+    """
+    found: list[dict[str, object]] = []
+    for line in sorted(
+        (item for item in (lines or []) if isinstance(item, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    ):
+        text = str(line.get("text") or "").strip()
+        if not text or is_pause_text(text):
+            continue
+        if len(text) > NARRATION_MAX_LEN:
+            continue
+        if _SPOKEN_TAIL_RE.search(text) or _FIRST_PERSON_RE.search(text):
+            continue
+        if not text.endswith(NARRATION_TAILS):
+            continue
+        found.append({"t": round(to_sec(line.get("t")), 1), "tail": text[-6:]})
+        if len(found) >= limit:
+            break
+    return found
+
+
+# ---------------------------------------------------------------
+# 身体接触（男性同士でも「べたべた」して見える）
+# ---------------------------------------------------------------
+# 実測（2026-12-07 の試聴）は、退店前のやり取りが丁寧すぎ、肩を叩く・手を取る
+# ような接触が並んだ。聞き手は隣の席なので、接触は「音のしない動作」として
+# 字幕だけで伝わる（効果音も無い）。動作の音が無い接触は書かせない。
+CONTACT_TERMS: tuple[str, ...] = (
+    "肩を叩",
+    "肩をポン",
+    "肩に手",
+    "手を握",
+    "手を取",
+    "手を引き",
+    "ハグ",
+    "抱きしめ",
+    "抱き寄せ",
+    "腕を組",
+    "背中を叩",
+    "頭を撫",
+    "もたれかか",
+    "寄りかか",
+)
+
+
+def contact_findings(lines: list[dict], limit: int = 4) -> list[dict[str, object]]:
+    """身体接触の描写を返す（`[{"t", "term"}]`・早い順・`limit` 件まで）。"""
+    found: list[dict[str, object]] = []
+    for line in sorted(
+        (item for item in (lines or []) if isinstance(item, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    ):
+        text = str(line.get("text") or "")
+        if not text or is_pause_text(text):
+            continue
+        term = next((word for word in CONTACT_TERMS if word in text), "")
+        if not term:
+            continue
+        found.append({"t": round(to_sec(line.get("t")), 1), "term": term})
+        if len(found) >= limit:
+            break
+    return found
+
+
+# ---------------------------------------------------------------
+# 約束の時期の食い違い（「週末にまた来よう」→「また来週」）
+# ---------------------------------------------------------------
+# 実測（2026-12-07 の試聴）は、同じ会話の中で「週末にまた来ようか」と言った直後に
+# 「来週も来ようかな」と別の時期を約束していた。聞き手には矛盾として届く。
+PROMISE_TIME_TERMS: tuple[str, ...] = (
+    "今週末",
+    "週末",
+    "来週",
+    "再来週",
+    "明日",
+    "明後日",
+    "来月",
+)
+PROMISE_MARKERS: tuple[str, ...] = (
+    "来よう",
+    "来よっか",
+    "来ます",
+    "行こう",
+    "行こっか",
+    "会おう",
+    "会いましょう",
+    "また来",
+    "また行こ",
+    "寄ろう",
+)
+PROMISE_CONFLICT_WINDOW_SEC = 600.0
+
+
+def promise_conflict_findings(
+    lines: list[dict], window_sec: float = PROMISE_CONFLICT_WINDOW_SEC
+) -> list[dict[str, object]]:
+    """近い時刻に「週末」と「来週」の約束が並んでいないか。
+
+    戻り値は `[{"t", "a", "b", "gap"}]`（早い順・最初の 1 件）。
+    `a` / `b` は食い違った時期の語、`gap` は 2 行の間隔（秒）。
+    """
+    hits: list[dict[str, object]] = []
+    for line in sorted(
+        (item for item in (lines or []) if isinstance(item, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    ):
+        text = str(line.get("text") or "")
+        if not text or is_pause_text(text):
+            continue
+        time_term = next((word for word in PROMISE_TIME_TERMS if word in text), "")
+        if not time_term:
+            continue
+        if not any(marker in text for marker in PROMISE_MARKERS):
+            continue
+        hits.append({"t": round(to_sec(line.get("t")), 1), "term": time_term})
+
+    week_end = {"今週末", "週末"}
+    next_week = {"来週", "再来週"}
+    for index, first in enumerate(hits):
+        for second in hits[index + 1 :]:
+            gap = float(second["t"]) - float(first["t"])  # type: ignore[arg-type]
+            if gap > window_sec:
+                break
+            pair = {str(first["term"]), str(second["term"])}
+            if not (pair & week_end and pair & next_week):
+                continue
+            return [
+                {
+                    "t": first["t"],
+                    "a": first["term"],
+                    "b": second["term"],
+                    "gap": round(gap, 1),
+                }
+            ]
+    return []
 
 
 

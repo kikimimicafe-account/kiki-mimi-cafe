@@ -21,7 +21,7 @@ import {
   parseJsonBody,
   unauthorizedResponse,
 } from '../_lib/http';
-import { isSfxKey } from '../_lib/sfx';
+import { isSfxKey, sfxCaption } from '../_lib/sfx';
 import { isValidSlot, jstDateKey, slotStartMs, SLOT_DURATION_MS } from '../_lib/time';
 import type { Env, SlotMetaFile } from '../_lib/types';
 
@@ -254,7 +254,11 @@ function parseRequest(body: SaveScriptRequest): ParseResult {
 
     const entry: NormalizedSfx = { t, sound: item.sound };
     if (typeof item.label === 'string') {
-      const label = item.label.replace(/\s+/g, ' ').trim().slice(0, MAX_LABEL);
+      // 字幕に出る説明。「背景音」「環境音」はキーの既定文へ置き換える。
+      const label = sfxCaption(item.sound, item.label)
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, MAX_LABEL);
       if (label) entry.label = label;
     }
     se.push(entry);

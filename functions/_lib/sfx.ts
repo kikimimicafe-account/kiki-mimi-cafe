@@ -40,3 +40,45 @@ const SFX_KEY_SET: ReadonlySet<string> = new Set<string>(SFX_KEYS);
 export function isSfxKey(value: unknown): value is SfxKey {
   return typeof value === 'string' && SFX_KEY_SET.has(value);
 }
+
+/**
+ * 字幕に出す効果音の説明（`se[].label` が空・制作側の言葉のときの既定文）。
+ * 字幕は `* カップを置く音 *` のようにそのまま表示されるので、
+ * 「背景音」「環境音」のような制作側の言葉は使わない
+ * （scripts/scenario_quality.py の SFX_FIT_LABELS と同じ表）。
+ */
+export const SFX_LABEL_TEXT: Record<SfxKey, string> = {
+  door_open: 'ドアが開く音',
+  door_bell: 'ドアベルの音',
+  door_close: 'ドアが閉まる音',
+  chair_pull: '椅子を引く音',
+  cup_put: 'カップを置く音',
+  cup_put_table: 'カップをテーブルに置く音',
+  pour_water: 'お湯を注ぐ音',
+  page_turn: 'ページをめくる音',
+  typing: 'キーボードを叩く音',
+  phone_tap: 'スマートフォンを操作する音',
+  phone_vibrate: 'スマートフォンの振動音',
+  ice_glass: '氷がグラスに入る音',
+  cloth_rustle: '衣擦れの音',
+  cloth_fall: '布が落ちる音',
+  footsteps: '足音',
+  coffee_grinder: '豆を挽く音',
+  espresso_machine: 'エスプレッソの抽出音',
+  coffee_brew: 'コーヒーを淹れる音',
+};
+
+/** 字幕として浮く「制作側の言葉」（背景音・環境音など） */
+const META_LABEL_TERMS = ['背景', '環境', 'BGM', '店内音', '店内の音'];
+
+/**
+ * `se[].label` を字幕用の説明へ整える。
+ * 自然な説明はそのまま返し、制作側の言葉ならキーの既定文へ置き換える（空なら空）。
+ */
+export function sfxCaption(sound: string, label: string): string {
+  const text = label.trim();
+  if (!text) return '';
+  if (!META_LABEL_TERMS.some((term) => text.includes(term))) return text;
+  return SFX_LABEL_TEXT[sound as SfxKey] ?? '';
+}
+

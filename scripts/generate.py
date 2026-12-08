@@ -110,6 +110,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     long_gap_findings,
     merge_readings,
     most_similar_scene_note,
+    natural_sfx_label,
     pause_silence_sec,
     proofread_issues,
     proofread_slot,
@@ -1635,6 +1636,52 @@ def language_hint() -> str:
     )
 
 
+def staging_hint(phone: bool = False) -> str:
+    """場面の動かし方（地の文を書かない・店の外を持ち込まない・退店は短く）。
+
+    実測（2026-12-07 の試聴）の 4 つの癖を禁じる。
+      1. 情景の描写（「冷たい空気が入ってくる。」「風が通り過ぎる。」「遠くで電車の
+         音が聞こえる。」）がセリフとして並ぶ（＝話者が居ない地の文）。
+      2. 店内なのに店の外の景色（駅前・横断歩道・街路樹・帰り道）が描写に入る。
+      3. 「作業をしよう」と言ったあとも同じ調子で喋り続ける（動作に移らない）。
+      4. 退店が丁寧すぎる（名残惜しさ・感謝・身体接触を並べる）／約束の時期が変わる。
+    """
+    lines = [
+        "【場面の動かし方（説明台詞と地の文を書かない）】",
+        "- セリフは**その場の誰かが実際に口に出す言葉**だけにする。"
+        "「冷たい空気が入ってくる。」「風が通り過ぎる。」「遠くで電車の音が聞こえる。」"
+        "「静かな店内に、穏やかな風が通り抜ける。」のような情景の描写（地の文）を"
+        "セリフにしない。情景は sceneNote にだけ書く。",
+    ]
+    if phone:
+        lines += [
+            "- 電話の相手の声は書かない（返答待ちの間だけ空ける）。"
+            "通話は「じゃあ、またね」のような一言で切る（長い別れの挨拶を並べない）。",
+            "- 約束の時期は 1 つに決める（同じ通話で「週末」と「来週」を混ぜない）。",
+        ]
+    else:
+        lines += [
+            "- 店の外を持ち込まない。窓の外は「雨・灯り・人の気配」まで。"
+            "信号・横断歩道・駅前・一駅・電車の音・街の音・街路樹・帰り道の景色を"
+            "**店内の情景として描写しない**（客が自分の行動として話すのは可）。",
+            "- 何かを始めると言ったら（「そろそろ作業しよう」「書きものしよっか」）、"
+            "その場で動作の音（typing / page_turn など）に切り替え、"
+            "宣言のあと 3 行以上その話を続けない。作業中の雑談は短い相槌だけにする。",
+            "- 退店は動作だけ（会計 → 立ち上がる → ドア）。感謝・名残惜しさの心情描写を"
+            "並べず、退店の描写は 2〜4 行まで。挨拶は 1 人 1 回ずつ。"
+            "肩を叩く・手を握る・腕を組む・ハグのような身体接触は書かない"
+            "（聞き手は隣の席。音のしない接触は字幕だけで浮く）。",
+            "- 約束の時期は 1 つに決める。同じ会話で「週末にまた来よう」と言ったあとに"
+            "「来週も来ようか」と別の時期を足さない。",
+        ]
+    lines += [
+        "- 効果音の `label` は字幕にそのまま出る。短い「〜音」にする"
+        "（例:「カップを置く音」「ページをめくる音」）。「背景音」「環境音」「BGM」"
+        "のような制作側の言葉は書かない。",
+    ]
+    return "\n".join(lines)
+
+
 def sfx_hint(phone: bool = False, span: float = 3600.0) -> str:
     """効果音の置き方（動作に紐づける・鳴ったら反応する・背景の淹れる音）。"""
     low = max(1, int(round(span / 3600.0 * BREW_PER_HOUR[0])))
@@ -1957,6 +2004,8 @@ def build_prompt(
     sections.append(eavesdrop_hint())
     sections.append(rhythm_hint())
     sections.append(language_hint())
+    # 地の文・店の外・作業開始・退店の動かし方（試聴レビュー 2026-12-07）。
+    sections.append(staging_hint(phone_slot))
     if topics:
         sections.append(f"【話題の種（この中から 4〜6 個まで・全部使わない）】\n{topics}")
     # 季節の種だけに寄らないよう、時期を問わない話題を同じ重みで置く。
@@ -3690,7 +3739,9 @@ PROOFREAD_INSTRUCTION = """以下の JSON はカフェの会話台本です。**
 - 直す対象: 同じ語の重複（「今日は今日は」）、句読点の連続（「、、」「。。」「、。」）、
   文末の読点、括弧の開閉不一致、助詞の重複（「をを」「がが」「にに」）、明らかな変換ミス、
   接続の重なり（「かもしれないだけど」→「かもしれないけど」）、
-  無生物を「が」で受けた助詞の誤り（「ペースが忘れた」→「ペースを忘れた」）。
+  無生物を「が」で受けた助詞の誤り（「ペースが忘れた」→「ペースを忘れた」）、
+  形容詞の語幹だけの形（「一番楽みたい」→「一番楽しいみたい」。意味が「らく」なら
+  「一番楽ちんそう」）。
 - 直さない対象: 話の内容・順番・話者・t・present・se。語尾や口調、方言も変えない。
 - 出力は {"lines": [{"i": 0, "text": "..."}]} だけ。要素数・i は入力と同じにする。
 - 直す箇所が無い行は text をそのまま返す。説明文・コードフェンスは付けない。"""
@@ -3834,6 +3885,19 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
                 entry["label"] = label.strip()[:60]
             se.append(entry)
     se.sort(key=lambda item: item["t"])
+    # 字幕に出る説明（`* … *`）から制作側の言葉（「背景音」「環境音」）を落とす。
+    labels_fixed = 0
+    for item in se:
+        if "label" not in item:
+            continue
+        fixed_label = natural_sfx_label(item.get("sound"), item.get("label"))
+        if fixed_label == item["label"]:
+            continue
+        labels_fixed += 1
+        if fixed_label:
+            item["label"] = fixed_label
+        else:
+            item.pop("label", None)
     # 人数（present）を全行へ配ってから退店まわりを見る（顔ぶれの比較に使う）
     lines = apply_present_timeline(lines, cast_ids)
     se, sfx_fixed, sfx_silent = repair_sfx_fit(lines, se, duration)
@@ -3841,10 +3905,11 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
     se, cue_moves = align_sfx_cues(lines, se, duration)
     # 枠の終盤・末尾の「……。」だけの行を落とす（残り時間を記号で埋めない）
     lines, tail_pauses = trim_tail_pauses(lines, duration)
-    if sfx_fixed or sfx_silent or repaired_exit or cue_moves or tail_pauses:
+    if sfx_fixed or sfx_silent or repaired_exit or cue_moves or tail_pauses or labels_fixed:
         print(
             f"[INFO] scenario repair sfx_fit={sfx_fixed} sfx_silent={sfx_silent} "
-            f"exit_flow={repaired_exit} sfx_cue={cue_moves} tail_pause={tail_pauses}"
+            f"exit_flow={repaired_exit} sfx_cue={cue_moves} tail_pause={tail_pauses} "
+            f"sfx_label={labels_fixed}"
         )
 
     lines, se, spread_scale = spread_timeline(lines, se, duration)

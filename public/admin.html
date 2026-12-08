@@ -109,6 +109,21 @@
     th { color: var(--on-surface-variant); font-weight: 500; font-size: 12px; }
     .nowrap { white-space: nowrap; }
     .muted { color: var(--on-surface-variant); }
+    /* 配信キュー（いまの枠から時間ごとに消化していく並び） */
+    .badge.ready { border-color: var(--primary); color: var(--primary); }
+    .badge.pending { color: var(--on-surface-variant); }
+    .badge.failed { border-color: var(--error); color: var(--error); }
+    .badge.plan { border-color: var(--primary); color: var(--primary); }
+    .badge.empty { color: var(--on-surface-variant); }
+    tr.current-row td { background: rgba(255, 183, 120, 0.07); }
+    .progress {
+      margin-top: 6px;
+      height: 4px;
+      border-radius: 999px;
+      background: var(--surface-high);
+      overflow: hidden;
+    }
+    .progress > span { display: block; height: 100%; background: var(--primary); }
     footer.page { margin-top: 32px; font-size: 12px; color: var(--on-surface-variant); }
   </style>
 </head>
@@ -159,7 +174,20 @@
         <ul class="warnings" id="admin-warnings" hidden></ul>
       </section>
 
-      <!-- 3. 停止（メンテナンス） -->
+      <!-- 3. 配信キュー（時間ごとに消化していく並び） -->
+      <section class="card" id="queue-card" aria-labelledby="queue-heading">
+        <h2 id="queue-heading">配信キュー</h2>
+        <p class="lead">いまの枠から 24 時間ぶんを上から順に消化します（現在の枠は経過バー付き）。テーマ・休止の予約と、24 時間より先の予約も同じ並びに入ります。60 秒ごとに自動で読み直します。</p>
+        <table>
+          <thead>
+            <tr><th scope="col">枠</th><th scope="col">状態</th><th scope="col">内容</th><th scope="col">めやす</th></tr>
+          </thead>
+          <tbody id="queue-rows"></tbody>
+        </table>
+        <p class="hint" id="queue-empty">接続すると、ここに配信のキューが出ます。</p>
+      </section>
+
+      <!-- 4. 停止（メンテナンス） -->
       <section class="card" id="maintenance-card" aria-labelledby="maintenance-heading">
         <h2 id="maintenance-heading">停止（メンテナンス）</h2>
         <p class="lead">止めると再生中の客は席を立たされ、入店前画面に「お席のご案内を中断しました」＋下の一文＋再開予定が出ます。解除すると「ただいま開店しました」に変わり、押せば入店できます（自動では戻しません）。</p>
@@ -197,7 +225,7 @@
       </section>
 
 
-      <!-- 4. 会話テーマのリクエスト（時間指定） -->
+      <!-- 5. 会話テーマのリクエスト（時間指定） -->
       <section class="card" id="plan-card" aria-labelledby="plan-heading">
         <h2 id="plan-heading">会話テーマのリクエスト</h2>
         <p class="lead">枠を選んでお題を渡すと、その枠はお題に沿って自由に喋ります（一字一句の台本は SQL で登録）。生成は毎時 10 分なので、<strong>対象枠の 1 時間前まで</strong>に登録してください。</p>
@@ -240,7 +268,7 @@
         <p class="hint" id="plan-hint"></p>
       </section>
 
-      <!-- 5. 予約の一覧 -->
+      <!-- 6. 予約の一覧 -->
       <section class="card" id="plans-card" aria-labelledby="plans-heading">
         <h2 id="plans-heading">予約の一覧</h2>
         <p class="lead">これから先の枠に登録されているテーマ・休止です。取り消すと通常の生成に戻ります。</p>
@@ -260,7 +288,7 @@
   </div>
 
   <script src="./js/notice-time.js?v=d116190e"></script>
-  <script src="./js/admin.js?v=c80f205d"></script>
+  <script src="./js/admin.js?v=09ce7265"></script>
 </body>
 </html>
 

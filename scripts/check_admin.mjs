@@ -144,6 +144,79 @@ eq(
   '生成中'
 );
 
+/* --- 3b. 配信キュー（いまの枠から時間ごとに消化していく並び） --- */
+eq('分の表示', A.durationText(65 * 60 * 1000), '1時間5分');
+eq('時間ちょうど', A.durationText(3 * 60 * 60 * 1000), '3時間');
+eq('1 分未満は「まもなく」', A.durationText(20 * 1000), 'まもなく');
+
+const qBase = Date.UTC(2026, 11, 8, 0, 0); // 2026-12-08 09:00 JST
+const queueData = {
+  nowMs: qBase + 15 * 60 * 1000, // 09:15（現在の枠を 25% 消化）
+  slots: [
+    {
+      slot: '2026-12-08T09:00',
+      startMs: qBase,
+      label: '12月8日 09:00',
+      ready: true,
+      logStatus: 'done',
+      isSponsor: false,
+      plan: null,
+    },
+    {
+      slot: '2026-12-08T10:00',
+      startMs: qBase + 60 * 60 * 1000,
+      label: '12月8日 10:00',
+      ready: false,
+      logStatus: 'pending',
+      isSponsor: false,
+      plan: { kind: 'theme', theme: '雨の日の珈琲豆' },
+    },
+    {
+      slot: '2026-12-08T11:00',
+      startMs: qBase + 2 * 60 * 60 * 1000,
+      label: '12月8日 11:00',
+      ready: false,
+      logStatus: null,
+      isSponsor: true,
+      plan: null,
+    },
+    {
+      slot: '2026-12-08T12:00',
+      startMs: qBase + 3 * 60 * 60 * 1000,
+      label: '12月8日 12:00',
+      ready: false,
+      logStatus: 'failed',
+      isSponsor: false,
+      plan: { kind: 'rest', message: 'この時間帯の席は静かです' },
+    },
+  ],
+  plans: [
+    // 24 時間の中にある予約は、枠の行と重ねない（二重に出さない）
+    { slot: '2026-12-08T10:00', label: '12月8日 10:00', kind: 'theme', theme: '雨の日の珈琲豆' },
+    // 24 時間より先の予約はキュー末尾に足す
+    { slot: '2026-12-20T09:00', label: '12月20日 09:00', kind: 'theme', theme: '年末の挨拶' },
+  ],
+};
+const queue = A.queueRows(queueData);
+eq('キューは 24 枠ぶん＋先の予約', queue.length, 5);
+eq('先頭は現在の枠（配信中）', `${queue[0].statusText}/${queue[0].current}`, '配信中/true');
+eq('現在の枠は経過 25%', queue[0].progress, 25);
+eq('現在の枠の残り時間', queue[0].note, '残り 45分');
+eq('次の枠は生成中＋テーマ予約', `${queue[1].statusText}/${queue[1].planText}`, '生成中/雨の日の珈琲豆');
+eq('次の枠までのめやす', queue[1].note, 'あと 45分');
+eq('案件枠は「案件」', queue[2].statusText, '案件');
+eq('休止枠は止めて見せる', `${queue[3].statusText}/${queue[3].tone}`, '休止/stop');
+eq(
+  '24 時間より先の予約を末尾に足す',
+  `${queue[4].slot}/${queue[4].note}`,
+  '2026-12-20T09:00/24時間より先'
+);
+eq(
+  '24 時間内の予約は二重に出さない',
+  queue.filter((row) => row.slot === '2026-12-08T10:00').length,
+  1
+);
+
 /* --- 4. エラー表示 --- */
 check('401 はトークンの案内', A.errorText('', 401).includes('INTERNAL_TOKEN'));
 check('429 は待つ案内', A.errorText('', 429).includes('多すぎます'));

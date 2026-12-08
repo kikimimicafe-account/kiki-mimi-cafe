@@ -14,6 +14,7 @@ from scenario_quality import (
     DEFAULT_READINGS,
     LINE_GAP_WARN_SEC,
     apply_readings,
+    contact_findings,
     door_pair_findings,
     exit_linger_findings,
     exit_resume_findings,
@@ -22,9 +23,12 @@ from scenario_quality import (
     long_gap_findings,
     merge_readings,
     most_similar_scene_note,
+    narration_findings,
+    natural_sfx_label,
     outdoor_scene_findings,
     parse_readings,
     pause_silence_sec,
+    promise_conflict_findings,
     proofread_issues,
     repeated_line_findings,
     repeated_scene_phrases,
@@ -32,6 +36,7 @@ from scenario_quality import (
     season_term_count,
     sfx_cue,
     sfx_fit_finding,
+    sfx_label_findings,
     tail_pause_findings,
     topic_concentration,
     topic_slot_findings,
@@ -183,6 +188,35 @@ check(
     "readings 歩こう（固定しない）",
     apply_readings("駅まで歩こう", DEFAULT_READINGS),
     "駅まで歩こう",
+)
+
+# 2c. 2026-12-07 の試聴で見つかった誤読（空→ソラ／楽みたい→タノシみたい）
+check(
+    "readings カップも空",
+    apply_readings("そろそろカップも空になりそうかな。", DEFAULT_READINGS),
+    "そろそろカップモカラになりそうかな。",
+)
+check(
+    "readings 空っぽ",
+    apply_readings("カップ、空っぽだよ。", DEFAULT_READINGS),
+    "カップ、カラッポだよ。",
+)
+# 「空（そら）に浮かぶ」は巻き込まない（固定するのは「空にな」と器が空く形だけ）
+check(
+    "readings 空に浮かぶ（そら）",
+    apply_readings("空に浮かぶ雲を見た", DEFAULT_READINGS),
+    "空に浮かぶ雲を見た",
+)
+check(
+    "readings 楽みたい",
+    apply_readings("一番楽みたいだね。", DEFAULT_READINGS),
+    "一番ラクミタイだね。",
+)
+# 「楽しい」「楽しそう」は巻き込まない（語幹だけの形のみ固定する）
+check(
+    "readings 楽しい（他の語）",
+    apply_readings("一番楽しいみたい。楽しそうだね", DEFAULT_READINGS),
+    "一番楽しいみたい。楽しそうだね",
 )
 
 # 3. 置換の連鎖をしない（A→B, B→C で A が C にならない）
@@ -700,6 +734,111 @@ check(
     outdoor_scene_findings([{"t": 10.0, "text": "窓の外は雨の音だけ。"}]),
     [],
 )
+# 2026-12-07 の追加分（駅前・街路樹・窓の外を眺める、など）
+check(
+    "outdoor 駅前・街路樹を拾う",
+    outdoor_scene_findings(
+        [
+            {"t": 10.0, "text": "駅前を歩いてきたんですけど。"},
+            {"t": 20.0, "text": "窓の外の街路樹、すっかり葉が落ちて。"},
+        ]
+    ),
+    [{"t": 10.0, "term": "駅前"}, {"t": 20.0, "term": "街路樹"}],
+)
+
+# 15. 地の文（情景の描写）がセリフに混ざる
+narration_rows = narration_findings(
+    [
+        {"t": 10.0, "text": "冷たい空気が入ってくる。"},
+        {"t": 20.0, "text": "遠くで電車の音がかすかに聞こえる。"},
+        {"t": 30.0, "text": "外の空気が入ってくるね。"},
+        {"t": 40.0, "text": "私の番が近づいてくる。"},
+    ]
+)
+check("narration 情景の描写を拾う（t）", [row["t"] for row in narration_rows], [10.0, 20.0])
+check("narration 抜粋は 6 文字まで", [len(str(row["tail"])) for row in narration_rows], [6, 6])
+check(
+    "narration 終助詞付きの会話は拾わない",
+    narration_findings([{"t": 1.0, "text": "外の空気が入ってくるね。"}]),
+    [],
+)
+check(
+    "narration 一人称の感想は拾わない",
+    narration_findings([{"t": 2.0, "text": "私の番が近づいてくる。"}]),
+    [],
+)
+
+# 16. 身体接触（べたべたした退店）
+check(
+    "contact 肩を叩く",
+    contact_findings([{"t": 5.0, "text": "肩を叩いて、じゃあね。"}]),
+    [{"t": 5.0, "term": "肩を叩"}],
+)
+check(
+    "contact 普通の別れは拾わない",
+    contact_findings([{"t": 5.0, "text": "じゃあ、またね。"}]),
+    [],
+)
+
+# 17. 約束の時期の食い違い（週末 → 来週）
+check(
+    "promise 週末→来週は食い違い",
+    promise_conflict_findings(
+        [
+            {"t": 100.0, "text": "週末にまた来ようか。"},
+            {"t": 260.0, "text": "来週も来ようかな。"},
+        ]
+    ),
+    [{"t": 100.0, "a": "週末", "b": "来週", "gap": 160.0}],
+)
+check(
+    "promise 同じ時期なら言わない",
+    promise_conflict_findings(
+        [
+            {"t": 100.0, "text": "週末にまた来ようか。"},
+            {"t": 260.0, "text": "いいね、週末に来よう。"},
+        ]
+    ),
+    [],
+)
+check(
+    "promise 離れた約束は言わない",
+    promise_conflict_findings(
+        [
+            {"t": 0.0, "text": "週末にまた来ようか。"},
+            {"t": 900.0, "text": "来週も来ようかな。"},
+        ]
+    ),
+    [],
+)
+
+# 18. 効果音の説明（字幕に出る）は短い「〜音」にする
+check(
+    "sfx label 背景音を拾う",
+    sfx_label_findings(
+        [{"t": 30.0, "sound": "coffee_brew", "label": "コーヒーを淹れる背景音"}]
+    ),
+    [{"t": 30.0, "sound": "coffee_brew", "label": "コーヒーを淹れる背景音"}],
+)
+check(
+    "sfx label 自然な説明はそのまま",
+    natural_sfx_label("coffee_brew", "コーヒーを淹れる音"),
+    "コーヒーを淹れる音",
+)
+check(
+    "sfx label 背景音はキーの既定文へ",
+    natural_sfx_label("coffee_brew", "コーヒーを淹れる背景音"),
+    "コーヒーを淹れる音",
+)
+check("sfx label 空なら空（既定の字幕に任せる）", natural_sfx_label("cup_put", ""), "")
+
+# 19. 形容詞の語幹だけの形（楽みたい）は wording で拾う
+check(
+    "proofread 楽みたい を拾う",
+    [item["kind"] for item in proofread_issues("一番楽みたいだね。")],
+    ["wording"],
+)
+check("proofread 楽しいは拾わない", proofread_issues("一番楽しいみたい。"), [])
 
 if failed:
     print(f"\n{failed} 件の NG")

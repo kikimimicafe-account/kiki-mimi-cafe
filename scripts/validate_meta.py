@@ -46,6 +46,7 @@ from scenario_quality import (  # noqa: E402
     SEASON_TERMS_PER_HOUR_MAX,
     SHORT_EPISODE_GAP_SEC,
     TAIL_PAUSE_GUARD_SEC,
+    contact_findings,
     door_pair_findings,
     exit_linger_findings,
     exit_resume_findings,
@@ -54,12 +55,15 @@ from scenario_quality import (  # noqa: E402
     is_ambience_se,
     is_pause_text,
     long_gap_findings,
+    narration_findings,
     outdoor_scene_findings,
+    promise_conflict_findings,
     proofread_slot,
     repeated_line_findings,
     repeated_scene_phrases,
     season_term_count,
     sfx_fit_finding,
+    sfx_label_findings,
     tail_pause_findings,
     topic_concentration,
     topic_slot_findings,
@@ -754,6 +758,43 @@ def main() -> int:
                 f"店内の枠に屋外の情景があります（{detail}）。"
                 "聞き手は店内の席なので、信号・横断歩道・クラクションは出さない"
             )
+
+    # --- セリフに混ざる地の文（情景の描写）--------------------------------
+    narrations = narration_findings(lint_lines)
+    if narrations:
+        detail = ", ".join(f"t={item['t']:.0f}:{item['tail']}" for item in narrations[:3])
+        warnings.append(
+            f"情景の描写（地の文）がセリフに混ざっています（{detail}）。"
+            "情景は sceneNote にだけ書き、セリフは誰かが口にした言葉にする"
+        )
+
+    # --- 身体接触（音のしない動作は字幕だけで浮く）------------------------
+    contacts = contact_findings(lint_lines)
+    if contacts:
+        detail = ", ".join(f"t={item['t']:.0f}:{item['term']}" for item in contacts[:3])
+        warnings.append(
+            f"身体接触の描写があります（{detail}）。"
+            "肩を叩く・手を握る・腕を組む等は書かず、退店は動作と一言だけにする"
+        )
+
+    # --- 約束の時期の食い違い（週末 → 来週）------------------------------
+    conflicts = promise_conflict_findings(lint_lines)
+    if conflicts:
+        first = conflicts[0]
+        warnings.append(
+            f"約束の時期が食い違っています（t={first['t']:.0f}: "
+            f"「{first['a']}」の {first['gap']:.0f} 秒後に「{first['b']}」）。"
+            "同じ会話では時期を 1 つに決める"
+        )
+
+    # --- 効果音の説明（字幕に出る）が制作側の言葉になっていないか ----------
+    labels = sfx_label_findings(se_items)
+    if labels:
+        detail = ", ".join(f"t={item['t']:.0f}:{item['label']}" for item in labels[:3])
+        warnings.append(
+            f"効果音の説明に制作側の言葉があります（{detail}）。"
+            "字幕にそのまま出るので「〜音」の短い形にする（「背景音」「環境音」は使わない）"
+        )
 
     # --- 席の組が音も無しに入れ替わっていないか（唐突な交代）---------------
     swaps = group_swap_findings(lint_lines, se_items)

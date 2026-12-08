@@ -197,6 +197,107 @@
     return `${ERROR_TEXT.internal_error}（${code || status || 'unknown'}）`;
   }
 
+  /* ---------------------------------------------------------
+   * 配信キュー（いまの枠から時間ごとに消化していく並び）
+   * ------------------------------------------------------- */
+
+  /** 1 枠の長さ（ms） */
+  const SLOT_MS = 60 * 60 * 1000;
+
+  /** ms を「1時間5分」「12分」「まもなく」の形にする */
+  function durationText(ms) {
+    const total = Math.max(0, Math.round(Number(ms) / 60000));
+    if (total < 1) return 'まもなく';
+    const hours = Math.floor(total / 60);
+    const minutes = total % 60;
+    if (!hours) return `${minutes}分`;
+    return minutes ? `${hours}時間${minutes}分` : `${hours}時間`;
+  }
+
+  /** 1 枠ぶんのキュー行（状態・予約内容・残り時間・進行度） */
+  function queueRow(slot, index, nowMs, beyond) {
+    const plan = slot.plan || null;
+    const startMs = typeof slot.startMs === 'number' ? slot.startMs : 0;
+    const isCurrent = !beyond && index === 0;
+
+    let tone = 'empty';
+    let statusText = '未生成';
+    if (plan && plan.kind === 'rest') {
+      tone = 'stop';
+      statusText = '休止';
+    } else if (slot.isSponsor) {
+      tone = 'ready';
+      statusText = '案件';
+    } else if (slot.ready) {
+      tone = 'live';
+      statusText = isCurrent ? '配信中' : '待機';
+    } else if (slot.logStatus === 'failed') {
+      tone = 'failed';
+      statusText = '生成失敗';
+    } else if (slot.logStatus === 'pending') {
+      tone = 'pending';
+      statusText = '生成中';
+    }
+
+    let planText = '';
+    if (plan) {
+      if (plan.kind === 'theme') planText = plan.theme || '（お題なし）';
+      else if (plan.kind === 'rest') planText = plan.message || '配信しない';
+      else if (plan.kind === 'script') planText = '台本指定';
+    }
+
+    let note = '';
+    let progress = null;
+    if (beyond) {
+      note = '24時間より先';
+    } else if (isCurrent && startMs) {
+      const elapsed = Math.min(SLOT_MS, Math.max(0, nowMs - startMs));
+      progress = Math.round((elapsed / SLOT_MS) * 100);
+      note = `残り ${durationText(SLOT_MS - elapsed)}`;
+    } else if (startMs) {
+      note = nowMs >= startMs ? '配信待ち' : `あと ${durationText(startMs - nowMs)}`;
+    }
+
+    return {
+      slot: slot.slot,
+      label: slot.label || slot.slot,
+      tone,
+      statusText,
+      planText,
+      note,
+      progress,
+      current: isCurrent,
+    };
+  }
+
+  /**
+   * 配信キュー。`data.slots`（いまの枠から 24 時間）をそのまま並べ、
+   * 24 時間より先の予約（`data.plans`）を末尾に足す。時間が来た枠は
+   * API が返さなくなるので、上から消えて自然に消化される。
+   */
+  function queueRows(data) {
+    const slots = data && Array.isArray(data.slots) ? data.slots : [];
+    const nowMs = data && typeof data.nowMs === 'number' ? data.nowMs : 0;
+    const rows = slots.map((slot, index) => queueRow(slot, index, nowMs, false));
+    const lastSlot = slots.length ? String(slots[slots.length - 1].slot || '') : '';
+    const plans = data && Array.isArray(data.plans) ? data.plans : [];
+    for (const plan of plans) {
+      if (!plan || typeof plan.slot !== 'string' || !plan.slot) continue;
+      if (lastSlot && plan.slot <= lastSlot) continue;
+      rows.push({
+        slot: plan.slot,
+        label: plan.label || plan.slot,
+        tone: plan.kind === 'rest' ? 'stop' : 'plan',
+        statusText: plan.kind === 'rest' ? '休止' : '予約',
+        planText: plan.kind === 'rest' ? plan.message || '配信しない' : plan.theme || '',
+        note: '24時間より先',
+        progress: null,
+        current: false,
+      });
+    }
+    return rows;
+  }
+
   // ブラウザ無し（node からのテスト）ではここで終わる
   global.cafeAdmin = {
     TOKEN_KEY,
@@ -205,6 +306,8 @@
     cleanText,
     describeSlot,
     describeStatus,
+    durationText,
+    queueRows,
     buildMaintenancePayload,
     buildPlanPayload,
     errorText,
@@ -233,6 +336,8 @@
     refresh: byId('admin-refresh'),
     result: byId('admin-result'),
     warnings: byId('admin-warnings'),
+    queueBody: byId('queue-rows'),
+    queueEmpty: byId('queue-empty'),
     maintenanceForm: byId('maintenance-form'),
     maintenanceMessage: byId('maintenance-message'),
     untilMode: byId('maintenance-until-mode'),
@@ -393,6 +498,58 @@
     }
   }
 
+  /** 配信キューを描く（いまの枠から順に、状態・予約内容・残り時間） */
+  function renderQueue(data) {
+    const rows = queueRows(data);
+    ui.queueBody.replaceChildren(
+      ...rows.map((item) => {
+        const row = document.createElement('tr');
+        if (item.current) row.className = 'current-row';
+
+        const slotCell = document.createElement('td');
+        slotCell.className = 'nowrap';
+        slotCell.textContent = item.label;
+        if (item.current) {
+          const tag = document.createElement('span');
+          tag.className = 'muted';
+          tag.textContent = ' ← いま';
+          slotCell.appendChild(tag);
+        }
+        row.appendChild(slotCell);
+
+        const statusCell = document.createElement('td');
+        statusCell.className = 'nowrap';
+        const badge = document.createElement('span');
+        badge.className = `badge${item.tone && item.tone !== 'empty' ? ` ${item.tone}` : ''}`;
+        badge.textContent = item.statusText;
+        statusCell.appendChild(badge);
+        if (typeof item.progress === 'number') {
+          const bar = document.createElement('div');
+          bar.className = 'progress';
+          bar.setAttribute('role', 'img');
+          bar.setAttribute('aria-label', `${item.label} は ${item.progress}% 経過`);
+          const fill = document.createElement('span');
+          fill.style.width = `${item.progress}%`;
+          bar.appendChild(fill);
+          statusCell.appendChild(bar);
+        }
+        row.appendChild(statusCell);
+
+        const planCell = document.createElement('td');
+        planCell.textContent = item.planText || '';
+        row.appendChild(planCell);
+
+        const noteCell = document.createElement('td');
+        noteCell.className = 'nowrap muted';
+        noteCell.textContent = item.note || '';
+        row.appendChild(noteCell);
+
+        return row;
+      })
+    );
+    ui.queueEmpty.hidden = rows.length > 0;
+  }
+
   function renderPlans(data) {
     const plans = data.plans || [];
     ui.planRows.replaceChildren(
@@ -471,6 +628,7 @@
 
     fillSlotSelect(ui.planSlot, data.slots || [], data.nowMs);
     fillSlotSelect(ui.untilSlot, data.slots || [], data.nowMs);
+    renderQueue(data);
     renderPlans(data);
     syncMaintenanceFields();
     syncPlanFields();
@@ -662,6 +820,8 @@
     ui.maintenanceView.textContent = '—';
     ui.messageView.textContent = '—';
     ui.updated.textContent = '—';
+    ui.queueBody.replaceChildren();
+    ui.queueEmpty.hidden = false;
     ui.planRows.replaceChildren();
     ui.plansEmpty.hidden = false;
     ui.planHint.textContent = '';
