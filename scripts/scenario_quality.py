@@ -186,6 +186,38 @@ DEFAULT_READINGS: dict[str, str] = {
     "ははっ": "ハハッ",
     "はは、": "ハハ、",
     "はは。": "ハハ。",
+    # 誤読（2026-12-07 の第 2 回試聴で確認）。「角」をカク、「出た」をシュッタ、
+    # 「同じ人」をドウジジンと読む（「角砂糖」「出発」「同じ」の読みに引っ張られる）。
+    # 「角」単独は「角砂糖（カクザトウ）」「角度（カクド）」と衝突するため固定しない。
+    # 角と分かる形（指示語＋角／曲がり角）だけを置く。長い語から一致するので
+    # 「あそこの角」と「この角」は併記してよい。
+    "あそこの角": "アソコノカド",
+    "この角": "コノカド",
+    "その角": "ソノカド",
+    "あの角": "アノカド",
+    "曲がり角": "マガリカド",
+    "角を曲が": "カドヲマガ",
+    "角を左": "カドヲヒダリ",
+    "角を右": "カドヲミギ",
+    # 「出た」は「飛び出た（トビデタ）」「駆け出た（カケデタ）」でも同じ読みなので
+    # 固定してよい（「出」をシュツと読むのは「出発」「出席」のような漢語だけ）。
+    "出た": "デタ",
+    # 「同じ」の連濁で「人」まで濁る（オナジヒト → ドウジジン）。
+    # 「同じ」単独は正しく読めるので、人まで含めた形だけを固定する。
+    "同じ人たち": "オナジヒトタチ",
+    "同じ人": "オナジヒト",
+    # 誤読（2026-12-08 の継続観察で確認）。「隣の方」をトナリノホウ、「お腹」をオハラ、
+    # 「秋の分」をアキノワカ、「歩こっか」をフコッカ、「入ろっか」をニュウロッカと読む
+    # （「方」＝ホウ、「腹」＝ハラ、「分」＝ワカ、「歩」＝フ、「入」＝ニュウ の漢語読みに
+    # 引っ張られる）。「方」は「〜のほう（方向）」と読むのが正しい場合もあるので、
+    # 人を指すと分かる形（「隣の方」）だけを固定する（「この方向」を壊さないため）。
+    "隣の方": "トナリノカタ",
+    "秋の分": "アキノブン",
+    "お腹": "オナカ",
+    # 「歩こっか」「入ろっか」は促音の口語（「行こっか」と同じ形）。送り仮名まで
+    # 含めた形だけを置く（「歩こう」「入ろう」は正しく読めるので固定しない）。
+    "歩こっか": "アルコッカ",
+    "入ろっか": "ハイロッカ",
 }
 
 READINGS_LIMIT = 500
@@ -306,6 +338,21 @@ OUTSIDE_SCENE_TERMS: tuple[str, ...] = (
     "駅まで",
     "駅前",
     "夜風",
+)
+
+# 店内の枠に出てはいけない「屋外の情景」（聞き手は店内の席にいる）。
+# 実測（2026-12-07 の第 2 回試聴）は店内の会話なのに「信号が変わった」が同じ会話に
+# 2 回出た。`OUTSIDE_SCENE_TERMS` は退店後の描写を見るが、こちらは**店内の枠**で
+# 屋外の景色・音を持ち込んでいないかを見る（`validate_meta.py` が警告に使う）。
+OUTDOOR_SCENE_TERMS: tuple[str, ...] = (
+    "信号",
+    "横断歩道",
+    "交差点",
+    "クラクション",
+    "車道",
+    "歩道",
+    "踏切",
+    "道路の向こう",
 )
 
 # 実際には流していない BGM・店内音楽を話題にしない（鳴っている音と食い違う）
@@ -698,6 +745,21 @@ _DUP_PUNCT_RE = re.compile(r"[、，,]{2,}|[。．.]{2,}|[、，,][。．.]")
 # 助詞の重複。日本語として成立しない組み合わせだけ（「のの字」「ととのう」のような
 # 実在する語を巻き込まないよう、の・と・は・も・や・か は見ない）。
 _PARTICLE_DUP_RE = re.compile(r"(をを|がが|にに|でで|へへ)")
+# 文法の崩れ（2026-12-08 の聞き取りレビュー）。形態素解析を使わず、
+# **言い間違いだと分かる形**だけを拾う（話し言葉の省略・方言は対象外）。
+#   - 「気のせいかもしれないだけど」: 接続の重なり（正しくは「かもしれないけど」）
+#   - 「ペースが忘れた」: 無生物を「が」で受ける助詞の誤り（正しくは「ペースを忘れた」）
+# 「〜ただけど」は方言として使う人がいるため、`だけど` 単独では拾わない
+# （直前が ない／でしょう／だろう／ます のときだけ）。
+_GRAMMAR_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(ない|でしょう|だろう|ます)だけど"), "だけど"),
+    (
+        re.compile(
+            r"(ペース|財布|傘|約束|時間|名前|鍵|スマホ|携帯|定期|切符|チケット|本|資料|メモ)が忘れ"
+        ),
+        "が忘れ",
+    ),
+)
 _BRACKET_PAIRS = (("「", "」"), ("『", "』"), ("（", "）"), ("(", ")"))
 _TERMINAL_PUNCT = "、，,"
 
@@ -710,6 +772,7 @@ def proofread_issues(text: object) -> list[dict[str, str]]:
     - `trailing_comma`: 文末が読点（「〜です、」）
     - `brackets`: 括弧の開閉が合っていない
     - `particle`: 助詞の重複（「をを」「がが」「にに」「でで」「へへ」）
+    - `grammar`: 接続の重なり（「ないだけど」）・無生物の「が忘れ」
     """
     body = str(text or "")
     findings: list[dict[str, str]] = []
@@ -734,6 +797,10 @@ def proofread_issues(text: object) -> list[dict[str, str]]:
             break
     for match in _PARTICLE_DUP_RE.finditer(body):
         findings.append({"kind": "particle", "sample": match.group(0)})
+    for pattern, sample in _GRAMMAR_PATTERNS:
+        match = pattern.search(body)
+        if match:
+            findings.append({"kind": "grammar", "sample": sample})
     return findings
 
 
@@ -917,10 +984,189 @@ def exit_resume_findings(
     return found
 
 
+# ---------------------------------------------------------------
+# 「帰る宣言」のあと、退店せずに会話が続く（引き延ばし）
+# ---------------------------------------------------------------
+# 実測（2026-12-07 の第 2 回試聴）は「テーブルを離れる準備を始めた」あとに
+# 15 分以上話し続け、「店を出る」と言いながら出ない枠があった。着地しかけた
+# 会話を巻き戻すと、聞き手には「終わらない一人語り」に聞こえる。
+# `FAREWELL_TERMS` は別れの挨拶（退店の直前）を見るが、こちらは**退店の予告**の
+# あとにドアの音が来ないまま続く長さを見る（generate.py / validate_meta.py が共有）。
+EXIT_ANNOUNCE_TERMS: tuple[str, ...] = (
+    "お会計",
+    "帰りましょう",
+    "帰ろうか",
+    "そろそろ行こう",
+    "出ようか",
+    "帰ります",
+    "そろそろ出",
+    "出る準備",
+    "帰る準備",
+    "立ち上がろう",
+)
+# 予告のあと退店までの行数と秒数の両方がこれを超えたら「引き延ばし」とみなす
+# （片方だけだと相槌や長い 1 行で誤検知する）。
+EXIT_LINGER_MAX_LINES = 6
+EXIT_LINGER_MAX_SEC = 120.0
+EXIT_LINGER_MERGE_SEC = 60.0  # 近い予告（「お会計」「じゃあ行こう」）は 1 回と数える
+
+
+def exit_linger_findings(
+    lines: list[dict], se: list[dict], duration: float
+) -> list[dict[str, object]]:
+    """「そろそろ出よう」のあと退店せずに会話が続く箇所を返す。
+
+    戻り値は `[{"t", "term", "lines", "sec"}]`（早い順）。`t` は予告の時刻、
+    `lines` は予告から退店（ドアの音）までの行数、`sec` はその経過秒数。
+    ドアの音が来ないまま枠が終わる場合は枠の終わりまでを測る。
+    """
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    if not rows:
+        return []
+    span = max(1.0, to_sec(duration) or 3600.0)
+    doors = sorted(
+        to_sec(item.get("t"))
+        for item in (se or [])
+        if isinstance(item, dict) and str(item.get("sound") or "") in EXIT_DOOR_SFX
+    )
+    found: list[dict[str, object]] = []
+    last_t = -1e9
+    for line in rows:
+        text = str(line.get("text") or "")
+        if not text or is_pause_text(text):
+            continue
+        term = next((word for word in EXIT_ANNOUNCE_TERMS if word in text), "")
+        if not term:
+            continue
+        announce_t = to_sec(line.get("t"))
+        if announce_t - last_t < EXIT_LINGER_MERGE_SEC:
+            continue
+        exit_t = next((door for door in doors if door > announce_t), span)
+        after = [item for item in rows if announce_t < to_sec(item.get("t")) < exit_t]
+        line_count = len(after)
+        elapsed = max(0.0, exit_t - announce_t)
+        if line_count < EXIT_LINGER_MAX_LINES or elapsed < EXIT_LINGER_MAX_SEC:
+            continue
+        last_t = announce_t
+        found.append(
+            {
+                "t": round(announce_t, 1),
+                "term": term,
+                "lines": line_count,
+                "sec": round(elapsed, 1),
+            }
+        )
+    return found
+
+
+def outdoor_scene_findings(lines: list[dict], limit: int = 4) -> list[dict[str, object]]:
+    """店内の枠に屋外の情景（信号・横断歩道など）が出ていないか。
+
+    戻り値は `[{"t", "term"}]`（早い順・`limit` 件まで）。電話（屋外）の枠では
+    使わない（呼び出し側が `phone` を見て分岐する）。
+    """
+    found: list[dict[str, object]] = []
+    for line in sorted(
+        (item for item in (lines or []) if isinstance(item, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    ):
+        text = str(line.get("text") or "")
+        if not text or is_pause_text(text):
+            continue
+        term = next((word for word in OUTDOOR_SCENE_TERMS if word in text), "")
+        if not term:
+            continue
+        found.append({"t": round(to_sec(line.get("t")), 1), "term": term})
+        if len(found) >= limit:
+            break
+    return found
+
+
 
 # ---------------------------------------------------------------
-# 同じ話題を引き延ばしていないか（内容語の偏り）
+# 席の組の入れ替わり（唐突な交代）
 # ---------------------------------------------------------------
+# 実測（2026-12-08 の継続観察）は `present` が入れ替わる直前に同じやり取りが
+# ループし、交代の音も挨拶も無いまま別の組の会話が始まった（「唐突」）。
+# 人が増える／減るときは、その前後に**動作の音**を要求する。
+GROUP_SWAP_SFX_WINDOW_SEC = 30.0  # 交代の行の何秒前まで音を探すか
+GROUP_SWAP_SFX_GRACE_SEC = 10.0  # 交代の行の直後に鳴る音も許す
+ENTRY_SFX: tuple[str, ...] = ("door_bell", "door_open")
+CHANGE_SFX: tuple[str, ...] = ("door_bell", "door_open", "chair_pull", "footsteps")
+
+
+def group_swap_findings(
+    lines: list[dict], se: list[dict], limit: int = 4
+) -> list[dict[str, object]]:
+    """`present` が増減するのに動作の音が無い箇所を返す（唐突な入れ替わり）。
+
+    戻り値は `[{"t", "added", "removed", "swap", "sfx"}]`（早い順・`limit` 件まで）。
+    `added` / `removed` は増減した人数、`swap` は共通のメンバーが居ない全員入れ替え、
+    `sfx` は窓の中で見つかった音（無ければ空文字）。全員入れ替えのときは
+    椅子だけでは「別の組が来た」と分からないので入店の音（`ENTRY_SFX`）を要求する。
+    """
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    if not rows:
+        return []
+    effects = [
+        (to_sec(item.get("t")), str(item.get("sound") or ""))
+        for item in (se or [])
+        if isinstance(item, dict)
+    ]
+
+    def sounds_between(start: float, end: float, names: tuple[str, ...]) -> str:
+        for at, name in effects:
+            if name in names and start <= at <= end:
+                return name
+        return ""
+
+    found: list[dict[str, object]] = []
+    previous: set[str] | None = None
+    for line in rows:
+        present = line.get("present")
+        if not isinstance(present, list) or not present:
+            continue
+        current = {str(item) for item in present if isinstance(item, str) and item}
+        if not current:
+            continue
+        if previous is None:
+            previous = current
+            continue
+        added = current - previous
+        removed = previous - current
+        # 全員入れ替え（前の組と共通のメンバーが居ない）は入店の音を要求する
+        swap = bool(added and removed and not (current & previous))
+        previous = current
+        if not added and not removed:
+            continue
+        at = to_sec(line.get("t"))
+        names = ENTRY_SFX if swap else CHANGE_SFX
+        hit = sounds_between(
+            at - GROUP_SWAP_SFX_WINDOW_SEC, at + GROUP_SWAP_SFX_GRACE_SEC, names
+        )
+        if hit:
+            continue
+        found.append(
+            {
+                "t": round(at, 1),
+                "added": len(added),
+                "removed": len(removed),
+                "swap": swap,
+                "sfx": hit,
+            }
+        )
+        if len(found) >= limit:
+            break
+    return found
+
+
+
 # 「同じグループが同じ話題を続けている」という指摘は、語の偏りとして現れる。
 # 実測（2026-12-07T14:00 の 640 行）は 15 分窓で「アルバム」6 行・「ページ」5 行が
 # 最大だったため、しきい値は 8 行（窓の 5% 前後）に置く。誤検知で枠を落とさないよう
@@ -1123,9 +1369,11 @@ TOPIC_SWITCH_TERMS: tuple[str, ...] = (
     "ところで",
 )
 TOPIC_SWITCH_PER_HOUR_MAX = 8
-# 行間（無言）の上限。generate.py の LONG_GAP_WARN_SEC と同じ 30 秒。
-# 実測の 10:00 枠は 39 行が約 94 秒間隔で、1 時間の半分以上が無音だった。
-LINE_GAP_WARN_SEC = 30.0
+# 行間（無言）の上限。generate.py の `GAP_SEC_MAX` と同じ 8 秒
+# （`lay_out_timeline()` が役割ごとに配る間の上限。実測 10:00 枠は 39 行が約 94 秒
+# 間隔で 1 時間の半分以上が無音だった。旧既定の 30 秒では「放送が止まった」帯を
+# 見逃すため、役割配分に合わせて 8 秒へ下げた）。
+LINE_GAP_WARN_SEC = 8.0
 # これ以上の無言は環境音では持たない（ショートエピソードを入れる）。
 # 20〜120 秒は generate.py が隙間へ店内の気配（role: ambience）を置いて埋める。
 SHORT_EPISODE_GAP_SEC = 120.0

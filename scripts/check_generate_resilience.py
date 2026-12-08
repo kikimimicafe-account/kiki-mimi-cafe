@@ -5,6 +5,13 @@
   - 検証を通った薄い meta を、次の試行の契約エラーで捨てない
   - 契約エラーの本文を出さず、種類別の件数だけログに残す
   - 分割生成した範囲の相対秒を絶対秒へ直す
+
+2026-12-08T10:00 の失敗（503 の代替モデルで読み取りタイムアウト → 生の TimeoutError が
+`main()` をすり抜け、D1 も Discord も更新されずに run が落ちた）から追加した:
+  - タイムアウト・接続断を `ApiError`（599 / 598）に寄せる
+  - 応答なしは同じモデルで粘らず、代替モデルへ 1 回ずつ回す
+  - 生成フェーズ全体の予算（`GEMINI_BUDGET_SEC`）を超えたら待たずに失敗させる
+  - 想定外の例外でも枠を failed にし、通知に理由を出す（`handle_failure`）
 """
 
 from __future__ import annotations
@@ -343,6 +350,153 @@ def main() -> int:
             generate.os.environ["GEMINI_MODEL_FALLBACKS"] = env_backup
         generate._MODEL_SWITCHES.clear()
 
+    # 応答が返らない（読み取りタイムアウト・接続断）は `ApiError` に寄せる。
+    # 生の TimeoutError のままだと GenerateError 系の except をすり抜け、D1 も Discord も
+    # 更新されないまま run が落ちた（2026-12-08T10:00。15 分 49 秒で枠ごと失敗）。
+    original_urlopen = generate.urllib.request.urlopen
+
+    def stub_urlopen(exc: BaseException):
+        def _open(*_args, **_kwargs):
+            raise exc
+
+        return _open
+
+    for label, exc, expected in (
+        ("read timeout", TimeoutError("The read operation timed out"), generate.HTTP_STATUS_TIMEOUT),
+        (
+            "connect timeout",
+            generate.urllib.error.URLError(TimeoutError("timed out")),
+            generate.HTTP_STATUS_TIMEOUT,
+        ),
+        ("connection reset", ConnectionResetError("reset by peer"), generate.HTTP_STATUS_NETWORK),
+    ):
+        try:
+            generate.urllib.request.urlopen = stub_urlopen(exc)  # type: ignore[assignment]
+            status = "none"
+            try:
+                generate.http_json("https://example.test/models/x:generateContent", timeout=1.0)
+            except generate.ApiError as err:
+                status = err.status
+        finally:
+            generate.urllib.request.urlopen = original_urlopen  # type: ignore[assignment]
+        check(f"{label} is ApiError", status, expected)
+
+    # 応答なしは同じモデルで粘らない（900 秒 × 3 回の待ちで枠を落とさない）。
+    original_http = generate.http_json
+    original_sleep = generate.time.sleep
+    stall_calls: list[int] = []
+
+    def stall_http(*_args, **_kwargs) -> dict:
+        stall_calls.append(1)
+        raise generate.ApiError(generate.HTTP_STATUS_TIMEOUT, "応答が 300 秒返りませんでした")
+
+    try:
+        generate.http_json = stall_http  # type: ignore[assignment]
+        generate.time.sleep = lambda _seconds: None  # type: ignore[assignment]
+        stall_code = "none"
+        try:
+            generate.call_gemini("prompt", "model", "key")
+        except generate.GenerateError as err:
+            stall_code = err.code
+    finally:
+        generate.http_json = original_http  # type: ignore[assignment]
+        generate.time.sleep = original_sleep  # type: ignore[assignment]
+    check("timeout code", stall_code, "gemini_timeout")
+    check("timeout not retried on same model", len(stall_calls), 1)
+
+    # 応答なしでも代替モデルへ回れば枠は作れる
+    env_backup = generate.os.environ.get("GEMINI_MODEL_FALLBACKS")
+    generate.os.environ["GEMINI_MODEL_FALLBACKS"] = "model-b"
+    generate._MODEL_SWITCHES.clear()
+    stall_seen: list[str] = []
+
+    def stall_then_ok(url: str, **_kwargs) -> dict:
+        name = url.split("/models/")[1].split(":")[0]
+        stall_seen.append(name)
+        if name == "model-a":
+            raise generate.ApiError(generate.HTTP_STATUS_TIMEOUT, "応答なし")
+        return {"candidates": [{"content": {"parts": [{"text": '{"lines": []}'}]}}]}
+
+    try:
+        generate.http_json = stall_then_ok  # type: ignore[assignment]
+        generate.time.sleep = lambda _seconds: None  # type: ignore[assignment]
+        _data, stall_used = generate.call_gemini_any("prompt", "model-a", "key")
+    finally:
+        generate.http_json = original_http  # type: ignore[assignment]
+        generate.time.sleep = original_sleep  # type: ignore[assignment]
+        if env_backup is None:
+            generate.os.environ.pop("GEMINI_MODEL_FALLBACKS", None)
+        else:
+            generate.os.environ["GEMINI_MODEL_FALLBACKS"] = env_backup
+        generate._MODEL_SWITCHES.clear()
+    check("timeout falls back to next model", stall_used, "model-b")
+    check("timeout tries each model once", stall_seen, ["model-a", "model-b"])
+
+    # 生成フェーズの予算を超えたら、待たずに gemini_timeout で落とす（:25 の再試行に回す）
+    original_monotonic = generate.time.monotonic
+    clock = [1000.0]
+    budget_calls: list[int] = []
+
+    def budget_http(*_args, **_kwargs) -> dict:
+        budget_calls.append(1)
+        return {"candidates": [{"content": {"parts": [{"text": '{"lines": []}'}]}}]}
+
+    try:
+        generate.time.monotonic = lambda: clock[0]  # type: ignore[assignment]
+        generate.http_json = budget_http  # type: ignore[assignment]
+        generate.time.sleep = lambda _seconds: None  # type: ignore[assignment]
+        generate.start_gemini_budget(60.0)
+        left_at_start = generate.gemini_budget_left()
+        clock[0] += 61.0
+        budget_code = "none"
+        try:
+            generate.call_gemini("prompt", "model", "key")
+        except generate.GenerateError as err:
+            budget_code = err.code
+    finally:
+        generate.time.monotonic = original_monotonic  # type: ignore[assignment]
+        generate.http_json = original_http  # type: ignore[assignment]
+        generate.time.sleep = original_sleep  # type: ignore[assignment]
+        generate.reset_gemini_budget()
+    check("budget counts down", 0 < (left_at_start or 0) <= 60, True)
+    check("budget exhausted code", budget_code, "gemini_timeout")
+    check("budget exhausted sends nothing", len(budget_calls), 0)
+    check("budget reset", generate.gemini_budget_left(), None)
+
+    # 想定外の例外でも枠を failed にして終わる（main の except Exception が使う経路）
+    class FakeApi:
+        def __init__(self) -> None:
+            self.posts: list[tuple[str, dict]] = []
+
+        def post(self, endpoint: str, payload: dict, timeout: float = 60.0) -> dict:
+            self.posts.append((endpoint, payload))
+            return {"ok": True}
+
+    fake_api = FakeApi()
+    fail_args = generate.parse_args([])
+    fail_args.no_notify = True
+    fail_code = generate.handle_failure(
+        fail_args,
+        fake_api,  # type: ignore[arg-type]
+        "2026-12-08T10:00",
+        generate.GenerateError("unexpected_error", "TimeoutError: The read operation timed out"),
+    )
+    check("unexpected failure exit", fail_code, 1)
+    check(
+        "unexpected failure marks slot",
+        (fake_api.posts[0][0], fake_api.posts[0][1].get("status")),
+        ("complete-slot", "failed"),
+    )
+    unexpected_alert = generate.build_alert_message(
+        "2026-12-08T10:00",
+        generate.GenerateError("unexpected_error", "TimeoutError: read timed out"),
+        "error",
+        False,
+        "",
+    )
+    check("unexpected alert shows reason", "想定外のエラー" in unexpected_alert, True)
+    check("unexpected alert hides traceback", "Traceback" in unexpected_alert, False)
+
     # 「ほぼ無音の枠」の判定（60 分枠の目安は 600 行、しきい値は 300 行）
     check("thin 28 lines", generate.is_thin_script(28, 3600), True)
     check("thin 117 lines", generate.is_thin_script(117, 3600), True)
@@ -372,6 +526,36 @@ def main() -> int:
         "",
     )
     check("alert hides raw json", "truncated" in plain, False)
+
+    # 誤読の自動フィードバック（合成したカナ列と辞書の照合）。
+    # `/audio_query` の応答をそのまま渡すので、VOICEVOX は呼ばない。
+    misread_query = {
+        "accent_phrases": [
+            {"moras": [{"text": char} for char in "アソコノカクヲマガルト"]},
+        ]
+    }
+    findings = generate.readings_audit_findings(
+        [{"t": 10.0, "speaker_id": "a", "text": "あそこの角を曲がると"}],
+        {"あそこの角を曲がると": misread_query},
+        {"あそこの角": "アソコノカド"},
+    )
+    check("readings audit catches pin miss", [item.word for item in findings], ["あそこの角"])
+    check(
+        "readings audit ignores correct kana",
+        generate.readings_audit_findings(
+            [{"t": 10.0, "speaker_id": "a", "text": "あそこの角を曲がると"}],
+            {
+                "あそこの角を曲がると": {
+                    "accent_phrases": [
+                        {"moras": [{"text": char} for char in "アソコノカドヲマガルト"]},
+                    ]
+                }
+            },
+            {"あそこの角": "アソコノカド"},
+        ),
+        [],
+    )
+    check("readings audit without queries", generate.readings_audit_findings([], {}, {}), [])
 
     if failed:
         print(f"結果: NG（{failed} 件）")

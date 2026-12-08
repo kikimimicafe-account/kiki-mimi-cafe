@@ -262,10 +262,11 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
 | 店内 BGM を話題にしている | 「店内のBGM」「有線」「音楽が流れ」など（実際には流していない） |
 | 括弧書きが残っている | `（ドアが開く）` や `積読（つんどく）` のような演出・読み（TTS がそのまま読む） |
 | 動作に合わない効果音 | 手書き・メモに `typing`、スマホに `typing` など。**音源が無い動作は効果音を置かない（無音）**。ある音に当てはまれば差し替え（スマホ → `phone_tap`） |
-| 誤字脱字の疑い | 同じ語の二重（「今日は今日は」）・句読点の連続（「、、」「。。」）・文末の読点・括弧の開閉不一致・助詞の重複（「をを」）。畳語（いろいろ・ますます）は拾わない |
+| 誤字脱字の疑い | 同じ語の二重（「今日は今日は」）・句読点の連続（「、、」「。。」）・文末の読点・括弧の開閉不一致・助詞の重複（「をを」）。**文法の崩れ**（「かもしれないだけど」＝接続の重なり、「ペースが忘れた」＝無生物を「が」で受ける）も拾う。畳語（いろいろ・ますます）と話し言葉の省略は拾わない |
 | 同じ語の繰り返し | 15 分の窓で同じ内容語（漢字・カタカナ）が 8 行以上、または枠全体で 20 行以上かつ内容語を含む行の 6% 以上（同じ話題を引き延ばしている） |
 | 枠の終わりを「……」で埋めている | 最後の 90 秒に「……」だけの行がある／末尾が「……。」（残り時間を記号で埋めない） |
 | 退店した組が会話を再開 | ドア音の前後に別れの挨拶があり、`present` の顔ぶれが変わらないまま会話が続く（同じ枠で再入店させない） |
+| 人が入れ替わるのに音が無い | `present` が増減する行の前後 30 秒に動作の音（入店は `door_bell`/`door_open`、退席は `chair_pull`）が無い。**組が丸ごと入れ替わるときは入店の音だけ**を認める（椅子だけでは別の組だと分からない）。ログは件数と `t` だけ |
 | 「……」が多い | 記号だけの行が 1 時間 10 行超、または 2 行以上連続（「……」だけの行は**音声合成せず無音**を置く） |
 | 同じ一文の繰り返し | 記号を除いて同じ台詞が 3 回以上（別れの挨拶ループ。生成ログは回数と `t` だけ・日次レポートは 12 文字までの抜粋付き） |
 | 別れの挨拶の使い回し | 「お疲れ様」「おやすみなさい」「失礼します」などが同じ挨拶で 4 回超、または 1 時間あたり合計 10 回超（`おやすみなさい` ⊃ `おやすみ` は長い方だけで数える） |
@@ -309,6 +310,11 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
   **音声合成せず無音**として置く（読む中身が無いまま尺だけ食わない）。
   行間は「前の行の発話が終わってから平均 3 秒（2.6〜4 秒）」を指示し、並べ直しでも
   2.6 秒の下限を置く（試聴で「普通〜食い気味」と感じたため）。
+- **【日本語（話し言葉でも崩さない）】** 接続は「だけど」か「けど」の片方だけ
+  （「かもしれないだけど」を書かせない）／無生物を「が」で受けない
+  （「ペースが忘れた」→「ペースを忘れちゃって」）／助詞を落としたまま文を続けない。
+  守られなかった行は生成後の校正パス（`proofread_meta()`）が `grammar` 種別として直し、
+  `validate_meta.py` も同じ判定を警告する（2026-12-08 の聞き取りで実際に出た崩れ）。
 - **【聞き耳の心理（方向性）】** 聞き手は店内の別の席で、会話に参加せず返事も求められない。
   「自分宛てではない気楽さ」、断片から情景を想像する余白、誰かがそばにいる薄い繋がりを
   壊さない。大きな事件・強いオチ・複雑な伏線・情報量の多い講義は作らない。
@@ -316,6 +322,9 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
 - **【人数（`lines[].present`）】** 人数は固定しない。全員を必ず登場させなくてよく、
   途中参加・途中退席も可。`present` は「人数が変わった最初の行」だけに入れ、
   省略時は前の行と同じ扱いにする（最大 4 名）。画面の「n 人」もこの値で更新する。
+  プレイヤーは人数を**保持**するので、`present` の無い行（効果音など）で元の人数に戻らない。
+  **組を丸ごと入れ替えるのは 1 枠に 1 回まで**。入れ替える前に同じやり取りをループさせず、
+  新しい組は到着（入店の音 → 着席 → 注文か挨拶）から始める。
 - **【退店は最後に 1 回だけ】** 舞台は店内の同じ席。15 分ごとの場面転換で店を出させず、
   話題の切り替えも同じ席のまま続ける。切り替えの入り方は毎回変えさせ（相手の発言を受ける／
   効果音に反応する／目の前の物に触る／小さな出来事を挟む）、「そういえば」で入るのは
@@ -331,6 +340,10 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
   15 分に 1 回まで、`sceneNote` に季節語を入れなくてよい。冬の「温かい飲み物」などに
   話題が寄ると `[WARN] season_terms=.../h` を出す。
 - **【効果音の置き方】** 動作に紐づける／鳴った直後に反応する／退場の音のあとに新話題を出さない。
+  **人が増減する行（`present` を変える最初の行）の前後 30 秒には動作の音を置く**
+  （加わる → `door_bell` / `door_open`、抜ける → `chair_pull`。組が丸ごと入れ替わるときは
+  入店の音。音が無いと「唐突に人が入れ替わった」ように聞こえる。生成ログは
+  `[WARN] group_swap=...`、`validate_meta.py` も同じ判定を警告する）。
   セリフで音を話題にしたら、その台詞の**直前か同時**に鳴らす（「ベルが鳴ったね」の数秒後に
   ベルを鳴らさない。生成後に `align_sfx_cues()` が同じ音を 0.6 秒前へ寄せる）。
   店内 BGM・有線は**話題にしない**（実際には流していない）。
@@ -394,7 +407,7 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
 漢字の読み違い（「珈琲」「焙煎」「淹れる」など）は、**字幕の文字をひらがなにせず**、
 TTS へ渡す文字だけを置き換えて直します。字幕・台本（`meta`）は漢字のままです。
 
-- 既定の辞書は `scripts/scenario_quality.py` の `DEFAULT_READINGS`（約140語。
+- 既定の辞書は `scripts/scenario_quality.py` の `DEFAULT_READINGS`（約150語。
   店・コーヒー・季節・日常の読み違いやすい語）。値はカタカナ（ひらがなも自動変換）。
 - 運用中に足したいときは D1 `system_configs.tts_readings` に JSON を入れます
   （既定より優先。1 文字キー・カタカナ以外の値は無視＝誤爆防止）。
@@ -418,11 +431,23 @@ npx wrangler d1 execute kiki-mimi --remote --command \
   2026-12-07 の試聴では `得した`（エシタ→トクシタ）・`歩き出そう`（アルキデソウ→アルキダソウ）・
   `空いて`（アイテ→スイテ）を追加しました。`得` 1 文字（`得る`＝エル）と `開いて`（ドア）は
   読みが違うので登録せず、送り仮名・漢字まで含めた形だけを固定します。
+  2026-12-08 の聞き取りでは `隣の方`（トナリノホウ→トナリノカタ）・`お腹`（オハラ→オナカ）・
+  `秋の分`（アキノワカ→アキノブン）・`歩こっか`（フコッカ→アルコッカ）・
+  `入ろっか`（ニュウロッカ→ハイロッカ）を追加しました。`方` は「この方向（ホウ）」のように
+  方向の意味で読むのが正しい場合があるため、人を指すと分かる `隣の方` だけを固定します
+  （`この方` を登録すると `この方向` まで `コノカタ向` に壊れる）。
+  同じ理由で `歩こう`・`入ろう` は正しく読めるので登録しません（促音の口語だけを固定）。
   同じ日の継続観察では `気取りすぎ`（ケドリスギ→キドリスギ）と笑いの `はは、`（ワワ→ハハ）を
   追加しました。`気取り` だけを置くと「空気取り入れ」「湿気取り」まで壊れるので、よく出る形
   （`気取りすぎ`/`気取り屋`/`お気取り`/`気取りのない`/`気取る`/`気取った`/`気取って`/`気取ら`）だけを
   固定します。`はは` も助詞の「は」＋語頭の「は」（「母は話す」）を巻き込まないよう、`あはは`/
   `ははは`/`ははっ`/`はは、`/`はは。` の形だけを登録します（`check:quality` が両方を担保）。
+  2026-12-07 の第 2 回試聴では `角`（カク→カド）・`出た`（シュッタ→デタ）・
+  `同じ人`（ドウジジン→オナジヒト）を追加しました。`角` 1 文字は `角砂糖`（カクザトウ）・
+  `角度`（カクド）と衝突するため登録せず、`あそこの角`/`この角`/`その角`/`あの角`/
+  `曲がり角`/`角を曲が`/`角を左`/`角を右` の形だけを固定します。`出た` は
+  `飛び出た`（トビデタ）・`駆け出た`（カケデタ）でも同じ読みなので 2 文字のまま登録できます。
+  `同じ人` は連濁で人まで濁るため、`同じ人たち`/`同じ人` の形を置きます。
 - `--rebuild`（音声の復元）でも同じ辞書を使います（`/internal/slot-script` が
   `tts_readings` を返す）。
 - 辞書を変えると TTS のキャッシュキーも変わるため、古い音声は再利用されません。
@@ -433,6 +458,18 @@ npx wrangler d1 execute kiki-mimi --remote --command \
 出力音声を音声認識で聞き直すのではなく、**VOICEVOX が合成に使う
 `audio_query` のモーラ列**（`accent_phrases[].moras[].text`）を、台本の読みと
 照合します。音声そのものより確実で、追加の音声認識モデルも要りません。
+
+**生成直後にも自動で照合します**（`scripts/generate.py` の `readings_audit_findings`）。
+TTS が `/audio_query` から受け取ったカナ列をそのまま使うので、監査のためだけに
+VOICEVOX を叩き直しません（通信ゼロ）。候補があればログに件数だけ出し、語・期待読み・
+実際のカナを Discord（`DISCORD_WEBHOOK_SCENARIO`）へ送ります。セリフ本文は出しません。
+辞書への自動登録は行いません（**耳で確認した語だけ**を足す方針）。
+
+- 辞書の語が正しく読めたか（`kind=dictionary`）は常に照合します。
+- 辞書に無い語の候補出しには **SudachiPy** を使います（任意依存）。毎時生成の
+  ワークフローは `sudachipy` / `sudachidict_core` を `continue-on-error` で入れるため、
+  入らない環境では辞書の語だけを監査します（生成は止まりません）。
+  `python -m pip install sudachipy sudachidict_core` で手元でも有効になります。
 
 ```bash
 # 1 枠ぶんの候補を .tmp/readings/{slot}.json / .md に出す
@@ -690,6 +727,7 @@ npm run dev     # http://localhost:8788
 | `npm run config:sync` | `.env` の `D1_DATABASE_ID` / `D1_DATABASE_NAME` を差し込んで `wrangler.toml` を生成（`npm run dev` などの前に自動実行される） |
 | `npm run config:check` | 生成物が最新かを検査（0=最新 / 1=要再生成） |
 | `npm run pages:deploy:*` / `db:*:remote` | `--require-id` 付きで生成するため、ID 未設定なら**その場で停止**（誤デプロイ防止） |
+| `npm run check:deploy` | 配信後の確認。`/` がプレイヤー・`/admin` が運用コンソール・`/admin` の `no-store` / `noindex`・`/internal/admin` が 401・**配信中の `js/*.js` が手元と同じ**（HTML の `?v=` を全部拾って内容ハッシュを照合）を GET だけで見る。`.env` を自動で読むので、`INTERNAL_TOKEN` があれば API 通し確認、`CLOUDFLARE_API_TOKEN` があれば **Pages 権限（＝次にデプロイできるか）** まで判定。`--base` でローカルやプレビュー |
 
 - `npx wrangler d1 execute kiki-mimi --remote ...` のように **データベース名で解決**されるため、D1 の参照・更新に `database_id` は不要です。
 - `database_id` が要るのは **Pages へのデプロイ（本番の D1 バインディング）だけ**。`wrangler.toml` は `.gitignore` 済みなので、生成してもコミットされません。
@@ -718,7 +756,7 @@ npm run dev     # http://localhost:8788
 | `INTERNAL_TOKEN` | Pages の同名 Secret と同じ値（`openssl rand -hex 32`）。`/internal/next-slot-config` の認証に使う |
 | `GEMINI_API_KEY` | 脚本生成（Google AI Studio の無料枠キー） |
 | `CLOUDFLARE_ACCOUNT_ID` | R2 へのアップロード（`wrangler r2 object put`）用 |
-| `CLOUDFLARE_API_TOKEN` | 同上。権限は **Account → Workers R2 Storage:Edit** のみで足りる（Pages も Actions からデプロイするなら **Cloudflare Pages:Edit** を追加） |
+| `CLOUDFLARE_API_TOKEN` | 同上。権限は **Account → Workers R2 Storage:Edit** のみで足りる（**Pages へデプロイするなら `Cloudflare Pages:Edit` も必須**。無いと `wrangler pages deploy` が `Authentication error [code: 10000]` で止まる） |
 | `DISCORD_WEBHOOK_ALERT` | 任意。停止・失敗の通知先（`https://discord.com/api/webhooks/...`）。未設定なら通知しない |
 | `DISCORD_WEBHOOK_SCENARIO` | 任意。生成された場面・話題の記録先／日次シナリオレポート（.txt 添付）の送信先。未設定なら `DISCORD_WEBHOOK_ALERT` へ送る |
 
@@ -728,10 +766,13 @@ npm run dev     # http://localhost:8788
 | --- | --- | --- |
 | `SITE_BASE_URL` | （必須） | 例 `https://kikimimi.pages.dev`。`/internal/*` の呼び出し先 |
 | `VOICEVOX_ENGINE_URL` | `http://127.0.0.1:50021` | VOICEVOX ENGINE の接続先。既定はジョブ内サービスコンテナ（＝GitHub のランナー上で起動）。常時起動のサーバーに置く場合はその URL を設定（下記「VOICEVOX ENGINE の置き場所」） |
-| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | 使用モデル。404（提供終了）・503（高需要 = `UNAVAILABLE`）・429 の場合は `gemini-3.1-flash-lite` → `gemini-flash-lite-latest` 等へ自動フォールバック（生成中も切替） |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | 使用モデル。404（提供終了）・503（高需要 = `UNAVAILABLE`）・429・応答なし（タイムアウト）の場合は `gemini-3.1-flash-lite` → `gemini-flash-lite-latest` 等へ自動フォールバック（生成中も切替） |
+| `GEMINI_TIMEOUT_SEC` | `300` | 1 リクエストの待ち時間（秒・下限 30）。応答が返らないときは同じモデルで粘らず、すぐ代替モデルへ回す |
+| `GEMINI_BUDGET_SEC` | `1200` | 生成フェーズ全体の予算（秒・0 以下で無制限）。超えたら `gemini_timeout` で failed にし、:25 の再試行に回す（TTS 30 分と合わせて 60 分のジョブに収める） |
 | `R2_BUCKET` | `kikimimi-media` | アップロード先バケット名 |
 
 - 生成バッチは `.github/workflows/hourly-generate.yml`（毎時10分 UTC・25分は取りこぼし再試行 / `workflow_dispatch` で任意枠も可）。`ffmpeg` はジョブ内で自動インストールし、`--self-check` が VOICEVOX 起動前に ffmpeg・認証・UA・Gemini をまとめて検証します。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` あり）。
+- Gemini の応答が返らない（読み取りタイムアウト・接続断）ときは、待ち続けずに `gemini_timeout` / `gemini_network` として代替モデルへ回し、それでも駄目なら **`complete-slot(failed)` と Discord 通知を必ず出して** 次の実行（:25）に渡します（2026-12-08 の `#67` は生の `TimeoutError` が `main()` をすり抜け、15 分 49 秒待ったうえで failed 記録も通知も残しませんでした）。待ち時間は `GEMINI_TIMEOUT_SEC`、生成フェーズ全体は `GEMINI_BUDGET_SEC` で調整できます。
 - 台本のレビュー用に `.github/workflows/daily-scenario.yml`（毎日 00:10 JST / `workflow_dispatch` で任意期間）があります。下記「シナリオの日次レポート」を参照してください。
 - 実行ログには `slot` と `status` のみを出し、プロンプト・人格・案件内容は出力しません。Discord 通知も同じ方針（枠・状態・件数・`sceneNote` まで）。
 - `wrangler.toml` は `.env` から生成します（`npm run config:sync`）。R2 のバケット名を変えるときは `wrangler.toml.example` を編集してください（`database_name` / `database_id` は生成時に `.env` で上書きされます）。
@@ -878,6 +919,24 @@ TTS → ミックス → R2 アップロード → `complete-slot` をやり直�
 
 デプロイもワークフロー停止もせず、**D1 の 1〜2 行だけ**で配信を止める／差し込める。
 反映は `/api/current` のキャッシュ（最大15秒）＋プレイヤーの見直し（最大5分）。
+
+### 0) 運用コンソール `/admin`（まずこちら）
+
+`https://<本番ホスト>/admin` を開き、`INTERNAL_TOKEN` を貼って「つなぐ」と、下の 1)〜3) を画面から操作できる
+（`public/admin.html` ＋ `public/js/admin.js` ＋ `functions/internal/admin.ts`）。SQL を打たずに済み、
+**書いた直後に「危ないところ」を警告で返す**（解除予定の枠にまだ音声が無い / スポンサー枠を休止しようとしている /
+開始まで 1 時間を切っている / 停止中に予約した）。**初回は `npm run pages:deploy:prod` で配信**する
+（未配信のあいだ `/admin` はトップページを返す）。
+
+- **いまの状態**: 現在枠・停止中か・解除予定・次の開店時刻・24 枠の見込み（配信済み／案件／台本と音声が揃ったか／予約）。
+- **全枠の停止**: 停止（解除予定は JST で入力）／解除／解除予定だけ更新。メッセージは空なら既定文。
+- **枠の予約**: `theme`（お題＋ひとことメモ）か `rest`（休止の一文）を登録・取消。有効な予約 50 件を一覧。
+- **トークンは `sessionStorage` だけ**（タブを閉じれば消える。URL・localStorage・Cookie には残さない）。`/admin` は `noindex, nofollow` ＋ `no-store`。
+- 触れるのは `system_configs`（停止の 3 キー）と `slot_plans` だけ。`base_prompt` 等の秘匿キーと
+  `script_text`（一字一句固定の告知）はコンソールからは変更できない＝SQL のみ（下の 3) の注記）。
+- 期限は 31 日先まで、過去の枠・過去の解除予定は 400。レート制限は `/internal/admin` だけ 60 回 / 分
+  （画面は 60 秒ごとに自動更新する。`/internal/*` の 30 回 / 5 分とは別枠）。
+- アクセス手順の詳細（URL・トークンの用意／ローテーション・うまくいかないとき）は **`docs/ADMIN.md`**（Git 管理外・push しない）。
 
 ### 1) 全枠を緊急停止する（メンテナンス）
 
@@ -1028,11 +1087,21 @@ curl -s  https://closed-test.kiki-mimi-cafe.pages.dev/robots.txt
 
 ```bash
 npm run pages:deploy:prod      # 中で assets:stamp → branch=main へ本番デプロイ
+npm run check:deploy           # 配信後の確認（--token "$INTERNAL_TOKEN" で API まで）
 ```
 
 > デプロイのたびに `scripts/asset_versions.py` が走り、`public/*.html` の `?v=` を
 > 最新の内容ハッシュへ更新します（古い JS を掴ませないため。詳細は
 > 「画面の JS のキャッシュ（`?v=` を付ける理由）」）。
+>
+> 確認を `curl -sI` で行わないこと：HEAD は Functions に届かず、Pages の
+> SPA フォールバックが **200 + `index.html`** を返します（未配信でも 200）。
+> `npm run check:deploy` は GET だけを使い、`?v=` 付きで取った中身の
+> ハッシュまで照合するので「配信したつもり」を見逃しません。
+>
+> `wrangler pages deploy` が `Authentication error [code: 10000]` で止まる場合は、
+> `CLOUDFLARE_API_TOKEN` に **Account → Cloudflare Pages:Edit** が足りていません
+> （R2/D1 だけの権限ではデプロイできません）。
 
 1. Pages のカスタムドメインに `kikimimi.lifewarelab.com` を追加（DNS は同アカウントの `lifewarelab.com` ゾーン）
 2. `PRODUCTION_HOST` が実際のドメインと一致していることを確認（一致しないと本番でも noindex になる）

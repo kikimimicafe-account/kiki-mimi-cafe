@@ -33,6 +33,17 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     LINE_INTERVAL_MAX_SEC,
     LINE_INTERVAL_MIN_SEC,
     LONG_GAP_WARN_SEC,
+    GAP_JITTER_SEC,
+    GAP_SAMPLES_MIN,
+    GAP_SEC_BACKCHANNEL,
+    GAP_SEC_MAX,
+    GAP_SEC_NORMAL,
+    GAP_SEC_PAUSE_EDGE,
+    GAP_SEC_PHONE,
+    GAP_SEC_SAME_SPEAKER,
+    GAP_SEC_THINKING,
+    GAP_SEC_TOPIC_SWITCH,
+    GAP_STDEV_WARN_SEC,
     RETIME_MIN_GAP_SEC,
     RETIME_SE_CLEARANCE_SEC,
     SHORT_EPISODE_GAP_SEC,
@@ -59,6 +70,9 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     episode_plan,
     estimate_line_sec,
     estimate_speech_sec,
+    gap_plan_for_pair,
+    gap_stats,
+    gap_target_for_pair,
     fill_ambience_gaps,
     fill_short_episodes,
     is_phone_slot,
@@ -379,7 +393,7 @@ def main() -> int:
     check("発話長の推定（「……。」は無音 2.2 秒）", estimate_line_sec({"text": "……。"}, voices), 2.2)
 
     # 13b. 3 秒ペース: 600 行（下限）・実測の短い行（15 文字）を 1 時間へ並べたときの平均の間
-    #      （間は行数だけで決まる。lay_out_timeline は枠いっぱいに均等配分する）
+    #      （間は行数だけで決まる。lay_out_timeline は枠の予算を役割の重みで配り切る）
     dense_count = density_target(3600.0)[0]
     dense = [
         {"t": float(index * LINE_INTERVAL_MAX_SEC), "speaker_id": "a", "text": "あ" * 15}
@@ -397,6 +411,98 @@ def main() -> int:
         True,
     )
     check("600 行なら最後まで喋る", dense_laid[-1]["t"] > 3500.0, True)
+
+    # 13c. 間は役割で配る（ゆっくりめの平均は保ち、全部同じ秒数にしない）
+    #      実測 2026-12 の 4 枠は中央値 3.1〜4.1 秒・標準偏差 0.05〜0.21 秒で、
+    #      「量は適正だが機械的なリズム」だった（試聴レビュー）。
+    reply = {"speaker_id": "b", "text": "うん。"}
+    normal = {"speaker_id": "a", "text": "そうだね、今日は少し冷えるね。"}
+    thinking = {"speaker_id": "b", "text": "えっと、それって先週の話だっけ。"}
+    switch = {"speaker_id": "b", "text": "そういえばさ、この間買った本の話なんだけど。"}
+    pause = {"speaker_id": "b", "text": "……"}
+    check(
+        "間: 相槌は短い",
+        GAP_SEC_BACKCHANNEL[0] <= gap_target_for_pair(normal, reply) <= GAP_SEC_BACKCHANNEL[1],
+        True,
+    )
+    check(
+        "間: 普通の受け答え",
+        GAP_SEC_NORMAL[0] <= gap_target_for_pair(reply, normal) <= GAP_SEC_NORMAL[1],
+        True,
+    )
+    check(
+        "間: 考え込みは長い",
+        GAP_SEC_THINKING[0] <= gap_target_for_pair(normal, thinking) <= GAP_SEC_THINKING[1],
+        True,
+    )
+    check(
+        "間: 話題転換はやや長い",
+        GAP_SEC_TOPIC_SWITCH[0]
+        <= gap_target_for_pair(normal, switch)
+        <= GAP_SEC_TOPIC_SWITCH[1],
+        True,
+    )
+    check(
+        "間: 同じ人の続きは詰める",
+        abs(gap_target_for_pair(normal, normal) - GAP_SEC_SAME_SPEAKER) <= GAP_JITTER_SEC + 1e-6,
+        True,
+    )
+    check(
+        "間: 電話（相手が話している）は長い",
+        GAP_SEC_PHONE[0]
+        <= gap_target_for_pair(normal, {**normal, "speaker_id": "b"}, 0, True)
+        <= GAP_SEC_PHONE[1],
+        True,
+    )
+    check(
+        "間: 「……」の前は詰める",
+        GAP_SEC_PAUSE_EDGE[0] <= gap_target_for_pair(normal, pause) <= GAP_SEC_PAUSE_EDGE[1],
+        True,
+    )
+    check(
+        "間: 「……」の後も詰める",
+        GAP_SEC_PAUSE_EDGE[0] <= gap_target_for_pair(pause, normal) <= GAP_SEC_PAUSE_EDGE[1],
+        True,
+    )
+    # 同じ台本なら同じ間（再実行で揺れると差分が追えない）
+    check("間: 決定的（同じ入力なら同じ秒数）", gap_target_for_pair(normal, thinking), gap_target_for_pair(normal, thinking))
+    check("間: 目標と下限・上限を返す", len(gap_plan_for_pair(normal, thinking)), 3)
+    check("間: 考え込みは普通より長い", gap_plan_for_pair(normal, thinking)[0] > gap_plan_for_pair(reply, normal)[0], True)
+
+    # 1 時間に役割を混ぜて並べたとき、平均は保ったままばらつく
+    voices_mixed = {"a": {"speedScale": 1.0}, "b": {"speedScale": 1.0}}
+    texts = [
+        "うん。",
+        "そうだね、今日は少し冷えるから気をつけてね。",
+        "えっと、それって先週の話だったような気がするんだけど。",
+        "そういえばさ、この間買った本の話なんだけど、まだ読めてない。",
+    ]
+    mixed = [
+        {"t": float(index * 6.0), "speaker_id": "a" if index % 2 == 0 else "b", "text": texts[index % 4]}
+        for index in range(560)
+    ]
+    laid_mixed, _se4, _worst4 = lay_out_timeline(mixed, [], 3600.0, voices_mixed)
+    stats = gap_stats(laid_mixed, 3600.0, voices_mixed)
+    check("間: 行数ぶんの間を数える", int(stats["count"]), len(mixed) - 1)
+    check("間: ゆっくりめの平均を保つ（2.5〜4.5 秒）", 2.5 <= stats["mean"] <= 4.5, True)
+    check("間: 同じ秒数に潰れない（stdev）", stats["stdev"] >= GAP_STDEV_WARN_SEC, True)
+    check("間: 速い返しと長い間が混ざる", stats["p10"] < stats["median"] < stats["p90"], True)
+    check("間: 間が空きすぎない（p90 <= 8 秒）", stats["p90"] <= GAP_SEC_MAX, True)
+    check("間: 最後まで喋る", laid_mixed[-1]["t"] > 3500.0, True)
+    mixed_gaps = [
+        laid_mixed[index + 1]["t"]
+        - (laid_mixed[index]["t"] + estimate_line_sec(laid_mixed[index], voices_mixed))
+        for index in range(len(laid_mixed) - 1)
+    ]
+    check("間: 重ならない（下限以上）", min(mixed_gaps) >= RETIME_MIN_GAP_SEC - 1e-6, True)
+    # 全部同じ秒数なら「一定すぎる」と判定できる（検出器が効いているか）
+    uniform = [
+        {"t": float(index * 6.0), "speaker_id": "a", "text": "あ" * 15} for index in range(60)
+    ]
+    uniform_stats = gap_stats(uniform, 3600.0, voices_mixed)
+    check("間: 一定なら stdev が小さい", uniform_stats["stdev"] < GAP_STDEV_WARN_SEC, True)
+    check("間: 判定に要る行数", int(uniform_stats["count"]) + 1, len(uniform))
+    check("間: 少なすぎる行は判定しない", GAP_SAMPLES_MIN > 1, True)
 
     # 14. 効果音も行と一緒に置き直す（鳴った直後に反応できる位置へ）
     #     lay_out_timeline は lines[].t を全部書き換えるので、se[].t を残すと

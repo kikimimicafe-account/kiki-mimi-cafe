@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scenario_quality import (  # noqa: E402
     AMBIENCE_SFX,
     BGM_TERMS,
+    EXIT_ANNOUNCE_TERMS,
     FAREWELL_TERMS,
     MAX_CONSECUTIVE_PAUSES,
     OUTSIDE_SCENE_TERMS,
@@ -46,11 +47,14 @@ from scenario_quality import (  # noqa: E402
     SHORT_EPISODE_GAP_SEC,
     TAIL_PAUSE_GUARD_SEC,
     door_pair_findings,
+    exit_linger_findings,
     exit_resume_findings,
     farewell_greeting_findings,
+    group_swap_findings,
     is_ambience_se,
     is_pause_text,
     long_gap_findings,
+    outdoor_scene_findings,
     proofread_slot,
     repeated_line_findings,
     repeated_scene_phrases,
@@ -141,8 +145,9 @@ BACKCHANNEL_TERMS = (
 BACKCHANNEL_RUN_LIMIT = 2  # 3 連続から警告（2 連続までは自然）
 # 「……」だけの行（間）の最低数
 MIN_PAUSES = 3
-# 「帰る宣言」が早すぎないか（枠のこの割合より前に出たら警告）
-EXIT_ANNOUNCE_TERMS = ("お会計", "帰りましょう", "帰ろうか", "そろそろ行こう", "出ようか", "帰ります")
+# 「帰る宣言」が早すぎないか（枠のこの割合より前に出たら警告）。
+# 語の一覧は scripts/scenario_quality.py の EXIT_ANNOUNCE_TERMS を共有する
+# （generate.py のプロンプトと同じ語で見る）。
 EXIT_ANNOUNCE_RATIO = 0.9
 # 退店の直前によく出る言葉（generate.py と同じ定義を scenario_quality.py から読む）
 # 1 つの会話に同時に居る人数の上限（UI も 4 名まで）
@@ -730,6 +735,37 @@ def main() -> int:
                 )
                 break
 
+    # --- 「帰る宣言」のあと退店せずに会話が続く（引き延ばし）-------------
+    lint_lines = [line for line in lines if isinstance(line, dict)]
+    lingers = exit_linger_findings(lint_lines, se_items, duration)
+    if lingers:
+        first = lingers[0]
+        warnings.append(
+            f"「{first['term']}」のあと {first['sec']:.0f} 秒・{first['lines']} 行"
+            " 退店せずに会話が続いています（予告したら立ち上がる動作と最後の一言だけにする）"
+        )
+
+    # --- 店内の枠に屋外の情景（信号・横断歩道など）-----------------------
+    if not args.phone:
+        outdoors = outdoor_scene_findings(lint_lines)
+        if outdoors:
+            detail = ", ".join(f"t={item['t']:.0f}:{item['term']}" for item in outdoors)
+            warnings.append(
+                f"店内の枠に屋外の情景があります（{detail}）。"
+                "聞き手は店内の席なので、信号・横断歩道・クラクションは出さない"
+            )
+
+    # --- 席の組が音も無しに入れ替わっていないか（唐突な交代）---------------
+    swaps = group_swap_findings(lint_lines, se_items)
+    if swaps:
+        first = swaps[0]
+        kind = "全員入れ替え" if first.get("swap") else "増減"
+        warnings.append(
+            f"t={first['t']:.0f} で組が入れ替わっています（{kind} "
+            f"+{int(first['added'])}/-{int(first['removed'])} 人・動作の音なし）。"
+            "`present` を変える行の前後に入店（door_bell/door_open）か椅子（chair_pull）の音を置く"
+        )
+
     # --- 使い回しの話題 -------------------------------------------------
     repeat_terms = [word for word in (args.repeat_topics or []) if word] or list(
         REPEATED_TOPIC_TERMS
@@ -750,7 +786,7 @@ def main() -> int:
         where = ", ".join(f"t={as_number(item.get('t'), 0.0):.0f}" for item in proof[:4])
         warnings.append(
             f"誤字脱字の疑いが {len(proof)} 件あります（{detail}・{where}）。"
-            "同じ語の二重・句読点の連続・括弧の不一致を直す"
+            "同じ語の二重・句読点の連続・括弧の不一致・接続の重なりを直す"
         )
 
     # --- 同じ語の繰り返し（同じ話題の引き延ばし）------------------------

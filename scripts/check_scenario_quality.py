@@ -12,13 +12,17 @@ import sys
 from scenario_quality import (
     AMBIENCE_SFX,
     DEFAULT_READINGS,
+    LINE_GAP_WARN_SEC,
     apply_readings,
     door_pair_findings,
+    exit_linger_findings,
     exit_resume_findings,
     farewell_greeting_findings,
+    group_swap_findings,
     long_gap_findings,
     merge_readings,
     most_similar_scene_note,
+    outdoor_scene_findings,
     parse_readings,
     pause_silence_sec,
     proofread_issues,
@@ -140,6 +144,47 @@ check(
     "空気取り入れ口の話",
 )
 
+# 2b. 2026-12-08 の聞き取りで見つかった誤読
+# 「隣の方」は トナリノホウ、「お腹」は オハラ、「秋の分」は アキノワカ、
+# 「歩こっか」は フコッカ、「入ろっか」は ニュウロッカ と読まれていた。
+check(
+    "readings 隣の方",
+    apply_readings("隣の方が席を立った。", DEFAULT_READINGS),
+    "トナリノカタが席を立った。",
+)
+# 「方」を方向の意味で使う「この方向」は巻き込まない（安全側に倒す）
+check(
+    "readings この方向（方向の 方）",
+    apply_readings("この方向で合ってる？", DEFAULT_READINGS),
+    "この方向で合ってる？",
+)
+check(
+    "readings お腹",
+    apply_readings("お腹すいたね。", DEFAULT_READINGS),
+    "オナカすいたね。",
+)
+check(
+    "readings 秋の分",
+    apply_readings("秋の分の豆、まだある？", DEFAULT_READINGS),
+    "アキノブンの豆、まだある？",
+)
+check(
+    "readings 歩こっか",
+    apply_readings("そろそろ歩こっか。", DEFAULT_READINGS),
+    "そろそろアルコッカ。",
+)
+check(
+    "readings 入ろっか",
+    apply_readings("あの店、入ろっか。", DEFAULT_READINGS),
+    "あの店、ハイロッカ。",
+)
+# 「歩こう」「入ろう」は正しく読めるので固定しない（濁点・促音を巻き込まない）
+check(
+    "readings 歩こう（固定しない）",
+    apply_readings("駅まで歩こう", DEFAULT_READINGS),
+    "駅まで歩こう",
+)
+
 # 3. 置換の連鎖をしない（A→B, B→C で A が C にならない）
 check(
     "readings no cascade",
@@ -252,8 +297,26 @@ check("proofread 句読点の連続", [item["kind"] for item in proofread_issues
 check("proofread 文末の読点", [item["kind"] for item in proofread_issues("また来ます、")], ["trailing_comma"])
 check("proofread 助詞の重複", [item["kind"] for item in proofread_issues("それを見をを直した。")], ["particle"])
 check("proofread 括弧の不一致", [item["kind"] for item in proofread_issues("「積読ってやつですね。")], ["brackets"])
+# 文法の崩れ（2026-12-08 の聞き取り）: 接続の重なり・無生物の「が忘れ」
+check(
+    "proofread だけど の重なり",
+    [item["kind"] for item in proofread_issues("気のせいかもしれないだけど。")],
+    ["grammar"],
+)
+check(
+    "proofread 無生物の が忘れ",
+    [item["kind"] for item in proofread_issues("ペースが忘れたって。")],
+    ["grammar"],
+)
 # 畳語・実在する語は拾わない（誤検知しない）
-for ok_text in ("いろいろあります。", "ますます寒くなる。", "のの字を書いた。", "ととのえて飲む。"):
+for ok_text in (
+    "いろいろあります。",
+    "ますます寒くなる。",
+    "のの字を書いた。",
+    "ととのえて飲む。",
+    "言ったけど、寒いね。",
+    "約束を忘れた。",
+):
     if proofread_issues(ok_text):
         failed += 1
         print(f"[NG] proofread false positive: {ok_text} -> {proofread_issues(ok_text)}")
@@ -299,6 +362,48 @@ check(
         resume_se,
         600.0,
     ),
+    [],
+)
+
+# 8e-2. 席の組の入れ替わり（唐突な交代）
+swap_lines = [
+    {"t": 0.0, "present": ["a", "b"], "text": "今日は寒いね。"},
+    {"t": 300.0, "present": ["c", "d"], "text": "こんばんは。"},
+]
+swap_found = group_swap_findings(swap_lines, [])
+check(
+    "group_swap 音なしの全員入れ替えを検出",
+    [(item["swap"], item["added"], item["removed"]) for item in swap_found],
+    [(True, 2, 2)],
+)
+# 入店のベルが直前にあるなら OK
+check(
+    "group_swap 入店の音があれば OK",
+    group_swap_findings(swap_lines, [{"t": 298.0, "sound": "door_bell"}]),
+    [],
+)
+# 椅子だけの全員入れ替えは「別の組が来た」と分からないので拾う
+check(
+    "group_swap 全員入れ替えは椅子だけでは足りない",
+    len(group_swap_findings(swap_lines, [{"t": 298.0, "sound": "chair_pull"}])),
+    1,
+)
+# 1 人が加わるだけなら椅子の音でよい
+check(
+    "group_swap 途中参加は椅子で OK",
+    group_swap_findings(
+        [
+            {"t": 0.0, "present": ["a"], "text": "こんばんは。"},
+            {"t": 120.0, "present": ["a", "b"], "text": "待った？"},
+        ],
+        [{"t": 119.0, "sound": "chair_pull"}],
+    ),
+    [],
+)
+# present が付かない旧台本は判定しない（誤検知を出さない）
+check(
+    "group_swap 人数情報が無ければ判定しない",
+    group_swap_findings([{"t": 0.0, "text": "こんばんは。"}], []),
     [],
 )
 
@@ -394,6 +499,13 @@ check(
     long_gap_findings([{"t": index * 6.0, "text": "静かですね。"} for index in range(600)]),
     [],
 )
+# 上限は `GAP_SEC_MAX`（8 秒）に合わせてある（旧既定の 30 秒では 12 秒の無言を見逃す）
+check(
+    "long_gap 8 秒超は拾う",
+    len(long_gap_findings([{"t": index * 12.0, "text": "静かですね。"} for index in range(60)])),
+    5,
+)
+check("long_gap 既定の上限", LINE_GAP_WARN_SEC, 8.0)
 
 
 # 9. TTS へ渡す文字だけが置き換わる（字幕の漢字は変えない）
@@ -518,6 +630,74 @@ check(
             {"t": 126.0, "sound": "door_close"},
         ]
     ),
+    [],
+)
+
+# 9. 誤読の再発防止（2026-12-07 の第 2 回試聴で確認した 3 語）
+check(
+    "readings 角は指示語つきで固定",
+    apply_readings("あそこの角を曲がると", DEFAULT_READINGS),
+    "アソコノカドを曲がると",
+)
+check("readings 出たはデタ", apply_readings("店を出た", DEFAULT_READINGS), "店をデタ")
+check(
+    "readings 同じ人はオナジヒト",
+    apply_readings("同じ人に会った", DEFAULT_READINGS),
+    "オナジヒトに会った",
+)
+# 「角砂糖」はカクザトウのまま（角の固定が漢語を壊さない）
+check(
+    "readings 角砂糖は壊さない",
+    apply_readings("角砂糖をひとつ", DEFAULT_READINGS),
+    "カクザトウをひとつ",
+)
+
+# 10. 「帰る宣言」のあと退店せずに会話が続く（引き延ばし）
+linger_lines = [{"t": 100.0, "text": "そろそろ出ようか。"}]
+linger_lines += [
+    {"t": 100.0 + 30.0 * step, "text": "そういえばさ、", "present": ["a", "b"]}
+    for step in range(1, 8)
+]
+linger_found = exit_linger_findings(linger_lines, [], 3600.0)
+check(
+    "exit_linger 引き延ばしを拾う",
+    [(item["term"], item["lines"]) for item in linger_found],
+    [("出ようか", 7)],
+)
+# 宣言のあとすぐ退店するなら拾わない
+check(
+    "exit_linger すぐ退店なら拾わない",
+    exit_linger_findings(
+        linger_lines[:3],
+        [{"t": 130.0, "sound": "door_open"}, {"t": 133.0, "sound": "door_close"}],
+        3600.0,
+    ),
+    [],
+)
+# 宣言が無ければ拾わない
+check(
+    "exit_linger 宣言なしは拾わない",
+    exit_linger_findings(
+        [{"t": index * 30.0, "text": "それでね、" * 6} for index in range(8)], [], 3600.0
+    ),
+    [],
+)
+
+# 11. 店内の枠に屋外の情景（信号・横断歩道など）
+check(
+    "outdoor 信号を拾う",
+    outdoor_scene_findings(
+        [
+            {"t": 10.0, "text": "店内は静かですね。"},
+            {"t": 20.0, "text": "さっき信号が変わったよね。"},
+            {"t": 30.0, "text": "横断歩道で待ってた。"},
+        ]
+    ),
+    [{"t": 20.0, "term": "信号"}, {"t": 30.0, "term": "横断歩道"}],
+)
+check(
+    "outdoor 屋内の話は拾わない",
+    outdoor_scene_findings([{"t": 10.0, "text": "窓の外は雨の音だけ。"}]),
     [],
 )
 

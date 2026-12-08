@@ -52,6 +52,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
+import http.client
 import io
 import json
 import math
@@ -63,10 +64,12 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
 import wave
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -101,6 +104,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     apply_readings,
     exit_resume_findings,
     farewell_greeting_findings,
+    group_swap_findings,
     is_ambience_se,
     is_pause_text,
     long_gap_findings,
@@ -173,6 +177,69 @@ LINE_GAP_TARGET_SEC = 3.0
 # 試聴で「普通〜食い気味」と感じたため、並べ直しでは 2.6 秒を下限にする
 # （枠に収まらないときだけ平均 3 秒へ寄せる）。
 LINE_GAP_MIN_SEC = 2.6
+# --- 間の「配り方」（2026-12 の試聴レビュー） -------------------------------
+# 実測（meta_live / meta-13 / meta_0800 の 568〜656 行）は、間の中央値が
+# 3.1〜4.1 秒で**標準偏差 0.05〜0.21 秒**。量は「ゆっくりめ」として適正だが、
+# ほぼ全部が同じ秒数で、機械的なリズムに聞こえる。平均（LINE_GAP_TARGET_SEC）は
+# 変えずに、役割で配る（相槌は詰める・考え込みは伸ばす）ことで呼吸を作る。
+# 値は「発話が終わってから次の発話が始まるまで」の秒数（無音の長さ）。
+GAP_SEC_BACKCHANNEL = (1.2, 1.6)  # 「うん」「たしかに」などの短い返し
+GAP_SEC_NORMAL = (2.6, 3.2)  # 普通の受け答え
+GAP_SEC_THINKING = (3.6, 4.8)  # 考え込んでから／言い直し・ブレス
+GAP_SEC_TOPIC_SWITCH = (3.2, 4.0)  # 「そういえば」など話題の切り替え
+GAP_SEC_SAME_SPEAKER = 1.8  # 同じ人の続き（独り言は詰める）
+GAP_SEC_PHONE = (4.0, 6.0)  # 電話の相手が話している想定（相手の声は無い）
+GAP_SEC_PAUSE_EDGE = (1.6, 2.4)  # 「……」だけの行の前後（無音を二重に積まない）
+GAP_JITTER_SEC = 0.3  # 役割が同じでも毎回同じ秒数にしない（±0.3 秒）
+GAP_SEC_MAX = 8.0  # これ以上の間は「放送が止まった」に聞こえる
+GAP_BACKCHANNEL_CHARS_MAX = 12  # これより長い行は相槌とみなさない
+# 間のばらつきがこれ未満なら「一定すぎる」と警告する（実測 0.05〜0.21 が該当）
+GAP_STDEV_WARN_SEC = 0.25
+GAP_SAMPLES_MIN = 20  # これ未満の行数では分布を判定しない
+BACKCHANNEL_PREFIXES = (
+    "うん",
+    "そう",
+    "たしかに",
+    "ほんと",
+    "へえ",
+    "へぇ",
+    "ああ",
+    "ええ",
+    "はい",
+    "いや",
+    "なるほど",
+    "ふふ",
+    "あはは",
+    "おお",
+    "うふふ",
+)
+THINKING_PREFIXES = (
+    "えっと",
+    "えーと",
+    "ええと",
+    "うーん",
+    "ううん",
+    "うーんと",
+    "あの",
+    "その",
+    "なんていうか",
+    "どうしよう",
+    "たぶん",
+    "ちょっと待って",
+    "考えて",
+)
+TOPIC_SWITCH_PREFIXES = (
+    "そういえば",
+    "そういや",
+    "そうそう、",
+    "あのね",
+    "ねえ、",
+    "それより",
+    "ところで",
+    "話は変わる",
+    "ちなみに",
+    "それはそうと",
+)
 # 2026-12-07 の試聴で「声と声の間が 7 秒近くある」との指摘。実測の 1 行は
 # 28 文字より短く（発話 2.4〜2.7 秒）、7.8 秒間隔だと無音が 5 秒を超える。
 # 間隔の上限を 6.0 秒（60 分枠で 600 行が下限）へ詰め、無音を平均 3 秒前後に保つ。
@@ -367,6 +434,12 @@ def require_env(name: str) -> str:
 # =========================================================
 
 
+# 応答そのものが返らなかったことを表す擬似ステータス（HTTP の番号ではない）。
+# `ApiError` に寄せることで、再試行・代替モデル・失敗通知の同じ道に乗せる。
+HTTP_STATUS_NETWORK = 598  # 接続断・リセット・不完全な応答（http.client.HTTPException 等）
+HTTP_STATUS_TIMEOUT = 599  # 読み取りタイムアウト（応答が返らない）
+
+
 def http_request(
     url: str,
     *,
@@ -397,7 +470,17 @@ def http_request(
             pass
         raise ApiError(err.code, body.decode("utf-8", "replace")) from None
     except urllib.error.URLError as err:
+        if isinstance(err.reason, TimeoutError):
+            # 接続段階のタイムアウトは理由に TimeoutError が入る（同じ 599 に寄せる）
+            raise ApiError(HTTP_STATUS_TIMEOUT, f"接続が {timeout:.0f} 秒でタイムアウトしました") from None
         raise GenerateError("network_error", str(err.reason)) from None
+    except TimeoutError:
+        # 読み取り中のタイムアウトは urllib が包まずに TimeoutError を投げる。
+        # 2026-12-08T10:00 はこれが GenerateError でないため `main()` の except を
+        # すり抜け、complete-slot（failed）も通知も出ないまま run が落ちた。
+        raise ApiError(HTTP_STATUS_TIMEOUT, f"応答が {timeout:.0f} 秒返りませんでした") from None
+    except (ConnectionError, http.client.HTTPException) as err:
+        raise ApiError(HTTP_STATUS_NETWORK, f"{type(err).__name__}: {err}") from None
 
 
 def http_json(url: str, **kwargs: object) -> dict:
@@ -582,7 +665,13 @@ def build_alert_message(
         "rate_limit": "Gemini の毎分レート制限",
         "quota_unknown": "Gemini のクォータ超過（種別不明）",
     }
-    reason = labels.get(kind, f"生成失敗（{err.code}）")
+    # 応答が返らない・想定外の失敗は、通知だけで原因が分かるように言い換える
+    code_labels = {
+        "gemini_timeout": "Gemini の応答なし（時間切れ）",
+        "gemini_network": "Gemini との接続断",
+        "unexpected_error": "想定外のエラー",
+    }
+    reason = labels.get(kind) or code_labels.get(err.code) or f"生成失敗（{err.code}）"
     lines = [
         f"🛑 **KIKI-MIMI 生成停止** (`{slot or '-'}`)",
         f"・理由: {reason}",
@@ -590,7 +679,7 @@ def build_alert_message(
     ]
     # 代替モデルまで全滅したときだけ、試したモデル名を添える（秘匿情報は含まれない）。
     # 1 モデルの 503 で止まったのか、全モデルで駄目だったのかを通知だけで切り分ける。
-    if err.detail.startswith("全モデルで失敗"):
+    if err.detail.startswith("全モデルで失敗") or err.code in code_labels:
         lines.append(f"・詳細: {err.detail.splitlines()[0][:200]}")
     if kind in labels:
         if stopped:
@@ -631,6 +720,12 @@ class InternalApi:
                     "Cloudflare が 403 で遮断しました（"
                     + (err.detail or "body なし")
                     + "）。User-Agent / Browser Integrity Check / WAF ルールを確認してください",
+                ) from None
+            if err.status in (HTTP_STATUS_TIMEOUT, HTTP_STATUS_NETWORK):
+                # 応答なし・切断。コードを分けておくと通知だけで原因が分かる。
+                raise GenerateError(
+                    "api_timeout" if err.status == HTTP_STATUS_TIMEOUT else "api_network",
+                    f"{endpoint}: {err.detail}",
                 ) from None
             raise GenerateError(f"api_{endpoint}_{err.status}", err.detail) from None
 
@@ -740,6 +835,7 @@ GEMINI_MODEL_FALLBACKS = (
 # 「そのモデルでは今さばけない」＝別モデルなら通る可能性があるコード。
 # 429 はモデル単位のレート制限、5xx（503 UNAVAILABLE 等）は高需要。
 # 401/403（キー不正）と 400（リクエスト不正）は切り替えても直らないので含めない。
+# 応答が返らない系（timeout / network）も、同じモデルで粘るより別モデルが早い。
 GEMINI_SWITCHABLE_CODES = (
     "gemini_model_not_found",
     "gemini_http_429",
@@ -747,7 +843,51 @@ GEMINI_SWITCHABLE_CODES = (
     "gemini_http_502",
     "gemini_http_503",
     "gemini_http_504",
+    "gemini_timeout",
+    "gemini_network",
 )
+
+# 同じモデルで待って再試行する価値がある HTTP ステータス（時間をおくと直る種類）。
+RETRYABLE_HTTP_STATUSES = (429, 500, 502, 503, 504)
+
+# 1 リクエストの待ち時間と、生成フェーズ全体の予算（秒）。
+# 以前は 1 リクエスト 900 秒 × 3 回 × モデル数だけ待てたため、1 回の無応答で
+# 枠が丸ごと落ちた（2026-12-08T10:00 は 15 分 49 秒で run ごと失敗）。
+# 分割生成の 1 チャンク（15 分・150 行程度）は実測 30〜120 秒で返るので、
+# 300 秒あれば十分。予算は TTS（30 分ほど）と合わせて 60 分のジョブに収める。
+DEFAULT_GEMINI_TIMEOUT_SEC = 300.0
+DEFAULT_GEMINI_BUDGET_SEC = 1200.0
+# 締切（time.monotonic()）。0 は無制限（--from-meta / --rebuild / テスト）。
+_GEMINI_DEADLINE = 0.0
+
+
+def gemini_timeout_sec() -> float:
+    """1 リクエストの待ち時間（`GEMINI_TIMEOUT_SEC` で変更可・下限 30 秒）。"""
+    return max(30.0, to_float(env("GEMINI_TIMEOUT_SEC"), DEFAULT_GEMINI_TIMEOUT_SEC))
+
+
+def gemini_budget_sec() -> float:
+    """生成フェーズ全体の予算（`GEMINI_BUDGET_SEC` で変更可。0 以下は無制限）。"""
+    return to_float(env("GEMINI_BUDGET_SEC"), DEFAULT_GEMINI_BUDGET_SEC)
+
+
+def start_gemini_budget(seconds: float | None = None) -> None:
+    """生成フェーズの締切を今から張る（`main()` が台本生成の直前に呼ぶ）。"""
+    global _GEMINI_DEADLINE
+    budget = gemini_budget_sec() if seconds is None else float(seconds)
+    _GEMINI_DEADLINE = time.monotonic() + budget if budget > 0 else 0.0
+
+
+def reset_gemini_budget() -> None:
+    global _GEMINI_DEADLINE
+    _GEMINI_DEADLINE = 0.0
+
+
+def gemini_budget_left() -> float | None:
+    """予算の残り秒（無制限なら None）。"""
+    if _GEMINI_DEADLINE <= 0:
+        return None
+    return _GEMINI_DEADLINE - time.monotonic()
 
 # プロセス内で「実際に通ったモデル」を覚える（要求モデル → 使用モデル）。
 # 1 枠は分割生成で 5〜7 回 Gemini を呼ぶため、毎回 503 を踏み直さないようにする。
@@ -1356,13 +1496,21 @@ def plan_hint(duration: float, phone: bool = False) -> str:
         "- 人数は固定しない。途中で席に加わる／先に帰るのは可。"
         "その場合は `lines[].present` を変えた行で更新し、加わった最初の発話の前に着席/入店の音、"
         "抜ける最後の発話の後に椅子の音を置く（全員退店は最後だけ）。",
+        "- 席の組を丸ごと入れ替えるのは 1 枠に 1 回まで。入れ替える前に同じやり取りを"
+        "ループさせない（直前 5 分で同じ話を繰り返したら、それはもう交代の合図）。"
+        "新しい組は到着から始める（入店の音 → 着席 → 注文か挨拶の一言 → 本題）。"
+        "前の組の話題を新しい組に引き継がない。",
         "- 話題の切り替えで席を立たせない。15 分ごとに場面を完結させず、同じ席の会話を続ける。"
         "切り替えの入り方は毎回変える（相手の発言を受ける／効果音に反応する／目の前の物に触る／"
         "小さな出来事を挟む）。「そういえば」で入るのは 1 範囲に 2 回まで。",
         "- 天気・寒さ・温かさは冒頭の 1 往復まで。そのあとは具体的な出来事（用事・人・"
         "予定・小さな失敗）を話す。「寒い→息が白い→襟を立てる」のような言い換えを続けない。",
         "- 「お会計にしよう」「そろそろ帰ろう」は枠の最後（92% 以降）に一度だけ。"
-        "それより前に言ったら、そのあとは退場の動作だけを書く。",
+        "それより前に言ったら、そのあとは退場の動作と最後の一言だけを書く"
+        "（新しい話題・笑い話・もう一段の山を足さない）。",
+        "- 話が着地しかけたら、そこで終える方向に進める（終わりかけた話題を巻き戻さない）。"
+        "「出よう」と言ったあとに話し込む・「もう少しだけ」で延ばす、を繰り返さない。",
+        "- 1 人だけが長く語り続けない。1 回の発話は 3 文まで。長い説明は相手の反応を挟む。",
     ]
     if phone:
         lines.append(
@@ -1466,6 +1614,27 @@ def rhythm_hint() -> str:
     )
 
 
+def language_hint() -> str:
+    """日本語の崩れ（接続の重なり・助詞の誤り）を書かせないための指示。
+
+    実測（2026-12-08 の聞き取り）は「気のせいかもしれないだけど」「ペースが忘れたって」
+    のように、接続と助詞が崩れた行が混ざった。生成後の校正パス（`proofread_meta`）でも
+    直すが、直す行が増えるほどクォータを使うので、書く前に禁じておく。
+    """
+    return "\n".join(
+        [
+            "【日本語（話し言葉でも崩さない）】",
+            "- 接続は「〜だけど」か「〜けど」のどちらか一方。「かもしれないだけど」"
+            "「でしょうだけど」のように `だけど` を重ねない。",
+            "- 無生物（ペース・傘・約束・時間・鍵など）を「が」で受けない"
+            "（「ペースが忘れた」→「ペースを忘れちゃって」）。",
+            "- 話し言葉の省略はよいが、助詞を落としたまま文を続けない"
+            "（「私、行く、駅」のような区切り過多にしない）。",
+            "- 一つの文に接続詞を 2 つ入れない（「でも、だから、あの」を並べない）。",
+        ]
+    )
+
+
 def sfx_hint(phone: bool = False, span: float = 3600.0) -> str:
     """効果音の置き方（動作に紐づける・鳴ったら反応する・背景の淹れる音）。"""
     low = max(1, int(round(span / 3600.0 * BREW_PER_HOUR[0])))
@@ -1480,6 +1649,10 @@ def sfx_hint(phone: bool = False, span: float = 3600.0) -> str:
         "「ベルが鳴ったね」と言った数秒後にベルを鳴らさない。",
         "- 入店の効果音（door_open / door_bell）は「客が増えた」という情報。"
         "会話の腰を折る一言を一度入れる。人数が増えるときだけ使う。",
+        "- 人数が変わる行（`present` を変える最初の行）の前後には、必ず動作の音を置く。"
+        "加わる → door_bell か door_open（その 30 秒以内）、抜ける → chair_pull。"
+        "組が丸ごと入れ替わるときは door_bell か door_open（椅子だけでは別の組だと分からない）。"
+        "音の無い入れ替わりは「唐突」に聞こえる。",
         f"- 退場の効果音（{' → '.join(EXIT_SFX)}）は枠の最後の 1 回だけ。"
         "15 分ごとの場面転換で店を出させない。退店の音のあとに新しい話題を出さない。",
         "- 同じ効果音を短い間に連続で置かない（金属音の連打は耳につく）。",
@@ -1504,6 +1677,12 @@ def sfx_hint(phone: bool = False, span: float = 3600.0) -> str:
             "- この枠は電話（屋外）。屋内の効果音（" + ", ".join(INDOOR_SFX) + "）は使わない。",
             "- 使えるのは footsteps / door_open（自宅のドア）/ door_bell / phone_vibrate。"
             "風・信号待ち・鍵の気配は se の label で補う（専用の音は無い）。",
+        ]
+    else:
+        lines += [
+            "- この枠は店内。屋外の情景・音（信号・横断歩道・交差点・クラクション・車道・"
+            "踏切）を出さない。窓の外は雨音・灯り・人の気配までにする。"
+            "「信号が変わった」「信号待ち」は店内の会話に出さない。",
         ]
     return "\n".join(lines)
 
@@ -1628,6 +1807,17 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             "。退店した組を同じ枠で再入店させない"
         )
 
+    # 席の組が音も無しに入れ替わっていないか（唐突な交代）
+    swaps = group_swap_findings(lines, meta.get("se") or [])
+    if swaps:
+        first = swaps[0]
+        kind = "全員入れ替え" if first.get("swap") else "増減"
+        print(
+            f"[WARN] group_swap={len(swaps)}（t={to_float(first.get('t'), 0.0):.0f} で "
+            f"{kind} +{int(first['added'])}/-{int(first['removed'])} 人、動作の音なし）"
+            "。`present` を変える行の前後に入店（door_bell/door_open）か椅子（chair_pull）の音を置く"
+        )
+
     # 同じ一文の繰り返し（別れの挨拶ループ）。本文は出さず、回数と t だけ。
     repeats = repeated_line_findings(lines)
     if repeats:
@@ -1657,14 +1847,34 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             "（話題の入り方を変える）"
         )
 
-    # 行間（無言）が長すぎないか（「喋る→数分黙る」の山）
-    gaps = long_gap_findings(lines, LONG_GAP_WARN_SEC, limit=99)
+    # 行間（無言）が長すぎないか（「喋る→数分黙る」の山）。
+    # 役割配分の上限が `GAP_SEC_MAX`（8 秒）なので、そこを超えたら行数不足として警告する。
+    gaps = long_gap_findings(lines, GAP_SEC_MAX, limit=99)
     if gaps:
         first = gaps[0]
         print(
             f"[WARN] long_gap={len(gaps)}（最大 {float(first['gap_sec']):.0f} 秒: "
             f"t={to_float(first['t'], 0.0):.0f} のあと）"
         )
+
+    # 間の配り方（ゆっくりめの平均は保てているか・同じ秒数に潰れていないか）
+    stats = gap_stats(lines, duration, voice_map(config))
+    if int(stats["count"]) >= GAP_SAMPLES_MIN:
+        print(
+            f"[INFO] gap p10={stats['p10']:.2f}s median={stats['median']:.2f}s "
+            f"p90={stats['p90']:.2f}s stdev={stats['stdev']:.2f}s"
+        )
+        if stats["p90"] <= GAP_SEC_MAX and stats["stdev"] < GAP_STDEV_WARN_SEC:
+            print(
+                f"[WARN] gap_flat stdev={stats['stdev']:.2f}s"
+                f" < {GAP_STDEV_WARN_SEC:.2f}s（間が一定すぎます。"
+                "相槌は詰め・考え込みは伸ばす）"
+            )
+        if stats["p90"] > GAP_SEC_MAX:
+            print(
+                f"[WARN] gap_long p90={stats['p90']:.1f}s"
+                f" > {GAP_SEC_MAX:.0f}s（無言が長すぎます。行数を増やす）"
+            )
 
 
 def build_prompt(
@@ -1746,6 +1956,7 @@ def build_prompt(
     sections.append(relationship_hint(len(cast), phone_slot))
     sections.append(eavesdrop_hint())
     sections.append(rhythm_hint())
+    sections.append(language_hint())
     if topics:
         sections.append(f"【話題の種（この中から 4〜6 個まで・全部使わない）】\n{topics}")
     # 季節の種だけに寄らないよう、時期を問わない話題を同じ重みで置く。
@@ -1810,9 +2021,18 @@ def call_gemini(prompt: str, model: str, api_key: str, retries: int = 3) -> dict
     }
     headers = {"x-goog-api-key": api_key}
     last_error: GenerateError | None = None
+    request_timeout = gemini_timeout_sec()
     for attempt in range(1, retries + 1):
+        left = gemini_budget_left()
+        if left is not None and left <= 0:
+            # 予算切れ。ここで諦めれば「failed」として記録・通知され、:25 の再試行に回る。
+            raise GenerateError(
+                "gemini_timeout",
+                f"生成の時間予算（{gemini_budget_sec():.0f} 秒）を使い切りました",
+            )
+        wait = request_timeout if left is None else min(request_timeout, max(1.0, left))
         try:
-            data = http_json(url, method="POST", payload=payload, headers=headers, timeout=900.0)
+            data = http_json(url, method="POST", payload=payload, headers=headers, timeout=wait)
         except ApiError as err:
             if err.status in (401, 403):
                 raise GenerateError("gemini_unauthorized", "GEMINI_API_KEY が拒否されました") from None
@@ -1821,8 +2041,13 @@ def call_gemini(prompt: str, model: str, api_key: str, retries: int = 3) -> dict
                     "gemini_model_not_found",
                     f"GEMINI_MODEL={model} が見つかりません（{err.detail[:200]}）",
                 ) from None
+            if err.status in (HTTP_STATUS_TIMEOUT, HTTP_STATUS_NETWORK):
+                # 応答が返らない・切れた。同じモデルで待っても直りにくいので 1 回で打ち切り、
+                # すぐ代替モデルへ回す（900 秒 × 3 回で枠ごと落ちた 2026-12-08 の対策）。
+                code = "gemini_timeout" if err.status == HTTP_STATUS_TIMEOUT else "gemini_network"
+                raise GenerateError(code, f"{err.detail}（{model}）") from None
             last_error = GenerateError(f"gemini_http_{err.status}", err.detail)
-            if err.status not in (429, 500, 502, 503, 504) or attempt == retries:
+            if err.status not in RETRYABLE_HTTP_STATUSES or attempt == retries:
                 raise last_error from None
             time.sleep(5 * attempt)
             continue
@@ -1984,8 +2209,14 @@ def ping_gemini(model: str, api_key: str, retries: int = 3) -> str:
                     "gemini_model_not_found",
                     f"GEMINI_MODEL={model} が見つかりません（{err.detail[:200]}）",
                 ) from None
+            if err.status in (HTTP_STATUS_TIMEOUT, HTTP_STATUS_NETWORK):
+                # 応答なし・切断は ping でも同じ扱い（代替モデルへ回す）
+                raise GenerateError(
+                    "gemini_timeout" if err.status == HTTP_STATUS_TIMEOUT else "gemini_network",
+                    f"{err.detail}（ping {model}）",
+                ) from None
             last_error = GenerateError(f"gemini_http_{err.status}", err.detail)
-            if err.status not in (429, 500, 502, 503, 504) or attempt == retries:
+            if err.status not in RETRYABLE_HTTP_STATUSES or attempt == retries:
                 raise last_error from None
             print(
                 f"[WARN] gemini ping 失敗（{last_error.code}）。"
@@ -2207,6 +2438,69 @@ def estimate_line_sec(line: dict, voices: dict[str, dict] | None = None) -> floa
     return max(0.5, effective_chars(line.get("text")) / (SPEECH_RATE_EST_CPS * speed))
 
 
+def _gap_unit(index: int, text: str) -> float:
+    """0〜1 の決定的な擬似乱数（同じ台本なら同じ間になる）。
+
+    `random` を使うと再実行のたびに間が変わり、差分の確認ができなくなる。
+    行番号と本文の CRC から作るので、生成し直しても同じ並びになる。
+    """
+    value = zlib.crc32(f"{index}:{text}".encode("utf-8")) & 0xFFFFFFFF
+    return value / 0xFFFFFFFF
+
+
+def _starts_with(text: str, prefixes: tuple[str, ...]) -> bool:
+    return any(text.startswith(prefix) for prefix in prefixes)
+
+
+def gap_plan_for_pair(
+    prev: dict, nxt: dict, index: int = 0, phone: bool = False
+) -> tuple[float, float, float]:
+    """隣り合う 2 行の「間」を役割から決める → (目標秒, 下限秒, 上限秒)。
+
+    ゆっくりめの平均（`LINE_GAP_TARGET_SEC`）は保ちつつ、全部を同じ秒数にしない。
+    相槌は詰め、考え込み・話題転換は伸ばす（2026-12 の試聴レビュー）。
+    `phone` は 1 人枠（相手の声が無い）で、相手が話している想定の長めの間を返す。
+    """
+    prev_text = str(prev.get("text") or "")
+    text = str(nxt.get("text") or "")
+    same_speaker = (
+        bool(prev.get("speaker_id"))
+        and str(prev.get("speaker_id")) == str(nxt.get("speaker_id"))
+    )
+    if is_pause_text(text) or is_pause_text(prev_text):
+        # 「……」だけの行はそれ自体が 1.3〜3.2 秒の無音。前後まで長くすると
+        # 5 秒以上空いて「止まった」に聞こえるため、短めに詰める。
+        low, high, floor = (*GAP_SEC_PAUSE_EDGE, 1.0)
+    elif _starts_with(text, THINKING_PREFIXES) or prev_text.rstrip().endswith(("…", "‥")):
+        low, high, floor = (*GAP_SEC_THINKING, 3.0)
+    elif _starts_with(text, TOPIC_SWITCH_PREFIXES):
+        low, high, floor = (*GAP_SEC_TOPIC_SWITCH, 2.6)
+    elif _starts_with(text, BACKCHANNEL_PREFIXES) and (
+        effective_chars(text) <= GAP_BACKCHANNEL_CHARS_MAX
+    ):
+        low, high, floor = (*GAP_SEC_BACKCHANNEL, 0.9)
+    elif same_speaker and not phone:
+        # 同じ人の続き（ひとりごと・言い足し）は間を置かない
+        low = high = GAP_SEC_SAME_SPEAKER
+        floor = GAP_SEC_SAME_SPEAKER * 0.7
+    elif phone:
+        low, high, floor = (*GAP_SEC_PHONE, 2.5)
+    else:
+        low, high, floor = (*GAP_SEC_NORMAL, 2.2)
+    unit = _gap_unit(index, text)
+    target = low if high <= low else low + (high - low) * unit
+    if high <= low:
+        target += (unit - 0.5) * 2.0 * GAP_JITTER_SEC
+    return round(max(RETIME_MIN_GAP_SEC, target), 3), floor, max(GAP_SEC_MAX, high * 1.6)
+
+
+def gap_target_for_pair(
+    prev: dict, nxt: dict, index: int = 0, phone: bool = False
+) -> float:
+    """`gap_plan_for_pair()` の目標秒だけを返す（検査・ログ用）。"""
+    return gap_plan_for_pair(prev, nxt, index, phone)[0]
+
+
 def estimate_speech_sec(lines: list[dict], voices: dict[str, dict] | None = None) -> float:
     """台本の文字数から発話量を見積もる（TTS 前に「無音だらけ」を弾くため）。
 
@@ -2266,15 +2560,19 @@ def lay_out_timeline(
     se: list[dict],
     duration: float,
     voices: dict[str, dict] | None = None,
-    max_gap: float = LONG_GAP_WARN_SEC,
+    phone: bool = False,
 ) -> tuple[list[dict], list[dict], float]:
     """行間の無音が長くなりすぎないように `t` を置き直す（TTS の前）。
 
     モデルは「11 行喋って 277 秒黙る」山を作る（実測 2026-12-07T06:00 は 1 時間に
-    9 個）。ここでは発話長を推定して全行を枠へ並べ直し、**行間の無音を上限
-    `max_gap` に収める**。余った時間は短い間へ均等に配り、足りなければ詰める。
-    会話の往復（細かい間合い）はそのまま残る。効果音は行の並びに追従させる
-    （`_remap_se_along`。se を元の t のまま残すと台詞と無関係な位置で鳴る）。
+    9 個）。ここでは発話長を推定して全行を枠へ並べ直し、**行間の無音を役割ごとの
+    上限（`GAP_SEC_MAX` = 8 秒。行数が足りない枠だけは平均まで広がる）に収める**。
+    余った時間は**間の重み（`gap_plan_for_pair`）に比例して**配り、足りなければ
+    詰める。以前は均等に配っていたため、中央値 3.1〜4.1 秒に対して標準偏差
+    0.05〜0.21 秒（＝ほぼ全部同じ秒数）になり、機械的なリズムに聞こえていた。
+    今は相槌は詰め、考え込み・話題転換は伸ばす（平均は変えない）。
+    効果音は行の並びに追従させる（`_remap_se_along`。se を元の t のまま残すと
+    台詞と無関係な位置で鳴る）。
 
     戻り値は (lines, se, 置き直した後の最長の無音)。
     """
@@ -2287,35 +2585,47 @@ def lay_out_timeline(
     lengths = [estimate_line_sec(line, voices) * 1.08 for line in lines]
     budget = max(0.0, span - lead - tail - sum(lengths))
 
-    gaps = [max(RETIME_MIN_GAP_SEC, to_float(b, 0.0) - to_float(a, 0.0) - length)
-            for a, b, length in zip(lines, lines[1:], lengths)]
-    if gaps:
+    plans = [
+        gap_plan_for_pair(prev, nxt, index, phone)
+        for index, (prev, nxt) in enumerate(zip(lines, lines[1:]))
+    ]
+    gaps: list[float] = []
+    if plans:
+        targets = [plan[0] for plan in plans]
+        count = max(1, len(plans))
+        average = budget / count
+        # 長い行が多くて枠に収まらないときは、下限も平均まで下げる（重なりは作らない）
+        budget_floor = max(RETIME_MIN_GAP_SEC, min(LINE_GAP_MIN_SEC, average))
+        floors = [max(RETIME_MIN_GAP_SEC, min(plan[1], budget_floor)) for plan in plans]
+        # 上限は役割の上限（8 秒）。行数が足りず 1 か所に 8 秒超を置くしかない枠だけ
+        # 平均まで広げる（そこは `gap_long` / `long_gap` の警告で「行数を増やす」と返す）。
+        caps = [max(average, plan[2]) for plan in plans]
         # 1) 枠いっぱいに使うよう、まず比率を合わせる（山が残っていても総量は枠に合わせる）
-        total_gap = sum(gaps)
-        scale = budget / total_gap if total_gap > 0 else 0.0
-        # 2) 「食い気味」を避けるため、平均が許す範囲で 2.6 秒の下限を置く。
-        #    長い行が多くて枠に収まらないときは、下限を平均まで下げる（重なりは作らない）。
-        count = max(1, len(gaps))
-        floor = max(RETIME_MIN_GAP_SEC, min(LINE_GAP_MIN_SEC, budget / count))
-        cap = max(max_gap, budget / count)
-        gaps = [min(max(gap * scale, floor), cap) for gap in gaps]
-        # 3) 上限・下限の範囲で、合計が budget になるよう配り直す
-        for _ in range(16):
+        total_target = sum(targets)
+        scale = budget / total_target if total_target > 0 else 0.0
+        gaps = [
+            min(max(target * scale, floor), cap)
+            for target, floor, cap in zip(targets, floors, caps)
+        ]
+        # 2) 上限・下限の範囲で、合計が budget になるよう「重みに比例して」配り直す
+        #    （均等に配ると全部同じ秒数へ潰れる）。重みは役割の目標秒。
+        for _ in range(24):
             diff = budget - sum(gaps)
             if abs(diff) <= 1e-6:
                 break
             if diff > 0:
-                room = [i for i, gap in enumerate(gaps) if gap < cap - 1e-6]
+                room = [i for i, gap in enumerate(gaps) if gap < caps[i] - 1e-6]
             else:
-                room = [i for i, gap in enumerate(gaps) if gap > floor + 1e-6]
+                room = [i for i, gap in enumerate(gaps) if gap > floors[i] + 1e-6]
             if not room:
                 break
-            share = diff / len(room)
-            for i in room:
-                if diff > 0:
-                    gaps[i] = min(cap, gaps[i] + share)
-                else:
-                    gaps[i] = max(floor, gaps[i] + share)
+            weights = [targets[i] for i in room]
+            total_weight = sum(weights)
+            if total_weight <= 1e-9:
+                weights = [1.0] * len(room)
+                total_weight = float(len(room))
+            for i, weight in zip(room, weights):
+                gaps[i] = min(caps[i], max(floors[i], gaps[i] + diff * weight / total_weight))
 
     out: list[dict] = []
     cursor = lead
@@ -2456,6 +2766,41 @@ def spoken_gaps(
             )
         previous_end = max(previous_end, start + length)
     return gaps
+
+
+def gap_stats(
+    lines: list[dict], duration: float, voices: dict[str, dict] | None = None
+) -> dict[str, float]:
+    """行間の無音の分布（p10・中央値・p90・標準偏差）。
+
+    `spoken_gaps()` の先頭（1 行目より前の余白）は「間」ではないので除く。
+    実測 2026-12 の 4 枠は中央値 3.1〜4.1 秒・標準偏差 0.05〜0.21 秒で、
+    「ゆっくりめ」の量は足りているが**全部ほぼ同じ秒数**だった。`lay_out_timeline()`
+    が役割で配るようになった後も、潰れていないかをここで見る。
+    """
+    gaps = [
+        float(item["gap"])
+        for item in spoken_gaps(lines, duration, voices)
+        if float(item.get("start") or 0.0) > 0
+    ]
+    if not gaps:
+        return {"count": 0.0, "mean": 0.0, "median": 0.0, "p10": 0.0, "p90": 0.0, "stdev": 0.0}
+    ordered = sorted(gaps)
+    count = len(ordered)
+    mean = sum(ordered) / count
+
+    def quantile(ratio: float) -> float:
+        index = min(count - 1, max(0, int(ratio * count)))
+        return ordered[index]
+
+    return {
+        "count": float(count),
+        "mean": round(mean, 3),
+        "median": round(ordered[count // 2], 3),
+        "p10": round(quantile(0.10), 3),
+        "p90": round(quantile(0.90), 3),
+        "stdev": round(math.sqrt(sum((gap - mean) ** 2 for gap in ordered) / count), 3),
+    }
 
 
 def pick_short_speakers(
@@ -2943,6 +3288,79 @@ def log_audit(slot: str, audit: dict, retry: bool = False) -> None:
         )
 
 
+def readings_audit_findings(
+    lines: list[dict],
+    queries: dict[str, object],
+    readings: dict[str, str],
+    limit: int = 20,
+) -> list:
+    """合成に使ったカナ列と、辞書・SudachiPy の読みを比べる（通信しない）。
+
+    `queries` は `synth_line` が残した `/audio_query` の応答（**元の text** がキー）。
+    TTS がキャッシュに当たった行は入っていないので、その行は監査しない
+    （前回の生成で同じ入力を作っている＝そのとき監査済み）。
+
+    戻り値は `audit_readings.build_candidates` の候補（語・期待読み・実際のカナ・
+    件数）。セリフ本文は `sample` に 1 行だけ入るので、ログには出さず Discord へ送る。
+    SudachiPy が無い環境では辞書の語だけを監査する（誤った読みを固定しないため、
+    候補を辞書へ自動登録はしない）。
+    """
+    if not queries:
+        return []
+    # audit_readings は generate を import しているため、循環を避けて遅延読み込みする
+    # （実行時には generate は読み込み済みなので問題ない）。
+    try:
+        import audit_readings as readings_audit
+    except Exception:  # pragma: no cover - 監査は本番の生成を止めない
+        return []
+    reference = None
+    try:
+        reference = readings_audit.SudachiReference()
+    except Exception:  # SudachiPy 未導入・辞書なし
+        reference = None
+    rows: list[tuple[int, str, list]] = []
+    for index, line in enumerate(lines or []):
+        if not isinstance(line, dict):
+            continue
+        text = str(line.get("text") or "")
+        actual = queries.get(text)
+        if not text or not actual:
+            continue
+        issues = readings_audit.audit_line(
+            text,
+            readings,
+            readings_audit.extract_mora_reading(actual),
+            reference,
+        )
+        if issues:
+            rows.append((index, text, issues))
+    if not rows:
+        return []
+    return readings_audit.build_candidates(rows, limit=limit)
+
+
+def notify_readings(slot: str, findings: list) -> bool:
+    """誤読の候補を Discord へ送る（語・期待読み・実際のカナだけ。セリフは出さない）。
+
+    次に同じ語が出たときの再発を防ぐため、直し方（D1 `tts_readings`）まで書く。
+    送信先は台本と同じ `DISCORD_WEBHOOK_SCENARIO`（未設定なら何もしない）。
+    """
+    if not findings:
+        return False
+    rows = ["🔎 **読みの候補（耳で確認してから辞書へ）**", f"・slot: `{slot}`"]
+    for item in findings[:8]:
+        word = str(getattr(item, "word", "") or "")
+        expected = str(getattr(item, "expected", "") or "")
+        actuals = "/".join(str(value) for value in (getattr(item, "actuals", None) or [])[:2])
+        count = int(getattr(item, "count", 0) or 0)
+        rows.append(f"・{word} → {expected}（いま: {actuals or '-'}）×{count}")
+    rows.append(
+        "・直すときは D1 `tts_readings`（`{\"語\":\"ヨミ\"}`）か "
+        "`scripts/scenario_quality.py` の `DEFAULT_READINGS`"
+    )
+    return notify_topic("\n".join(rows))
+
+
 def coverage_hint(audit: dict, min_lines: int, duration: float) -> str:
     """TTS 後の実測値から台本の作り直しを指示する（--retake-on-audio 用）。"""
     return (
@@ -3270,7 +3688,9 @@ def apply_present_timeline(lines: list[dict], cast_ids: list[str]) -> list[dict]
 
 PROOFREAD_INSTRUCTION = """以下の JSON はカフェの会話台本です。**誤字脱字と表記の乱れだけ**を直してください。
 - 直す対象: 同じ語の重複（「今日は今日は」）、句読点の連続（「、、」「。。」「、。」）、
-  文末の読点、括弧の開閉不一致、助詞の重複（「をを」「がが」「にに」）、明らかな変換ミス。
+  文末の読点、括弧の開閉不一致、助詞の重複（「をを」「がが」「にに」）、明らかな変換ミス、
+  接続の重なり（「かもしれないだけど」→「かもしれないけど」）、
+  無生物を「が」で受けた助詞の誤り（「ペースが忘れた」→「ペースを忘れた」）。
 - 直さない対象: 話の内容・順番・話者・t・present・se。語尾や口調、方言も変えない。
 - 出力は {"lines": [{"i": 0, "text": "..."}]} だけ。要素数・i は入力と同じにする。
 - 直す箇所が無い行は text をそのまま返す。説明文・コードフェンスは付けない。"""
@@ -3436,7 +3856,9 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
         )
 
     # 行間の無音が長すぎる（＝喋る→数分黙る山）なら、間を詰めて連続させる。
-    lines, se, worst_gap = lay_out_timeline(lines, se, duration, voice_map(config))
+    lines, se, worst_gap = lay_out_timeline(
+        lines, se, duration, voice_map(config), phone=is_phone_slot(config)
+    )
     if worst_gap > LONG_GAP_WARN_SEC:
         print(
             f"[INFO] 行間の無音を詰め直しました lines={len(lines)} "
@@ -3590,13 +4012,20 @@ def synth_line(
     sample_rate: int,
     cache_dir: Path,
     readings: dict[str, str] | None = None,
+    queries: dict[str, object] | None = None,
 ) -> bytes:
     """1行ぶんの WAV を返す（同じ入力はキャッシュを使う）。
 
     `readings` は TTS へ渡す文字だけを置き換える（字幕・台本は漢字のまま）。
     読みを直すとキャッシュキーも変わるため、古い音声は使われない。
+
+    `queries` に辞書を渡すと、`/audio_query` の応答（実際に合成されるカナ列）を
+    **元の text** をキーに残す。生成直後の誤読監査（`readings_audit_findings`）が
+    これを見るので、監査のためだけに VOICEVOX を叩き直さない。キャッシュに当たった
+    行は残らない（同じ入力は前回の生成で監査済み）。
     """
     # 旧台本（--rebuild）でも括弧書きの演出を読まないよう、TTS の直前に再確認する。
+    original = str(text or "")
     text = apply_readings(strip_scene_annotations(text), readings)
     if not text:
         # 旧台本に「（ドアが開く）」だけの行が残っていても、再構築を止めず無音の間に置く。
@@ -3624,6 +4053,10 @@ def synth_line(
         )
     except GenerateError as err:
         raise GenerateError("tts_query_failed", err.code) from None
+
+    if queries is not None and original:
+        # 誤読の監査用に、合成に使うカナ列（accent_phrases）を残す。
+        queries[original] = query
 
     query["speedScale"] = speed
     query["intonationScale"] = intonation
@@ -3689,11 +4122,13 @@ def synth_all(
     slot: str,
     workers: int,
     readings: dict[str, str] | None = None,
+    queries: dict[str, object] | None = None,
 ) -> dict[int, bytes]:
     """全行を TTS する（同じ入力はキャッシュ。進捗だけログに出す）。
 
     「……」だけの行は**合成しない**（無音を置く）。記号だけの行を読ませても
     中身が無いまま尺だけを食い、台本の水増しがそのまま音になるため。
+    `queries` を渡すと、`/audio_query` の応答を誤読の監査用に集める。
     """
     total = len(lines)
     wavs: dict[int, bytes] = {}
@@ -3719,6 +4154,7 @@ def synth_all(
             sample_rate,
             work / "tts",
             readings,
+            queries,
         )
         with lock:
             progress["done"] += 1
@@ -3748,13 +4184,17 @@ def prepare_audio(
     duration: float,
     speed_fix: bool = True,
     readings: dict[str, str] | None = None,
+    queries: dict[str, object] | None = None,
 ) -> tuple[dict[int, "np.ndarray"], dict[int, float], dict, dict[str, dict]]:
     """TTS → 速さの検査 →（遅ければ speedScale を上げて TTS だけやり直す）。
 
     戻り値は (サンプル, 実測長, 検査結果, 調整後の voices)。
     Gemini は呼ばないので、この工程は何度やり直してもクォータを消費しない。
+    `queries` を渡すと、誤読の監査に使う `/audio_query` の応答が貯まる。
     """
-    wavs = synth_all(engine, lines, voices, sample_rate, work, slot, workers, readings)
+    wavs = synth_all(
+        engine, lines, voices, sample_rate, work, slot, workers, readings, queries
+    )
     samples = {index: wav_to_mono_int16(wavs[index], sample_rate) for index in sorted(wavs)}
     durations = {index: item.size / float(sample_rate) for index, item in samples.items()}
     audit = audit_speech(lines, durations, duration, voices)
@@ -3769,7 +4209,9 @@ def prepare_audio(
                 f" → speedScale x{factor:.2f} で TTS をやり直します"
             )
             voices = bumped
-            wavs = synth_all(engine, lines, voices, sample_rate, work, slot, workers, readings)
+            wavs = synth_all(
+                engine, lines, voices, sample_rate, work, slot, workers, readings, queries
+            )
             samples = {index: wav_to_mono_int16(wavs[index], sample_rate) for index in sorted(wavs)}
             durations = {index: item.size / float(sample_rate) for index, item in samples.items()}
             audit = audit_speech(lines, durations, duration, voices)
@@ -4288,6 +4730,45 @@ def rebuild_from_archive(args: argparse.Namespace, api: "InternalApi") -> int:
     return 0
 
 
+def handle_failure(
+    args: argparse.Namespace,
+    api: "InternalApi | None",
+    slot: str | None,
+    err: GenerateError,
+) -> int:
+    """失敗の後始末（枠を failed に・クォータ判定・Discord 通知）をまとめて行う。
+
+    `main()` の `except GenerateError` と `except Exception` の両方から呼ぶ。
+    例外の種類が違っても「D1 が failed にならない」「通知が出ない」を起こさない。
+    """
+    print(f"[ERROR] slot={slot or '-'} status=failed code={err.code}", file=sys.stderr)
+    if err.detail:
+        print(f"[ERROR] detail={err.detail[:200]}", file=sys.stderr)
+    # 復元（--rebuild）の失敗で、配信中の枠を failed に落とさない
+    if api is not None and slot and not args.no_complete and not args.rebuild:
+        try:
+            api.post(
+                "complete-slot",
+                {"slot": slot, "status": "failed", "errorCode": err.code},
+                timeout=30.0,
+            )
+        except Exception:  # 失敗通知自体の失敗は握りつぶす
+            pass
+
+    # クォータ枯渇は「毎分（次枠で自然回復）」と「日次（その日はもう無理）」で扱いを分ける
+    kind = quota_kind(err.detail) if err.code in QUOTA_CODES else "error"
+    stopped = False
+    until = ""
+    if kind == "daily_quota" and api is not None and slot and not args.no_auto_stop:
+        until = next_quota_reset_iso()
+        stopped = auto_stop_maintenance(api, slot, until)
+
+    if not args.no_notify and notify_alert(build_alert_message(slot, err, kind, stopped, until)):
+        # ワークフロー側の failure 通知と二重に送らない
+        mark_alert_sent()
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     load_dotenv(REPO_ROOT / ".env")
     args = parse_args(list(argv) if argv is not None else sys.argv[1:])
@@ -4391,6 +4872,17 @@ def main(argv: list[str] | None = None) -> int:
             )
             return saved
 
+        # Gemini の待ち時間（1 リクエスト）と生成フェーズの予算を張る。
+        # 台本生成の前に置くことで、`--retake-on-audio` の作り直しも同じ予算に収まる。
+        # 予算を超えたら `gemini_timeout` で failed にし、:25 の再試行に回す。
+        start_gemini_budget()
+        budget_left = gemini_budget_left()
+        if budget_left is not None:
+            print(
+                f"[INFO] slot={slot} stage=gemini timeout={gemini_timeout_sec():.0f}s"
+                f" budget={budget_left:.0f}s"
+            )
+
         meta, source = resolve_meta(args, config, work)
         # 行数が目安の半分未満（ほぼ無音）なら、通知だけでなく Actions のログにも残す
         # （Discord を見落としても `status=thin` で検索できるようにする）。
@@ -4439,6 +4931,7 @@ def main(argv: list[str] | None = None) -> int:
         # --retake-on-audio のときだけ、それでも会話量が足りない場合に台本を作り直す
         # （Gemini を 1 回多く呼ぶ。既定は音声側の調整だけで完結させ、クォータを増やさない）。
         retakes = 0
+        queries: dict[str, object] = {}
         while True:
             samples_by_index, durations, audit, voices = prepare_audio(
                 engine=engine,
@@ -4451,6 +4944,7 @@ def main(argv: list[str] | None = None) -> int:
                 duration=duration_span,
                 speed_fix=not args.no_speed_fix,
                 readings=readings,
+                queries=queries,
             )
             if not (
                 args.retake_on_audio
@@ -4543,6 +5037,22 @@ def main(argv: list[str] | None = None) -> int:
                 timeout=60.0,
             )
 
+        # 誤読の自動フィードバック（生成直後のモーラ照合）。
+        # 合成に使ったカナ列（`queries`）と辞書・SudachiPy の読みを比べ、食い違った語を
+        # 候補として Discord へ送る。辞書への自動登録はしない（耳で確認してから足す）。
+        # 監査は通信しない（`/audio_query` の応答を使い回す）ので、失敗しても生成は止めない。
+        try:
+            findings = readings_audit_findings(lines, queries, readings)
+        except Exception:  # pragma: no cover - 監査の失敗で配信を止めない
+            findings = []
+        if findings:
+            print(
+                f"[WARN] slot={slot} stage=readings candidates={len(findings)}"
+                "（誤読の候補。語は Discord に送ります）"
+            )
+            if not args.no_notify:
+                notify_readings(slot, findings)
+
         if not args.keep_work:
             shutil.rmtree(work, ignore_errors=True)
 
@@ -4552,35 +5062,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[INFO] slot={slot} status=done")
         return 0
     except GenerateError as err:
-        print(f"[ERROR] slot={slot or '-'} status=failed code={err.code}", file=sys.stderr)
-        if err.detail:
-            print(f"[ERROR] detail={err.detail[:200]}", file=sys.stderr)
-        # 復元（--rebuild）の失敗で、配信中の枠を failed に落とさない
-        if api is not None and slot and not args.no_complete and not args.rebuild:
-            try:
-                api.post(
-                    "complete-slot",
-                    {"slot": slot, "status": "failed", "errorCode": err.code},
-                    timeout=30.0,
-                )
-            except Exception:  # 失敗通知自体の失敗は握りつぶす
-                pass
-
-        # クォータ枯渇は「毎分（次枠で自然回復）」と「日次（その日はもう無理）」で扱いを分ける
-        kind = quota_kind(err.detail) if err.code in QUOTA_CODES else "error"
-        stopped = False
-        until = ""
-        if kind == "daily_quota" and api is not None and slot and not args.no_auto_stop:
-            until = next_quota_reset_iso()
-            stopped = auto_stop_maintenance(api, slot, until)
-
-        if not args.no_notify and notify_alert(build_alert_message(slot, err, kind, stopped, until)):
-            # ワークフロー側の failure 通知と二重に送らない
-            mark_alert_sent()
-        return 1
+        return handle_failure(args, api, slot, err)
     except KeyboardInterrupt:
         print(f"[ERROR] slot={slot or '-'} status=aborted", file=sys.stderr)
         return 130
+    except Exception as err:
+        # 想定外の例外（生の TimeoutError・MemoryError など）でも、枠を failed にして
+        # 通知する。2026-12-08T10:00 は読み取りタイムアウトが `GenerateError` でない
+        # ためここをすり抜け、D1 も Discord も更新されないまま run が落ちた。
+        traceback.print_exc()
+        return handle_failure(
+            args,
+            api,
+            slot,
+            GenerateError("unexpected_error", f"{type(err).__name__}: {err}"),
+        )
 
 
 if __name__ == "__main__":
