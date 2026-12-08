@@ -115,10 +115,11 @@ for (const pathname of ['/admin', '/admin/', '/admin.html']) {
       response.headers.get('x-frame-options') === 'DENY'
   );
   check(
-    `${pathname}（本番ホスト）には noindex を付けない`,
-    response.headers.get('x-robots-tag') === null,
+    `${pathname}（本番ホストでも）noindex を付ける`,
+    (response.headers.get('x-robots-tag') || '').includes('noindex'),
     response.headers.get('x-robots-tag') || '(無し)'
   );
+}
 
 /* --- 2. プレイヤー側のヘッダは今までどおり（外部 CDN・フォントを壊さない） --- */
 {
@@ -229,5 +230,3 @@ if (failed) {
   process.exit(1);
 }
 console.log('\nsecurity checks passed');
-
-}

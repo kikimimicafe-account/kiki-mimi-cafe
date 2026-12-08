@@ -80,6 +80,9 @@ export const onRequest: PagesFunction<Env> = async (context) => {
   applySecurityHeaders(headers, isAdminPath);
 
   if (!isProductionRequest(context.request, context.env)) headers.set('x-robots-tag', NOINDEX);
+  // `/admin` は本番ホストでも noindex。`public/_headers` の指定はここで消えてしまう
+  // （このミドルウェアが本番ホストで `x-robots-tag` を削るため）ので、画面側で必ず付け直す。
+  else if (isAdminPath) headers.set('x-robots-tag', NOINDEX);
   else headers.delete('x-robots-tag');
 
   const init: ResponseInit = {

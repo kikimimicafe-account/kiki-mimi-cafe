@@ -185,10 +185,12 @@ async function verifyStampedScripts(label, body) {
     const local = fs.existsSync(localPath) ? contentHash(fs.readFileSync(localPath)) : null;
     check(`${label}: 手元の js/${file} が ?v= と一致`, local === stamp, `手元=${local} / HTML=${stamp}`);
     const served = await get(`/js/${file}?v=${stamp}`);
+    // 「配信中の中身」を **手元のファイル** と比べる（`?v=` の自己一致だけ見ると、
+    // 古い JS が配信されたままでも通ってしまう）。
     check(
       `${label}: 配信中の js/${file} が手元と同じ`,
-      served.status === 200 && contentHash(served.body) === stamp,
-      `配信=${contentHash(served.body)} / HTML=${stamp}`
+      served.status === 200 && local !== null && contentHash(served.body) === local,
+      `配信=${contentHash(served.body)} / 手元=${local} / HTML=${stamp}`
     );
   }
 }
