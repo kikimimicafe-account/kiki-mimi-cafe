@@ -13,25 +13,34 @@ from scenario_quality import (
     AMBIENCE_SFX,
     DEFAULT_READINGS,
     LINE_GAP_WARN_SEC,
+    MEAL_MIN_GAP_SEC,
+    apply_proofread_fixes,
     apply_readings,
     brand_name_findings,
     contact_findings,
+    cycle_findings,
     door_pair_findings,
     ensure_switch_pauses,
     exit_linger_findings,
     exit_resume_findings,
     farewell_greeting_findings,
+    farewell_loop_findings,
+    farewell_resume_findings,
     group_segment_findings,
     group_swap_findings,
     is_pause_text,
+    katakana_only_readings,
     long_gap_findings,
+    meal_pacing_findings,
     merge_readings,
+    monologue_findings,
     most_similar_scene_note,
     narration_findings,
     natural_sfx_label,
     outdoor_scene_findings,
     parse_readings,
     pause_silence_sec,
+    premises_findings,
     promise_conflict_findings,
     proofread_issues,
     repeated_line_findings,
@@ -96,6 +105,51 @@ check(
     "readings 行（他の語）",
     apply_readings("銀行に寄ってから流行の店へ", DEFAULT_READINGS),
     "銀行に寄ってから流行の店へ",
+)
+
+# 2b-2. 2026-12-09 の試聴（12-09T06:00 の枠）で確認した誤読
+#   行こう→エコオ／動き始める→オゴキハジメル／持ち心地→モチココチ／
+#   持ち手→モチシュ／飲み頃→ノミコロ。
+check(
+    "readings 行こう（文末）",
+    apply_readings("そうだった。気をつけて行こう。", DEFAULT_READINGS),
+    "そうだった。気をつけてイコオ。",
+)
+check(
+    "readings 動き始める",
+    apply_readings("そろそろ、街も動き始める時間でしょうか。", DEFAULT_READINGS),
+    "そろそろ、街もウゴキハジメル時間でしょうか。",
+)
+check(
+    "readings 持ち心地",
+    apply_readings("そう。持ち心地って意外と重要だよね。", DEFAULT_READINGS),
+    "そう。モチゴコチって意外と重要だよね。",
+)
+check(
+    "readings 持ち手",
+    apply_readings("結局持ち手だけ見て忘れてしまった", DEFAULT_READINGS),
+    "結局モチテだけ見て忘れてしまった",
+)
+check(
+    "readings 飲み頃",
+    apply_readings("……コーヒー、そろそろ飲み頃じゃないですか。", DEFAULT_READINGS),
+    "……コーヒー、そろそろノミゴロじゃないですか。",
+)
+# 1 文字の「動き」「手」「頃」は登録しない（正しく読める語を壊さない）
+check(
+    "readings 動き（他の語）",
+    apply_readings("体の動きが鈍い", DEFAULT_READINGS),
+    "体の動きが鈍い",
+)
+check(
+    "readings 手（他の語）",
+    apply_readings("持ち帰りでお願いします", DEFAULT_READINGS),
+    "持ち帰りでお願いします",
+)
+check(
+    "readings 頃（他の語）",
+    apply_readings("頃合いを見て頼むよ", DEFAULT_READINGS),
+    "頃合いを見て頼むよ",
 )
 
 # 2c. 2026-12-07 の試聴で確認した誤読（得→エ／歩き出そう→アルキデソウ／空いて→アイテ）
@@ -215,13 +269,13 @@ check(
 check(
     "readings 楽みたい",
     apply_readings("一番楽みたいだね。", DEFAULT_READINGS),
-    "一番ラクミタイだね。",
+    "イチバンラクミタイだね。",
 )
 # 「楽しい」「楽しそう」は巻き込まない（語幹だけの形のみ固定する）
 check(
     "readings 楽しい（他の語）",
-    apply_readings("一番楽しいみたい。楽しそうだね", DEFAULT_READINGS),
-    "一番楽しいみたい。楽しそうだね",
+    apply_readings("イチバン楽しいみたい。楽しそうだね", DEFAULT_READINGS),
+    "イチバン楽しいみたい。楽しそうだね",
 )
 
 # 2d. 2026-12-08 の第 2 回試聴で見つかった誤読
@@ -263,6 +317,250 @@ check(
     "readings ごちそうさました",
     apply_readings("ごちそうさました、美味しかったね。", DEFAULT_READINGS),
     "ゴチソウサマシタ、美味しかったね。",
+)
+
+# 2-2. 誤読の再発防止（2026-12-08 の第 3 回試聴で確認した語）
+# 語頭の「イ／ウ」が「エ／オ」に寄る・促音と濁音が落ちる・漢語読みに引っ張られる、
+# の 3 種類。1 文字の漢字は置かず、送り仮名・複合語まで含めた形で固定する。
+check(
+    "readings 一緒",
+    apply_readings("その場の空気まで一緒に移ってる気がしちゃうから", DEFAULT_READINGS),
+    "その場の空気までイッショに移ってる気がしちゃうから",
+)
+check(
+    "readings 一番",
+    apply_readings("それが一番困るよね", DEFAULT_READINGS),
+    "それがイチバン困るよね",
+)
+check(
+    "readings 一瞬",
+    apply_readings("入口で一瞬ぼうっとしてたみたい", DEFAULT_READINGS),
+    "入口でイッシュンぼうっとしてたみたい",
+)
+check(
+    "readings 一気",
+    apply_readings("パンパンになるまで一気に詰めてます", DEFAULT_READINGS),
+    "パンパンになるまでイッキに詰めてます",
+)
+check(
+    "readings 受け取っ",
+    apply_readings("じゃあ、その温かいの受け取ったら少しゆっくり飲みましょうか", DEFAULT_READINGS),
+    "じゃあ、その温かいのウケトッたら少しゆっくり飲みましょうか",
+)
+check(
+    "readings 嬉し",
+    apply_readings("そうぞうしただけでちょっと嬉しくなってきた", DEFAULT_READINGS),
+    "そうぞうしただけでちょっとウレシくなってきた",
+)
+check(
+    "readings 夜中",
+    apply_readings("夜中ってこんなに音が響くんだね", DEFAULT_READINGS),
+    "ヨナカってこんなに音が響くんだね",
+)
+check(
+    "readings 夜風",
+    apply_readings("夜風が少し強くなってきたみたい", DEFAULT_READINGS),
+    "ヨカゼが少し強くなってきたみたい",
+)
+check(
+    "readings 打ち合わせ",
+    apply_readings("来週の打ち合わせの場所、いつもの会議室だっけ", DEFAULT_READINGS),
+    "来週のウチアワセの場所、いつもの会議室だっけ",
+)
+check(
+    "readings いざという時",
+    apply_readings("ほんと、それ、いざという時に取れなくなるのが一番困る", DEFAULT_READINGS),
+    "ほんと、それ、イザトイウトキに取れなくなるのがイチバン困る",
+)
+check(
+    "readings 埋める",
+    apply_readings("空白を埋める作業が目的になってない", DEFAULT_READINGS),
+    "空白をウメル作業が目的になってない",
+)
+check(
+    "readings 椅子",
+    apply_readings("ねえ、椅子の高さってちょうどいい感じですか", DEFAULT_READINGS),
+    "ねえ、イスの高さってちょうどいい感じですか",
+)
+check(
+    "readings 何色",
+    apply_readings("学生のころは色ペンを何色も持ってましたよ", DEFAULT_READINGS),
+    "学生のころは色ペンをナニイロも持ってましたよ",
+)
+check(
+    "readings 上着",
+    apply_readings("あそこの上着、そこに落ちてるよ", DEFAULT_READINGS),
+    "あそこのウワギ、そこに落ちてるよ",
+)
+check(
+    "readings 動かし",
+    apply_readings("いや、なんとなくペンをも動かしてただけで", DEFAULT_READINGS),
+    "いや、なんとなくペンをもウゴカシてただけで",
+)
+check(
+    "readings 小人",
+    apply_readings("小人でも住んでるのかもね", DEFAULT_READINGS),
+    "コビトでも住んでるのかもね",
+)
+check(
+    "readings 意味",
+    apply_readings("結局よふかししちゃって意味がない日もあります", DEFAULT_READINGS),
+    "結局よふかししちゃってイミがない日もあります",
+)
+check(
+    "readings 意地",
+    apply_readings("デザインが気に入ってて意地で駅歩いたりしてました", DEFAULT_READINGS),
+    "デザインが気に入っててイジで駅歩いたりしてました",
+)
+check(
+    "readings 意識",
+    apply_readings("不思議なもので、意識しはじめると何度もほどける", DEFAULT_READINGS),
+    "不思議なもので、イシキしはじめると何度もほどける",
+)
+check(
+    "readings 羨まし",
+    apply_readings("あんなに集中できるの、ちょっと羨ましいな", DEFAULT_READINGS),
+    "あんなに集中できるの、ちょっとウラヤマシいな",
+)
+check(
+    "readings 最近",
+    apply_readings("そういえば最近道で猫を見かけたの", DEFAULT_READINGS),
+    "そういえばサイキン道で猫を見かけたの",
+)
+check(
+    "readings 街中",
+    apply_readings("街中のイルミネーションが見えてるんだけど", DEFAULT_READINGS),
+    "マチジュウのイルミネーションが見えてるんだけど",
+)
+check(
+    "readings 時間帯",
+    apply_readings("夜のこの時間帯って車のライトがやけに眩しく見えたりしない", DEFAULT_READINGS),
+    "夜のこのジカンタイって車のライトがやけに眩しく見えたりしない",
+)
+check(
+    "readings 入店",
+    apply_readings("入店したときね、あの瞬間少しだけ目が覚める感じがする", DEFAULT_READINGS),
+    "ニュウテンしたときね、あの瞬間少しだけ目が覚める感じがする",
+)
+check(
+    "readings 日暮らし",
+    apply_readings("私はその日暮らしだから損得されるようなものじゃないなあ", DEFAULT_READINGS),
+    "私はそのヒグラシだから損得されるようなものじゃないなあ",
+)
+check(
+    "readings 朝型",
+    apply_readings("朝型になったんだ", DEFAULT_READINGS),
+    "アサガタになったんだ",
+)
+check(
+    "readings 調べ物",
+    apply_readings("調べ物とかつい、つい", DEFAULT_READINGS),
+    "シラベモノとかつい、つい",
+)
+check(
+    "readings 埋まり",
+    apply_readings("そういえば来週の予定でもう埋まりました", DEFAULT_READINGS),
+    "そういえば来週の予定でもうウマリました",
+)
+check(
+    "readings 埋まら",
+    apply_readings("まだ何も、とりあえず机が埋まらなくて", DEFAULT_READINGS),
+    "まだ何も、とりあえず机がウマラなくて",
+)
+check(
+    "readings 目覚まし時計",
+    apply_readings("私はやっぱり目覚まし時計の音で十分かなあ", DEFAULT_READINGS),
+    "私はやっぱりメザマシドケエの音で十分かなあ",
+)
+# 「十分」は時間（ジュップン）と衝突するので、意味が分かる形だけを固定する
+check(
+    "readings 十分（足りている）",
+    apply_readings("それだけで十分の良い一日になりそうです", DEFAULT_READINGS),
+    "それだけでジュウブンノ良い一日になりそうです",
+)
+check(
+    "readings 十分（10 分）は壊さない",
+    apply_readings("十分待ってからイレてください", DEFAULT_READINGS),
+    "十分待ってからイレてください",
+)
+# 「意」「一」の 1 文字は置かない（意見・一般を巻き込まない）
+check(
+    "readings 意見は壊さない",
+    apply_readings("意見が分かれるところだね", DEFAULT_READINGS),
+    "意見が分かれるところだね",
+)
+check(
+    "readings 一般は壊さない",
+    apply_readings("一般のご家庭でも買えますよ", DEFAULT_READINGS),
+    "一般のご家庭でも買えますよ",
+)
+
+# 2d. 2026-12-08 の第 4 回試聴（12-07T01:00 の枠）で確認した誤読
+check(
+    "readings 大掃除",
+    apply_readings("明日は大掃除の日だからね", DEFAULT_READINGS),
+    "明日はオオソオジの日だからね",
+)
+check(
+    "readings 包める",
+    apply_readings("うまく包めるかが問題だね", DEFAULT_READINGS),
+    "うまくツツメルかが問題だね",
+)
+check(
+    "readings 包め（他の語）は壊さない",
+    apply_readings("包帯を巻いてもらった", DEFAULT_READINGS),
+    "包帯を巻いてもらった",
+)
+check(
+    "readings 植え込み",
+    apply_readings("角の植え込みで見かけたんだ", DEFAULT_READINGS),
+    "角のウエコミで見かけたんだ",
+)
+check(
+    "readings 植え（他の語）は壊さない",
+    apply_readings("植木鉢を植え替えた", DEFAULT_READINGS),
+    "植木鉢を植え替えた",
+)
+check(
+    "readings 精一杯",
+    apply_readings("今は精一杯生きてるだけ", DEFAULT_READINGS),
+    "今はセエイッパイ生きてるだけ",
+)
+check(
+    "readings 精いっぱい（ひらがな）",
+    apply_readings("精いっぱいやるしかない", DEFAULT_READINGS),
+    "セエイッパイやるしかない",
+)
+check(
+    "readings 精（他の語）は壊さない",
+    apply_readings("精米したてのお米", DEFAULT_READINGS),
+    "精米したてのお米",
+)
+check(
+    "readings 呼んでこよう",
+    apply_readings("店員さん呼んでこようか", DEFAULT_READINGS),
+    "店員さんヨンデコヨウか",
+)
+# 2e. 2026-12-08 の第 5 回試聴で確認した誤読（そういう風→ソウイウカゼ／何する→ナンスル）
+check(
+    "readings そういう風",
+    apply_readings("そういう風に座ると落ち着く", DEFAULT_READINGS),
+    "ソウイウフウに座ると落ち着く",
+)
+check(
+    "readings 風（他の語）は壊さない",
+    apply_readings("風が強い日の風邪はつらい", DEFAULT_READINGS),
+    "風が強い日の風邪はつらい",
+)
+check(
+    "readings 何する",
+    apply_readings("何する？何してるの？", DEFAULT_READINGS),
+    "ナニスル？ナニシテルの？",
+)
+check(
+    "readings 何色はナニイロのまま",
+    apply_readings("何色がいい？", DEFAULT_READINGS),
+    "ナニイロがいい？",
 )
 
 # 3. 置換の連鎖をしない（A→B, B→C で A が C にならない）
@@ -563,6 +861,61 @@ check(
     "farewell 使い回しを拾う",
     [item["term"] for item in farewell_greeting_findings(loop_lines, 3600.0)],
     ["お疲れ様"],
+)
+
+# 8h2. 枠の終わりだけの別れの挨拶ループ（合計の per_hour では薄まる型）
+tail_loop = [
+    {"t": 3450.0, "text": "お疲れ様でした。"},
+    {"t": 3470.0, "text": "お疲れ様でした。"},
+    {"t": 3490.0, "text": "お疲れ様でした。"},
+    {"t": 3510.0, "text": "また来ます。"},
+]
+check(
+    "farewell_loop 締めの同じ一文を拾う",
+    [(item["lines"], item["same"]) for item in farewell_loop_findings(tail_loop, 3600.0)],
+    [(4, 3)],
+)
+check(
+    "farewell_loop 3 人が 1 回ずつなら拾わない",
+    farewell_loop_findings(
+        [
+            {"t": 3450.0, "text": "お疲れ様でした。"},
+            {"t": 3470.0, "text": "おやすみなさい。"},
+            {"t": 3490.0, "text": "またね。"},
+        ],
+        3600.0,
+    ),
+    [],
+)
+check(
+    "farewell_loop 締めの外は見ない",
+    farewell_loop_findings(
+        [
+            {"t": 10.0, "text": "お疲れ様でした。"},
+            {"t": 20.0, "text": "お疲れ様でした。"},
+            {"t": 30.0, "text": "お疲れ様でした。"},
+        ],
+        3600.0,
+    ),
+    [],
+)
+check(
+    "farewell_loop 挨拶だけ 6 行続いたら拾う",
+    [
+        item["lines"]
+        for item in farewell_loop_findings(
+            [
+                {"t": 3450.0, "text": "お疲れ様でした。"},
+                {"t": 3460.0, "text": "おやすみなさい。"},
+                {"t": 3470.0, "text": "またね。"},
+                {"t": 3480.0, "text": "また来ます。"},
+                {"t": 3490.0, "text": "失礼します。"},
+                {"t": 3500.0, "text": "良い夜を。"},
+            ],
+            3600.0,
+        )
+    ],
+    [6],
 )
 
 # 8i. 話題の切り替え定型句の多用
@@ -1039,6 +1392,365 @@ check(
 check(
     "group_segment 人数が無い枠は判定しない",
     group_segment_findings([{"t": 0.0, "text": "……。"}, {"t": 3000.0, "text": "……。"}]),
+    [],
+)
+
+# 22b. 独白（組は同じまま 1 人だけが喋り続ける）
+#      2026-12-06T17:00 の復元枠は終盤 5 分・84 行を 1 人で喋っていた（`present` は 2 人）。
+monologue_tail = [
+    {"t": 3000.0, "text": "今日はありがとう。", "speaker_id": "young_woman"},
+] + [
+    {"t": 3000.0 + 4.0 * index, "text": "ゆっくり、一歩ずつ。", "speaker_id": "young_man"}
+    for index in range(84)
+]
+check(
+    "monologue 1 人だけの長い連続を拾う",
+    [(item["lines"], item["speaker"], int(item["t"])) for item in monologue_findings(monologue_tail)],
+    [(84, "young_man", 3000)],
+)
+check(
+    "monologue 交互の会話は拾わない",
+    monologue_findings(
+        [
+            {"t": float(index * 4), "text": "そうですね。", "speaker_id": "a" if index % 2 == 0 else "b"}
+            for index in range(40)
+        ]
+    ),
+    [],
+)
+check(
+    "monologue 8 行以内は拾わない",
+    monologue_findings(
+        [
+            {"t": 0.0, "text": "はい。", "speaker_id": "a"},
+            *[
+                {"t": float(10 + index * 5), "text": "そうですね。", "speaker_id": "b"}
+                for index in range(8)
+            ],
+            {"t": 80.0, "text": "はい。", "speaker_id": "a"},
+        ]
+    ),
+    [],
+)
+check(
+    "monologue 1 人枠（電話）は判定しない",
+    monologue_findings(
+        [
+            {"t": float(index * 5), "text": "もしもし、聞こえますか。", "speaker_id": "soft_woman"}
+            for index in range(30)
+        ]
+    ),
+    [],
+)
+check(
+    "monologue 間（……。）は独白に数えない",
+    monologue_findings(
+        [
+            {"t": float(index * 5), "text": "……。", "speaker_id": "a"}
+            for index in range(20)
+        ]
+        + [{"t": 200.0, "text": "そうですね。", "speaker_id": "b"}]
+    ),
+    [],
+)
+
+# 23. 食事のテンポ（運ばれてくる → いただきます → ごちそうさま が短すぎる）
+check("meal_pacing 既定の下限", MEAL_MIN_GAP_SEC, 150.0)
+quick_meal = [
+    {"t": 600.0, "text": "お待たせしました、焼き魚定食です。"},
+    {"t": 620.0, "text": "いただきます。"},
+    {"t": 665.0, "text": "ごちそうさまでした。"},
+]
+check(
+    "meal_pacing 1 分で食べ終わるのを拾う",
+    [(item["start"], item["end"], item["gap"]) for item in meal_pacing_findings(quick_meal)],
+    [(620.0, 665.0, 45.0)],
+)
+slow_meal = [
+    {"t": 600.0, "text": "お待たせしました、焼き魚定食です。"},
+    {"t": 620.0, "text": "いただきます。"},
+    {"t": 700.0, "text": "この味、実家のと同じだ。"},
+    {"t": 900.0, "text": "ごちそうさまでした。"},
+]
+check("meal_pacing 間が空いていれば警告しない", meal_pacing_findings(slow_meal), [])
+check(
+    "meal_pacing 「ごちそうさま」だけの枠は判定しない",
+    meal_pacing_findings([{"t": 30.0, "text": "ごちそうさまでした。"}]),
+    [],
+)
+check(
+    "meal_pacing 食事の無い枠は空",
+    meal_pacing_findings(
+        [
+            {"t": 0.0, "text": "今日は寒いね。"},
+            {"t": 60.0, "text": "コーヒーおかわりどう？"},
+        ]
+    ),
+    [],
+)
+check(
+    "meal_pacing 2 回目も数える",
+    meal_pacing_findings(
+        [
+            {"t": 100.0, "text": "いただきます。"},
+            {"t": 160.0, "text": "ごちそうさま。"},
+            {"t": 400.0, "text": "運ばれてきたね。"},
+            {"t": 430.0, "text": "食べ終わった？"},
+        ]
+    ),
+    [
+        {"start": 100.0, "end": 160.0, "gap": 60.0},
+        {"start": 400.0, "end": 430.0, "gap": 30.0},
+    ],
+)
+check(
+    "meal_pacing 上限を指定できる",
+    meal_pacing_findings(quick_meal, min_gap=30.0),
+    [],
+)
+# 2026-12-08 の第 4 回試聴:「コースー」と聞こえた箇所は字幕も「コース」だった
+# （＝読み違いではなく台本の語の誤り）。カタカナは VOICEVOX がそのまま読むので、
+# カタカナだけの語は辞書に入れない（「コース」も「コースター」も固定しない）。
+check("readings カタカナだけの語は登録しない", katakana_only_readings(), [])
+check(
+    "readings コース/コースター は固定しない（台本側で直す）",
+    [word for word in ("コース", "コースター") if word in DEFAULT_READINGS],
+    [],
+)
+check(
+    "readings カタカナだけのキーを検出できる（自己テスト）",
+    katakana_only_readings(
+        {"コース": "コース", "大掃除": "オオソオジ", "あはは": "アハハ"}
+    ),
+    ["コース"],
+)
+check(
+    "readings ひらがなだけの笑い声は残す（は→わ の誤読対策）",
+    [word for word in ("あはは", "はは、") if word in DEFAULT_READINGS],
+    ["あはは", "はは、"],
+)
+
+# --- AI 全文校正の採用ルール（PROOFREAD_MODE=full） -------------------------
+fix_lines = [
+    {"t": 10.0, "speaker_id": "a", "text": "コース、こっちの席に置いていい？"},
+    {"t": 20.0, "speaker_id": "b", "text": "うん、だっだら先に座ってて。"},
+    {"t": 30.0, "speaker_id": "a", "text": "ありがとう。"},
+]
+fixed_rows, fixed_count = apply_proofread_fixes(
+    [dict(row) for row in fix_lines],
+    [
+        {"i": 0, "text": "コースター、こっちの席に置いていい？"},
+        {"i": 1, "text": "うん、だったら先に座ってて。"},
+    ],
+)
+check("proofread_fixes 小さな直しは当てる", fixed_count, 2)
+check(
+    "proofread_fixes 直した本文が入る",
+    [row["text"] for row in fixed_rows[:2]],
+    ["コースター、こっちの席に置いていい？", "うん、だったら先に座ってて。"],
+)
+check(
+    "proofread_fixes 本文以外は触らない",
+    [(row["t"], row["speaker_id"]) for row in fixed_rows],
+    [(10.0, "a"), (20.0, "b"), (30.0, "a")],
+)
+check(
+    "proofread_fixes 書き直し（字数が大きく変わる）は採らない",
+    apply_proofread_fixes(
+        [{"t": 0.0, "text": "今日は寒いね。"}],
+        [{"i": 0, "text": "今日はとても寒いので温かいコーヒーが飲みたい気分だね。"}],
+    )[1],
+    0,
+)
+check(
+    "proofread_fixes 別の文への差し替えは採らない",
+    apply_proofread_fixes(
+        [{"t": 0.0, "text": "今日は寒いね。"}],
+        [{"i": 0, "text": "明日は晴れるといいね。"}],
+    )[1],
+    0,
+)
+check(
+    "proofread_fixes 行番号が範囲外なら無視",
+    apply_proofread_fixes([{"t": 0.0, "text": "寒いね。"}], [{"i": 9, "text": "寒いね。"}])[1],
+    0,
+)
+check(
+    "proofread_fixes 同じ文・空文字・不明な形は採らない",
+    apply_proofread_fixes(
+        [{"t": 0.0, "text": "寒いね。"}],
+        [{"i": 0, "text": "寒いね。"}, {"i": 0, "text": ""}, "x", {"i": "0", "text": "寒い。"}],
+    )[1],
+    0,
+)
+check(
+    "proofread_fixes fixes が配列でなくても落ちない",
+    apply_proofread_fixes([{"t": 0.0, "text": "寒いね。"}], None),
+    ([{"t": 0.0, "text": "寒いね。"}], 0),
+)
+
+# 24. 2026-12-09 の誤読レビューの語（何にも・回し車・大型犬・小型犬）
+check("readings 何にも", apply_readings("何にもない午後。", DEFAULT_READINGS), "ナンニモない午後。")
+check(
+    "readings 回し車（ハムスター）",
+    apply_readings("回し車が回ってる。", DEFAULT_READINGS),
+    "マワシグルマが回ってる。",
+)
+check(
+    "readings 大型犬・小型犬",
+    apply_readings("大型犬と小型犬が散歩してた。", DEFAULT_READINGS),
+    "オオガタケンとコガタケンが散歩してた。",
+)
+# あいさつの「今日は」だけコンニチハ（話題の取り立てはキョオワのまま）
+check("readings 今日は（あいさつ）", apply_readings("今日は。", DEFAULT_READINGS), "コンニチハ。")
+check("readings 今日は（あいさつ・句点なし）", apply_readings("今日は", DEFAULT_READINGS), "コンニチハ")
+check(
+    "readings 今日は（話題の取り立て）はそのまま",
+    apply_readings("今日は寒いね。", DEFAULT_READINGS),
+    "今日は寒いね。",
+)
+check(
+    "readings 今晩は（あいさつ）",
+    apply_readings("今晩は。", DEFAULT_READINGS),
+    "コンバンハ。",
+)
+
+# 25. 周期ループ（同じ数行の並びが 3 周以上）
+cycle_loop = [
+    {"t": float(index * 10), "text": text, "speaker_id": speaker}
+    for index, (speaker, text) in enumerate(
+        [
+            ("a", "はい。"),
+            ("b", "失礼します。"),
+            ("a", "はい。"),
+            ("b", "またね。"),
+        ]
+        * 3
+    )
+]
+check(
+    "cycle 4 行周期のループを拾う",
+    [(item["lines"], item["period"], int(item["t"])) for item in cycle_findings(cycle_loop)],
+    [(12, 4, 0)],
+)
+check(
+    "cycle 話し言葉の応酬は拾わない",
+    cycle_findings(
+        [
+            {"t": 0.0, "text": "今日は寒いね。", "speaker_id": "a"},
+            {"t": 5.0, "text": "そうだね。", "speaker_id": "b"},
+            {"t": 11.0, "text": "コーヒーおかわりどう？", "speaker_id": "a"},
+            {"t": 17.0, "text": "もらおうかな。", "speaker_id": "b"},
+            {"t": 24.0, "text": "あ、そういえば本返すね。", "speaker_id": "a"},
+            {"t": 30.0, "text": "いつでもいいよ。", "speaker_id": "b"},
+        ]
+    ),
+    [],
+)
+check(
+    "cycle 2 周までなら拾わない",
+    cycle_findings(
+        [
+            {"t": float(index * 10), "text": text, "speaker_id": speaker}
+            for index, (speaker, text) in enumerate(
+                [("a", "はい。"), ("b", "失礼します。"), ("a", "はい。"), ("b", "またね。")] * 2
+            )
+        ]
+    ),
+    [],
+)
+cycle_with_pauses = []
+for index in range(3):
+    cycle_with_pauses += [
+        {"t": float(index * 40), "text": "はい。", "speaker_id": "b"},
+        {"t": float(index * 40 + 5), "text": "……。", "speaker_id": "a"},
+        {"t": float(index * 40 + 9), "text": "失礼します。", "speaker_id": "a"},
+        {"t": float(index * 40 + 14), "text": "またね。", "speaker_id": "b"},
+    ]
+check(
+    "cycle 間（……。）は周期に数えない",
+    [(item["lines"], item["period"]) for item in cycle_findings(cycle_with_pauses)],
+    [(9, 3)],
+)
+
+# 26. 別れの挨拶のあとに会話を続けている（偽の退店）
+fake_exit = [
+    {"t": 600.0, "text": "そろそろ行こうか。", "speaker_id": "a"},
+    {"t": 620.0, "text": "お疲れさまでした。", "speaker_id": "a"},
+    {"t": 626.0, "text": "またね。", "speaker_id": "b"},
+] + [
+    {"t": 640.0 + 40.0 * index, "text": "そういえば、先週言ってた本の話なんだけど。", "speaker_id": "a" if index % 2 == 0 else "b"}
+    for index in range(10)
+]
+check(
+    "farewell_resume 別れたあとに続く会話を拾う",
+    [(int(item["t"]), int(item["after"]), item["lines"], item["talk"]) for item in farewell_resume_findings(fake_exit)],
+    [(600, 640, 3, 10)],
+)
+check(
+    "farewell_resume 退店のドア音があれば拾わない",
+    farewell_resume_findings(fake_exit, [{"t": 632.0, "sound": "door_open", "label": "ドアの音"}]),
+    [],
+)
+check(
+    "farewell_resume 顔ぶれが変わったら拾わない（新しい組）",
+    farewell_resume_findings(
+        [dict(line, present=["a", "b"] if index < 3 else ["c", "d"]) for index, line in enumerate(fake_exit)]
+    ),
+    [],
+)
+check(
+    "farewell_resume 短い余韻（数行・1 分以内）は拾わない",
+    farewell_resume_findings(
+        [
+            {"t": 600.0, "text": "お疲れさまでした。", "speaker_id": "a"},
+            {"t": 606.0, "text": "またね。", "speaker_id": "b"},
+            {"t": 612.0, "text": "今日はありがとう。", "speaker_id": "a"},
+            {"t": 618.0, "text": "気をつけてね。", "speaker_id": "b"},
+        ]
+    ),
+    [],
+)
+check(
+    "farewell_resume 1 人枠（電話）は判定しない",
+    farewell_resume_findings(
+        [
+            {"t": 600.0, "text": "じゃあ、またね。", "speaker_id": "a"},
+            {"t": 606.0, "text": "うん、おやすみ。", "speaker_id": "a"},
+        ]
+        + [
+            {"t": 660.0 + 60.0 * index, "text": "ふう、静かになったな。マグカップを洗おう。", "speaker_id": "a"}
+            for index in range(10)
+        ]
+    ),
+    [],
+)
+
+# 27. 舞台が店の外（sceneNote・効果音の label）
+check(
+    "premises 自宅の sceneNote を拾う",
+    [(item["where"], item["term"]) for item in premises_findings("深夜の自宅の廊下で電話している。")],
+    [("sceneNote", "自宅")],
+)
+check(
+    "premises 効果音の label も見る",
+    [
+        (item["where"], item["term"])
+        for item in premises_findings(
+            "夜のカフェの窓際の席。",
+            [{"sound": "footsteps", "label": "横断歩道を渡る足音"}],
+        )
+    ],
+    [("se", "横断歩道")],
+)
+check(
+    "premises 店内の枠は何も返さない",
+    premises_findings("夕方のカフェ、カウンター越しに豆を挽く音。", [{"sound": "cup_put", "label": "カップを置く音"}]),
+    [],
+)
+check(
+    "premises 台詞は見ない（話題としての言及は許容）",
+    premises_findings("店内の席で、本の話をしている二人。"),
     [],
 )
 

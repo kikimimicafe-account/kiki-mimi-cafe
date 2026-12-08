@@ -47,17 +47,22 @@ from scenario_quality import (  # noqa: E402
     SHORT_EPISODE_GAP_SEC,
     TAIL_PAUSE_GUARD_SEC,
     contact_findings,
+    cycle_findings,
     door_pair_findings,
     exit_linger_findings,
+    farewell_loop_findings,
     exit_resume_findings,
     farewell_greeting_findings,
+    farewell_resume_findings,
     group_segment_findings,
     group_swap_findings,
     is_ambience_se,
     is_pause_text,
     long_gap_findings,
+    monologue_findings,
     narration_findings,
     outdoor_scene_findings,
+    premises_findings,
     promise_conflict_findings,
     proofread_slot,
     repeated_line_findings,
@@ -98,7 +103,8 @@ GENDER_NG_TERMS = {
 EXIT_SFX = ("chair_pull", "door_open", "door_close")
 # 実際に店を出たと分かる音（chair_pull は席で立つだけのこともある）
 DOOR_EXIT_SFX = ("door_open", "door_close")
-# 屋内の効果音。1 人（電話）の枠＝屋外では鳴らさない（generate.py の INDOOR_SFX と同じ）。
+# 屋内の効果音。1 人（電話）の枠も**店内の席から話す**ので、こちらが正しい
+# （generate.py の INDOOR_SFX と同じ定義）。
 INDOOR_SFX = (
     "cup_put",
     "cup_put_table",
@@ -266,7 +272,7 @@ def main() -> int:
     parser.add_argument(
         "--phone",
         action="store_true",
-        help="1人（電話）の枠として見る。屋内の効果音（cup_put 等）と通話の手がかり不足を警告する",
+        help="1人（電話）の枠として見る。通話の手がかり不足と、歩きながらの通話（足音）を警告する",
     )
     parser.add_argument(
         "--repeat-topics",
@@ -601,18 +607,26 @@ def main() -> int:
             + "）。実際に鳴る環境音の話にする"
         )
 
-    # 1人（電話）の枠に屋内の効果音が入っていないか（店内か外か分からなくなる）
+    # 1人（電話）の枠も店内の席から話す。歩きながらの通話（足音）だけを警告する
     if args.phone:
-        indoor = [
-            f"{item.get('sound')}(t={as_number(item.get('t'), 0):.0f})"
+        walking = [
+            f"footsteps(t={as_number(item.get('t'), 0):.0f})"
             for item in se_items
-            if str(item.get("sound") or "") in INDOOR_SFX
+            if str(item.get("sound") or "") == "footsteps"
         ]
-        if indoor:
+        if walking:
             warnings.append(
-                "1人（電話）の枠に屋内の効果音があります（"
-                + ", ".join(indoor)
-                + "）。足音・ドア・通知音だけにする"
+                "1人（電話）の枠に足音があります（"
+                + ", ".join(walking)
+                + "）。席に座ったままの通話にして、店内の音（cup_put / page_turn / phone_tap）にする"
+            )
+        # 店内に居ることが分かる動作音が 1 つも無いと、外を歩きながら話しているように聞こえる
+        if se_items and not any(
+            str(item.get("sound") or "") in INDOOR_SFX for item in se_items
+        ):
+            warnings.append(
+                "1人（電話）の枠に店内の効果音（cup_put / page_turn / phone_tap など）がありません。"
+                "席に座っていることが分かる音を 1 つ入れる（舞台は店内）"
             )
 
         # 通話の手がかりが冒頭にあるか（無いと「独り言」に聞こえる）。
@@ -751,6 +765,35 @@ def main() -> int:
             " 退店せずに会話が続いています（予告したら立ち上がる動作と最後の一言だけにする）"
         )
 
+    # --- 枠の終わりの別れの挨拶ループ（締めの挨拶で尺を増やしている）------
+    loops = farewell_loop_findings(lint_lines, duration)
+    if loops:
+        first = loops[0]
+        warnings.append(
+            f"枠の終わり（t={first['t']:.0f} から）に別れの挨拶が {first['lines']} 行あり、"
+            f"同じ一文を {first['same']} 回言っています（締めの挨拶で尺を増やさない）"
+        )
+
+    # --- 同じ数行の並びが周期で回っていないか（別れの挨拶ループの本体）------
+    cycles = cycle_findings(lint_lines)
+    if cycles:
+        first = cycles[0]
+        warnings.append(
+            f"t={first['t']:.0f} から {first['lines']} 行が {first['period']} 行の周期で"
+            "くり返されています（「はい→失礼します→またね」のような機械的なループ）。"
+            "1 周で終えて退店の動作へ進める"
+        )
+
+    # --- 別れの挨拶のあとに同じ組が会話へ戻っていないか（偽の退店）----------
+    resumes = farewell_resume_findings(lint_lines, se_items)
+    if resumes:
+        first = resumes[0]
+        warnings.append(
+            f"t={first['t']:.0f} で別れの挨拶（{first['lines']} 行）をしたあと、"
+            f"t={first['after']:.0f} から同じ組が会話を再開しています"
+            "（別れの挨拶をしたら同じ組は退場させる）"
+        )
+
     # --- 店内の枠に屋外の情景（信号・横断歩道など）-----------------------
     if not args.phone:
         outdoors = outdoor_scene_findings(lint_lines)
@@ -760,6 +803,15 @@ def main() -> int:
                 f"店内の枠に屋外の情景があります（{detail}）。"
                 "聞き手は店内の席なので、信号・横断歩道・クラクションは出さない"
             )
+
+    # --- 舞台そのものが店の外になっていないか（sceneNote・効果音の label）--
+    premises = premises_findings(meta.get("sceneNote"), se_items)
+    if premises:
+        detail = ", ".join(f"{item['where']}:{item['term']}" for item in premises[:3])
+        warnings.append(
+            f"舞台が店の外になっています（{detail}）。"
+            "sceneNote も効果音の label もカフェの店内（席）に固定する"
+        )
 
     # --- セリフに混ざる地の文（情景の描写）--------------------------------
     narrations = narration_findings(lint_lines)
@@ -927,6 +979,16 @@ def main() -> int:
         warnings.append(
             f"t={float(first['t']):.0f} から同じ組が {int(first['sec']) // 60} 分居続けています。"
             "組の入れ替えは 1 枠 2〜3 回（15〜25 分ごと）にし、20 分を超えたら椅子・入店の音で交代する"
+        )
+
+    # --- 1 人だけが喋り続けている（独白で尺を稼ぐ）----------------------
+    monologues = monologue_findings([line for line in lines if isinstance(line, dict)])
+    if monologues:
+        first = monologues[0]
+        warnings.append(
+            f"t={float(first['t']):.0f} から {first['speaker']} が 1 人で "
+            f"{int(first['lines'])} 行（{int(first['sec'])} 秒）話しています（独白）。"
+            "相方に振る・相槌を挟むなど会話に戻し、1 人で 4 行以上続けない"
         )
 
     # --- 行間（無言）が長すぎないか -------------------------------------

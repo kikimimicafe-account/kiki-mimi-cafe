@@ -89,8 +89,15 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     AMBIENCE_SFX,
     AMBIENCE_SFX_LABELS,
     EVERGREEN_TOPICS,
+    EXIT_ANNOUNCE_TERMS,
+    EXIT_LINGER_DROP_MAX,
+    EXIT_LINGER_WINDOW_SEC,
+    FAREWELL_GREETINGS,
+    FAREWELL_LOOP_MAX_SAME,
+    FAREWELL_LOOP_WINDOW_SEC,
     FAREWELL_TERMS,
     MAX_CONSECUTIVE_PAUSES,
+    MEAL_MIN_GAP_SEC,
     OUTSIDE_SCENE_TERMS,
     PAUSE_LINES_PER_HOUR_MAX,
     REPEATED_TOPIC_TERMS,
@@ -102,19 +109,28 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     SHORT_EPISODE_GAP_SEC,
     TIME_OF_DAY_TOPICS,
     apply_readings,
+    apply_proofread_fixes,
     brand_name_findings,
+    cycle_findings,
     ensure_switch_pauses,
+    exit_linger_findings,
     exit_resume_findings,
     farewell_greeting_findings,
+    farewell_loop_findings,
+    farewell_resume_findings,
     group_segment_findings,
     group_swap_findings,
     is_ambience_se,
     is_pause_text,
     long_gap_findings,
+    meal_pacing_findings,
     merge_readings,
+    monologue_findings,
     most_similar_scene_note,
     natural_sfx_label,
+    normalize_line,
     pause_silence_sec,
+    premises_findings,
     proofread_issues,
     proofread_slot,
     repeated_line_findings,
@@ -291,9 +307,9 @@ DOOR_EXIT_SFX = ("door_open", "door_close")
 # 語の一覧は scripts/scenario_quality.py の FAREWELL_TERMS を共有する（冒頭で import）。
 # 入店の合図。客が増えた情報なので、聞き手役が一度反応する。
 ENTRANCE_SFX = ("door_open", "door_bell")
-# 屋内の効果音。1 人（電話）の枠＝屋外では鳴らさない。
-# 実測の 19:00 電話枠は「今ちょうど店を出るところ」と言いながら cup_put /
-# page_turn が鳴り、店内に居るのか歩いているのか分からなくなっていた。
+# 屋内の効果音。1 人（電話）の枠も**店内の席から話す**ので、これらを使ってよい
+# （2026-12-09 のレビューで「店外のシナリオは原則禁止」が確定。以前は電話枠＝屋外
+# として屋内の音を禁じていたが、それだと自宅・廊下・歩道の舞台を誘発していた）。
 INDOOR_SFX = (
     "cup_put",
     "cup_put_table",
@@ -1805,6 +1821,12 @@ def plan_hint(duration: float, phone: bool = False) -> str:
         "それはもう交代の合図）。全員が退店するのは枠の最後の 1 回だけ。"
         "新しい組は到着から始める（入店の音 → 着席 → 注文か挨拶の一言 → 本題）。"
         "前の組の話題を新しい組に引き継がない。",
+        "- **別れの挨拶（お疲れ様・またね・気をつけて・おやすみ・じゃあね）を言ったら、"
+        "その組はその場で退場して終える**。挨拶のあとに同じ組で会話を再開しない"
+        "（挨拶を言い直して尺を埋めない・締めた話題を巻き戻さない）。",
+        "- 誰かの「変える様子」（席を立つ・会計する・上着を着る・鞄を持つ・ドアへ向かう）が"
+        "出たら、**その組の会話はそこで終わり**。次は別の組（または残った人の短い会話）にして、"
+        "同じ組のまま話を続けない。動作の描写だけで組を残さない。",
         "- 話題の切り替えで席を立たせない。15 分ごとに場面を完結させず、同じ席の会話を続ける。"
         "切り替えの入り方は毎回変える（相手の発言を受ける／効果音に反応する／目の前の物に触る／"
         "小さな出来事を挟む）。「そういえば」で入るのは 1 範囲に 2 回まで。",
@@ -1815,12 +1837,16 @@ def plan_hint(duration: float, phone: bool = False) -> str:
         "（新しい話題・笑い話・もう一段の山を足さない）。",
         "- 話が着地しかけたら、そこで終える方向に進める（終わりかけた話題を巻き戻さない）。"
         "「出よう」と言ったあとに話し込む・「もう少しだけ」で延ばす、を繰り返さない。",
-        "- 1 人だけが長く語り続けない。1 回の発話は 3 文まで。長い説明は相手の反応を挟む。",
+        "- 1 人だけが長く語り続けない（電話の枠を除き、同じ人が 4 行以上続けて話さない）。"
+        "1 回の発話は 3 文まで。長い説明は相手の反応を挟む。"
+        "**終盤（最後の 10 分）も残った全員で話す**（1 人の独白や、短い一言の並べで"
+        "締めない＝相方が黙ったまま別れの挨拶だけが続く型にしない）。",
     ]
     if phone:
         lines.append(
-            "- この枠は電話。相手はこの店に居ない。退場は「歩きながら→鍵→自宅のドア」で終える。"
-            "sceneNote は「誰と電話しているか」が分かる 1 文にする。"
+            "- この枠は電話。相手はこの店に居ないが、**話し手は席に座ったまま小声で話す**"
+            "（歩きながら・自宅・廊下・玄関に移らない）。通話を切ったら席で飲み物を一口 →"
+            " 会計 → 退店で終える。sceneNote は「カフェの席で誰と電話しているか」が分かる 1 文にする。"
         )
     return "\n".join(lines)
 
@@ -1835,6 +1861,10 @@ def relationship_hint(cast_size: int, phone: bool = False) -> str:
         "会話の中心になる二人（またはグループ）を決め、人数は枠内で増減してよい。",
         "- 会話の中心になる二人のあいだに温度差を 1 つ作る（片方だけ知っている・言い出せない・"
         "誤解している・言ったことを後悔している）。全員が同じことを知っている状態から始めない。",
+        "- **話し方（敬語／タメ口）も関係から決めて、枠内で変えない**。"
+        "目上・初対面・店の人には敬語、同年代・後輩・幼なじみにはタメ口（または軽い敬語）と決め、"
+        "同じ相手には同じ調子を使い続ける。敬語とタメ口を混ぜるのは、"
+        "照れ隠し・言い直し・相手が変わったときなど理由がある 1〜2 行だけ。",
         "- 今日この店に来た用事を 1 つ決め、枠の途中で必ず進める（告げる・渡す・聞く・謝る）。"
         "最後まで引っぱらない。",
     ]
@@ -1846,6 +1876,10 @@ def relationship_hint(cast_size: int, phone: bool = False) -> str:
         lines.append(
             "- 3 人以上は「二人の話＋同席者」の形にする。同席者は茶化す・はやし立てる・話をずらす役で、"
             "全員が同じ方向に同意しない。",
+        )
+        lines.append(
+            "- 3 人以上は、組の中で誰が誰に敬語かも決める（年長者には敬語、同席者には砕けた言い方）。"
+            "全員を同じ調子にしない。",
         )
     lines.append(
         "- cast に居ない人物（マスター・店員・電話の相手・家族）は speaker_id を持てないので台詞を書かない。"
@@ -1909,6 +1943,9 @@ def rhythm_hint() -> str:
             "- **同じ一文を繰り返さない**。別れの挨拶（お疲れ様・おやすみなさい・失礼します・"
             "またね・いってきます）は 1 人が 1 回ずつ。同じ挨拶を 3 回以上言い直さない"
             "（「お疲れ様でした。」を並べて尺を埋めない）。",
+            "- **同じ並びのやり取りを 2 周以上くり返さない**（「はい。→失礼します。→はい。→"
+            "またね。」のような 3〜4 行の周期を作らない）。1 周で終えたら、"
+            "会話を戻さずに退店の動作へ進める。",
             "- 話題の切り替えは「そういえば」だけに頼らない（1 時間に 8 回まで）。"
             "相手の発言を受ける・効果音に反応する・目の前の物に触れる、などで入る。",
             "- 「間」は無音ではなく、記号だけの行（「……。」）か効果音で作る。"
@@ -1938,6 +1975,10 @@ def language_hint() -> str:
             "- 話し言葉の省略はよいが、助詞を落としたまま文を続けない"
             "（「私、行く、駅」のような区切り過多にしない）。",
             "- 一つの文に接続詞を 2 つ入れない（「でも、だから、あの」を並べない）。",
+            "- 外来語は最後まで書く（コースターを「コース」のように途中で切らない。"
+            "切ると TTS は書かれたとおりに読むので、聞き手には別の物として届く）。",
+            "- 語の途中で止めない・送り仮名を落とさない（字幕のまま読まれる）。"
+            "同じ語を書きかけのまま次の文へ持ち越さない。",
         ]
     )
 
@@ -1961,8 +2002,12 @@ def staging_hint(phone: bool = False) -> str:
     ]
     if phone:
         lines += [
+            "- 舞台は**カフェの店内（席）から動かさない**。自宅・廊下・玄関・ベッド・歩道・"
+            "信号の描写に移らない（sceneNote も「席で電話中」にする）。",
             "- 電話の相手の声は書かない（返答待ちの間だけ空ける）。"
             "通話は「じゃあ、またね」のような一言で切る（長い別れの挨拶を並べない）。",
+            "- 通話を切ったあとは、席で飲み物を飲む・ノートを開くなどの店内の動作で"
+            "余韻を作り、最後に会計 → 退店で終える（切ったあとに別の相手と話し始めない）。",
             "- 約束の時期は 1 つに決める（同じ通話で「週末」と「来週」を混ぜない）。",
         ]
     else:
@@ -1977,8 +2022,18 @@ def staging_hint(phone: bool = False) -> str:
             "並べず、退店の描写は 2〜4 行まで。挨拶は 1 人 1 回ずつ。"
             "肩を叩く・手を握る・腕を組む・ハグのような身体接触は書かない"
             "（聞き手は隣の席。音のしない接触は字幕だけで浮く）。",
+            # 2026-12-08 の第 5 回試聴: 帰りそうな雰囲気 → 会話に戻る／締めの挨拶ループ。
+            "- 一度「そろそろ帰ろう」「お会計」と言ったら、そのまま退店まで運ぶ。"
+            "言ったのに会話を続ける（帰りそうで帰らない）と、着地しかけた話が巻き戻って"
+            "聞こえる。帰る話を出さないなら最後まで席で話す。",
+            "- 締めの挨拶は 1 人 1 回まで。同じ挨拶（「お疲れさま」「またね」）を"
+            "2 人目・3 人目が繰り返して尺を埋めない（同じ一文の繰り返しはループに聞こえる）。",
             "- 約束の時期は 1 つに決める。同じ会話で「週末にまた来よう」と言ったあとに"
             "「来週も来ようか」と別の時期を足さない。",
+            "- 食事を出す場面は「運ばれてくる → いただきます → 食べながらの会話 → "
+            "ごちそうさま」の順に置く。**食べている間の会話を必ず挟み**、"
+            "「お待たせしました」の直後に「ごちそうさま」を置かない"
+            f"（{MEAL_MIN_GAP_SEC:.0f} 秒未満は `meal_pacing_findings()` が警告する）。",
         ]
     lines += [
         "- 効果音の `label` は字幕にそのまま出る。短い「〜音」にする"
@@ -2027,9 +2082,12 @@ def sfx_hint(phone: bool = False, span: float = 3600.0) -> str:
     ]
     if phone:
         lines += [
-            "- この枠は電話（屋外）。屋内の効果音（" + ", ".join(INDOOR_SFX) + "）は使わない。",
-            "- 使えるのは footsteps / door_open（自宅のドア）/ door_bell / phone_vibrate。"
-            "風・信号待ち・鍵の気配は se の label で補う（専用の音は無い）。",
+            "- この枠も**店内**。店内の効果音（" + ", ".join(INDOOR_SFX) + "）と "
+            "phone_tap / phone_vibrate を使う。",
+            "- 足音（footsteps）は使わない（席に座ったままの通話で、歩きながら話している音になる）。"
+            "屋外・自宅の音（信号待ち・鍵・玄関）は置かず、必要なら se の label に"
+            "「隣の席の物音」のように店内の音として書く。",
+            "- 窓の外は雨音・灯り・人の気配までにする（信号・横断歩道・駅前を出さない）。",
         ]
     else:
         lines += [
@@ -2126,13 +2184,24 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
         where = ", ".join(f"t={to_float(item.get('t'), 0.0):.0f}" for item in proof[:5])
         print(
             f"[WARN] proofread={len(proof)}（誤字脱字の疑い: {where}）。"
-            "校正パスで直します（--no-proofread で無効）"
+            "校正パスで直します（--no-proofread で無効／全行は PROOFREAD_MODE=full）"
         )
 
     # 枠の終わりを「……」で埋めていないか（残り時間の水増しに見える）
     tail = tail_pause_findings(lines, duration)
     if tail:
         print(f"[WARN] tail_pause={len(tail)}（枠の終わりを「……」で埋めています）")
+
+    # 食事のテンポ（運ばれてくる → いただきます → ごちそうさま が短すぎないか）
+    meals = meal_pacing_findings(lines)
+    if meals:
+        first = meals[0]
+        print(
+            f"[WARN] meal_pacing={len(meals)}"
+            f"（t={to_float(first.get('start'), 0.0):.0f} の「いただきます」から"
+            f" {to_float(first.get('gap'), 0.0):.0f} 秒で「ごちそうさま」。"
+            f"食べている間の会話を入れてください）"
+        )
 
     # 同じ語が同じ時間帯に何度も出ていないか（同じ話題の引き延ばし）
     topics = topic_concentration(lines)
@@ -2199,6 +2268,25 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             "（同じ挨拶を言い直して時間を埋めています。1 回ずつでよい）"
         )
 
+    # 枠の終わりだけの別れの挨拶ループ（合計の per_hour では薄まる型）
+    loops = farewell_loop_findings(lines, duration)
+    if loops:
+        first = loops[0]
+        print(
+            f"[WARN] farewell_loop={int(first['lines'])}（t={to_float(first.get('t'), 0.0):.0f} からの"
+            f"締めで同じ挨拶 ×{int(first['same'])}）。締めの挨拶で尺を増やさない"
+        )
+
+    # 「帰ろう」と言ったのに退店せず会話が続く（帰りそうで帰らない）
+    lingers = exit_linger_findings(lines, meta.get("se") or [], duration)
+    if lingers:
+        first = lingers[0]
+        print(
+            f"[WARN] exit_linger={len(lingers)}（t={to_float(first.get('t'), 0.0):.0f} の"
+            f"「{first['term']}」のあと {int(first['lines'])} 行 / {int(first['sec'])} 秒 退店していません）"
+            "。一度「帰ろう」と言ったら退店まで運ぶ"
+        )
+
     # 「そういえば」など話題の切り替え定型句の多用（毎回同じ運びに聞こえる）
     switches = topic_switch_findings(lines, duration)
     if switches:
@@ -2228,6 +2316,46 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             f"[WARN] group_segment={int(first['sec'])}秒"
             f"（t={to_float(first.get('t'), 0.0):.0f} から同じ組が居続けています）"
             "。1 組の連続は 20 分までにして、椅子・入店の音を挟んで組を入れ替える"
+        )
+
+    # 1 人だけで喋り続けていないか（組は同じまま相方が黙る＝独白で尺を稼ぐ）
+    monologues = monologue_findings(lines)
+    if monologues:
+        first = monologues[0]
+        print(
+            f"[WARN] monologue={int(first['lines'])}行/{int(first['sec'])}秒"
+            f"（t={to_float(first.get('t'), 0.0):.0f} から"
+            f"{first['speaker']} が 1 人で話しています）"
+            "。会話に戻す（相手に振る・相槌を挟む）＝1 人で 4 行以上続けない"
+        )
+
+    # 同じ数行の並びが周期で回っていないか（別れの挨拶ループの本体）
+    cycles = cycle_findings(lines)
+    if cycles:
+        first = cycles[0]
+        print(
+            f"[WARN] cycle={int(first['lines'])}行/周期{int(first['period'])}行"
+            f"（t={to_float(first.get('t'), 0.0):.0f} から同じ並びが回っています）"
+            "。1 周で終えて退店へ進める（挨拶を並べて尺を埋めない）"
+        )
+
+    # 別れの挨拶のあとに同じ組が会話を再開していないか（偽の退店）
+    resumes = farewell_resume_findings(lines, meta.get("se") or [])
+    if resumes:
+        first = resumes[0]
+        print(
+            f"[WARN] farewell_resume={len(resumes)}（t={to_float(first.get('t'), 0.0):.0f} で"
+            f"別れたあと t={to_float(first.get('after'), 0.0):.0f} から会話が再開）"
+            "。別れの挨拶をしたら同じ組は退場させる"
+        )
+
+    # 舞台が店の外（自宅・道・駅）になっていないか（sceneNote・効果音の label）
+    premises = premises_findings(meta.get("sceneNote"), meta.get("se") or [])
+    if premises:
+        detail = ", ".join(f"{item['where']}:{item['term']}" for item in premises[:3])
+        print(
+            f"[WARN] premises={len(premises)}（{detail}）。舞台はカフェの店内に固定する"
+            "（自宅・廊下・歩道・信号を舞台にしない）"
         )
 
     # 行間（無言）が長すぎないか（「喋る→数分黙る」の山）。
@@ -4039,6 +4167,94 @@ def repair_exit_flow(
     return kept_lines, kept_se, removed
 
 
+def repair_exit_linger(
+    lines: list[dict], se: list[dict], duration: float
+) -> tuple[list[dict], int]:
+    """「そろそろ帰ろう」のあと退店せずに会話が続く箇所から、退店の話を落とす。
+
+    実測（2026-12-08 の第 5 回試聴）は「帰りそうな雰囲気になったのに会話に戻る」。
+    一度「帰ろう」「お会計」と言っておいて席に戻ると、着地しかけた話が巻き戻って
+    聞こえる。`exit_linger_findings()`（validate_meta.py の警告と同じ判定）で
+    予告を見つけ、予告の行と**続けて出る退店の話**（`EXIT_LINGER_DROP_MAX` 行まで）を
+    落とす。落とすのは退店の話だけで、そのあとの話題には触らない。
+
+    戻り値は (lines, 落とした行数)。
+    """
+    if not lines or duration <= 0:
+        return lines, 0
+    findings = exit_linger_findings(lines, se, duration)
+    if not findings:
+        return lines, 0
+    windows = [
+        [to_float(item.get("t"), 0.0), 0]  # [開始秒, その窓で落とした行数]
+        for item in findings
+        if isinstance(item, dict)
+    ]
+    if not windows:
+        return lines, 0
+
+    def is_departure_talk(text: str) -> bool:
+        return any(term in text for term in EXIT_ANNOUNCE_TERMS) or any(
+            term in text for term in FAREWELL_TERMS
+        )
+
+    kept: list[dict] = []
+    removed = 0
+    for line in lines:
+        t = to_float(line.get("t"), 0.0)
+        text = str(line.get("text") or "")
+        hit = None
+        for window in windows:
+            if window[0] <= t <= window[0] + EXIT_LINGER_WINDOW_SEC:
+                hit = window
+                break
+        if hit is None or int(hit[1]) >= EXIT_LINGER_DROP_MAX or not is_departure_talk(text):
+            kept.append(line)
+            continue
+        hit[1] = int(hit[1]) + 1
+        removed += 1
+    return kept, removed
+
+
+def trim_farewell_loop(lines: list[dict], duration: float) -> tuple[list[dict], int]:
+    """枠の終わりで同じ別れの挨拶を言い直している行を落とす。
+
+    実測（2026-12-08 の第 5 回試聴）は終盤で同じ挨拶が巡り、締めの挨拶で尺を
+    増やしているように聞こえた。締めの窓（`FAREWELL_LOOP_WINDOW_SEC`）の中で、
+    **同じ一文の `FAREWELL_LOOP_MAX_SAME` 回目まで**を残し、それ以降を落とす
+    （別の挨拶・3 人が 1 回ずつ言う形は残す。`farewell_loop_findings()` と同じ窓）。
+
+    戻り値は (lines, 落とした行数)。
+    """
+    if not lines or duration <= 0:
+        return lines, 0
+    span = max(1.0, to_float(duration, 0.0) or 3600.0)
+    start = span - FAREWELL_LOOP_WINDOW_SEC
+    seen: dict[str, int] = {}
+    kept: list[dict] = []
+    removed = 0
+    for line in lines:
+        t = to_float(line.get("t"), 0.0)
+        text = str(line.get("text") or "")
+        if t < start or not text or is_pause_text(text):
+            kept.append(line)
+            continue
+        is_greeting = any(term in text for term in FAREWELL_GREETINGS) or any(
+            term in text for term in FAREWELL_TERMS
+        )
+        if not is_greeting:
+            kept.append(line)
+            continue
+        bare = normalize_line(text)
+        count = seen.get(bare, 0) + 1
+        seen[bare] = count
+        if count > FAREWELL_LOOP_MAX_SAME:
+            removed += 1
+            continue
+        kept.append(line)
+    return kept, removed
+
+
 def align_sfx_cues(
     lines: list[dict], se: list[dict], duration: float
 ) -> tuple[list[dict], int]:
@@ -4223,6 +4439,110 @@ def proofread_meta(
     return meta, fixed
 
 
+PROOFREAD_FULL_INSTRUCTION = """以下の JSON はカフェの会話台本です。**日本語の誤字・脱字・書きかけ・変換ミスだけ**を直してください。
+- 直す対象: 語の途中で切れた語（「コース」＝コースター の書きかけ）、送り仮名の抜け、
+  助詞の重複・抜け、句読点の誤り、変換ミス（同じ読みの別の漢字）、同じ語の重複、
+  明らかに意味の通らない語。
+- 直さない対象: 話の内容・言い回し・語尾・口調・方言・話題の順番・行の増減。
+  1 行あたりの文字数は ±6 文字までに収める。話者・行番号は変えない。
+- 出力は {"fixes": [{"i": 行番号, "text": "直した文"}]} だけ。直す行が無ければ {"fixes": []}。
+- **直した行だけ**を返す（直っていない行は返さない）。説明文・コードフェンスは付けない。"""
+
+# 全文校正の分割（1 回のプロンプトに載せる行数）と、1 枠で使う最大呼び出し回数。
+# 3600 秒の枠は 600 行前後（2026-12-07 の実測で 568〜660 行）なので、既定では 2 回。
+PROOFREAD_CHUNK_LINES = 400
+PROOFREAD_FULL_MAX_CALLS = 2
+
+
+def proofread_mode(args: argparse.Namespace | None = None) -> str:
+    """誤字脱字の校正の強さ（`off` / `suspect` / `full`）。
+
+    - `suspect`（既定）: 機械の規則（`proofread_issues`）で疑いがある行だけを AI に渡す。
+      クォータは「疑いがある枠だけ」で 1 回。
+    - `full`: **全行**を AI に読ませる（枠あたり 1〜2 回）。「コース」のような
+      規則で拾えない語の誤りはこちらでしか見つからない。
+    - `off`: `--no-proofread`（1 回も呼ばない）。
+
+    `PROOFREAD_MODE` 環境変数か `--proofread-mode` で切り替える（CLI が優先）。
+    """
+    if getattr(args, "no_proofread", False):
+        return "off"
+    value = str(
+        getattr(args, "proofread_mode", "") or env("PROOFREAD_MODE", "")
+    ).strip().lower()
+    if value in {"off", "none", "no", "-", "0", "false"}:
+        return "off"
+    if value in {"full", "all", "always"}:
+        return "full"
+    return "suspect"
+
+
+def proofread_full_pass(
+    meta: dict, model: str, api_key: str, args: argparse.Namespace
+) -> tuple[dict, int]:
+    """全行を AI に読ませて誤字脱字を拾う（`PROOFREAD_MODE=full` のとき）。
+
+    機械の規則では拾えない「語の選び方の誤り」（書きかけ・変換ミス）を対象にする。
+    1 回のプロンプトは `PROOFREAD_CHUNK_LINES` 行まで（既定 400 行＝2 回で 1 枠）。
+    応答は**直した行だけ**を受け取る（全行を返させると出力トークンが無駄に増える）。
+    採用は `apply_proofread_fixes()` の規則（字数 ±6・類似度 55% 以上）に従い、
+    書き直しと判定した行は捨てる。枠が残り少ないときは呼ばない。
+    """
+    if proofread_mode(args) != "full":
+        return meta, 0
+    lines = [line for line in (meta.get("lines") or []) if isinstance(line, dict)]
+    if not lines:
+        return meta, 0
+    if gemini_quota_tight():
+        print("[WARN] proofread_full=skip（Gemini の枠が残り少ないため全文校正をしません）")
+        return meta, 0
+
+    chunk = max(50, int(to_float(env("PROOFREAD_CHUNK_LINES"), PROOFREAD_CHUNK_LINES)))
+    max_calls = max(
+        1, int(to_float(env("PROOFREAD_FULL_MAX_CALLS"), PROOFREAD_FULL_MAX_CALLS))
+    )
+    calls = 0
+    fixed = 0
+    for start in range(0, len(lines), chunk):
+        if calls >= max_calls:
+            print(
+                f"[WARN] proofread_full=unscanned {len(lines) - start}"
+                f"（呼び出し上限 {max_calls} 回）"
+            )
+            break
+        payload = {
+            "lines": [
+                {"i": start + offset, "text": line.get("text")}
+                for offset, line in enumerate(lines[start : start + chunk])
+            ]
+        }
+        prompt = (
+            PROOFREAD_FULL_INSTRUCTION
+            + "\n\n【台本】\n"
+            + json.dumps(payload, ensure_ascii=False)
+        )
+        try:
+            raw, _used = call_gemini_any(prompt, model, api_key, retries=2)
+        except GenerateError as err:
+            if err.code in ("gemini_unauthorized", "gemini_model_not_found"):
+                raise
+            print(f"[WARN] proofread_full 失敗（{err.code}）。校正せずに続けます")
+            break
+        calls += 1
+        rows = raw.get("fixes") if isinstance(raw, dict) else None
+        _lines, applied = apply_proofread_fixes(
+            lines, rows, max_len=MAX_TEXT_LEN
+        )
+        fixed += applied
+    if fixed:
+        # 本文は出さない（行数だけ）。直した行は `lines` の中の dict を書き換え済み。
+        print(
+            f"[WARN] proofread_full={fixed} 行を直しました"
+            f"（calls={calls}・本文はログに出しません）"
+        )
+    return meta, fixed
+
+
 def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -> dict:
     """cast / attributes / lines / se を契約の形へ整える（厳密判定は validate_meta.py）。"""
     cast = [m for m in (config.get("cast") or []) if isinstance(m, dict) and m.get("id")]
@@ -4315,14 +4635,29 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
     lines, switch_pauses = ensure_switch_pauses(lines, se)
     se, sfx_fixed, sfx_silent = repair_sfx_fit(lines, se, duration)
     lines, se, repaired_exit = repair_exit_flow(lines, se, duration)
+    # 「帰ろう」と言ったのに退店せず会話が続く予告を落とす
+    # （2026-12-08 の第 5 回試聴: 帰りそうな雰囲気になったのに会話に戻る）。
+    lines, linger_dropped = repair_exit_linger(lines, se, duration)
+    # 枠の終わりで同じ別れの挨拶を言い直している行を落とす（締めの尺稼ぎ）。
+    lines, farewell_loop_dropped = trim_farewell_loop(lines, duration)
     se, cue_moves = align_sfx_cues(lines, se, duration)
     # 枠の終盤・末尾の「……。」だけの行を落とす（残り時間を記号で埋めない）
     lines, tail_pauses = trim_tail_pauses(lines, duration)
-    if sfx_fixed or sfx_silent or repaired_exit or cue_moves or tail_pauses or labels_fixed:
+    if (
+        sfx_fixed
+        or sfx_silent
+        or repaired_exit
+        or linger_dropped
+        or farewell_loop_dropped
+        or cue_moves
+        or tail_pauses
+        or labels_fixed
+    ):
         print(
             f"[INFO] scenario repair sfx_fit={sfx_fixed} sfx_silent={sfx_silent} "
-            f"exit_flow={repaired_exit} sfx_cue={cue_moves} tail_pause={tail_pauses} "
-            f"sfx_label={labels_fixed}"
+            f"exit_flow={repaired_exit} exit_linger={linger_dropped} "
+            f"farewell_loop={farewell_loop_dropped} sfx_cue={cue_moves} "
+            f"tail_pause={tail_pauses} sfx_label={labels_fixed}"
         )
     if switch_pauses:
         print(
@@ -4910,7 +5245,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--no-proofread",
         action="store_true",
-        help="誤字脱字の校正パス（Gemini を最大 1 回呼ぶ）を行わない",
+        help="誤字脱字の校正パス（Gemini を最大 1 回呼ぶ）を行わない（PROOFREAD_MODE=off と同じ）",
+    )
+    parser.add_argument(
+        "--proofread-mode",
+        choices=("suspect", "full"),
+        default="",
+        help=(
+            "誤字脱字の校正の強さ。suspect=機械の疑いがある行だけ（既定）／"
+            "full=全行を AI に読ませる（枠あたり 1〜2 回・PROOFREAD_MODE でも指定できる）"
+        ),
     )
     parser.add_argument(
         "--short-episodes",
@@ -5071,6 +5415,10 @@ def resolve_meta(
             # 誤字脱字の校正（疑いがある行だけ。text 以外は変えない）
             meta, proofread_fixed = proofread_meta(meta, model, api_key, args)
             if proofread_fixed:
+                meta = write_and_validate(meta)
+            # 全行の日本語チェック（`PROOFREAD_MODE=full` のときだけ。枠あたり 1〜2 回）
+            meta, proofread_full_fixed = proofread_full_pass(meta, model, api_key, args)
+            if proofread_full_fixed:
                 meta = write_and_validate(meta)
         except GenerateError as err:
             if err.code in (

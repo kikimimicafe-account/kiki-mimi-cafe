@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from difflib import SequenceMatcher
 
 # ---------------------------------------------------------------
 # VOICEVOX の読み（TTS 入力だけを置き換える）
@@ -128,11 +129,13 @@ DEFAULT_READINGS: dict[str, str] = {
     # 「行」は単独だと「くだり」と読まれる（「行こっか」→「くだりこっか」）。
     # 「銀行」など他の「行」を巻き込まないよう、活用形をまるごと固定する。
     # 長い語から一致するので「行こう」と「行こ」は併記してよい。
+    # 2026-12-09 の試聴（12-09T06:00 の枠）で「行こう。」が「エコオ」と聞こえたため、
+    # 文末の「行こう」は長音を「オオ」で明示する（「行こうか」は正しく読めたのでそのまま）。
     "行こっか": "イコッカ",
     "行こうか": "イコウカ",
     "行っとく": "イットク",
     "行っとこ": "イットコ",
-    "行こう": "イコウ",
+    "行こう": "イコオ",
     "行こ": "イコ",
     "眼鏡": "メガネ",
     "足元": "アシモト",
@@ -253,10 +256,128 @@ DEFAULT_READINGS: dict[str, str] = {
     # 補ったり「さますした」に寄せたりするので、縮約の形ごと固定する
     # （2026-12-08 の試聴で「ごちそうさました」の読みが揺れた）。
     "ごちそうさました": "ゴチソウサマシタ",
+    # 誤読（2026-12-08 の第 3 回試聴で確認）。語頭の「イ／ウ」が「エ／オ」に寄る
+    # （一緒→エッショ、嬉しい→オレシイ、一番→エチバン、一瞬→エッシュン、
+    # 椅子→エス、上着→オワギ、一気→エッキ、意地→エジ、意味→エミ、意識→エシキ）、
+    # 促音・濁音が落ちる（夜風→ヨルカゼ、日暮らし→ヒクラシ、埋まら→ウズマラ）、
+    # 漢語読みに引っ張られる（何色→ナンショク、街中→マチチュウ、
+    # 時間帯→ジカンオビ、入店→イレテン、朝型→チョオガタ、調べ物→シラベブツ）。
+    # 1 文字の「意」「一」を置くと「意見（イケン）」「一般（イッパン）」まで
+    # 巻き込むため、送り仮名・複合語まで含めた形だけを固定する。
+    "一緒": "イッショ",
+    "一番": "イチバン",
+    "一瞬": "イッシュン",
+    "一気": "イッキ",
+    "受け取っ": "ウケトッ",
+    "受け取る": "ウケトル",
+    "受け取り": "ウケトリ",
+    "嬉し": "ウレシ",
+    "夜中": "ヨナカ",
+    "夜風": "ヨカゼ",
+    "打ち合わせ": "ウチアワセ",
+    "いざという時": "イザトイウトキ",
+    "埋める": "ウメル",
+    "埋め": "ウメ",
+    "埋まり": "ウマリ",
+    "埋まら": "ウマラ",
+    "椅子": "イス",
+    "何色": "ナニイロ",
+    "上着": "ウワギ",
+    "動かし": "ウゴカシ",
+    "小人": "コビト",
+    "意味": "イミ",
+    "意地": "イジ",
+    "意識": "イシキ",
+    "羨まし": "ウラヤマシ",
+    "最近": "サイキン",
+    "街中": "マチジュウ",
+    "時間帯": "ジカンタイ",
+    "入店": "ニュウテン",
+    "日暮らし": "ヒグラシ",
+    "朝型": "アサガタ",
+    "調べ物": "シラベモノ",
+    "目覚まし時計": "メザマシドケエ",
+    # 「十分」は時間の「ジュップン」と衝突する（「十分待って」）。意味が
+    # 「足りている（ジュウブン）」と分かる形だけを固定する。
+    "十分だ": "ジュウブンダ",
+    "十分です": "ジュウブンデス",
+    "十分な": "ジュウブンナ",
+    "十分に": "ジュウブンニ",
+    "十分の": "ジュウブンノ",
+    # 2026-12-08 の第 4 回試聴（12-07T01:00 の枠）で確認。長音・促音・濁点が落ちる型と、
+    # 「で」が抜ける型（伝聞の「〜んだって」に引っ張られる）。
+    #   大掃除→オオソージ／包める→クルメル／植え込み→オエコミ／精一杯→セイッパイ／
+    #   呼んでこようか→ヨンコヨーカ（1 語ずつ固定する。1 文字の語は置かない）。
+    "大掃除": "オオソオジ",
+    "包める": "ツツメル",
+    "包め": "ツツメ",
+    "植え込み": "ウエコミ",
+    "精一杯": "セエイッパイ",
+    "精いっぱい": "セエイッパイ",
+    "呼んでこよう": "ヨンデコヨウ",
+    # 誤読（2026-12-08 の第 5 回試聴で確認）。「そういう風」をソウイウカゼ、
+    # 「何する」をナンスル と読む（「風」＝カゼ、「何色」＝ナンショク の型に引っ張られる）。
+    # 「風」単独は「風が強い」と衝突するので固定しない（「そういう風」の形だけ）。
+    "そういう風": "ソウイウフウ",
+    # 「何」単独は「何色（ナニイロ）」「何度（ナンド）」と衝突するため、
+    # する形（＝ナニ＋する）だけを置く。何してる＞何して の長い語から一致する。
+    "何してる": "ナニシテル",
+    "何して": "ナニシテ",
+    "何する": "ナニスル",
+    # 誤読（2026-12-09 の試聴で確認・枠 2026-12-09T06:00。同じ枠の複数行で再現）。
+    #   動き始める→オゴキハジメル（「街も動き始める」＝連濁と語頭の「ウ」が落ちる）、
+    #   持ち心地→モチココチ（濁点が落ちる）、持ち手→モチシュ（漢語読み）、
+    #   飲み頃→ノミコロ（連濁が落ちる）。
+    # 「動き」「手」「頃」1 文字は正しく読める語（動き出す・手伝う・頃合い）と衝突する
+    # ため登録せず、複合語のまま固定する。「持ち帰り」「乗り心地」は正しく読めるので置かない。
+    "動き始める": "ウゴキハジメル",
+    "動き始め": "ウゴキハジメ",
+    "持ち心地": "モチゴコチ",
+    "持ち手": "モチテ",
+    "飲み頃": "ノミゴロ",
+    # 誤読（2026-12-09 の誤読レビューで確認）。
+    #   何にも→ナンニモ（「何」が「ナン」と読めない）、回し車→マワシグルマ（「車」＝シャ）、
+    #   大型犬→オオガタケン／小型犬→コガタケン（「大」＝ダイ、「小」＝ショウ）。
+    # 「行こう（イコオ）」「入店（ニュウテン）」「動かし（ウゴカシ）」は登録済み。指摘の
+    # 音声は登録より前に生成した mp3（字幕は正しい）なので、聞き直して直すときは
+    # その枠を作り直す（読み辞書は合成時にしか効かない）。
+    # 「今日は」は**行全体がその語のときだけ**「コンニチハ」（`WHOLE_LINE_READINGS`）。
+    # 「今日は寒いね」の「今日は」は「キョオワ」で正しいので、部分一致では置き換えない。
+    "何にも": "ナンニモ",
+    "回し車": "マワシグルマ",
+    "大型犬": "オオガタケン",
+    "小型犬": "コガタケン",
+}
+
+# 行全体がこの語だけのときに読みを固定する語（部分一致で置き換えると普通の文が壊れる）。
+# 「今日は」は話題の取り立て（キョオワ）とあいさつ（コンニチハ）の両方があるため、
+# **あいさつだけの行**に限ってコンニチハにする。字幕は漢字のまま。
+WHOLE_LINE_READINGS: dict[str, str] = {
+    "今日は": "コンニチハ",
+    "今晩は": "コンバンハ",
+    "こんばんは": "コンバンハ",
+    "こんにちは": "コンニチハ",
 }
 
 READINGS_LIMIT = 500
 _KATAKANA_RE = re.compile(r"^[ァ-ヶー・]+$")
+
+
+def katakana_only_readings(readings: dict[str, str] | None = None) -> list[str]:
+    """カタカナだけで書かれたキーを返す（＝辞書に入れても意味が無い語）。
+
+    実測（2026-12-08 の第 4 回試聴）で「コースー」と聞こえた箇所は、**字幕も
+    「コース」**だった。つまり TTS の読み違いではなく、台本の語の選び方（誤字・
+    書きかけ）の問題で、読み辞書では直せない。カタカナは VOICEVOX がそのまま読むため、
+    カタカナだけの語を固定しても読みは変わらない（直したつもりで台本の誤りが残る）。
+
+    なお**ひらがなだけの語（`あはは`→`アハハ`・`ごちそうさました`）は対象外**。
+    これは表記をカタカナへ寄せることで「は」を助詞と誤認させないための指定で、
+    辞書として意味がある（`あはは` が無いと「わわ」と読まれる）。
+    """
+    table = DEFAULT_READINGS if readings is None else readings
+    return [key for key in table if _KATAKANA_RE.match(key)]
+
 
 
 def to_katakana(value: str) -> str:
@@ -318,8 +439,18 @@ def apply_readings(text: str, readings: dict[str, str] | None = None) -> str:
 
     置換は 1 回だけ・長い語から一致させる。置換結果をもう一度走査しないので
     `{"A": "B", "B": "C"}` のような連鎖は起きない。
+
+    行全体があいさつ（`WHOLE_LINE_READINGS`）のときは、その行だけ読みに置き換える。
+    「今日は」は話題の取り立て（キョオワ）とあいさつ（コンニチハ）の両方があるため、
+    部分一致では置き換えない（「今日は寒いね」をコンニチハにすると壊れる）。
     """
-    if not text or not readings:
+    if not text:
+        return text
+    bare = normalize_line(text)
+    if bare in WHOLE_LINE_READINGS:
+        reading = WHOLE_LINE_READINGS[bare]
+        return reading + "。" if str(text).rstrip().endswith(("。", "！", "？", "!")) else reading
+    if not readings:
         return text
     keys = sorted((key for key in readings if key), key=len, reverse=True)
     if not keys:
@@ -947,6 +1078,79 @@ def proofread_slot(
 
 
 # ---------------------------------------------------------------
+# AI 全文校正の採用ルール（2026-12-08 追加）
+# ---------------------------------------------------------------
+# `proofread_issues()` は決まった型（二重・句読点・助詞・文法崩れ）しか拾えないので、
+# 「コース」（＝コースターの書きかけ）のような**語の選び方の誤り**は残る。これは
+# 全文を AI に読ませないと見つからない。ただし AI は「ついでに書き直す」ため、
+# 1 行の中の小さな直し（字数 ±6・類似度 55% 以上）だけを採用する。
+PROOFREAD_MAX_LEN_DELTA = 6
+PROOFREAD_MIN_SIMILARITY = 0.55
+PROOFREAD_MAX_CHANGED_CHARS = 3
+
+
+def _changed_chars(before: str, after: str) -> int:
+    """2 つの文で置き換わった文字数（挿入・削除・置換の大きいほうを足す）。"""
+    changed = 0
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, before, after).get_opcodes():
+        if tag == "equal":
+            continue
+        changed += max(i2 - i1, j2 - j1)
+    return changed
+
+
+def apply_proofread_fixes(
+    lines: list[dict],
+    fixes: object,
+    max_len: int = 400,
+    max_len_delta: int = PROOFREAD_MAX_LEN_DELTA,
+    min_similarity: float = PROOFREAD_MIN_SIMILARITY,
+    max_changed: int = PROOFREAD_MAX_CHANGED_CHARS,
+) -> tuple[list[dict], int]:
+    """AI の校正結果（`fixes`）を台本へ当てる（戻り値は (lines, 当てた行数)）。
+
+    `fixes` は `[{"i": 行番号, "text": "直した文"}]`。**1 行の中の小さな直しだけ**を
+    採用する（内容の書き直し・別の文への差し替えは採らない）。
+      - 行番号が範囲外／本文が空／行が辞書でない → 採らない
+      - 字数の差が `max_len_delta` を超える → 採らない（＝書き直し）
+      - 置き換わった文字数が `max_changed` を超える → 採らない（＝別の文）
+        「今日は寒いね。」→「明日は晴れるといいね。」は字数が近くても別の文。
+      - 元の文との類似度が `min_similarity` 未満 → 採らない
+      - 空白の連続は 1 つに寄せ、`max_len` で切る（台本の上限に合わせる）
+    本文以外（`t` / `speaker_id` / `present` / `se`）は触らない。
+    """
+    rows = [line for line in (lines or []) if isinstance(line, dict)]
+    if not rows or not isinstance(fixes, list):
+        return rows, 0
+    applied = 0
+    for fix in fixes:
+        if not isinstance(fix, dict):
+            continue
+        raw_index = fix.get("i")
+        if isinstance(raw_index, bool) or not isinstance(raw_index, (int, float)):
+            continue
+        index = int(raw_index)
+        if index < 0 or index >= len(rows):
+            continue
+        text = fix.get("text")
+        if not isinstance(text, str):
+            continue
+        before = str(rows[index].get("text") or "")
+        cleaned = re.sub(r"\s+", " ", text).strip()[: max(1, int(max_len))]
+        if not cleaned or cleaned == before:
+            continue
+        if abs(len(cleaned) - len(before)) > max(0, int(max_len_delta)):
+            continue
+        if _changed_chars(before, cleaned) > max(0, int(max_changed)):
+            continue
+        if SequenceMatcher(None, before, cleaned).ratio() < float(min_similarity):
+            continue
+        rows[index]["text"] = cleaned
+        applied += 1
+    return rows, applied
+
+
+# ---------------------------------------------------------------
 # 枠の終わりの「間」埋め（「……。」で水増ししない）
 # ---------------------------------------------------------------
 # 実測 2026-12-07T09:00 は最後の 2 分が「……。」だけの行と情景の呟きで埋まり、
@@ -994,6 +1198,50 @@ def trim_tail_pauses(
         kept.pop()
         dropped += 1
     return kept, dropped
+
+
+# ---------------------------------------------------------------
+# 食事のテンポ（運ばれてくる → いただきます → ごちそうさま）
+# ---------------------------------------------------------------
+# 実測 2026-12-07T01:00（12-08 の聞き取り）は「料理が運ばれてくる → 食べ始める →
+# ごちそうさま」が 1 分ほどで片付き、食べている間が丸ごと抜けていた。注文から
+# 食べ終わりまでは会話が数分続くのが自然なので、**短すぎる間だけ**を拾う
+# （料理が出ているかどうか自体は判定しない）。
+MEAL_MIN_GAP_SEC = 150.0
+_MEAL_START_RE = re.compile(
+    r"(いただきます|運ばれて|運んでき|持ってきて|持ってきまし|届きました|届いて|"
+    r"食べ始め|食べはじめ)"
+)
+_MEAL_END_RE = re.compile(r"(ごちそうさま|ご馳走様|食べ終わ|食べおわ|お会計)")
+
+
+def meal_pacing_findings(
+    lines: list[dict], min_gap: float = MEAL_MIN_GAP_SEC
+) -> list[dict[str, object]]:
+    """「食べ始め → ごちそうさま」が短すぎる箇所を返す（`start` / `end` / `gap`）。
+
+    食事の話が出ていない枠では空。`start` は最初の「いただきます／運ばれて」、
+    `end` はそのあとの「ごちそうさま／食べ終わ」の秒。
+    """
+    rows = [line for line in (lines or []) if isinstance(line, dict)]
+    if not rows:
+        return []
+    gap_min = max(0.0, float(min_gap))
+    found: list[dict[str, object]] = []
+    start: float | None = None
+    for line in rows:
+        text = str(line.get("text") or "")
+        t = to_sec(line.get("t"))
+        if _MEAL_START_RE.search(text):
+            if start is None:
+                start = t
+            continue
+        if _MEAL_END_RE.search(text) and start is not None:
+            gap = t - start
+            if gap < gap_min:
+                found.append({"start": start, "end": t, "gap": gap})
+            start = None
+    return found
 
 
 # ---------------------------------------------------------------
@@ -1123,6 +1371,14 @@ EXIT_ANNOUNCE_TERMS: tuple[str, ...] = (
     "お会計",
     "帰りましょう",
     "帰ろうか",
+    # 2026-12-08 の第 5 回試聴「帰りそうな雰囲気になったのに会話に戻る」は、
+    # 「帰ろうか」より柔らかい言い方（「帰ろうかな」「そろそろ帰る」）で始まっていた。
+    # 予告の語を広げるのは「退店の話」を落とす判定にだけ効かせ、
+    # ドアの音の有無（`exit_linger_findings()` の 6 行・120 秒）で誤検知を抑える。
+    "帰ろうかな",
+    "帰るね",
+    "そろそろ帰る",
+    "もう帰ろ",
     "そろそろ行こう",
     "出ようか",
     "帰ります",
@@ -1131,6 +1387,11 @@ EXIT_ANNOUNCE_TERMS: tuple[str, ...] = (
     "帰る準備",
     "立ち上がろう",
 )
+# 予告の行から何秒ぶんを「退店の話」とみなすか（generate.py の
+# `repair_exit_linger()` が予告を落とす範囲。返事の「そろそろだね」まで拾う）。
+EXIT_LINGER_WINDOW_SEC = 30.0
+# 1 か所で落とす行数の上限（予告＋返事の 2 行まで。会話まで巻き込まない）。
+EXIT_LINGER_DROP_MAX = 2
 # 予告のあと退店までの行数と秒数の両方がこれを超えたら「引き延ばし」とみなす
 # （片方だけだと相槌や長い 1 行で誤検知する）。
 EXIT_LINGER_MAX_LINES = 6
@@ -1663,6 +1924,13 @@ FAREWELL_GREETINGS: tuple[str, ...] = (
 FAREWELL_GREETING_MAX_SAME = 4
 # 挨拶の合計（1 時間あたり）。実測の 21:00 は 47 行が挨拶だけで埋まっていた。
 FAREWELL_GREETING_MAX_PER_HOUR = 10
+# 枠の終わりだけを見る「別れの挨拶のループ」（2026-12-08 の第 5 回試聴）。
+# 合計（上の per_hour）は他の話題で薄まるため、締めの窓だけを別に見る。
+FAREWELL_LOOP_WINDOW_SEC = 150.0  # 枠の最後の何秒を「締め」とみなすか
+FAREWELL_LOOP_MIN_LINES = 3  # 締めの挨拶がこれを下回るなら見ない（3 人で 1 回ずつ）
+FAREWELL_LOOP_MAX_SAME = 2  # 同じ一文は締めでこの回数まで（3 回目からは言い直し）
+# generate.py の `trim_farewell_loop()` が落とすのは、この窓の中の**同じ一文**の
+# 3 回目以降だけ（別の挨拶・別の話題には触らない）。
 # 話題の切り替えに使う定型句。多用すると「毎回同じ運び」に聞こえる
 # （実測は 22 枠で計 341 回。23:00 が 34 回、00:00 が 29 回）。
 TOPIC_SWITCH_TERMS: tuple[str, ...] = (
@@ -1852,6 +2120,64 @@ def farewell_greeting_findings(
     found = [{"term": term, "lines": count} for term, count in counts.items()]
     found.sort(key=lambda item: (-int(item["lines"]), str(item["term"])))
     return found[:limit]
+
+
+def farewell_loop_findings(
+    lines: list[dict],
+    duration: float,
+    window_sec: float = FAREWELL_LOOP_WINDOW_SEC,
+    min_lines: int = FAREWELL_LOOP_MIN_LINES,
+    limit: int = 3,
+) -> list[dict[str, object]]:
+    """枠の終わりの「別れの挨拶のループ」を返す。
+
+    実測（2026-12-08 の第 5 回試聴）は終盤で同じ別れの挨拶が巡り、
+    「締めの挨拶で尺を増やしている」ように聞こえた。`farewell_greeting_findings()`
+    は枠全体の合計（1 時間あたり）を見るため、**終盤だけのループ**は
+    （他の話題で薄まって）通り抜ける。ここでは最後の `window_sec` 秒だけを見る。
+
+    戻り値は `[{"t", "lines", "same"}]`（早い順・`limit` 件）。`lines` は窓に入った
+    挨拶の行数、`same` はそのうち**同じ一文**の最大回数。本文は返さない
+    （ログに会話を出さない方針）。3 人が 1 回ずつ言うのは自然なので、
+    ①同じ一文が `FAREWELL_LOOP_MAX_SAME` を超える、②窓の中で挨拶だけが
+    `min_lines * 2` 行以上続く、のどちらかで返す。
+    """
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    if not rows:
+        return []
+    span = max(1.0, to_sec(duration) or 3600.0)
+    start = span - max(0.0, to_sec(window_sec))
+    greetings: list[tuple[float, str]] = []
+    for line in rows:
+        text = str(line.get("text") or "")
+        if not text or is_pause_text(text):
+            continue
+        t = to_sec(line.get("t"))
+        if t < start:
+            continue
+        # 入れ子の挨拶（「おやすみなさい」⊃「おやすみ」）は長い方だけを数える
+        term = max((word for word in FAREWELL_GREETINGS if word in text), key=len, default="")
+        if not term and not any(word in text for word in FAREWELL_TERMS):
+            continue
+        greetings.append((t, normalize_line(text)))
+    if len(greetings) < min_lines:
+        return []
+    counts: dict[str, int] = {}
+    for _t, bare in greetings:
+        counts[bare] = counts.get(bare, 0) + 1
+    same = max(counts.values())
+    if same <= FAREWELL_LOOP_MAX_SAME and len(greetings) < min_lines * 2:
+        return []
+    return [
+        {
+            "t": round(greetings[0][0], 1),
+            "lines": len(greetings),
+            "same": same,
+        }
+    ][:limit]
 
 
 def topic_switch_findings(
@@ -2096,6 +2422,355 @@ def group_segment_findings(
             continue
         found.append({"t": round(start, 1), "sec": round(sec), "members": members})
     found.sort(key=lambda item: -int(item["sec"]))
+    return found[:limit]
+
+
+# ---------------------------------------------------------------
+# 独白（1 人だけが喋り続ける）
+# ---------------------------------------------------------------
+# 実測（2026-12-06T17:00 の復元枠）は終盤 5 分・84 行を 1 人だけで喋り、相方は
+# `present` に居るのに一言も発しなかった（別れの挨拶を並べて尺を埋めた型）。
+# 「同じ組」の判定（`group_segment_findings`）は人数しか見ないため、
+# 組は同じまま 1 人が独白する状態はここで拾う。
+MONOLOGUE_RUN_LINES = 8
+MONOLOGUE_RUN_SEC = 90.0
+
+
+def monologue_findings(
+    lines: list[dict],
+    max_lines: int = MONOLOGUE_RUN_LINES,
+    max_sec: float = MONOLOGUE_RUN_SEC,
+    limit: int = 3,
+) -> list[dict[str, object]]:
+    """同じ人が 1 人で喋り続けている箇所を返す（会話が独白になる）。
+
+    戻り値は `[{"t", "lines", "sec", "speaker"}]`（行数の多い順・`limit` 件まで）。
+    `t` は連続の始まり。`max_lines` 行を超え、かつ `max_sec` 秒以上続いた連続だけを
+    独白とみなす（短い早口の応酬は拾わない）。
+
+    - 「……。」だけの行は数えない（間を置いても独白であることは変わらないが、
+      行数だけの判定は長い沈黙で誤検知する）。
+    - 話者が 1 人しか居ない枠（電話）は会話にならないので判定しない。
+    """
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    speakers = {
+        str(line.get("speaker_id")).strip()
+        for line in rows
+        if isinstance(line.get("speaker_id"), str) and str(line.get("speaker_id")).strip()
+    }
+    if len(speakers) <= 1:
+        return []
+    runs: list[dict[str, object]] = []
+    current: dict[str, object] | None = None
+    for line in rows:
+        text = str(line.get("text") or "")
+        speaker = str(line.get("speaker_id") or "").strip()
+        if not text or not speaker or is_pause_text(text):
+            continue
+        t = to_sec(line.get("t"))
+        if current is not None and current["speaker"] == speaker:
+            current["lines"] = int(current["lines"]) + 1
+            current["end"] = t
+            continue
+        if current is not None:
+            runs.append(current)
+        current = {"speaker": speaker, "lines": 1, "start": t, "end": t}
+    if current is not None:
+        runs.append(current)
+    found: list[dict[str, object]] = []
+    for run in runs:
+        count = int(run["lines"])
+        sec = float(run["end"]) - float(run["start"])
+        if count <= max_lines or sec < max_sec:
+            continue
+        found.append(
+            {
+                "t": round(float(run["start"]), 1),
+                "lines": count,
+                "sec": round(sec),
+                "speaker": str(run["speaker"]),
+            }
+        )
+    found.sort(key=lambda item: (-int(item["lines"]), -int(item["sec"])))
+    return found[:limit]
+
+
+# ---------------------------------------------------------------
+# 同じ数行のパターンが機械的に繰り返される（周期ループ）
+# ---------------------------------------------------------------
+# 実測（2026-12-09T05:00 の 31:07〜32:56、2026-12-07T21:00 の 56:07〜59:24）は
+# 「はい。→ 失礼します。→ はい。→ またね。」が 10 秒ほどの周期で 2〜3 分続いた。
+# 別れの挨拶が多いのではなく**同じ並びが回っている**状態なので、挨拶の回数を数える
+# `farewell_greeting_findings()` や同じ一文を数える `repeated_line_findings()` では
+# 拾えない（1 周の中身は毎回違う行だから）。
+CYCLE_MIN_PERIOD = 2
+CYCLE_MAX_PERIOD = 10
+CYCLE_MIN_REPEATS = 3
+
+
+def cycle_findings(
+    lines: list[dict],
+    min_period: int = CYCLE_MIN_PERIOD,
+    max_period: int = CYCLE_MAX_PERIOD,
+    min_repeats: int = CYCLE_MIN_REPEATS,
+    limit: int = 3,
+) -> list[dict[str, object]]:
+    """同じ数行の並びが `min_repeats` 周以上くり返される箇所を返す。
+
+    戻り値は `[{"t", "lines", "period"}]`（行数の多い順・`limit` 件まで）。
+    `t` は繰り返しの始まり、`lines` は繰り返し全体の行数、`period` は 1 周の行数。
+    話者と本文（記号を落として比較）の両方が揃ったときだけ 1 周とみなす。
+    「……。」だけの行は比較から外す（間の数は揺れるため、周期がずれる）。
+    """
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    low = max(2, int(min_period))
+    high = max(low, int(max_period))
+    need = max(2, int(min_repeats))
+    seq: list[tuple[float, tuple[str, str]]] = []
+    for line in rows:
+        text = str(line.get("text") or "")
+        if not text or is_pause_text(text):
+            continue
+        bare = normalize_line(text)
+        if not bare:
+            continue
+        seq.append((to_sec(line.get("t")), (str(line.get("speaker_id") or ""), bare)))
+    found: list[dict[str, object]] = []
+    index = 0
+    while index < len(seq):
+        best: tuple[int, int] | None = None
+        for period in range(low, high + 1):
+            run = 0
+            while (
+                index + run + period < len(seq)
+                and seq[index + run][1] == seq[index + run + period][1]
+            ):
+                run += 1
+            total = run + period
+            if total >= need * period and (best is None or total > best[0]):
+                best = (total, period)
+        if best is None:
+            index += 1
+            continue
+        total, period = best
+        found.append({"t": round(seq[index][0], 1), "lines": total, "period": period})
+        index += total
+    found.sort(key=lambda item: -int(item["lines"]))
+    return found[:limit]
+
+
+def _is_farewell_text(text: object) -> bool:
+    """別れの挨拶・締めの言葉を含む行か（入れ子は長い方だけを数えるための補助）。"""
+    body = str(text or "")
+    if not body:
+        return False
+    if any(word in body for word in FAREWELL_GREETINGS):
+        return True
+    return any(word in body for word in FAREWELL_TERMS)
+
+
+# ---------------------------------------------------------------
+# 別れの挨拶のあとに会話へ戻る（偽の退店）
+# ---------------------------------------------------------------
+# 実測（2026-12-08〜09 の 55 枠）は、最初の別れの挨拶が中央値 16 分に出て、そのあと
+# 40 分以上会話が続く枠が大半だった。「またね」で締めたのに同じ組が話し続けると、
+# 聞き手には「終わらない会話」に聞こえる。`exit_linger_findings()` は
+# 「帰ろう」「お会計」のような**退店の予告**を見るが、こちらは**別れの挨拶そのもの**を
+# 見る（「またね」「お疲れ様」で別れたあとに新話題が始まっていないか）。
+FAREWELL_RESUME_CLUSTER_LINES = 2  # この行数以上の挨拶が ...
+FAREWELL_RESUME_CLUSTER_SEC = 40.0  # ... この秒数以内に並んだら「別れた」とみなす
+# 別れのあとに「会話が続いている」とみなす量。数行の余韻（「ありがとう、気をつけて」）は
+# 正常なので、行数と秒数の**両方**を超えたときだけ偽の退店とする
+# （実測 2026-12-08〜09 は 14〜16 分で別れて、そのあと 40 分以上話していた）。
+FAREWELL_RESUME_MIN_TALK_LINES = 8
+FAREWELL_RESUME_MIN_TALK_SEC = 180.0
+FAREWELL_RESUME_MIN_LEN = 8  # 会話として数える行の最小文字数（相槌は数えない）
+# 近い塊は 1 回と数える（「またね」→ 少し話す →「じゃあね」は同じ別れの局面）。
+FAREWELL_RESUME_MERGE_SEC = 180.0
+
+
+def farewell_resume_findings(
+    lines: list[dict],
+    se: list[dict] | None = None,
+    min_lines: int = FAREWELL_RESUME_CLUSTER_LINES,
+    cluster_sec: float = FAREWELL_RESUME_CLUSTER_SEC,
+    min_talk_lines: int = FAREWELL_RESUME_MIN_TALK_LINES,
+    min_talk_sec: float = FAREWELL_RESUME_MIN_TALK_SEC,
+    min_len: int = FAREWELL_RESUME_MIN_LEN,
+    limit: int = 3,
+) -> list[dict[str, object]]:
+    """別れの挨拶のあとに同じ組が会話を続けている箇所（偽の退店）を返す。
+
+    戻り値は `[{"t", "after", "lines", "talk"}]`（早い順・`limit` 件まで）。
+    `t` は挨拶の塊の始まり、`after` は塊のあとの最初の通常会話の秒、
+    `lines` は塊に含まれる挨拶の行数、`talk` はそのあとに続いた会話の行数。
+    本文は返さない（ログに会話を出さない方針）。
+
+    誤検知を避けるため、次のどれかに当てはまる塊は**数えない**:
+      - 塊のあとにドアの音（`door_open` / `door_close`）がある（本当に退店した）
+      - 塊のあとの会話で `present` の顔ぶれが変わった（別の組が入ってきた）
+      - 話者が 1 人だけの枠（電話は「切ってから続ける」のが自然）
+    """
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    if not rows:
+        return []
+    speakers = {
+        str(line.get("speaker_id")).strip()
+        for line in rows
+        if str(line.get("speaker_id") or "").strip()
+    }
+    if len(speakers) <= 1:
+        return []
+    doors = sorted(
+        to_sec(item.get("t"))
+        for item in (se or [])
+        if isinstance(item, dict) and str(item.get("sound") or "") in EXIT_DOOR_SFX
+    )
+    last_t = to_sec(rows[-1].get("t"))
+    need = max(2, int(min_lines))
+    found: list[dict[str, object]] = []
+    index = 0
+    while index < len(rows):
+        text = str(rows[index].get("text") or "")
+        if not text or is_pause_text(text) or not _is_farewell_text(text):
+            index += 1
+            continue
+        # 挨拶の塊を集める（近い挨拶・短い相槌は同じ塊とみなす）
+        end = index
+        while end + 1 < len(rows):
+            nxt = rows[end + 1]
+            nxt_text = str(nxt.get("text") or "")
+            if is_pause_text(nxt_text):
+                end += 1
+                continue
+            if to_sec(nxt.get("t")) - to_sec(rows[end].get("t")) > cluster_sec:
+                break
+            if _is_farewell_text(nxt_text) or len(normalize_line(nxt_text)) <= 4:
+                end += 1
+                continue
+            break
+        farewells = sum(
+            1
+            for item in rows[index : end + 1]
+            if _is_farewell_text(str(item.get("text") or ""))
+        )
+        if farewells < need:
+            index = end + 1
+            continue
+        cluster_start_t = to_sec(rows[index].get("t"))
+        if found and cluster_start_t - float(found[-1]["t"]) < FAREWELL_RESUME_MERGE_SEC:
+            index = end + 1  # 同じ別れの局面（近い塊）は 1 回と数える
+            continue
+        cluster_end_t = to_sec(rows[end].get("t"))
+        # 塊のあと、ドアの音（退店）か枠の終わりまでを「その組の続き」として見る
+        exit_t = next((door for door in doors if door > cluster_end_t), last_t)
+        talk = [
+            item
+            for item in rows[end + 1 :]
+            if cluster_end_t < to_sec(item.get("t")) <= exit_t
+            and not is_pause_text(item.get("text"))
+            and not _is_farewell_text(str(item.get("text") or ""))
+            and len(normalize_line(item.get("text"))) >= min_len
+        ]
+        if len(talk) < max(1, int(min_talk_lines)):
+            index = end + 1
+            continue
+        elapsed = to_sec(talk[-1].get("t")) - cluster_end_t
+        if elapsed < max(0.0, float(min_talk_sec)):
+            index = end + 1
+            continue
+        before_present = {
+            str(value)
+            for item in rows[max(0, index - 6) : index + 1]
+            for value in (item.get("present") or [])
+        }
+        after_present = {
+            str(value) for item in talk for value in (item.get("present") or [])
+        }
+        if before_present and after_present and not after_present <= before_present:
+            index = end + 1
+            continue
+        found.append(
+            {
+                "t": round(to_sec(rows[index].get("t")), 1),
+                "after": round(to_sec(talk[0].get("t")), 1),
+                "lines": farewells,
+                "talk": len(talk),
+            }
+        )
+        index = end + 1
+    found.sort(key=lambda item: float(item["t"]))
+    return found[:limit]
+
+
+# ---------------------------------------------------------------
+# 店の外（自宅・道・駅）が舞台になっている（sceneNote・効果音）
+# ---------------------------------------------------------------
+# このサービスは**店内の会話を聞く**前提なので、舞台が店の外に移ると成立しない。
+# 実測では 1 人（電話）の枠が「自宅の廊下」「早朝の自宅」「歩道を歩きながら」に
+# なっていた（2026-12-08〜09）。台詞は見ない（「帰り道の話」「家に着いたら」は
+# 店内の会話として自然なので、話題としての言及は許容する）。見るのは
+# **sceneNote（舞台の宣言）と se の label（鳴っている音の説明）**だけ。
+PREMISES_TERMS: tuple[str, ...] = (
+    "自宅",
+    "家の前",
+    "玄関",
+    "廊下",
+    "布団",
+    "ベッド",
+    "枕元",
+    "歩道",
+    "路上",
+    "歩きながら",
+    "帰り道",
+    "横断歩道",
+    "信号",
+    "交差点",
+    "クラクション",
+    "駅前",
+    "駅まで",
+    "改札",
+    "電車",
+    "駐車場",
+    "コンビニの前",
+)
+
+
+def premises_findings(
+    scene_note: object,
+    se: list[dict] | None = None,
+    limit: int = 4,
+) -> list[dict[str, object]]:
+    """舞台が店の外（自宅・道・駅）になっていないかを返す。
+
+    戻り値は `[{"where", "term"}]`（sceneNote が先頭・`limit` 件まで）。
+    `where` は `"sceneNote"` か `"se"`。台詞は見ない（話題としての言及は許容）。
+    """
+    found: list[dict[str, object]] = []
+    note = str(scene_note or "")
+    # 入れ子の語（「横断歩道」⊃「歩道」）は長い方を採る
+    term = max((word for word in PREMISES_TERMS if word in note), key=len, default="")
+    if term:
+        found.append({"where": "sceneNote", "term": term})
+    for item in se or []:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or "")
+        hit = max((word for word in PREMISES_TERMS if word in label), key=len, default="")
+        if not hit:
+            continue
+        found.append({"where": "se", "term": hit})
+        if len(found) >= limit:
+            break
     return found[:limit]
 
 

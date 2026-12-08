@@ -83,6 +83,7 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     plan_hint,
     relationship_hint,
     repair_exit_flow,
+    repair_exit_linger,
     repair_sfx_fit,
     retime_timeline,
     rhythm_hint,
@@ -93,6 +94,7 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     speed_is_slow,
     spread_short_lines,
     timeline_hint,
+    trim_farewell_loop,
 )
 
 FAILED = 0
@@ -542,16 +544,41 @@ def main() -> int:
     )
     check("時間配分に退場を明示", "分 退場（新しい話題を出さない）" in design, True)
     check(
+        "別れの挨拶をしたら退場して終える（挨拶ループを禁じる）",
+        "その組はその場で退場して終える" in design and "挨拶のあとに同じ組で会話を再開しない" in design,
+        True,
+    )
+    check(
+        "「変える様子」が出たら組を変える",
+        all(word in design for word in ("変える様子", "その組の会話はそこで終わり", "次は別の組")),
+        True,
+    )
+    check(
         "話題の入り方を固定しない（「そういえば」に上限）",
         "「そういえば」で入るのは 1 範囲に 2 回まで" in design,
         True,
     )
     relation = relationship_hint(2, False)
     check("関係の温度差", "温度差" in relation, True)
+    check(
+        "話し方（敬語／タメ口）を関係で固定する",
+        "同じ相手には同じ調子を使い続ける" in relation and "敬語／タメ口" in relation,
+        True,
+    )
+    check(
+        "3 人以上は誰が誰に敬語かも決める",
+        "誰が誰に敬語かも決める" in relationship_hint(3, False),
+        True,
+    )
     check("cast に居ない人物の台詞を禁じる", "speaker_id を持てない" in relation, True)
     check("相槌の種類を列挙", "聞き返し" in rhythm_hint(), True)
     check("効果音は反応させる", "直後の 1〜2 行で誰かが反応" in sfx_hint(False), True)
-    check("電話枠は屋内SEを禁止", all(key in sfx_hint(True) for key in INDOOR_SFX), True)
+    check(
+        "電話枠も店内（屋内SE を使ってよい）",
+        all(key in sfx_hint(True) for key in INDOOR_SFX) and "席に座ったまま" in sfx_hint(True),
+        True,
+    )
+    check("電話枠に足音を出さない", "足音（footsteps）は使わない" in sfx_hint(True), True)
     check(
         "直近の枠をプロンプトに載せる",
         "2026-12-06T21:00: 夜の店内" in rotation_hint([{"slot": "2026-12-06T21:00", "sceneNote": "夜の店内"}]),
@@ -654,6 +681,56 @@ def main() -> int:
         600.0,
     )
     check("退店後のセリフを落とす", [line["text"] for line in end_lines], ["また来ます。"])
+
+    # 19b. 「帰ろう」と言ったのに退店せず会話が続く → 予告（と返事）を落とす
+    linger_lines = [{"t": float(30 * index), "text": "コーヒーの話をしよう。"} for index in range(1, 11)]
+    linger_lines += [
+        {"t": 330.0, "text": "そろそろ帰ろうか。"},
+        {"t": 340.0, "text": "お会計にしよう。"},
+        {"t": 350.0, "text": "まだ話してたいね。"},
+    ]
+    linger_lines += [{"t": float(380 + 30 * index), "text": "それでね。"} for index in range(8)]
+    kept_linger, linger_dropped = repair_exit_linger(linger_lines, [], 900.0)
+    check("帰らない帰るの予告を落とす", linger_dropped, 2)
+    check(
+        "退店の話だけを落とす",
+        [line["text"] for line in kept_linger if "まだ話してたいね" in line["text"]],
+        ["まだ話してたいね。"],
+    )
+    # すぐ退店する（ドアの音が来る）なら予告は残す
+    kept_ok, dropped_ok = repair_exit_linger(
+        linger_lines, [{"t": 345.0, "sound": "door_open"}], 900.0
+    )
+    check("退店するなら予告を残す", (dropped_ok, len(kept_ok)), (0, len(linger_lines)))
+
+    # 19c. 枠の終わりで同じ別れの挨拶を言い直している行を落とす
+    loop_tail = [
+        {"t": 3300.0, "text": "今日は楽しかったね。"},
+        {"t": 3460.0, "text": "お疲れ様でした。"},
+        {"t": 3475.0, "text": "お疲れ様でした。"},
+        {"t": 3490.0, "text": "お疲れ様でした。"},
+        {"t": 3505.0, "text": "また来ます。"},
+    ]
+    trimmed_tail, trimmed_tail_n = trim_farewell_loop(loop_tail, 3600.0)
+    check("締めの挨拶の言い直しを落とす", trimmed_tail_n, 1)
+    check(
+        "別の挨拶と話題は残す",
+        [line["text"] for line in trimmed_tail],
+        ["今日は楽しかったね。", "お疲れ様でした。", "お疲れ様でした。", "また来ます。"],
+    )
+    # 3 人が 1 回ずつ言う形は残す
+    check(
+        "3 人ぶんの挨拶は残す",
+        trim_farewell_loop(
+            [
+                {"t": 3460.0, "text": "お疲れ様でした。"},
+                {"t": 3475.0, "text": "おやすみなさい。"},
+                {"t": 3490.0, "text": "またね。"},
+            ],
+            3600.0,
+        )[1],
+        0,
+    )
 
     # 20. 「ベルが鳴った」の直後に鳴っていたベルを、台詞の直前へ寄せる
     cue_se, cue_count = align_sfx_cues(
