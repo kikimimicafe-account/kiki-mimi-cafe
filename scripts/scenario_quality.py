@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from collections.abc import Callable
 from difflib import SequenceMatcher
 
 # ---------------------------------------------------------------
@@ -347,6 +348,47 @@ DEFAULT_READINGS: dict[str, str] = {
     "回し車": "マワシグルマ",
     "大型犬": "オオガタケン",
     "小型犬": "コガタケン",
+    # 誤読（2026-12-09 の実データ監査で確認・第 1 バッチ）。
+    # 本番 D1 の 64 枠 31,834 行を VOICEVOX 0.25.1 の `/audio_query` に読ませ、
+    # 「辞書に無い漢字語」のモーラが SudachiPy／IPADic の読みと食い違った語を
+    # 出現数の多い順に拾ったもの（`.tmp/mine_readings.py`）。1 回の登録は 20 語まで。
+    #   紙を含む複合語が「シ」と読まれる…背表紙→セヒョオシ／包み紙→ツツミシ／裏紙→ウラシ
+    #   連濁が落ちる…靴底→クツソコ／終わり頃→オワリコロ
+    #   和語を漢語読みする…色味→イロアジ／平積み→タイラズミ／早歩き→サアルキ／
+    #     汚れる→ケガレル／お守り→オモリ／助かる→スケカル／中敷き→チュウジキ／
+    #     火傷→カショオ
+    #   語頭のイがエに寄る…定位置（→テエエチ。位置＝イチがエチになる）
+    #   数詞が崩れる…一仕事→イチシゴト／大仕事→ダイシゴト／数分間→スウフンケン／
+    #     一目で→イチモク
+    #   動詞の口語形…帰ろっ→キロッカ／乗ろっ→ジョオロッカ（行こっか・歩こっか・
+    #     入ろっかと同じ型）
+    # 「紙」「味」「場」の 1 文字は正しく読める語（紙皿・味見・会場）と衝突するので
+    # 置かず、複合語のまま固定する。数詞も「一目置く（イチモク）」のように漢語読みが
+    # 正しい形があるため、意味が 1 つに決まる形（一目で）だけを置く。
+    # 「売り場」は「手帳売り場」で ウ→オ に畳まれ（テチョオオリバ）、ウリバと書いても
+    # 同じモーラになるため直せない（登録しない。直すなら台本側で「売り場」を言い換える）。
+    "背表紙": "セビョウシ",
+    "包み紙": "ツツミガミ",
+    "裏紙": "ウラガミ",
+    "靴底": "クツゾコ",
+    "終わり頃": "オワリゴロ",
+    "色味": "イロミ",
+    "平積み": "ヒラズミ",
+    "早歩き": "ハヤアルキ",
+    "汚れる": "ヨゴレル",
+    "お守り": "オマモリ",
+    "助かる": "タスカル",
+    "中敷き": "ナカジキ",
+    "火傷": "ヤケド",
+    # 定位置＝テイイチ。値を「テエイチ」にすると VOICEVOX は同じ「テエエチ」（位置＝エチ）
+    # と読むため直らない（表記はテイイチのまま置く）。
+    "定位置": "テイイチ",
+    "一仕事": "ヒトシゴト",
+    "大仕事": "オオシゴト",
+    "数分間": "スウフンカン",
+    "一目で": "ヒトメデ",
+    "帰ろっ": "カエロッ",
+    "乗ろっ": "ノロッ",
 }
 
 # 行全体がこの語だけのときに読みを固定する語（部分一致で置き換えると普通の文が壊れる）。
@@ -1206,6 +1248,167 @@ def apply_proofread_fixes(
         rows[index]["text"] = cleaned
         applied += 1
     return rows, applied
+
+
+# ---------------------------------------------------------------
+# AI を使わない自動修正（2026-12 追加）
+# ---------------------------------------------------------------
+# `proofread_issues()` が拾う型のうち、**直し方が 1 つに決まるもの**は、AI を
+# 呼ばずにここで直す。Gemini の無料枠（RPD）は「会話の生成」にだけ使いたいので、
+# 日本語チェック（誤字脱字・表記の乱れ）は既定で機械処理だけで完結させる。
+#
+#   - `dup_punct`      「、、」「。。」「、。」→ 1 つに寄せる
+#   - `trailing_comma` 文末の読点 → 「。」
+#   - `particle`       「をを」「がが」→ 1 文字に寄せる
+#   - `brackets`       閉じ忘れは文末で閉じる／対応しない閉じ括弧は落とす
+#   - `dup_phrase`     「今日は今日は」→ 1 回に寄せる（`proofread_issues` が拾う形だけ）
+#   - `wording`        「楽みたい」→「楽しいみたい」
+#   - `grammar`        「ないだけど」→「ないけど」「ペースが忘れ」→「ペースを忘れ」
+#
+# 空白の連続・前後の空白もついでに寄せる（種類としては数えない）。
+#
+# 決定的（同じ入力なら毎回同じ結果）なので、リテイクの原因にならず再現もできる。
+# 直せない型（意味の取り違え・書きかけの語）だけを AI 校正へ回す。
+AUTOFIX_WORDING: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"楽みたい"), "楽しいみたい"),
+)
+# `_GRAMMAR_PATTERNS` と同じ語を直す（片方だけ増やさない。CI が対応を検査する）。
+# `_GRAMMAR_PATTERNS` は「疑い」の検出用で、こちらは「置き換え後」を持つ。
+AUTOFIX_GRAMMAR: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(ない|でしょう|だろう|ます)だけど"), r"\1けど"),
+    (
+        re.compile(
+            r"(ペース|財布|傘|約束|時間|名前|鍵|スマホ|携帯|定期|切符|チケット|本|資料|メモ)が忘れ"
+        ),
+        r"\1を忘れ",
+    ),
+    (re.compile(r"ごちそうさましたかっ"), "ごちそうさまでしたかっ"),
+)
+_OPENERS = {opener: closer for opener, closer in _BRACKET_PAIRS}
+_CLOSERS = {closer: opener for opener, closer in _BRACKET_PAIRS}
+
+
+def _collapse_punct(match: re.Match[str]) -> str:
+    """句読点の連続を 1 つに寄せる（文末側が句点なら句点を残す）。"""
+    return "。" if match.group(0)[-1:] in "。．." else "、"
+
+
+def _close_brackets(body: str) -> str:
+    """開き括弧の閉じ忘れを閉じ、対応する開き括弧が無い閉じ括弧を落とす。
+
+    文末が句点のときは**句点の前**で閉じる（「「積読ですね。」」にしない）。
+    入れ子（「『…』」）は内側から順に閉じる。
+    """
+    out: list[str] = []
+    stack: list[str] = []
+    for char in body:
+        if char in _OPENERS:
+            stack.append(char)
+            out.append(char)
+            continue
+        if char in _CLOSERS:
+            if stack and stack[-1] == _CLOSERS[char]:
+                stack.pop()
+                out.append(char)
+            continue  # 対応しない閉じ括弧は落とす
+        out.append(char)
+    text = "".join(out)
+    if not stack:
+        return text
+    suffix = ""
+    if text.endswith("。"):
+        text, suffix = text[:-1], "。"
+    return text + "".join(_OPENERS[opener] for opener in reversed(stack)) + suffix
+
+
+def _fix_dup_phrase(body: str) -> str:
+    """同じ語の二重を 1 回に寄せる（`proofread_issues` が拾う形だけ）。"""
+
+    def replace(match: re.Match[str]) -> str:
+        unit = match.group(1)
+        # 「あのね、あのね」のような言い直しは文末が読点で切れる（検出と同じ除外）
+        if unit[-1:] in _TERMINAL_PUNCT or unit[-1:] in "。．.":
+            return match.group(0)
+        # 「いろいろ」「ますます」のような畳語は 2 文字なので触らない（検出と同じ線）
+        if len(unit) >= 4 or (len(unit) >= 3 and _KANJI_RE.search(unit)):
+            return unit
+        return match.group(0)
+
+    return _DUP_UNIT_RE.sub(replace, body)
+
+
+def autofix_text(text: object) -> tuple[str, list[str]]:
+    """AI を使わず、直し方が決まっている誤字・表記の乱れを直す。
+
+    戻り値は `(直した文, 直した種類の並び)`。直せない型（意味の取り違え・
+    書きかけの語）は残す（`proofread_issues` で確認できる）。
+    """
+    body = re.sub(r"\s+", " ", str(text or "")).strip()
+    kinds: list[str] = []
+    if not body:
+        return "", kinds
+
+    steps: tuple[tuple[str, Callable[[str], str]], ...] = (
+        ("dup_punct", lambda value: _DUP_PUNCT_RE.sub(_collapse_punct, value)),
+        ("particle", lambda value: _PARTICLE_DUP_RE.sub(lambda m: m.group(1)[0], value)),
+        ("brackets", _close_brackets),
+        ("dup_phrase", _fix_dup_phrase),
+    )
+    for kind, fix in steps:
+        fixed = fix(body)
+        if fixed != body:
+            kinds.append(kind)
+            body = fixed
+
+    for pattern, replacement in AUTOFIX_WORDING + AUTOFIX_GRAMMAR:
+        fixed = pattern.sub(replacement, body)
+        if fixed != body:
+            kinds.append("wording" if (pattern, replacement) in AUTOFIX_WORDING else "grammar")
+            body = fixed
+
+    # 文末の読点は「。」へ（句読点の連続を寄せたあとに行う）
+    stripped = body.rstrip()
+    if stripped[-1:] in _TERMINAL_PUNCT:
+        body = stripped[:-1].rstrip() + "。"
+        kinds.append("trailing_comma")
+
+    body = re.sub(r"\s+", " ", body).strip()
+    return body, kinds
+
+
+def autofix_lines(
+    lines: list[dict], max_len: int = 400
+) -> tuple[list[dict], dict[str, int]]:
+    """台本の各行に `autofix_text` を当てる（text 以外は触らない）。
+
+    戻り値は `(lines, 種類別の件数)`。`lines` の dict はその場で書き換える
+    （`t` / `speaker_id` / `present` は変えない＝タイムコードと話者は動かさない）。
+    """
+    rows = [line for line in (lines or []) if isinstance(line, dict)]
+    stats: dict[str, int] = {}
+    limit = max(1, int(max_len))
+    for line in rows:
+        before = str(line.get("text") or "")
+        if not before.strip():
+            continue
+        fixed, kinds = autofix_text(before)
+        fixed = fixed[:limit]
+        if not fixed or fixed == before:
+            continue
+        line["text"] = fixed
+        for kind in kinds:
+            stats[kind] = stats.get(kind, 0) + 1
+    return rows, stats
+
+
+def autofix_summary(stats: dict[str, int]) -> str:
+    """`autofix_lines` の結果をログ用の 1 行にする（`fixed=3 dup_punct=2,…`）。"""
+    rows = [(kind, int(count)) for kind, count in (stats or {}).items() if int(count)]
+    if not rows:
+        return ""
+    total = sum(count for _kind, count in rows)
+    detail = ",".join(f"{kind}={count}" for kind, count in sorted(rows))
+    return f"fixed={total} {detail}"
 
 
 # ---------------------------------------------------------------

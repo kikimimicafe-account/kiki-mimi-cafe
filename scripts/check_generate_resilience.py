@@ -12,10 +12,18 @@
   - 応答なしは同じモデルで粘らず、代替モデルへ 1 回ずつ回す
   - 生成フェーズ全体の予算（`GEMINI_BUDGET_SEC`）を超えたら待たずに失敗させる
   - 想定外の例外でも枠を failed にし、通知に理由を出す（`handle_failure`）
+
+2026-12-09: Gemini の無料枠（RPD）を「会話の生成」だけに使うため、日本語チェックを
+AI 抜きへ切り替えた。ここでは次の契約を固定する:
+  - 既定は `PROOFREAD_MODE=rules`（`autofix_proofread()` が機械で直し、Gemini 0 回）
+  - `--no-proofread` は機械修正もしない／`suspect` / `full` は opt-in
+  - `PROOFREAD_API_URL` があれば Gemini を呼ばず OpenAI 互換 API へ回す
+  - 1 枠の呼び出し上限（`GEMINI_SLOT_MAX_CALLS`）で任意の処理だけを飛ばす
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 from pathlib import Path
@@ -909,6 +917,146 @@ def main() -> int:
     generate.reset_gemini_usage()
     generate.reset_gemini_pool_cursor()
 
+    # ---------------------------------------------------------------------
+    # 日本語チェックは AI 抜きが既定（2026-12）
+    # RPD は「会話の生成」にだけ使う。誤字・表記の乱れは `autofix_lines` で
+    # 決定的に直し、AI 校正は opt-in（suspect / full）にした。
+    # ---------------------------------------------------------------------
+    for name in ("PROOFREAD_MODE", "PROOFREAD_API_URL", "PROOFREAD_API_KEY", "PROOFREAD_MODEL"):
+        os.environ.pop(name, None)
+    check("proofread mode default", generate.proofread_mode(), "rules")
+    check(
+        "proofread mode rules alias",
+        generate.proofread_mode(argparse.Namespace(proofread_mode="rules")),
+        "rules",
+    )
+    os.environ["PROOFREAD_MODE"] = "suspect"
+    check("proofread mode suspect from env", generate.proofread_mode(), "suspect")
+    os.environ["PROOFREAD_MODE"] = "full"
+    check("proofread mode full", generate.proofread_mode(), "full")
+    check(
+        "proofread mode cli wins",
+        generate.proofread_mode(argparse.Namespace(proofread_mode="off")),
+        "off",
+    )
+    os.environ.pop("PROOFREAD_MODE", None)
+    check(
+        "no-proofread is off",
+        generate.proofread_mode(argparse.Namespace(no_proofread=True)),
+        "off",
+    )
+
+    # 既定（rules）は Gemini を 1 回も呼ばずに直す
+    def never_call_gemini(*_args, **_kwargs):
+        raise AssertionError("PROOFREAD_MODE=rules で Gemini を呼んではいけない")
+
+    original_call_gemini = generate.call_gemini
+    generate.call_gemini = never_call_gemini
+    generate.reset_gemini_usage()
+    rules_meta = {
+        "lines": [
+            {"t": 1.0, "speaker_id": "a", "text": "そうですね、、そう。"},
+            {"t": 4.0, "speaker_id": "b", "text": "今日は今日は寒い。"},
+        ]
+    }
+    rules_out, rules_fixed = generate.autofix_proofread(
+        rules_meta, argparse.Namespace(no_proofread=False)
+    )
+    check("autofix_proofread fixes", rules_fixed, 2)
+    check(
+        "autofix_proofread text",
+        [line["text"] for line in rules_out["lines"]],
+        ["そうですね、そう。", "今日は寒い。"],
+    )
+    check("autofix_proofread keeps t", [line["t"] for line in rules_out["lines"]], [1.0, 4.0])
+    check("autofix_proofread no gemini", generate.gemini_calls_used(), 0)
+    # rules では AI 校正パスへ進まない（= Gemini 0 回）
+    _, rules_ai_fixed = generate.proofread_meta(
+        rules_meta, "m", "k", argparse.Namespace(no_proofread=False)
+    )
+    check("rules skips ai proofread", rules_ai_fixed, 0)
+    # `--no-proofread` は機械修正もしない／`rules` では全文校正も呼ばない
+    off_meta = {
+        "lines": [{"t": 1.0, "speaker_id": "a", "text": "そうですね、、そう。"}]
+    }
+    off_out, off_fixed = generate.autofix_proofread(
+        off_meta, argparse.Namespace(no_proofread=True)
+    )
+    check("no-proofread skips autofix", off_fixed, 0)
+    check("no-proofread keeps text", off_out["lines"][0]["text"], "そうですね、、そう。")
+    _, full_fixed = generate.proofread_full_pass(
+        off_meta, "m", "k", argparse.Namespace(no_proofread=False)
+    )
+    check("rules skips full proofread", full_fixed, 0)
+    generate.call_gemini = original_call_gemini
+
+    # 校正の宛先: 未設定なら Gemini、`PROOFREAD_API_URL` があれば OpenAI 互換
+    check("check api default gemini", generate.check_api_settings()["provider"], "gemini")
+    os.environ["PROOFREAD_API_URL"] = "https://api.groq.com/openai/v1/chat/completions"
+    check(
+        "check api without key falls back",
+        generate.check_api_settings()["provider"],
+        "gemini",
+    )
+    os.environ["PROOFREAD_API_KEY"] = "gsk-test"
+    settings = generate.check_api_settings()
+    check("check api openai", settings["provider"], "openai")
+    check("check api default model", settings["model"], generate.DEFAULT_CHECK_MODEL)
+    os.environ["PROOFREAD_MODEL"] = "llama3.1-8b"
+    check("check api model from env", generate.check_api_settings()["model"], "llama3.1-8b")
+
+    # `PROOFREAD_API_URL` があれば Gemini は呼ばない（呼ぶと RPD を使う）
+    def gemini_must_not_run(*_args, **_kwargs):
+        raise AssertionError("PROOFREAD_API_URL があるのに Gemini を呼んだ")
+
+    def fake_chat_api(prompt, url, api_key, model, retries=2):
+        return {"fixes": [{"i": 0, "text": "今日は寒いですね。"}]}
+
+    original_call_chat = generate.call_chat_api
+    original_call_gemini_any = generate.call_gemini_any
+    generate.call_gemini_any = gemini_must_not_run
+    generate.call_chat_api = fake_chat_api
+    chat_data, chat_model = generate.call_check_llm("prompt", "m", "k")
+    check("call_check_llm uses chat api", chat_data["fixes"][0]["i"], 0)
+    check("call_check_llm model", chat_model, "llama3.1-8b")
+    generate.call_chat_api = original_call_chat
+    generate.call_gemini_any = original_call_gemini_any
+    for name in ("PROOFREAD_API_URL", "PROOFREAD_API_KEY", "PROOFREAD_MODEL"):
+        os.environ.pop(name, None)
+
+    # OpenAI 互換の応答はコードフェンス・前置きが付いても読む
+    check(
+        "parse_chat_json plain",
+        generate.parse_chat_json('{"lines": [{"i": 0, "text": "あ"}]}'),
+        {"lines": [{"i": 0, "text": "あ"}]},
+    )
+    check(
+        "parse_chat_json fenced",
+        generate.parse_chat_json('```json\n{"fixes": []}\n```'),
+        {"fixes": []},
+    )
+    for bad in ("", "説明だけ", "[1, 2]"):
+        try:
+            generate.parse_chat_json(bad)
+        except generate.GenerateError as err:
+            check(f"parse_chat_json rejects {bad!r}", err.code.startswith("check_"), True)
+        else:  # pragma: no cover - 例外が出ないのは異常
+            check(f"parse_chat_json rejects {bad!r}", "no error", "error")
+
+    # 1 枠の呼び出し上限（気づかないうちに呼びすぎるのを止める）
+    os.environ.pop("GEMINI_SLOT_MAX_CALLS", None)
+    generate.reset_gemini_usage()
+    check("slot cap default", generate.gemini_slot_max_calls(), 10)
+    check("slot budget fresh", generate.gemini_slot_budget_left(), 10)
+    generate.touch_gemini_model("gemini-3.5-flash-lite")
+    check("slot budget after 1 call", generate.gemini_slot_budget_left(), 9)
+    check("slot calls used", generate.gemini_calls_used(), 1)
+    check("slot not exhausted", generate.gemini_slot_budget_exhausted(), False)
+    os.environ["GEMINI_SLOT_MAX_CALLS"] = "1"
+    check("slot cap from env", generate.gemini_slot_budget_exhausted(), True)
+    os.environ["GEMINI_SLOT_MAX_CALLS"] = "0"
+    check("slot cap disabled", generate.gemini_slot_budget_exhausted(), False)
+    os.environ.pop("GEMINI_SLOT_MAX_CALLS", None)
     generate.reset_gemini_usage()
     generate.reset_gemini_pool_cursor()
 

@@ -16,6 +16,8 @@ from scenario_quality import (
     MEAL_MIN_GAP_SEC,
     apply_proofread_fixes,
     apply_readings,
+    autofix_lines,
+    autofix_text,
     brand_name_findings,
     contact_findings,
     cycle_findings,
@@ -749,6 +751,42 @@ for ok_text in (
     else:
         print(f"[OK] proofread false positive none = {ok_text}")
 
+# 8c-2. AI を使わない自動修正（既定の `PROOFREAD_MODE=rules` が使う）
+# 直したあとに疑いが残らないこと・同じ入力なら同じ結果（冪等）であることを固定する。
+for raw_text, expected in (
+    ("そうですね、、そう。", "そうですね、そう。"),
+    ("また来ます、", "また来ます。"),
+    ("それを見をを直した。", "それを見を直した。"),
+    ("「積読ってやつですね。", "「積読ってやつですね」。"),
+    ("今日は今日は寒い。", "今日は寒い。"),
+    ("一番楽みたいだね。", "一番楽しいみたいだね。"),
+    ("気のせいかもしれないだけど。", "気のせいかもしれないけど。"),
+    ("ペースが忘れたって。", "ペースを忘れたって。"),
+    ("はい、ごちそうさましたかったですね。", "はい、ごちそうさまでしたかったですね。"),
+):
+    fixed_text, kinds = autofix_text(raw_text)
+    check(
+        f"autofix 直して疑いが残らない（{raw_text}）",
+        (fixed_text, proofread_issues(fixed_text)),
+        (expected, []),
+    )
+    check(f"autofix 種類を返す（{raw_text}）", bool(kinds), True)
+    check(f"autofix 冪等（{raw_text}）", autofix_text(fixed_text)[0], fixed_text)
+
+# 直す必要が無い文は触らない（言い直し・畳語・閉じた括弧）
+for keep_text in ("いろいろあります。", "あのね、あのね、聞いて。", "「そう」と言った。"):
+    check(f"autofix 正しい文は触らない（{keep_text}）", autofix_text(keep_text)[0], keep_text)
+
+autofix_rows = [
+    {"t": 5.0, "speaker_id": "a", "text": "そうですね、、そう。"},
+    {"t": 9.0, "speaker_id": "b", "text": "いいですね。"},
+]
+autofix_rows, autofix_stats = autofix_lines(autofix_rows)
+check("autofix は直した行だけ数える", autofix_stats, {"dup_punct": 1})
+check("autofix は t を変えない", autofix_rows[0]["t"], 5.0)
+check("autofix は話者を変えない", autofix_rows[0]["speaker_id"], "a")
+check("autofix は直さない行を触らない", autofix_rows[1]["text"], "いいですね。")
+
 # 8d. 枠の終わりの「……」埋め
 tail_lines = [
     {"t": 100.0, "text": "また来ます。"},
@@ -1038,8 +1076,12 @@ try:
 
     generate.call_gemini = fake_call
     proof_meta = {"lines": [{"t": 1.0, "speaker_id": "a", "text": "今日は今日は寒いですね。"}]}
+    # AI 校正は `PROOFREAD_MODE=suspect`（既定の rules では AI を呼ばない）
     proof_out, proof_fixed = generate.proofread_meta(
-        proof_meta, "m", "k", argparse.Namespace(no_proofread=False)
+        proof_meta,
+        "m",
+        "k",
+        argparse.Namespace(no_proofread=False, proofread_mode="suspect"),
     )
     check("proofread は text を直す", proof_out["lines"][0]["text"], "今日は寒いですね。")
     check("proofread の件数", proof_fixed, 1)
@@ -1052,7 +1094,10 @@ try:
     generate.call_gemini = broken_call
     broken_meta = {"lines": [{"t": 1.0, "speaker_id": "a", "text": "今日は今日は寒いですね。"}]}
     broken_out, broken_fixed = generate.proofread_meta(
-        broken_meta, "m", "k", argparse.Namespace(no_proofread=False)
+        broken_meta,
+        "m",
+        "k",
+        argparse.Namespace(no_proofread=False, proofread_mode="suspect"),
     )
     check(
         "proofread は行数不一致を採用しない",
@@ -1649,6 +1694,71 @@ check(
     "readings 今晩は（あいさつ）",
     apply_readings("今晩は。", DEFAULT_READINGS),
     "コンバンハ。",
+)
+
+# 24b. 2026-12-09 の実データ監査（本番 D1 の 64 枠 31,834 行を VOICEVOX 0.25.1 の
+# `/audio_query` に読ませ、SudachiPy／IPADic の読みと食い違った語）第 1 バッチ。
+# 「紙」を含む複合語が「シ」と読まれる型。
+check(
+    "readings 背表紙・包み紙・裏紙",
+    apply_readings("背表紙と包み紙と裏紙", DEFAULT_READINGS),
+    "セビョウシとツツミガミとウラガミ",
+)
+# 1 文字の「紙」は置かない（紙皿・紙コップは正しく読める）。
+check(
+    "readings 紙（他の語）",
+    apply_readings("紙皿と紙コップを出す", DEFAULT_READINGS),
+    "紙皿と紙コップを出す",
+)
+# 連濁が落ちる型（靴底→クツソコ・終わり頃→オワリコロ）。
+check("readings 靴底", apply_readings("靴底がすり減る", DEFAULT_READINGS), "クツゾコがすり減る")
+check(
+    "readings 終わり頃",
+    apply_readings("ショーの終わり頃に", DEFAULT_READINGS),
+    "ショーのオワリゴロに",
+)
+# 「底」「頃」の 1 文字は置かない（底冷え・頃合いは正しく読める）。
+check(
+    "readings 底・頃（他の語）",
+    apply_readings("底冷えする頃合い", DEFAULT_READINGS),
+    "底冷えする頃合い",
+)
+# 和語を漢語読みする型。
+check("readings 色味", apply_readings("色味がいい", DEFAULT_READINGS), "イロミがいい")
+check("readings 平積み", apply_readings("平積みの棚", DEFAULT_READINGS), "ヒラズミの棚")
+check("readings 早歩き", apply_readings("つい早歩きになる", DEFAULT_READINGS), "ついハヤアルキになる")
+check("readings 汚れる", apply_readings("袖が汚れる", DEFAULT_READINGS), "袖がヨゴレル")
+check("readings お守り", apply_readings("お守りを入れておく", DEFAULT_READINGS), "オマモリを入れておく")
+check("readings 助かる", apply_readings("灯りがあると助かる", DEFAULT_READINGS), "灯りがあるとタスカル")
+check("readings 中敷き", apply_readings("中敷きを替える", DEFAULT_READINGS), "ナカジキを替える")
+check("readings 火傷", apply_readings("火傷するよ", DEFAULT_READINGS), "ヤケドするよ")
+# 送り仮名・語尾が違う形は巻き込まない。
+check(
+    "readings 味・助け（他の語）",
+    apply_readings("味見をして助け合う", DEFAULT_READINGS),
+    "味見をして助け合う",
+)
+# 語頭の「イ」が「エ」に寄る型（定位置→テエエチ）。値は「テイイチ」で置く
+# （「テエイチ」だと VOICEVOX が同じ「テエエチ」と読むため直らない）。
+check("readings 定位置", apply_readings("バッグの定位置", DEFAULT_READINGS), "バッグのテイイチ")
+check(
+    "readings 位置（他の語）",
+    apply_readings("位置について", DEFAULT_READINGS),
+    "位置について",
+)
+# 数詞が崩れる型。「一目置く（イチモク）」は漢語読みが正しいので形を限定する。
+check("readings 一仕事", apply_readings("一仕事終えた", DEFAULT_READINGS), "ヒトシゴト終えた")
+check("readings 大仕事", apply_readings("それは大仕事だ", DEFAULT_READINGS), "それはオオシゴトだ")
+check("readings 数分間", apply_readings("数分間だけ待つ", DEFAULT_READINGS), "スウフンカンだけ待つ")
+check("readings 一目で", apply_readings("一目で分かる", DEFAULT_READINGS), "ヒトメデ分かる")
+check("readings 一目置く（他の語）", apply_readings("一目置かれる", DEFAULT_READINGS), "一目置かれる")
+# 動詞の口語形（行こっか・歩こっか・入ろっかと同じ型）。
+check("readings 帰ろっか", apply_readings("そろそろ帰ろっか", DEFAULT_READINGS), "そろそろカエロッか")
+check("readings 乗ろっか", apply_readings("エレベーターに乗ろっか", DEFAULT_READINGS), "エレベーターにノロッか")
+check(
+    "readings 帰り・乗り（他の語）",
+    apply_readings("帰り道に乗り換える", DEFAULT_READINGS),
+    "帰り道に乗り換える",
 )
 
 # 25. 周期ループ（同じ数行の並びが 3 周以上）

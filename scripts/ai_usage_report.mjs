@@ -252,14 +252,19 @@ function printGuide() {
   実行ログ（GitHub Actions の「Run generation」ステップ）にだけ出ます。
     [INFO] gemini usage stage=script gemini-3.5-flash-lite:calls=8/375,tokens=...,failed=1
       → その実行でモデルごとに何回・何トークン使ったか（cap は RPD×GEMINI_QUOTA_RATIO）
+      末尾の（calls=8/10）は 1 枠の上限（GEMINI_SLOT_MAX_CALLS）に対する使用量
     [INFO] gemini episodes=7（本編 5 + ショート 2 / 60 分）
       → 分割生成の本数（そのまま呼び出し回数の下限）
     [WARN] 会話量が不足しています lines=110/120（1/2 回目）
       → 行数・会話量の不足で作り直した（--llm-attempts 2 の 2 回目）
     [WARN] slot=... stage=retake reason=coverage
       → 音声検査から作り直した（--retake-on-audio。本番の workflow では未使用）
+    [INFO] stage=proofread autofix fixed=4 dup_punct=2,wording=1,trailing_comma=1
+      → AI を使わない機械修正（既定の PROOFREAD_MODE=rules・Gemini 0 回）
+    [WARN] stage=proofread remaining=3（機械で直せない疑い）
+      → 残った疑いの件数。既定では AI を呼ばない（suspect/full で直す）
     [INFO] stage=proofread fixed=12 remaining=3
-      → 誤字脱字の校正パス（Gemini を +1〜2 回）
+      → AI 校正パス（PROOFREAD_MODE=suspect / full のときだけ。+0〜2 回）
     [WARN] stage=density lines=616 は目安 144〜240 行を超過
       → 詰まりすぎ（出力トークンの浪費・速舌）。base_prompt の間隔指定を確認
     [WARN] base_prompt が旧テンプレートです
@@ -273,9 +278,12 @@ function printGuide() {
 ■ 呼び出し回数（＝無料枠の RPD）を減らす設定
   GENERATION_SEGMENT_MINUTES=30  … 本編 4 回 → 2 回（60 分枠。入力トークンも半減）
   GENERATION_SHORTS=1            … ショート 2 本 → 1 本（-1 回）。0 で無し
-  PROOFREAD_MODE=off             … 誤字校正を止める（-0〜1 回）
+  PROOFREAD_MODE=rules           … 既定。AI を使わず機械で直す（0 回）
+  GEMINI_SLOT_MAX_CALLS=8        … 1 枠の上限。超えたら校正・小話を飛ばす（既定 10）
+  PROOFREAD_API_URL=...          … 校正だけを OpenAI 互換 API へ逃がす（Gemini 0 回）
   GEMINI_SHORT_FILL_MAX=0        … 2 分以上の隙間の埋め直しを止める（-0〜3 回）
-  既定はどれも「品質優先」。GitHub の Variables で上書きできる。
+  既定は「生成だけに Gemini を使う」（本編 + ショート + 小話）。
+  GitHub の Variables で上書きできる。
 `);
 }
 

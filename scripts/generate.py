@@ -111,6 +111,8 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     TIME_OF_DAY_TOPICS,
     apply_readings,
     apply_proofread_fixes,
+    autofix_lines,
+    autofix_summary,
     brand_name_findings,
     cycle_findings,
     ensure_switch_pauses,
@@ -1182,7 +1184,7 @@ def log_gemini_usage(stage: str = "") -> None:
     summary = gemini_usage_summary()
     if summary:
         suffix = f" stage={stage}" if stage else ""
-        print(f"[INFO] gemini usage{suffix} {summary}")
+        print(f"[INFO] gemini usage{suffix} {summary}（{log_gemini_slot_budget()}）")
 
 
 def gemini_quota_tight() -> bool:
@@ -1201,6 +1203,46 @@ def gemini_quota_tight() -> bool:
         if to_float(usage.get("calls"), 0) >= model_run_cap(model) * 0.8:
             return True
     return False
+
+
+# 1 枠で使う Gemini 呼び出しの上限（`GEMINI_SLOT_MAX_CALLS`・0 で無制限）。
+# 「気づいたら 20 回呼んでいた」を防ぐための天井。上限に達したら**任意の処理だけ**を
+# 飛ばす（校正・小話の穴埋め・不足ぶんの作り直し）。本編の生成は止めない
+# （止めると枠そのものが無音になる）。
+DEFAULT_GEMINI_SLOT_MAX_CALLS = 10
+
+
+def gemini_slot_max_calls() -> int:
+    """1 枠で使ってよい Gemini 呼び出しの回数（0 以下は無制限）。"""
+    return int(to_float(env("GEMINI_SLOT_MAX_CALLS"), DEFAULT_GEMINI_SLOT_MAX_CALLS))
+
+
+def gemini_calls_used() -> int:
+    """この実行で使った Gemini 呼び出しの合計（モデルをまたいだ試行回数）。"""
+    return int(sum(to_float(usage.get("calls"), 0) for usage in _MODEL_USAGE.values()))
+
+
+def gemini_slot_budget_left() -> int:
+    """残りの Gemini 呼び出し回数（上限が無効なら十分大きい値を返す）。"""
+    cap = gemini_slot_max_calls()
+    if cap <= 0:
+        return 10**6
+    return max(0, cap - gemini_calls_used())
+
+
+def gemini_slot_budget_exhausted() -> bool:
+    """1 枠の上限に達したか（＝任意の処理を飛ばす合図）。"""
+    return gemini_slot_budget_left() <= 0
+
+
+def log_gemini_slot_budget(stage: str = "") -> str:
+    """残り回数を 1 行にする（`calls=6/10`。上限が無効なら `calls=6`）。"""
+    used = gemini_calls_used()
+    cap = gemini_slot_max_calls()
+    text = f"calls={used}/{cap}" if cap > 0 else f"calls={used}"
+    if stage:
+        text = f"{text} stage={stage}"
+    return text
 
 
 def split_api_keys(value: str) -> tuple[str, ...]:
@@ -1709,23 +1751,33 @@ def generate_raw_meta(
                 + "- 「……」だけの行は 3 行まで（記号で行数を作らない）。\n"
                 + "- 会話の往復（相手の返事）を必ず入れる。"
             )
-            try:
-                retried, model = call_gemini_any(retry_prompt, model, api_key)
-                retried_count = len(
-                    [item for item in (retried.get("lines") or []) if isinstance(item, dict)]
-                )
-                if retried_count > count:
-                    raw = retried
-                    count = retried_count
-            except GenerateError as err:
+            if gemini_slot_budget_exhausted():
                 print(
-                    f"[WARN] gemini {label} の行数不足の再生成に失敗"
-                    f"（{err.code}）。前回の {count} 行を使います"
+                    f"[WARN] gemini {label} の行数不足の再生成はしません"
+                    f"（この枠の呼び出しが上限 {gemini_slot_max_calls()} 回に達しました）"
                 )
-            print(
-                f"[INFO] gemini {label} lines={count}/{floor}"
-                f"（再生成: {'不足のまま' if count < floor else '解消'}）"
-            )
+            else:
+                try:
+                    retried, model = call_gemini_any(retry_prompt, model, api_key)
+                    retried_count = len(
+                        [
+                            item
+                            for item in (retried.get("lines") or [])
+                            if isinstance(item, dict)
+                        ]
+                    )
+                    if retried_count > count:
+                        raw = retried
+                        count = retried_count
+                except GenerateError as err:
+                    print(
+                        f"[WARN] gemini {label} の行数不足の再生成に失敗"
+                        f"（{err.code}）。前回の {count} 行を使います"
+                    )
+                print(
+                    f"[INFO] gemini {label} lines={count}/{floor}"
+                    f"（再生成: {'不足のまま' if count < floor else '解消'}）"
+                )
         parts.append(raw)
         previous_tail = chunk_tail(raw)
         previous_kind = kind
@@ -2266,7 +2318,8 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
         where = ", ".join(f"t={to_float(item.get('t'), 0.0):.0f}" for item in proof[:5])
         print(
             f"[WARN] proofread={len(proof)}（誤字脱字の疑い: {where}）。"
-            "校正パスで直します（--no-proofread で無効／全行は PROOFREAD_MODE=full）"
+            "機械で直せる型は autofix（AI なし）で直します"
+            "（AI 校正は PROOFREAD_MODE=suspect / full・全文は full）"
         )
 
     # 枠の終わりを「……」で埋めていないか（残り時間の水増しに見える）
@@ -3971,6 +4024,12 @@ def fill_short_episodes(
         end = min(gap["end"] - SHORT_FILL_EDGE_SEC, start + SHORT_FILL_SPAN_MAX_SEC)
         if end - start < SHORT_EPISODE_GAP_SEC * 0.6:
             continue
+        if gemini_slot_budget_exhausted():
+            print(
+                f"[WARN] short t={start:.0f}-{end:.0f} は作りません（この枠の Gemini 呼び出しが"
+                f"上限 {gemini_slot_max_calls()} 回に達しました）"
+            )
+            break
         speakers = pick_short_speakers(lines, cast_ids, start, end)
         if len(speakers) < 2:
             continue
@@ -4659,6 +4718,133 @@ def apply_present_timeline(lines: list[dict], cast_ids: list[str]) -> list[dict]
     return out
 
 
+# =========================================================
+# 日本語チェック（校正）を Gemini 以外でも回せるようにする
+# =========================================================
+# 無料枠（RPD）は「会話の生成」にだけ使いたいので、チェックは次の順にする:
+#   1) まず機械で直す（`autofix_lines()`・呼び出し 0 回・決定的）
+#   2) 直したあとに残った疑いだけを AI へ（任意。`PROOFREAD_API_URL` があれば
+#      **Gemini を呼ばず**、OpenAI 互換の API へ回す）
+# OpenAI 互換（chat/completions）なら Groq / Cerebras / OpenRouter / 自前の推論
+# サーバーなどが同じ形で使える（追加の依存は無し。urllib だけで呼ぶ）。
+CHECK_PROVIDER_GEMINI = "gemini"
+CHECK_PROVIDER_OPENAI = "openai"
+# OpenAI 互換 API の既定モデル（Groq の無料枠にある小さめのモデル）。
+# `PROOFREAD_MODEL` で変える（Cerebras なら llama3.1-8b、OpenRouter なら任意の :free）。
+DEFAULT_CHECK_MODEL = "llama-3.1-8b-instant"
+
+
+def check_api_settings() -> dict[str, str]:
+    """校正に使う API の設定。
+
+    `PROOFREAD_API_URL` が未設定なら **Gemini**（従来どおり）。設定されていれば
+    **OpenAI 互換の API だけ**を使い、Gemini は 1 回も呼ばない（RPD を使わない）。
+    キーが無い設定は事故のもとなので Gemini に戻す（警告を出す）。
+    """
+    url = env("PROOFREAD_API_URL")
+    gemini = {"provider": CHECK_PROVIDER_GEMINI, "url": "", "key": "", "model": ""}
+    if not url:
+        return gemini
+    key = env("PROOFREAD_API_KEY")
+    if not key:
+        print(
+            "[WARN] PROOFREAD_API_URL はありますが PROOFREAD_API_KEY が未設定です。"
+            "Gemini で校正します（PROOFREAD_MODE=rules なら Gemini は呼びません）"
+        )
+        return gemini
+    return {
+        "provider": CHECK_PROVIDER_OPENAI,
+        "url": url,
+        "key": key,
+        "model": env("PROOFREAD_MODEL") or DEFAULT_CHECK_MODEL,
+    }
+
+
+def check_provider_name() -> str:
+    """いま校正に使う API（`gemini` / `openai`）。ログ用。"""
+    return check_api_settings()["provider"]
+
+
+def parse_chat_json(content: object) -> dict:
+    """OpenAI 互換の応答（`choices[0].message.content`）から JSON を取り出す。
+
+    モデルは指示に反してコードフェンスや前置きを付けることがあるため、
+    最初の `{` から最後の `}` までを切り出して読む（Gemini 側の `parse_json_object`
+    と同じ考え方）。
+    """
+    text = str(content or "").strip()
+    if not text:
+        raise GenerateError("check_empty", "校正の応答が空でした")
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        raise GenerateError("check_invalid_json", "校正の応答に JSON がありません")
+    try:
+        parsed = json.loads(text[start : end + 1])
+    except json.JSONDecodeError as err:
+        raise GenerateError("check_invalid_json", str(err)) from None
+    if not isinstance(parsed, dict):
+        raise GenerateError("check_invalid_json", "校正の応答がオブジェクトではありません")
+    return parsed
+
+
+def call_chat_api(
+    prompt: str, url: str, api_key: str, model: str, retries: int = 2
+) -> dict:
+    """OpenAI 互換（chat/completions）で 1 回呼ぶ（Gemini は使わない）。"""
+    payload = {
+        "model": model,
+        "temperature": 0,
+        "messages": [
+            {
+                "role": "system",
+                "content": "JSON だけを返す。説明文とコードフェンスは付けない。",
+            },
+            {"role": "user", "content": prompt},
+        ],
+    }
+    headers = {"authorization": f"Bearer {api_key}"}
+    tries = max(1, int(retries))
+    last_error: GenerateError | None = None
+    for attempt in range(1, tries + 1):
+        try:
+            data = http_json(
+                url,
+                method="POST",
+                payload=payload,
+                headers=headers,
+                timeout=gemini_timeout_sec(),
+            )
+            choices = data.get("choices")
+            message = choices[0].get("message") if isinstance(choices, list) and choices else None
+            content = message.get("content") if isinstance(message, dict) else None
+            return parse_chat_json(content)
+        except GenerateError as err:
+            if err.code in ("check_invalid_json", "check_empty"):
+                raise
+            last_error = err
+            if attempt >= tries:
+                raise
+            time.sleep(2 * attempt)
+    raise last_error or GenerateError("check_failed")
+
+
+def call_check_llm(
+    prompt: str, model: str, api_key: str, retries: int = 2
+) -> tuple[dict, str]:
+    """校正用の呼び出し（`PROOFREAD_API_URL` があれば Gemini を 1 回も使わない）。"""
+    settings = check_api_settings()
+    if settings["provider"] == CHECK_PROVIDER_OPENAI:
+        data = call_chat_api(
+            prompt, settings["url"], settings["key"], settings["model"], retries
+        )
+        return data, settings["model"]
+    return call_gemini_any(prompt, model, api_key, retries=retries)
+
+
 PROOFREAD_INSTRUCTION = """以下の JSON はカフェの会話台本です。**誤字脱字と表記の乱れだけ**を直してください。
 - 直す対象: 同じ語の重複（「今日は今日は」）、句読点の連続（「、、」「。。」「、。」）、
   文末の読点、括弧の開閉不一致、助詞の重複（「をを」「がが」「にに」）、明らかな変換ミス、
@@ -4671,17 +4857,55 @@ PROOFREAD_INSTRUCTION = """以下の JSON はカフェの会話台本です。**
 - 直す箇所が無い行は text をそのまま返す。説明文・コードフェンスは付けない。"""
 
 
+def autofix_proofread(
+    meta: dict, args: argparse.Namespace | None = None
+) -> tuple[dict, int]:
+    """AI を使わず、直し方が決まっている誤字・表記の乱れを直す（既定の処理）。
+
+    `autofix_lines()` は `text` だけを書き換える（`t` / `speaker_id` / `present` は
+    動かさない＝タイムコード・話者・同時に居る人物は保つ）。直したあとに残った疑い
+    （意味の取り違え・書きかけの語）は、`PROOFREAD_MODE=suspect` / `full` のときだけ
+    AI へ回す（既定の `rules` では AI を 1 回も呼ばない）。
+    """
+    mode = proofread_mode(args)
+    if mode == "off":
+        return meta, 0
+    lines = [line for line in (meta.get("lines") or []) if isinstance(line, dict)]
+    if not lines:
+        return meta, 0
+    _rows, stats = autofix_lines(lines, max_len=MAX_TEXT_LEN)
+    fixed = sum(int(count) for count in stats.values())
+    remaining = len(proofread_slot(lines))
+    if fixed:
+        print(
+            f"[INFO] stage=proofread autofix {autofix_summary(stats)}"
+            f" remaining={remaining} mode={mode}"
+        )
+    if remaining and mode == "rules":
+        # 直せない型（「コース」＝コースターの書きかけ等）は AI 全文校正の領分。
+        # 既定では品質より無料枠（RPD）を優先し、ここで止める。
+        print(
+            f"[WARN] stage=proofread remaining={remaining}（機械で直せない疑い）。"
+            "AI は呼びません（直すなら PROOFREAD_MODE=suspect、または"
+            "PROOFREAD_API_URL で Gemini 以外の API へ）"
+        )
+    return meta, fixed
+
+
 def proofread_meta(
     meta: dict, model: str, api_key: str, args: argparse.Namespace
 ) -> tuple[dict, int]:
-    """誤字脱字だけを直す校正パス（Gemini 1 回。台本の構造は変えない）。
+    """誤字脱字だけを直す校正パス（AI 1 回。台本の構造は変えない）。
 
     実測の台本には「同じ語の二重」「読点の連続」のような打ち間違いが混ざる。
     内容を作り直すと `t` と発話がずれるため、**text 以外を変えない**よう指示し、
     返ってきた JSON が元と同じ行数のときだけ、長さの変わらない行だけを採用する。
-    校正の必要が無ければ呼ばない（クォータを使わない）。
+
+    呼ぶのは `PROOFREAD_MODE=suspect` / `full` のときだけ。既定の `rules` は
+    `autofix_proofread()` の機械修正だけで、ここへは来ない（Gemini 0 回）。
+    `PROOFREAD_API_URL` を設定していれば、ここも Gemini ではなくその API を使う。
     """
-    if getattr(args, "no_proofread", False):
+    if proofread_mode(args) not in ("suspect", "full"):
         return meta, 0
     lines = [line for line in (meta.get("lines") or []) if isinstance(line, dict)]
     if not lines:
@@ -4693,7 +4917,8 @@ def proofread_meta(
             suspects.append(f"- i={index}: " + ", ".join(kinds))
     if not suspects:
         return meta, 0
-    if gemini_quota_tight():
+    settings = check_api_settings()
+    if settings["provider"] == CHECK_PROVIDER_GEMINI and gemini_quota_tight():
         # 枠が枯れかけているときは、誤字の校正より「本編の生成」を優先する
         # （校正は 1 回で済むが、枯れると次の枠そのものが作れなくなる）。
         print(
@@ -4710,8 +4935,14 @@ def proofread_meta(
         + "\n\n【校正の疑いがある行（行番号と種類）】\n"
         + "\n".join(suspects)
     )
+    if settings["provider"] == CHECK_PROVIDER_GEMINI and gemini_slot_budget_exhausted():
+        print(
+            f"[WARN] proofread=skip（この枠の Gemini 呼び出しが上限 {gemini_slot_max_calls()} 回に"
+            f"達しました。対象 {len(suspects)} 行はそのまま配信します）"
+        )
+        return meta, 0
     try:
-        raw, _model = call_gemini_any(prompt, model, api_key, retries=2)
+        raw, _model = call_check_llm(prompt, model, api_key, retries=2)
     except GenerateError as err:
         if err.code in ("gemini_unauthorized", "gemini_model_not_found"):
             raise
@@ -4741,7 +4972,10 @@ def proofread_meta(
         fixed += 1
     if fixed:
         remaining = len(proofread_slot(lines))
-        print(f"[INFO] stage=proofread fixed={fixed} remaining={remaining}")
+        print(
+            f"[INFO] stage=proofread fixed={fixed} remaining={remaining}"
+            f" api={settings['provider']}"
+        )
     return meta, fixed
 
 
@@ -4761,15 +4995,18 @@ PROOFREAD_FULL_MAX_CALLS = 2
 
 
 def proofread_mode(args: argparse.Namespace | None = None) -> str:
-    """誤字脱字の校正の強さ（`off` / `suspect` / `full`）。
+    """日本語チェック（校正）の強さ（`rules` / `off` / `suspect` / `full`）。
 
-    - `suspect`（既定）: 機械の規則（`proofread_issues`）で疑いがある行だけを AI に渡す。
-      クォータは「疑いがある枠だけ」で 1 回。
+    - `rules`（既定）: **AI を呼ばない**。`autofix_lines()` で直し方が決まっている型
+      （句読点の連続・語の二重・助詞の重複・括弧・言い間違い）だけを直す。0 RPD。
+    - `suspect`: 機械で直したあとに残った疑い（`proofread_issues`）だけを AI に渡す。
+      校正の呼び出しは「直せない疑いが残った枠だけ」で 1 回。
     - `full`: **全行**を AI に読ませる（枠あたり 1〜2 回）。「コース」のような
       規則で拾えない語の誤りはこちらでしか見つからない。
-    - `off`: `--no-proofread`（1 回も呼ばない）。
+    - `off`: 何もしない（`--no-proofread` と同じ。機械修正も行わない）。
 
     `PROOFREAD_MODE` 環境変数か `--proofread-mode` で切り替える（CLI が優先）。
+    無料枠（RPD）を会話の生成だけに使いたいので、既定は AI を使わない `rules`。
     """
     if getattr(args, "no_proofread", False):
         return "off"
@@ -4780,7 +5017,9 @@ def proofread_mode(args: argparse.Namespace | None = None) -> str:
         return "off"
     if value in {"full", "all", "always"}:
         return "full"
-    return "suspect"
+    if value in {"suspect", "ai", "llm"}:
+        return "suspect"
+    return "rules"
 
 
 def proofread_full_pass(
@@ -4799,8 +5038,14 @@ def proofread_full_pass(
     lines = [line for line in (meta.get("lines") or []) if isinstance(line, dict)]
     if not lines:
         return meta, 0
-    if gemini_quota_tight():
-        print("[WARN] proofread_full=skip（Gemini の枠が残り少ないため全文校正をしません）")
+    settings = check_api_settings()
+    if settings["provider"] == CHECK_PROVIDER_GEMINI and (
+        gemini_quota_tight() or gemini_slot_budget_exhausted()
+    ):
+        print(
+            "[WARN] proofread_full=skip（Gemini の枠が残り少ない／この枠の呼び出し上限に"
+            "達したため全文校正をしません）"
+        )
         return meta, 0
 
     chunk = max(50, int(to_float(env("PROOFREAD_CHUNK_LINES"), PROOFREAD_CHUNK_LINES)))
@@ -4816,6 +5061,12 @@ def proofread_full_pass(
                 f"（呼び出し上限 {max_calls} 回）"
             )
             break
+        if settings["provider"] == CHECK_PROVIDER_GEMINI and gemini_slot_budget_exhausted():
+            print(
+                f"[WARN] proofread_full=unscanned {len(lines) - start}"
+                f"（この枠の Gemini 呼び出しが上限 {gemini_slot_max_calls()} 回に達しました）"
+            )
+            break
         payload = {
             "lines": [
                 {"i": start + offset, "text": line.get("text")}
@@ -4828,7 +5079,7 @@ def proofread_full_pass(
             + json.dumps(payload, ensure_ascii=False)
         )
         try:
-            raw, _used = call_gemini_any(prompt, model, api_key, retries=2)
+            raw, _used = call_check_llm(prompt, model, api_key, retries=2)
         except GenerateError as err:
             if err.code in ("gemini_unauthorized", "gemini_model_not_found"):
                 raise
@@ -4844,7 +5095,7 @@ def proofread_full_pass(
         # 本文は出さない（行数だけ）。直した行は `lines` の中の dict を書き換え済み。
         print(
             f"[WARN] proofread_full={fixed} 行を直しました"
-            f"（calls={calls}・本文はログに出しません）"
+            f"（calls={calls} api={settings['provider']}・本文はログに出しません）"
         )
     return meta, fixed
 
@@ -5584,15 +5835,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--no-proofread",
         action="store_true",
-        help="誤字脱字の校正パス（Gemini を最大 1 回呼ぶ）を行わない（PROOFREAD_MODE=off と同じ）",
+        help="誤字脱字の修正を一切しない（機械修正もしない。PROOFREAD_MODE=off と同じ）",
     )
     parser.add_argument(
         "--proofread-mode",
-        choices=("suspect", "full"),
+        choices=("rules", "suspect", "full", "off"),
         default="",
         help=(
-            "誤字脱字の校正の強さ。suspect=機械の疑いがある行だけ（既定）／"
-            "full=全行を AI に読ませる（枠あたり 1〜2 回・PROOFREAD_MODE でも指定できる）"
+            "日本語チェックの強さ。rules=AI を使わず機械で直す（既定・Gemini 0 回）／"
+            "suspect=機械で直したあとに残った疑いだけ AI／full=全行を AI に読ませる／"
+            "off=何もしない（--no-proofread と同じ・PROOFREAD_MODE でも指定できる）"
         ),
     )
     parser.add_argument(
@@ -5782,7 +6034,11 @@ def resolve_meta(
                 )
                 if short_filled:
                     meta = write_and_validate(meta)
-            # 誤字脱字の校正（疑いがある行だけ。text 以外は変えない）
+            # 誤字脱字・表記の乱れを**AI を使わずに**直す（既定。0 回の呼び出し）
+            meta, autofix_fixed = autofix_proofread(meta, args)
+            if autofix_fixed:
+                meta = write_and_validate(meta)
+            # 残った疑いだけを AI へ（`PROOFREAD_MODE=suspect` / `full` のときだけ）
             meta, proofread_fixed = proofread_meta(meta, model, api_key, args)
             if proofread_fixed:
                 meta = write_and_validate(meta)
@@ -5790,6 +6046,8 @@ def resolve_meta(
             meta, proofread_full_fixed = proofread_full_pass(meta, model, api_key, args)
             if proofread_full_fixed:
                 meta = write_and_validate(meta)
+            # この枠の Gemini 呼び出し回数（ログから無料枠の消費を逆算できるようにする）
+            print(f"[INFO] gemini slot {log_gemini_slot_budget('script')}")
         except GenerateError as err:
             if err.code in (
                 "gemini_unauthorized",

@@ -1106,12 +1106,26 @@ def run_check_pins(args: argparse.Namespace) -> int:
     return 0
 
 
-def write_dict(path: str | Path, readings: dict[str, str]) -> dict:
-    """VOICEVOX のユーザー辞書 JSON を書き、件数をログに出す。"""
-    written = write_voicevox_dict(Path(path), readings)
+def write_dict(
+    path: str | Path,
+    readings: dict[str, str],
+    *,
+    priority: int = VV_DICT_PRIORITY,
+    accent_type: int = VV_DICT_ACCENT_TYPE,
+) -> dict:
+    """VOICEVOX のユーザー辞書 JSON を書き、件数をログに出す。
+
+    `priority` / `accent_type` は ENGINE の GUI で単語ごとに直す前提の初期値。
+    登録した語が ENGINE の内蔵辞書に負けるときは `--dict-priority 8` のように
+    高めにして書き出し直す（VOICEVOX の priority は 0〜10）。
+    """
+    written = write_voicevox_dict(
+        Path(path), readings, priority=priority, accent_type=accent_type
+    )
     print(
         f"[INFO] stage=export voicevox_user_dict={written['path']}"
         f" entries={written['entries']} skipped={len(written['skipped'])}"
+        f" priority={priority} accent_type={accent_type}"
     )
     for word in written["skipped"][:10]:
         print(f"[WARN] 書き出せない語: {word}（読みがカタカナでない）")
@@ -1127,8 +1141,14 @@ def run_export_only(args: argparse.Namespace) -> int:
         "[INFO] D1 の tts_readings も含めるには --slot を併用してください"
         "（台本の応答に含まれる読みを使います）"
     )
-    write_dict(args.export_dict, readings)
+    write_dict(
+        args.export_dict,
+        readings,
+        priority=args.dict_priority,
+        accent_type=args.dict_accent_type,
+    )
     return 0
+
 
 
 def run_audit(args: argparse.Namespace) -> int:
@@ -1232,7 +1252,12 @@ def run_audit(args: argparse.Namespace) -> int:
     print(f"[INFO] report md={md_path}")
     print(f"[INFO] suggested readings={suggest_path}（人が確認してから D1 へ）")
     if getattr(args, "export_dict", None):
-        write_dict(args.export_dict, readings)
+        write_dict(
+            args.export_dict,
+            readings,
+            priority=args.dict_priority,
+            accent_type=args.dict_accent_type,
+        )
     for item in candidates[:10]:
         print(
             f"[CANDIDATE] {item.word} expected={item.expected}"
@@ -1439,6 +1464,14 @@ def self_test() -> int:
     )
     check("voicevox dict rejects symbols", build_voicevox_dict({"珈琲": "コ・ヒ"})[1], ["珈琲"])
     check("voicevox dict rejects empty word", build_voicevox_dict({"": "カバン"})[1], [""])
+    # 単語優先度・アクセント位置は書き出し時に変えられる（ENGINE で負ける語を優先する）
+    tuned_id = str(uuid.uuid5(VV_DICT_NAMESPACE, "珈琲"))
+    tuned, _ = build_voicevox_dict({"珈琲": "コーヒー"}, priority=8, accent_type=0)
+    check(
+        "voicevox dict priority override",
+        (tuned[tuned_id]["priority"], tuned[tuned_id]["accent_type"]),
+        (8, 0),
+    )
 
     merged_groups = merge_candidates(
         [
@@ -1582,8 +1615,24 @@ def main() -> int:
         const=str(DEFAULT_OUT_DIR / "voicevox-user_dict.json"),
         help="VOICEVOX のユーザー辞書 JSON を書き出す（既定 .tmp/readings/voicevox-user_dict.json）",
     )
+    parser.add_argument(
+        "--dict-priority",
+        type=int,
+        default=VV_DICT_PRIORITY,
+        help=f"書き出すユーザー辞書の単語優先度（0〜10・既定 {VV_DICT_PRIORITY}）",
+    )
+    parser.add_argument(
+        "--dict-accent-type",
+        type=int,
+        default=VV_DICT_ACCENT_TYPE,
+        help=f"書き出すユーザー辞書のアクセント位置（既定 {VV_DICT_ACCENT_TYPE}。GUI で直す前提）",
+    )
     parser.add_argument("--self-test", action="store_true", help="ネットワークなしの検証")
     args = parser.parse_args()
+    if not 0 <= args.dict_priority <= 10:
+        parser.error("--dict-priority は 0〜10 で指定してください")
+    if not 0 <= args.dict_accent_type <= 100:
+        parser.error("--dict-accent-type は 0〜100 で指定してください")
     if args.self_test:
         return self_test()
     # 手元の `.env` の IPADIC_DIR / MECABRC / VOICEVOX_ENGINE_URL を効かせる
