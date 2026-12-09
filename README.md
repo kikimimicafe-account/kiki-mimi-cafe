@@ -1395,6 +1395,9 @@ npx wrangler d1 execute kiki-mimi --remote --command \
 **別プロジェクト**（ローカル監視＋比較＋辞書候補の生成）が担い、このリポジトリは
 **読むための材料と、承認済み候補の取り込み口**だけを用意します（書き込み先を分けて衝突を防ぐ）。
 
+> 外部チームへ渡す接続仕様（認証・手順・制約・エラーコード・動作確認の curl）は
+> **`docs/READING_FEEDBACK.md`**（`docs/` は Git 管理外。必要ならファイルとして共有する）。
+
 ### 材料（読み取り専用 API）
 
 `Authorization: Bearer $INTERNAL_TOKEN` を付けて呼びます。どちらも**何も書き換えません**。
