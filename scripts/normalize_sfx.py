@@ -71,6 +71,27 @@ TRACKS = [
     # 下げたあとの純音（2.48kHz / 3.8kHz）をノッチで消し、余韻は 0.85 秒から
     # 0.35 秒で畳む（`seconds=1.30` でその先を切る）。
     ("door_bell", "door-bell.mp3", "door-bell.mp3", "entrance", 1.30, 0.0, -20.0),
+    # --- 2026-12 追加の店内SE（動作に音源が無かったもの）---------------------
+    # 試聴で「音の無い動作（物を置く・鞄を開ける・紙を広げる）が字幕だけになる」と
+    # 指摘があり、専用の素材を足した。どれも短い動作音なので、他の店内SEと同じ
+    # -20 LUFS に揃える（紙・布・ファスナーの擦れ系だけは耳に残るので -22 LUFS）。
+    ("put_item", "put_item.mp3", "put-item.mp3", "oneshot", None, 0.0, -20.0),
+    ("bag_open", "open bag.mp3", "bag-open.mp3", "oneshot", None, 0.0, -20.0),
+    ("bag_put", "bag_put.mp3", "bag-put.mp3", "oneshot", None, 0.0, -22.0),
+    ("zipper", "zipper.mp3", "zipper.mp3", "oneshot", None, 0.0, -22.0),
+    ("zipper_2", "zipper 2.mp3", "zipper-2.mp3", "oneshot", None, 0.0, -22.0),
+    ("cup_stir", "coffeeCupAndSpoon.mp3", "cup-stir.mp3", "oneshot", None, 0.0, -20.0),
+    # 紙（包みを開ける・メモを破る）。素材は 7.0 秒と長いので 3.4 秒で切り、
+    # `PRE_FILTERS["paper_rustle"]` のフェードで終わりを畳む（途中で切れた感じを出さない）。
+    ("paper_rustle", "CRUMPING PAPER.mp3", "paper-rustle.mp3", "oneshot", 3.40, 0.0, -22.0),
+    # 食器の別テイク（`audio-engine.js` の SFX_TAKES が順番に鳴らす）。
+    # 同じキーでも毎回同じ音だと「置いた音」が機械的に聞こえるため、素材を増やした。
+    ("cup_put_2", "Cup and Saucer 2.mp3", "cup-put-2.mp3", "oneshot", None, 0.0, -20.0),
+    ("cup_put_table_2", "cup_put_table2.mp3", "cup-put-table-2.mp3", "oneshot", None, 0.0, -20.0),
+    ("mug_put", "mug hit.mp3", "mug-put.mp3", "oneshot", None, 0.0, -20.0),
+    # 環境音の第 3 の選択肢（system_configs.ambience_key = chatter-ambience.mp3）。
+    # 既定の cafe-ambience より人の声が前に出るので、ループは -28 LUFS に揃える。
+    ("chatter_ambience", "voices in cafe.mp3", "chatter-ambience.mp3", "loop", 56.0, 0.0, -28.0),
     ("rain_ambience", "dragon-studio-relaxing-rain-444802.mp3", "rain-ambience.mp3", "loop", 60.0, 60.0, -30.0),
     ("cafe_ambience", "environmenat-cafe.mp3", "cafe-ambience.mp3", "reexport", 60.7, 0.0, None),
 ]
@@ -98,6 +119,9 @@ PRE_FILTERS = {
         "afade=t=out:st=0.85:d=0.35,"
         "aformat=channel_layouts=mono"
     ),
+    # 紙（CRUMPING PAPER 7.0 秒）は 3.4 秒で切るため、切れ際を 0.4 秒で畳む。
+    # 素材は最後まで「くしゃくしゃ」が続くので、急に無音になると不自然に聞こえる。
+    "paper_rustle": "afade=t=out:st=3.00:d=0.40",
 }
 
 BITRATE = {"oneshot": "96k", "loop": "64k", "reexport": "64k", "entrance": "96k"}
@@ -105,6 +129,9 @@ BITRATE = {"oneshot": "96k", "loop": "64k", "reexport": "64k", "entrance": "96k"
 TRIM_HEAD = "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.02"
 # MP3 エンコード後のピーク超過（0.5〜1dB 程度）を見込んだマージン
 PEAK_CEILING_DB = -3.0
+# 0.3〜0.5 秒の短い素材は loudnorm が測れないため、ピークをこの値へ合わせる
+# （会話（voiceGain 0.8）に埋もれず、かつ耳元で急に大きくならない帯）
+SHORT_CLIP_PEAK_DB = -8.0
 
 
 def run(cmd: list[str], dry_run: bool) -> str:
@@ -146,6 +173,31 @@ def measure(
         raise SystemExit(f"ラウドネスを測定できません: {src.name}")
     payload = json.loads(text[begin : end + 1])
     return float(payload["input_i"]), float(payload["input_tp"])
+
+
+def measure_peak(src: Path, start: float, seconds: float | None, trim: bool = False, pre: str = "") -> float:
+    """素材の最大ピーク（dBFS）を測る。
+
+    0.3〜0.5 秒の「置く・当たる」系は、loudnorm のゲートが「短すぎる」と判断して
+    integrated LUFS を -inf にする（`cup_put_table2` / `mug hit` が該当）。
+    その場合はピーク基準（`SHORT_CLIP_PEAK_DB`）で音量を決めるための値。
+    """
+    cmd = ["ffmpeg", "-hide_banner", "-nostats", "-vn"]
+    if start:
+        cmd += ["-ss", f"{start:.2f}"]
+    if seconds:
+        cmd += ["-t", f"{seconds:.2f}"]
+    chain_parts = [part for part in (pre, TRIM_HEAD if trim else "") if part]
+    chain_parts.append("volumedetect")
+    cmd += ["-i", str(src), "-af", ",".join(chain_parts), "-f", "null", "-"]
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    for line in result.stderr.splitlines():
+        if "max_volume:" in line:
+            try:
+                return float(line.split("max_volume:")[1].replace("dB", "").strip())
+            except ValueError:
+                break
+    raise SystemExit(f"ピークを測定できません: {src.name}")
 
 
 def build_filters(mode: str, gain_db: float, seconds: float | None, pre: str = "") -> str:
@@ -217,13 +269,23 @@ def main() -> int:
         if mode != "reexport":
             lufs, tp = measure(src, start, seconds, trim=(mode == "oneshot"), pre=pre)
             if not math.isfinite(lufs) or not math.isfinite(tp):
-                print(f"[skip] 無音に近いため測定不可: se/{source}")
-                continue
-            gain_db = min(target - lufs, PEAK_CEILING_DB - tp)
-            print(
-                f"[{key}] {lufs:.1f} LUFS / {tp:+.1f} dBTP -> gain {gain_db:+.1f} dB "
-                f"(target {target:.1f} LUFS)"
-            )
+                # 0.3〜0.5 秒の「置く・当たる」系は loudnorm が測れない（ゲートで落ちる）。
+                # 音源が無いわけではないので、ピーク基準で音量を決める。
+                peak = measure_peak(src, start, seconds, trim=(mode == "oneshot"), pre=pre)
+                if not math.isfinite(peak) or peak <= -60.0:
+                    print(f"[skip] 無音に近いため測定不可: se/{source}")
+                    continue
+                gain_db = SHORT_CLIP_PEAK_DB - peak
+                print(
+                    f"[{key}] ピーク {peak:+.1f} dBFS（短すぎて LUFS は測れない）"
+                    f" -> gain {gain_db:+.1f} dB (target peak {SHORT_CLIP_PEAK_DB:.1f} dBFS)"
+                )
+            else:
+                gain_db = min(target - lufs, PEAK_CEILING_DB - tp)
+                print(
+                    f"[{key}] {lufs:.1f} LUFS / {tp:+.1f} dBTP -> gain {gain_db:+.1f} dB "
+                    f"(target {target:.1f} LUFS)"
+                )
 
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-vn"]
         if start:

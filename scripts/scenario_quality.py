@@ -559,6 +559,13 @@ SFX_CUE_TERMS: dict[str, tuple[str, ...]] = {
     "cup_put": ("カップを置", "ソーサーに置"),
     "page_turn": ("ページをめく", "本をめく"),
     "footsteps": ("足音", "歩き出"),
+    # 2026-12 追加（音源を足した動作）。セリフで動作を話題にしたら、その直前〜直後に鳴らす。
+    "put_item": ("物を置", "スマホを置", "鍵を置"),
+    "bag_open": ("鞄を開", "バッグを開", "リュックを開"),
+    "bag_put": ("鞄を置", "バッグを置"),
+    "zipper": ("ファスナー", "チャック"),
+    "cup_stir": ("かき混ぜ", "混ぜ"),
+    "paper_rustle": ("紙を広げ", "包みを開"),
 }
 
 # ---------------------------------------------------------------
@@ -621,15 +628,52 @@ SFX_FIT_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (("ドア", "扉", "入ってき", "出て行"), ("door_open", "door_close", "door_bell")),
     (("豆を挽", "ミル"), ("coffee_grinder", "coffee_brew")),
     (("エスプレッソ", "抽出", "蒸気"), ("espresso_machine", "coffee_brew")),
+    # 2026-12 追加。手元の動作（物を置く・鞄・ファスナー・混ぜる・紙）に専用の音源を
+    # 用意したので、`typing` や `page_turn` で代用させない（代用は「違う音」と分かる）。
+    # 手がかりは「対象＋動詞」まで含める（「上着を置く」を put_item に取られないため）。
+    (("物を置", "スマホを置", "携帯を置", "鍵を置", "財布を置", "メガネを置"), ("put_item",)),
+    (("鞄を開", "カバンを開", "バッグを開", "リュックを開", "鞄から出", "財布を出"), ("bag_open",)),
+    (("鞄を置", "カバンを置", "バッグを置", "リュックを置", "鞄を下ろ"), ("bag_put",)),
+    (("ファスナー", "チャック", "ジッパー"), ("zipper",)),
+    (("かき混ぜ", "混ぜ", "スプーンで"), ("cup_stir",)),
+    (
+        ("紙を広げ", "包みを開", "紙袋を開", "ラッピングを開", "紙をくしゃ", "メモを破"),
+        ("paper_rustle",),
+    ),
 )
 
 # 手がかり語と動詞が離れて書かれる動作（「スマートフォンをテーブルに置く音」）は
 # 上の表では拾えないため、**対象＋動詞の両方が出たら無音**という規則を持つ。
 # ここに載る動作は、鳴らす音源が無い（似た音で代用すると「違う音」と分かる）。
 SFX_FIT_SILENT: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
-    # スマホを置く・伏せる・しまう（操作音ではない）
-    (("スマホ", "スマートフォン", "携帯", "端末"), ("置", "伏せ", "しま")),
+    # スマホを伏せる・しまう（置く音は put_item があるので、そちらへ差し替える）
+    (("スマホ", "スマートフォン", "携帯", "端末"), ("伏せ", "しま")),
 )
+
+# 「物を置く」は対象と動詞が離れて書かれる（「スマートフォンをテーブルに置く音」）。
+# `SFX_FIT_RULES` の手がかり語（対象＋動詞）では拾いきれないため、**対象＋「置」**で
+# `put_item` と判定する。上着・カップ・鞄は専用の音があるので対象から外す。
+SFX_FIT_PUT_ITEMS: tuple[str, ...] = (
+    "スマホ",
+    "スマートフォン",
+    "携帯",
+    "端末",
+    "鍵",
+    "財布",
+    "メガネ",
+    "眼鏡",
+    "手帳",
+    "ノート",
+    "本",
+)
+
+
+def sfx_put_cue(text: object) -> str:
+    """「物を置く」の手がかり（対象の語）を返す（無ければ空文字）。"""
+    body = str(text or "")
+    if not body or "置" not in body:
+        return ""
+    return next((item for item in SFX_FIT_PUT_ITEMS if item in body), "")
 
 
 def sfx_silent_cue(*texts: object) -> str:
@@ -697,6 +741,13 @@ def sfx_fit_finding(sound: str, label: str = "", near_text: str = "") -> dict | 
     silent = sfx_silent_cue(label) or (sfx_silent_cue(near) if near_allowed else "")
     if silent:
         return {"cue": silent, "expected": (), "sound": name, "verdict": "drop"}
+    # 物を置く（対象＋「置」）。手がかり語の表より先に見る（「スマートフォンを置く」は
+    # 対象の語だけを見ると `phone_tap`（操作音）に化けるため）
+    put_cue = sfx_put_cue(label) or (sfx_put_cue(near) if near_allowed else "")
+    if put_cue:
+        if name == "put_item":
+            return None
+        return {"cue": put_cue, "expected": ("put_item",), "sound": name, "verdict": "replace"}
     cue, expected = sfx_cue(label)
     if not cue and near_allowed:
         cue, expected = sfx_cue(near)
@@ -736,6 +787,13 @@ SFX_FIT_LABELS: dict[str, str] = {
     "coffee_grinder": "豆を挽く音",
     "espresso_machine": "エスプレッソの抽出音",
     "coffee_brew": "コーヒーを淹れる音",
+    # 2026-12 追加（functions/_lib/sfx.ts の SFX_LABEL_TEXT と同じ表）
+    "put_item": "物を置く音",
+    "bag_open": "鞄を開ける音",
+    "bag_put": "鞄を置く音",
+    "zipper": "ファスナーの音",
+    "cup_stir": "スプーンで混ぜる音",
+    "paper_rustle": "紙を広げる音",
 }
 
 
@@ -1856,6 +1914,10 @@ AMBIENCE_SFX_LABELS: dict[str, str] = {
     "page_turn": "遠くの席でページをめくる音",
     "pour_water": "カウンターでお湯を注ぐ音",
     "cloth_rustle": "遠くの席で衣擦れの音",
+    # 2026-12 追加（無言の隙間を埋める「店内の気配」に使える音）
+    "put_item": "遠くの席で物を置く音",
+    "cup_stir": "遠くの席でスプーンを回す音",
+    "paper_rustle": "遠くの席で紙を広げる音",
 }
 AMBIENCE_SFX: tuple[str, ...] = tuple(AMBIENCE_SFX_LABELS)
 

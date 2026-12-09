@@ -45,6 +45,7 @@
 | --- | --- | --- | --- |
 | `cafe-ambience.mp3` | 店内のざわめき（既定） | `environmenat-cafe.mp3` | [Pixabay](https://pixabay.com/) |
 | `rain-ambience.mp3` | 雨の環境音（`/api/current` の `ambienceUrl` で切替） | `dragon-studio-relaxing-rain-444802.mp3` | [Pixabay](https://pixabay.com/) |
+| `chatter-ambience.mp3` | 他の客の話し声（`ambience_key` で切替／2026-12 追加） | `voices in cafe.mp3` | [Pixabay](https://pixabay.com/) |
 
 ## 店内SE（`meta/{slot}.json` の `se[].sound`）
 
@@ -66,6 +67,37 @@
 | `espresso_machine` | `espresso-machine.mp3` | エスプレッソの抽出（背景の淹れる音の後半） | `Espresso Machine.mp3` | [Pixabay](https://pixabay.com/) |
 | `coffee_brew` | `coffee-grinder.mp3` → `espresso-machine.mp3` | 背景でマスターがコーヒーを淹れている（合成キー。ミル→抽出を 6.2 秒あけて鳴らす） | 上記 2 素材 | [Pixabay](https://pixabay.com/) |
 
+### 2026-12 追加の店内SE
+
+これまで「音源が無い動作」として無音にしていたもの（物を置く・鞄・ファスナー・紙・
+スプーン）に専用の音を用意した。`se/` の素材名と配信ファイル名が対応する。
+
+| キー | 配信ファイル | 用途 | 元素材（`se/`） | 出典 |
+| --- | --- | --- | --- | --- |
+| `put_item` | `put-item.mp3` | 物を置く（スマホ・鍵・本） | `put_item.mp3` | [Pixabay](https://pixabay.com/) |
+| `bag_open` | `bag-open.mp3` | 鞄を開ける | `open bag.mp3` | [Pixabay](https://pixabay.com/) |
+| `bag_put` | `bag-put.mp3` | 鞄を置く（椅子・床） | `bag_put.mp3` | [Pixabay](https://pixabay.com/) |
+| `zipper` | `zipper.mp3`（別テイク `zipper-2.mp3`） | ファスナー（上着・ポーチ） | `zipper.mp3` / `zipper 2.mp3` | [Pixabay](https://pixabay.com/) |
+| `cup_stir` | `cup-stir.mp3` | スプーンで混ぜる | `coffeeCupAndSpoon.mp3` | [Pixabay](https://pixabay.com/) |
+| `paper_rustle` | `paper-rustle.mp3` | 紙を広げる・包みを開ける | `CRUMPING PAPER.mp3` | [Pixabay](https://pixabay.com/) |
+
+### 別テイク（`SFX_TAKES`）
+
+同じ動作の素材が複数あるときは、キーを増やさず `audio-engine.js` の `SFX_TAKES` に
+並べる。鳴らすたびに次のテイクへ進むので、同じ「置く音」が続いても機械的に聞こえない。
+
+| キー | 第 1 テイク（`SFX_FILES`） | 別テイク | 元素材（`se/`） |
+| --- | --- | --- | --- |
+| `cup_put` | `cup-put.mp3` | `cup-put-2.mp3` | `put-cup-on-saucer.mp3` / `Cup and Saucer 2.mp3` |
+| `cup_put_table` | `cup-put-table.mp3` | `cup-put-table-2.mp3` / `mug-put.mp3` | `put-cup-on-table.mp3` / `cup_put_table2.mp3` / `mug hit.mp3` |
+| `zipper` | `zipper.mp3` | `zipper-2.mp3` | `zipper.mp3` / `zipper 2.mp3` |
+
+- 別テイクはキーではないため、プロンプトのキー一覧・`SFX_KEYS`（生成契約）には載せない。
+  `npm run check:sfxmap` が「別テイクの音源が `public/sounds/` にあり、参照もされている」ことを検証する。
+- 0.3〜0.5 秒の「置く・当たる」系（`cup-put-table-2.mp3` / `mug-put.mp3`）は、
+  `loudnorm` が短すぎて LUFS を測れない。その場合は `normalize_sfx.py` が
+  ピーク基準（`SHORT_CLIP_PEAK_DB = -8 dBFS`）で音量を決める。
+
 - `cup_clink`（素材 `Empty Cup.mp3` の金属音）は試聴で「不快」との指摘があり 2026-12 に廃止し、
   抽出音 `espresso_machine` へ差し替えた。配信済みの古い `meta/*.json` に `cup_clink` が残っていても、
   `audio-engine.js` の `SFX_ALIASES` が `espresso_machine` として鳴らす。
@@ -74,7 +106,7 @@
 
 - 出典元サイト: **https://pixabay.com/**
 - ライセンス: Pixabay Content License（https://pixabay.com/service/license-summary/）
-- 取得日: 2026-12-04
+- 取得日: 2026-12-04（追加分は 2026-12-09）
 - 形式: MP3 / 44.1kHz / mono / 単発SE 96kbps・ループ 64kbps（`scripts/normalize_sfx.py` で生成）
 - 音量: 単発SE は -20 LUFS を目標に正規化（ピーク制約で届かない素材は `SFX_GAIN` 側で補正）。
 

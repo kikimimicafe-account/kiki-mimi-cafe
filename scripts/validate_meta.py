@@ -120,6 +120,13 @@ INDOOR_SFX = (
     "coffee_brew",
     "chair_pull",
     "door_close",
+    # 2026-12 追加（generate.py の INDOOR_SFX と同じ定義）
+    "put_item",
+    "bag_open",
+    "bag_put",
+    "zipper",
+    "cup_stir",
+    "paper_rustle",
 )
 # 1 人（電話）の枠で、通話だと分かる手がかり（冒頭 10 行に必要）
 PHONE_STRONG_CUES = ("もしもし", "電話", "受話器", "通話", "留守番電話")
@@ -127,7 +134,26 @@ PHONE_STRONG_CUES = ("もしもし", "電話", "受話器", "通話", "留守番
 # scripts/generate.py の BACKGROUND_SFX と同じ定義。
 BACKGROUND_SFX = ("coffee_brew",)
 # 客の動作として置く音。1 枠に 1 回も無い音があると「効果音が鳴っていない」と感じる。
-ACTION_SFX = ("cup_put", "cup_put_table", "pour_water", "page_turn", "typing", "phone_tap", "phone_vibrate", "ice_glass", "cloth_rustle", "cloth_fall", "footsteps")
+ACTION_SFX = (
+    "cup_put",
+    "cup_put_table",
+    "pour_water",
+    "page_turn",
+    "typing",
+    "phone_tap",
+    "phone_vibrate",
+    "ice_glass",
+    "cloth_rustle",
+    "cloth_fall",
+    "footsteps",
+    # 2026-12 追加（generate.py の ACTION_SFX と同じ定義）
+    "put_item",
+    "bag_open",
+    "bag_put",
+    "zipper",
+    "cup_stir",
+    "paper_rustle",
+)
 # 背景の淹れる音の目安（1 時間あたり）。generate.py の BREW_PER_HOUR と同じ。
 BREW_PER_HOUR = (3, 6)
 # 同じ効果音が SE 全体のこの割合を超えたら「偏り」とみなす

@@ -656,11 +656,47 @@ check(
     sfx_fit_finding("typing", "", "コートを膝に掛けました"),
     None,
 )
-# スマホを「置く」は鳴らす音源が無い（cup_put を残さない）
+# スマホを「置く」は put_item（2026-12 に音源を追加）。「伏せる・しまう」は音を置かない
 check(
-    "sfx スマホを置くは無音",
+    "sfx スマホを置くは put_item",
     (sfx_fit_finding("cup_put_table", "スマートフォンをテーブルに置く音") or {}).get("verdict"),
+    "replace",
+)
+check(
+    "sfx スマホを置くの差し替え先は put_item",
+    (sfx_fit_finding("cup_put_table", "スマートフォンをテーブルに置く音") or {}).get("expected"),
+    ("put_item",),
+)
+check(
+    "sfx スマホを伏せるは無音",
+    (sfx_fit_finding("typing", "スマホを伏せる音") or {}).get("verdict"),
     "drop",
+)
+# 2026-12 追加の手元の動作（鞄・ファスナー・紙・スプーン）
+check(
+    "sfx 鞄を開けるは bag_open",
+    (sfx_fit_finding("cloth_rustle", "鞄を開ける音") or {}).get("expected"),
+    ("bag_open",),
+)
+check(
+    "sfx ファスナーは zipper",
+    (sfx_fit_finding("cloth_rustle", "上着のファスナーを下ろす音") or {}).get("expected"),
+    ("zipper",),
+)
+check(
+    "sfx 包みを開けるは paper_rustle",
+    (sfx_fit_finding("page_turn", "包みを開ける音") or {}).get("expected"),
+    ("paper_rustle",),
+)
+check(
+    "sfx スプーンで混ぜるは cup_stir",
+    (sfx_fit_finding("cup_put", "スプーンでかき混ぜる音") or {}).get("expected"),
+    ("cup_stir",),
+)
+check(
+    "sfx 上着を膝に置くは cloth_fall のまま",
+    sfx_fit_finding("cloth_fall", "上着を膝に置く音"),
+    None,
 )
 # グラスを置く音は「氷」の音ではない（判断しない）
 check(

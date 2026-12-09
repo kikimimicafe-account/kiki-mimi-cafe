@@ -153,6 +153,24 @@ const espBefore = espresso.playCalls;
 check('旧キー cup_clink は espresso_machine として鳴る', engine.playSfx('cup_clink') === true && espresso.playCalls === espBefore + 1, `playCalls=${espresso.playCalls}`);
 check('未定義キーは false を返す（例外にしない）', engine.playSfx('chair_scrape') === false);
 
+// 4.5 別テイク（SFX_TAKES）。同じ動作の素材が複数あるキーは、鳴らすたびに切り替わる
+//     （毎回同じ「置く音」が続くと機械的に聞こえるため）。
+const cupPut = engine.sfx.cup_put;
+const takeSrc = () => cupPut.getAttribute('src');
+const firstTake = takeSrc();
+const playsBeforeTakes = cupPut.playCalls;
+engine.playSfx('cup_put');
+check('別テイクの 1 回目は第 1 テイク', takeSrc() === firstTake, takeSrc());
+engine.playSfx('cup_put');
+check('別テイクの 2 回目は別テイクへ切り替わる', takeSrc() !== firstTake && takeSrc().includes('cup-put-2.mp3'), takeSrc());
+engine.playSfx('cup_put');
+check('別テイクは 3 回目で第 1 テイクへ戻る', takeSrc() === firstTake, takeSrc());
+check('別テイクでも毎回鳴る', cupPut.playCalls === playsBeforeTakes + 3, `playCalls=${cupPut.playCalls}`);
+const chair = engine.sfx.chair_pull;
+const chairSrc = chair.getAttribute('src');
+engine.playSfx('chair_pull');
+check('別テイクの無いキーは音源を差し替えない', chair.getAttribute('src') === chairSrc, chair.getAttribute('src'));
+
 // 5. 音量（SFX_GAIN × SFX_MASTER_GAIN）。0.5〜0.9 秒の短い音は会話に埋もれないよう
 //    素材ごとに持ち上げつつ、既定 30% では最大でも実音量 0.28 前後に収める（イヤホン基準）。
 const SFX_MASTER_GAIN = 0.72;

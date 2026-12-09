@@ -13,6 +13,11 @@
  *   chair-pull.mp3 / cup-put.mp3 / cup-put-table.mp3
  *   pour-water.mp3 / page-turn.mp3 / typing.mp3 / phone-tap.mp3 / phone-vibrate.mp3
  *   ice-glass.mp3 / footsteps.mp3
+ *   put-item.mp3 / bag-open.mp3 / bag-put.mp3 / zipper.mp3 / cup-stir.mp3 / paper-rustle.mp3
+ *     … 2026-12 に足した動作音（物を置く・鞄・ファスナー・混ぜる・紙）
+ *   cup-put-2.mp3 / cup-put-table-2.mp3 / mug-put.mp3 / zipper-2.mp3
+ *     … 同じ動作の別テイク（`SFX_TAKES`。1 つのキーで順番に鳴らす）
+ *   chatter-ambience.mp3 … 他の客の話し声（ループ／`ambience_key` で切り替え可）
  *   coffee-grinder.mp3 / espresso-machine.mp3 … マスターの淹れる音（背景）
  *   … 店内SE。meta/{slot}.json の se[].sound（アンダースコア名）で指定する。
  *   `coffee_brew` は合成キーで、ミル → エスプレッソの 2 音を続けて鳴らす
@@ -45,7 +50,7 @@
   // 差し替えても URL が同じままだと、**最大 1 日ぶん古い音が鳴る**（2026-12 に
   // ドアベルの高音を直した版が edge のキャッシュに阻まれて届かなかった）。
   // 音源が 1 つでも変わればこの値が変わり、URL ごと変わる＝取り直される。
-  const SOUND_VERSION = 'b5efa0a5';
+  const SOUND_VERSION = 'a31ef813';
 
   /** 音源 URL（内容ハッシュ付き）。未 stamp（00000000）のときは付けない */
   function soundUrl(file) {
@@ -73,6 +78,22 @@
     footsteps: 'footsteps.mp3',
     coffee_grinder: 'coffee-grinder.mp3',
     espresso_machine: 'espresso-machine.mp3',
+    // 2026-12 追加。音源の無かった店内の動作（物を置く・鞄・ファスナー・紙・混ぜる）
+    put_item: 'put-item.mp3',
+    bag_open: 'bag-open.mp3',
+    bag_put: 'bag-put.mp3',
+    zipper: 'zipper.mp3',
+    cup_stir: 'cup-stir.mp3',
+    paper_rustle: 'paper-rustle.mp3',
+  };
+
+  // 同じ動作の「別テイク」。1 つのキーで素材を順番に鳴らし、毎回同じ音が
+  // 鳴る機械的な印象を避ける（`SFX_FILES` の音源が第 1 テイク）。
+  // シナリオ側のキーは増やさないので、プロンプト・生成契約はそのまま。
+  const SFX_TAKES = {
+    cup_put: ['cup-put-2.mp3'],
+    cup_put_table: ['cup-put-table-2.mp3', 'mug-put.mp3'],
+    zipper: ['zipper-2.mp3'],
   };
 
   // 合成キー（1 つの sound 名で複数素材を決まった順番に鳴らす）。
@@ -131,6 +152,16 @@
     coffee_grinder: 1.9,
     // 蒸気音は耳に残りやすいので他より控えめ（背景として鳴らす前提）
     espresso_machine: 1.4,
+    // 2026-12 追加分。実測 LUFS は put_item -25.5 / bag_open -22.1 / bag_put -27.5 /
+    // zipper -23.0 / cup_stir -21.8 / paper_rustle -22.4。短く乾いた音ほど、
+    // 会話に埋もれないよう持ち上げる（bag_put は低い音で聞こえにくいので高め）。
+    // zipper / paper_rustle は擦れ系の高域が耳に残るため、控えめにする。
+    put_item: 3.0,
+    bag_open: 2.6,
+    bag_put: 3.4,
+    zipper: 2.8,
+    cup_stir: 2.6,
+    paper_rustle: 2.6,
   };
 
   // イヤホン視聴の基準。既定の「環境音・効果音」30% のとき、いちばん大きい
@@ -140,9 +171,12 @@
   const SFX_MASTER_GAIN = 0.72;
 
   // 環境音ファイルごとの音量補正（-27.5 LUFS の cafe-ambience を基準に揃える）
+  // chatter-ambience は素材の時点で -36 LUFS と小さい（人の声が遠い）ため、
+  // 同じ体感音量になるまで持ち上げる（既定 30% では 0.3 × 0.4 × 2.7 ≒ 0.32）。
   const AMBIENCE_GAIN = {
     'cafe-ambience.mp3': 1.0,
     'rain-ambience.mp3': 1.7,
+    'chatter-ambience.mp3': 2.7,
   };
 
   // 入店シーケンスのタイムライン（ミリ秒）
@@ -248,6 +282,8 @@
       this._fades = new WeakMap();
       // 合成キー（coffee_brew 等）の「あとから鳴らす分」のタイマー
       this._seqTimers = [];
+      // 別テイク（SFX_TAKES）の次に鳴らす素材の位置（キーごと）
+      this._takeCursor = {};
       // unlock() の後片付けから「本物の再生」を守るための世代番号（音源ごと）
       this._playTokens = new WeakMap();
 
@@ -819,11 +855,31 @@
       const audio = this.sfx[name];
       if (!audio || !this.state.ambienceEnabled) return;
 
+      this._applyTake(name, audio);
       this._bumpPlayToken(audio); // unlock() の後片付け対象から外す
       this._resetTrack(audio);
       audio.volume = clamp(this.sfxGain * (SFX_GAIN[name] || 1), 0, 1);
       const started = audio.play();
       if (started && typeof started.catch === 'function') started.catch(() => {});
+    }
+
+    /**
+     * 別テイク（`SFX_TAKES`）があるキーで、鳴らす素材を順番に切り替える。
+     *
+     * 同じ動作の効果音が毎回まったく同じだと「置いた音」が機械的に聞こえるため、
+     * 1 つのキーに対して複数素材を持ち、鳴らすたびに次のテイクへ進める。
+     * `src` が変わったときだけ `load()` する（同じ素材が続くときは読み直さない）。
+     */
+    _applyTake(name, audio) {
+      const takes = SFX_TAKES[name];
+      if (!takes || !takes.length) return;
+      const files = [SFX_FILES[name], ...takes];
+      const cursor = (this._takeCursor[name] || 0) % files.length;
+      this._takeCursor[name] = cursor + 1;
+      const url = soundUrl(files[cursor]);
+      if (audio.getAttribute('src') === url) return;
+      audio.src = url;
+      if (typeof audio.load === 'function') audio.load();
     }
 
     /**

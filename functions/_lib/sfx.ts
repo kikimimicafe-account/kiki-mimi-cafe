@@ -10,6 +10,13 @@
  * 淹れている」を 1 つの sound 名で置ける。
  * `cup_clink`（素材: Empty Cup.mp3）は試聴で「金属音が不快」との指摘があり、
  * 2026-12 に `espresso_machine` へ差し替えた（scripts/normalize_sfx.py）。
+ *
+ * 2026-12 追加の 6 キー（put_item / bag_open / bag_put / zipper / cup_stir /
+ * paper_rustle）は「音源の無かった店内の動作」のためのもの。同じ動作の素材が
+ * 複数ある場合は、キーを増やさず audio-engine.js の SFX_TAKES（別テイク）で
+ * 鳴らし分けるため、ここには 1 キーだけを載せる。
+ * 環境音（cafe/rain/chatter-ambience）は system_configs.ambience_key で切り替える
+ * ので、効果音キーには含めない。
  * ========================================================= */
 
 export const SFX_KEYS = [
@@ -31,6 +38,12 @@ export const SFX_KEYS = [
   'coffee_grinder',
   'espresso_machine',
   'coffee_brew',
+  'put_item',
+  'bag_open',
+  'bag_put',
+  'zipper',
+  'cup_stir',
+  'paper_rustle',
 ] as const;
 
 export type SfxKey = (typeof SFX_KEYS)[number];
@@ -66,6 +79,12 @@ export const SFX_LABEL_TEXT: Record<SfxKey, string> = {
   coffee_grinder: '豆を挽く音',
   espresso_machine: 'エスプレッソの抽出音',
   coffee_brew: 'コーヒーを淹れる音',
+  put_item: '物を置く音',
+  bag_open: '鞄を開ける音',
+  bag_put: '鞄を置く音',
+  zipper: 'ファスナーの音',
+  cup_stir: 'スプーンで混ぜる音',
+  paper_rustle: '紙を広げる音',
 };
 
 /** 字幕として浮く「制作側の言葉」（背景音・環境音など） */

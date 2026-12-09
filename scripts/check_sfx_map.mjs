@@ -60,6 +60,14 @@ const seqBlock = block('SFX_SEQUENCES') || '';
 const seqKeys = [...seqBlock.matchAll(/([A-Za-z0-9_]+)\s*:\s*\[/g)].map((m) => m[1]);
 const seqSounds = [...seqBlock.matchAll(/sound:\s*'([^']+)'/g)].map((m) => m[1]);
 
+// 別テイク（同じ動作の素材を 1 つのキーで順番に鳴らす）。キーは増えないので、
+// SFX_KEYS との突き合わせには含めず、音源の存在と参照だけを確かめる。
+const takesBlock = block('SFX_TAKES') || '';
+const takes = [...takesBlock.matchAll(/([A-Za-z0-9_]+)\s*:\s*\[([^\]]*)\]/g)].map((m) => ({
+  key: m[1],
+  files: [...m[2].matchAll(/'([^']+)'/g)].map((f) => f[1]),
+}));
+
 const aliasBlock = block('SFX_ALIASES') || '';
 const aliases = [...aliasBlock.matchAll(/([A-Za-z0-9_]+)\s*:\s*'([^']+)'/g)].map((m) => ({ from: m[1], to: m[2] }));
 
@@ -68,7 +76,7 @@ const aliases = [...aliasBlock.matchAll(/([A-Za-z0-9_]+)\s*:\s*'([^']+)'/g)].map
 // ---------------------------------------------------------
 const soundDir = new URL('public/sounds/', ROOT);
 const soundFiles = fs.readdirSync(soundDir).filter((name) => name.endsWith('.mp3'));
-const AMBIENCE_FILES = ['cafe-ambience.mp3', 'rain-ambience.mp3'];
+const AMBIENCE_FILES = ['cafe-ambience.mp3', 'rain-ambience.mp3', 'chatter-ambience.mp3'];
 
 for (const { key, file } of pairs) {
   if (!soundFiles.includes(file)) {
@@ -82,8 +90,17 @@ if (pairs.length && pairs.every(({ file }) => soundFiles.includes(file))) {
   ok('SFX_FILES の音源が public/sounds/ に揃っている', `${pairs.length} ファイル`);
 }
 
+// 別テイク（SFX_TAKES）は、キーが実在し、音源も配信されていること
+const badTakeKeys = takes.map(({ key }) => key).filter((key) => !pairs.some((pair) => pair.key === key));
+if (badTakeKeys.length) ng('SFX_TAKES のキーが SFX_FILES に無い', badTakeKeys.join(', '));
+const badTakeFiles = takes.flatMap(({ key, files }) => files.filter((file) => !soundFiles.includes(file)).map((file) => `${key}:${file}`));
+if (badTakeFiles.length) ng('SFX_TAKES の音源が無い', badTakeFiles.join(', '));
+if (takes.length && !badTakeKeys.length && !badTakeFiles.length) {
+  ok('SFX_TAKES の別テイクが実在', `${takes.reduce((sum, take) => sum + take.files.length, 0)} ファイル`);
+}
+
 // 逆方向: どのキーからも参照されない mp3 は「鳴らない置き土産」
-const referenced = new Set(pairs.map(({ file }) => file));
+const referenced = new Set([...pairs.map(({ file }) => file), ...takes.flatMap((take) => take.files)]);
 const orphans = soundFiles.filter((file) => !referenced.has(file) && !AMBIENCE_FILES.includes(file));
 if (orphans.length) ng('参照されていない音源がある', orphans.join(', '));
 else ok('未参照の音源なし（環境音を除く）');
@@ -155,23 +172,27 @@ for (const group of ['INDOOR_SFX', 'BACKGROUND_SFX', 'ACTION_SFX', 'EXIT_SFX']) 
 
 // seed/seed.sql の base_prompt に載っているキー一覧（実データは Git 管理外なので、
 // ローカルにあるときだけ突き合わせる。CI には置かれていない）
+// 2026-12 版のプロンプトは「効果音（`se[].sound`）は次のキーのみ使用し、…:」の
+// **次の行**にキーを並べる。旧版は同じ行に並べていたため、両方を行から拾う。
 const seedSql = readIfExists('seed/seed.sql');
-const seedLine = seedSql
-  ? seedSql.split('\n').find((line) => line.includes('se の sound は次のキーだけを使う'))
-  : '';
+function seedSfxKeys(sql) {
+  const lines = sql.split('\n');
+  const start = lines.findIndex((line) => line.includes('se[].sound') && line.includes('次のキー'));
+  if (start < 0) return null;
+  for (const line of lines.slice(start, start + 3)) {
+    for (const match of line.matchAll(/`([^`]+)`/g)) {
+      const value = match[1];
+      if (value.includes(',')) return value.split(',').map((key) => key.trim()).filter(Boolean);
+    }
+  }
+  return null;
+}
+const seedKeys = seedSql === null ? null : seedSfxKeys(seedSql);
 if (seedSql === null) {
   ok('seed/seed.sql は Git 管理外のためスキップ', 'D1 の base_prompt は実行時に /internal/next-slot-config 経由');
-} else if (!seedLine) {
-  ng('seed/seed.sql の効果音キー一覧を読めない', '「se の sound は次のキーだけを使う」の行');
+} else if (!seedKeys) {
+  ng('seed/seed.sql の効果音キー一覧を読めない', '「`se[].sound`）は次のキー」の行と、その次に並ぶキー一覧');
 } else {
-  const seedKeys = seedLine
-    .split(':')
-    .slice(1)
-    .join(':')
-    .trim()
-    .split(',')
-    .map((key) => key.trim())
-    .filter(Boolean);
   if (same(sorted(seedKeys), sorted(tsKeys))) {
     ok('seed/seed.sql のキー一覧が SFX_KEYS と一致', `${seedKeys.length} キー`);
   } else {
