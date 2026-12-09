@@ -1941,11 +1941,11 @@ TOPIC_SWITCH_TERMS: tuple[str, ...] = (
     "ところで",
 )
 TOPIC_SWITCH_PER_HOUR_MAX = 8
-# 行間（無言）の上限。generate.py の `GAP_SEC_MAX` と同じ 8 秒
+# 行間（無言）の上限。generate.py の `GAP_SEC_MAX` と同じ 30 秒
 # （`lay_out_timeline()` が役割ごとに配る間の上限。実測 10:00 枠は 39 行が約 94 秒
-# 間隔で 1 時間の半分以上が無音だった。旧既定の 30 秒では「放送が止まった」帯を
-# 見逃すため、役割配分に合わせて 8 秒へ下げた）。
-LINE_GAP_WARN_SEC = 8.0
+# 間隔で 1 時間の半分以上が無音だった。2026-12 のプロンプト改訂でセリフ同士の
+# 間隔は 15〜25 秒になり、35〜40 秒を超える間延びだけを拾う）。
+LINE_GAP_WARN_SEC = 30.0
 # これ以上の無言は環境音では持たない（ショートエピソードを入れる）。
 # 20〜120 秒は generate.py が隙間へ店内の気配（role: ambience）を置いて埋める。
 SHORT_EPISODE_GAP_SEC = 120.0

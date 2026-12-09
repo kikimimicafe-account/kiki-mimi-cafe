@@ -184,19 +184,19 @@ COVERAGE_MIN_RATIO = 0.08
 # 10 個作っていたためで、体感は「会話が途切れる」。行数ではなく
 # 「平均して何秒に 1 行か」で密度を決め、間の上限を切って連続させる。
 #
-# 2026-12-06 の試聴で「行間が平均 5 秒（60 分枠 360〜480 行）だと少し間延び
-# する」との指摘を受け、**平均 3 秒の間**を狙う密度へ上げた（60 分枠で
-# 600〜679 行）。間の長さは行数だけで決まる（lay_out_timeline が枠いっぱいに
-# 均等配分する）ため、1 行を長くするのではなく行数側で詰める。1 行は
-# 18〜38 文字（発話 3〜6 秒）。長くしすぎると相槌のテンポが消える。
+# 2026-12 のプロンプト改訂（`seed/update_base_prompt.sql`）で、セリフ同士の
+# 間隔は 15〜25 秒（60 分枠で 144〜240 行）と決めた。2026-12-06〜07 の試聴では
+# 3 秒の間（600〜679 行）まで詰めていたが、密になりすぎて「隣の席の静かな会話」
+# より「ずっと喋っている台本」に聞こえたため、プロンプト側の指定へ戻した。
+# 間の長さは行数だけで決まる（lay_out_timeline が枠いっぱいに配分する）ため、
+# 1 行を長くするのではなく行数側で調整する。1 行は 18〜38 文字（発話 3〜6 秒）。
 LINE_CHARS_MIN = 18
 LINE_CHARS_MAX = 38
 LINE_CHARS_TYPICAL = (LINE_CHARS_MIN + LINE_CHARS_MAX) // 2  # 28 文字（間の見積もりの基準）
-# 目標にする行間（平均）。実測の短い行（発話 2.4〜2.7 秒）+ 3 秒 ≒ 5.3〜6 秒/行
-LINE_GAP_TARGET_SEC = 3.0
-# 生成された t は「だいたいこの辺」で、実際には 1 秒前後の間隔も混ざる。
-# 試聴で「普通〜食い気味」と感じたため、並べ直しでは 2.6 秒を下限にする
-# （枠に収まらないときだけ平均 3 秒へ寄せる）。
+# 目標にする行間（平均）。発話 4 秒前後 + 16 秒 ≒ 20 秒/行（間隔 15〜25 秒の中央）
+LINE_GAP_TARGET_SEC = 16.0
+# 生成された t は「だいたいこの辺」で、実際には短い間隔も混ざる。
+# 枠に収まらない（行が多すぎる）ときだけ、並べ直しでここまで詰める。
 LINE_GAP_MIN_SEC = 2.6
 # --- 間の「配り方」（2026-12 の試聴レビュー） -------------------------------
 # 実測（meta_live / meta-13 / meta_0800 の 568〜656 行）は、間の中央値が
@@ -204,15 +204,17 @@ LINE_GAP_MIN_SEC = 2.6
 # ほぼ全部が同じ秒数で、機械的なリズムに聞こえる。平均（LINE_GAP_TARGET_SEC）は
 # 変えずに、役割で配る（相槌は詰める・考え込みは伸ばす）ことで呼吸を作る。
 # 値は「発話が終わってから次の発話が始まるまで」の秒数（無音の長さ）。
-GAP_SEC_BACKCHANNEL = (1.2, 1.6)  # 「うん」「たしかに」などの短い返し
-GAP_SEC_NORMAL = (2.6, 3.2)  # 普通の受け答え
-GAP_SEC_THINKING = (3.6, 4.8)  # 考え込んでから／言い直し・ブレス
-GAP_SEC_TOPIC_SWITCH = (3.2, 4.0)  # 「そういえば」など話題の切り替え
-GAP_SEC_SAME_SPEAKER = 1.8  # 同じ人の続き（独り言は詰める）
-GAP_SEC_PHONE = (4.0, 6.0)  # 電話の相手が話している想定（相手の声は無い）
-GAP_SEC_PAUSE_EDGE = (1.6, 2.4)  # 「……」だけの行の前後（無音を二重に積まない）
-GAP_JITTER_SEC = 0.3  # 役割が同じでも毎回同じ秒数にしない（±0.3 秒）
-GAP_SEC_MAX = 8.0  # これ以上の間は「放送が止まった」に聞こえる
+# 2026-12 のプロンプト改訂で間隔が 15〜25 秒になったため、役割の比率は
+# そのままに秒数だけを約 5 倍へ広げた（相槌は短く・考え込みは長く）。
+GAP_SEC_BACKCHANNEL = (6.0, 8.0)  # 「うん」「たしかに」などの短い返し
+GAP_SEC_NORMAL = (13.0, 16.0)  # 普通の受け答え
+GAP_SEC_THINKING = (18.0, 24.0)  # 考え込んでから／言い直し・ブレス
+GAP_SEC_TOPIC_SWITCH = (16.0, 20.0)  # 「そういえば」など話題の切り替え
+GAP_SEC_SAME_SPEAKER = 9.0  # 同じ人の続き（独り言は詰める）
+GAP_SEC_PHONE = (20.0, 30.0)  # 電話の相手が話している想定（相手の声は無い）
+GAP_SEC_PAUSE_EDGE = (8.0, 12.0)  # 「……」だけの行の前後（無音を二重に積まない）
+GAP_JITTER_SEC = 1.2  # 役割が同じでも毎回同じ秒数にしない（±1.2 秒）
+GAP_SEC_MAX = 30.0  # これ以上の間は「放送が止まった」に聞こえる
 GAP_BACKCHANNEL_CHARS_MAX = 12  # これより長い行は相槌とみなさない
 # 間のばらつきがこれ未満なら「一定すぎる」と警告する（実測 0.05〜0.21 が該当）
 GAP_STDEV_WARN_SEC = 0.25
@@ -261,11 +263,12 @@ TOPIC_SWITCH_PREFIXES = (
     "ちなみに",
     "それはそうと",
 )
-# 2026-12-07 の試聴で「声と声の間が 7 秒近くある」との指摘。実測の 1 行は
-# 28 文字より短く（発話 2.4〜2.7 秒）、7.8 秒間隔だと無音が 5 秒を超える。
-# 間隔の上限を 6.0 秒（60 分枠で 600 行が下限）へ詰め、無音を平均 3 秒前後に保つ。
-LINE_INTERVAL_MAX_SEC = 6.0  # これより疎だと無言が目立つ（60 分枠で 600 行が下限）
-LINE_INTERVAL_MIN_SEC = 5.3  # これより密だと息継ぎが消える（60 分枠で 679 行が上限）
+# セリフ同士の間隔（発話開始から次の発話開始まで）。プロンプトの「15〜25 秒
+# 前後」に合わせ、60 分枠で 144〜240 行を確保する（1 行 18〜38 文字＝発話
+# 3〜6 秒＋平均 16 秒の無言）。下限を割った枠は lay_out_timeline() が間を
+# 広げ、上限を超えた枠は詰める。
+LINE_INTERVAL_MAX_SEC = 25.0  # これより疎だと間延びする（60 分枠で 144 行が下限）
+LINE_INTERVAL_MIN_SEC = 15.0  # これより密だと落ち着きが消える（60 分枠で 240 行が上限）
 # 「配信はするが、ほぼ無音」の線引き。行数が目安（`density_target` の下限）の
 # この割合を下回ったら、通知とログで「薄い」と明示する。
 # 2026-12-07 の夜間、117 行・28 行の枠が「生成完了」とだけ通知されて配信された
@@ -274,7 +277,7 @@ LINE_INTERVAL_MIN_SEC = 5.3  # これより密だと息継ぎが消える（60 �
 THIN_SCRIPT_RATIO = 0.5
 # 1 つの会話に同時に居る人数の上限（UI の「隣のテーブル」も 4 名まで）
 MAX_PRESENT = 4
-# これを超える無言は「詰め直す」うえで警告する（60 分枠で 600 行なら 1 行 6.0 秒）
+# これを超える無言は「詰め直す」うえで警告する（プロンプトも 35〜40 秒以上の間延びを禁じる）
 LONG_GAP_WARN_SEC = 30.0
 # 枠の終わりがこれより長く無音だと「最後が途切れて聞こえる」
 TAIL_SILENCE_WARN_SEC = 60.0
@@ -1231,10 +1234,12 @@ SYSTEM_HINTS = "出力は JSON オブジェクト1つだけ。前後に説明文
 def density_target(duration: float) -> tuple[int, int]:
     """枠の長さから、確保したい行数（下限・上限）を出す。
 
-    「何秒に 1 行か」から逆算する（60 分枠で 600〜679 行）。
+    「何秒に 1 行か」から逆算する（60 分枠で 144〜240 行）。
     以前は 1.3 行/分（60 分で 78 行）だったが、実測では 133 行でも
     「11 行喋って 4〜5 分黙る」山になり、体感は無言の連続だった。
-    行数がそのまま会話の密度になるので、行ではなく秒で指定する。
+    行数がそのまま会話の密度になるので、行ではなく秒で指定する
+    （2026-12 のプロンプト改訂で間隔は 15〜25 秒。6 秒/行まで詰めた時期も
+    あったが密になりすぎたため、プロンプト側の指定に戻した）。
     """
     duration = max(60.0, float(duration))
     low = max(4, int(math.ceil(duration / LINE_INTERVAL_MAX_SEC)))
@@ -1266,11 +1271,11 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
         "（長い無言は「放送が止まった」ように聞こえる）。",
         f"- 行数は必ず {low} 行以上（{high} 行程度まで）。{span / max(low, 1):.1f} 秒に 1 行の計算になる。",
         f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字（平均 {LINE_CHARS_TYPICAL} 文字・発話 3〜6 秒）。"
-        f"前の行の発話が終わってから次の行まで、平均 {LINE_GAP_TARGET_SEC:.0f} 秒"
-        f"（{LINE_GAP_MIN_SEC:.1f}〜4 秒）あける。食い気味にしない。"
-        f"長くても {LONG_GAP_WARN_SEC:.0f} 秒までにする。",
-        "- 「間」は 2〜4 秒あける（無言を何十秒も置かない）。長い間は効果音か"
-        "「……」だけの行で作り、その範囲に 3 回までにする"
+        f"セリフ同士の間隔は {LINE_INTERVAL_MIN_SEC:.0f}〜{LINE_INTERVAL_MAX_SEC:.0f} 秒前後"
+        f"（無言は平均 {LINE_GAP_TARGET_SEC:.0f} 秒）あける。食い気味にしない。",
+        f"- 長くても {LONG_GAP_WARN_SEC:.0f} 秒までにする"
+        "（35〜40 秒以上空くような間延びを作らない）。",
+        "- 「間」は「……」だけの行（2 行まで）か効果音で作り、その範囲に 3 回までにする"
         "（同じ台詞や挨拶の言い直しで間を埋めない）。",
         f"- 最初の行は {start + lead:.0f} 秒前後、最後の行は {end - tail:.0f}〜{end:.0f} 秒に置く"
         "（終わりまで喋っている状態にする）。",
@@ -1624,7 +1629,7 @@ def generate_raw_meta(
                 + "\n\n【この範囲の行数が不足】\n"
                 + f"- 前回は {count} 行でした。{floor} 行以上（{_ceiling} 行程度まで）に増やす。\n"
                 + f"- t は {start:.0f}〜{end:.0f} 秒の範囲に置き、cast / attributes は変えない。\n"
-                + "- 数分の無言を作らない（間は 2〜4 秒）。\n"
+                + f"- 数分の無言を作らない（間隔は {LINE_INTERVAL_MIN_SEC:.0f}〜{LINE_INTERVAL_MAX_SEC:.0f} 秒前後）。\n"
                 + "- 増やすのは新しい行（小さな出来事を挟む・別の話題へ移る・相手に問いかける）。\n"
                 + "- 同じ台詞や別れの挨拶を言い直して行数を増やさない。\n"
                 + "- 「……」だけの行は 3 行まで（記号で行数を作らない）。\n"
@@ -1920,7 +1925,7 @@ def eavesdrop_hint() -> str:
             "- 途中から聴いても、席を立って戻っても、置いていかれる感覚がない。"
             "前の話題を知らなくても分かる、その場かぎりの日常の話にする。",
             "- 聞き手が「意識を向ければ会話、逸らせば生活音」を行き来できるよう、"
-            "声を張らず、間を 3 秒前後に保つ。",
+            f"声を張らず、セリフ同士の間隔を {LINE_INTERVAL_MIN_SEC:.0f}〜{LINE_INTERVAL_MAX_SEC:.0f} 秒前後に保つ。",
             "- 話題は時間帯・人物・切り口で散らす。同じ話題の蒸し返しをしない。"
             "（例: 本 → 買ったきっかけ／積読／失敗談／相手とのズレ）",
         ]
@@ -2359,7 +2364,7 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
         )
 
     # 行間（無言）が長すぎないか（「喋る→数分黙る」の山）。
-    # 役割配分の上限が `GAP_SEC_MAX`（8 秒）なので、そこを超えたら行数不足として警告する。
+    # 役割配分の上限が `GAP_SEC_MAX`（30 秒）なので、そこを超えたら行数不足として警告する。
     gaps = long_gap_findings(lines, GAP_SEC_MAX, limit=99)
     if gaps:
         first = gaps[0]
@@ -2432,7 +2437,7 @@ def cast_prompt_lines(config: dict) -> list[str]:
         if not isinstance(member, dict) or not member.get("id"):
             continue
         lines.append(
-            "- speaker_id: {id} / 性別: {gender} / 年齢層: {age} / 属性の例: {attribute} / 人物像: {persona}".format(
+            "- speaker_id: {id} / 性別: {gender} / 年齢層: {age} / 属性の例（雰囲気＋性別）: {attribute} / 人物像: {persona}".format(
                 id=member.get("id"),
                 gender=member.get("gender") or "",
                 age=member.get("ageGroup") or "",
@@ -2515,9 +2520,9 @@ def template_duplicates(prompt: str) -> set[str]:
 def align_span_numbers(prompt: str, span_sec: float) -> str:
     """テンプレートに直書きされた 60 分前提の数字を、実際の尺に合わせる。
 
-    新テンプレートは「0〜3600 の絶対秒」「全体で 600 行前後」を本文に持つため、
-    15〜20 分のデバッグ枠でも 60 分ぶんの物量を要求してしまう。モデルは尺を
-    埋めようとして 1 人の独白へ流れるので、**行数の目標は尺から逆算**する。
+    テンプレートに「0〜3600 の絶対秒」「全体で 600 行前後」と直書きされていても、
+    15〜20 分のデバッグ枠で 60 分ぶんの物量を要求しないよう、**行数の目標は
+    尺から逆算**する（現行テンプレートは `{duration_sec}` を使うため置換は不要）。
     """
     span = float(span_sec or 0.0)
     span_int = int(round(span))
@@ -2527,6 +2532,7 @@ def align_span_numbers(prompt: str, span_sec: float) -> str:
     out = prompt.replace("0〜3600 の絶対秒", f"0〜{span_int} の絶対秒")
     out = out.replace("（0〜3600）", f"（0〜{span_int}）")
     out = out.replace("0〜3600 目安", f"0〜{span_int} 目安")
+    out = out.replace("目安・最大3600", f"目安・最大{span_int}")
     out = out.replace('"durationSec": 3600', f'"durationSec": {span_int}')
     out = out.replace(
         "全体で600行前後（600〜679行）を目標に",
@@ -3272,7 +3278,7 @@ def gap_plan_for_pair(
     target = low if high <= low else low + (high - low) * unit
     if high <= low:
         target += (unit - 0.5) * 2.0 * GAP_JITTER_SEC
-    return round(max(RETIME_MIN_GAP_SEC, target), 3), floor, max(GAP_SEC_MAX, high * 1.6)
+    return round(max(RETIME_MIN_GAP_SEC, target), 3), floor, GAP_SEC_MAX
 
 
 def gap_target_for_pair(
@@ -3347,7 +3353,7 @@ def lay_out_timeline(
 
     モデルは「11 行喋って 277 秒黙る」山を作る（実測 2026-12-07T06:00 は 1 時間に
     9 個）。ここでは発話長を推定して全行を枠へ並べ直し、**行間の無音を役割ごとの
-    上限（`GAP_SEC_MAX` = 8 秒。行数が足りない枠だけは平均まで広がる）に収める**。
+    上限（`GAP_SEC_MAX` = 30 秒。行数が足りない枠だけは平均まで広がる）に収める**。
     余った時間は**間の重み（`gap_plan_for_pair`）に比例して**配り、足りなければ
     詰める。以前は均等に配っていたため、中央値 3.1〜4.1 秒に対して標準偏差
     0.05〜0.21 秒（＝ほぼ全部同じ秒数）になり、機械的なリズムに聞こえていた。
@@ -3378,7 +3384,7 @@ def lay_out_timeline(
         # 長い行が多くて枠に収まらないときは、下限も平均まで下げる（重なりは作らない）
         budget_floor = max(RETIME_MIN_GAP_SEC, min(LINE_GAP_MIN_SEC, average))
         floors = [max(RETIME_MIN_GAP_SEC, min(plan[1], budget_floor)) for plan in plans]
-        # 上限は役割の上限（8 秒）。行数が足りず 1 か所に 8 秒超を置くしかない枠だけ
+        # 上限は役割の上限（30 秒）。行数が足りず 1 か所に 30 秒超を置くしかない枠だけ
         # 平均まで広げる（そこは `gap_long` / `long_gap` の警告で「行数を増やす」と返す）。
         caps = [max(average, plan[2]) for plan in plans]
         # 1) 枠いっぱいに使うよう、まず比率を合わせる（山が残っていても総量は枠に合わせる）
@@ -3790,7 +3796,8 @@ def build_short_episode_prompt(
         + ", ".join(speakers)
         + "。`lines[].present` は全行この 2 人（人数は変えない）。",
         f"- 行数は {low}〜{high} 行。t は**この範囲の先頭からの相対秒**（0〜{span:.0f}）で書く。",
-        f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字（発話 3〜6 秒）。行間は 2〜5 秒。",
+        f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字（発話 3〜6 秒）。"
+        f"間隔は {LINE_INTERVAL_MIN_SEC:.0f}〜{LINE_INTERVAL_MAX_SEC:.0f} 秒前後。",
         f"- 最初の行は {min(6.0, span * 0.05):.0f} 秒あたり、最後の行は "
         f"{max(10.0, span * 0.10):.0f} 秒あたりまでに置く（末尾は退店の音に空ける）。",
         "- 入退店の効果音と店内の気配はこちらで置くので、**se には入れない**"
@@ -4952,8 +4959,9 @@ def is_thin_script(count: object, duration: float) -> bool:
     """行数が目安（`density_target` の下限）の `THIN_SCRIPT_RATIO` 未満か。
 
     「ほぼ無音の枠」を通知・ログで明示するための判定（配信は止めない）。
-    60 分枠なら目安 600 行・しきい値 300 行。2026-12-07 の夜間に配信された
-    117 行・28 行の枠を拾う。件数が読めないときは False（誤検知しない）。
+    60 分枠なら目安 144 行・しきい値 72 行。2026-12-07 の夜間に配信された
+    117 行・28 行のうち、今の目安では 28 行が該当する。
+    件数が読めないときは False（誤検知しない）。
     """
     try:
         lines = int(count)  # type: ignore[arg-type]
@@ -5690,9 +5698,16 @@ def resolve_meta(
             best_valid = (meta, count, est_coverage)
         if is_meta_dense(count, est_coverage, min_lines):
             return meta, generated_source, topic_window
+        short_by: list[str] = []
+        if count < min_lines:
+            short_by.append(f"lines={count}/{min_lines}")
+        if est_coverage < COVERAGE_MIN_RATIO:
+            short_by.append(
+                f"est_coverage={est_coverage * 100:.1f}%"
+                f" < {COVERAGE_MIN_RATIO * 100:.0f}%"
+            )
         print(
-            f"[WARN] 会話量が不足しています lines={count}/{min_lines}"
-            f" est_coverage={est_coverage * 100:.1f}% < {COVERAGE_MIN_RATIO * 100:.0f}%"
+            f"[WARN] 会話量が不足しています {' / '.join(short_by)}"
             f"（{attempt}/{attempts} 回目）"
         )
         dense_hint = (
@@ -5700,7 +5715,8 @@ def resolve_meta(
             f"- 前回は {count} 行・推定 {est_coverage * 100:.1f}% でした。"
             f"{min_lines} 行以上に増やすこと。\n"
             f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字。相槌・ため息・独り言・情景のつぶやきも 1 行として数える。\n"
-            f"- 行と行の間は 0.5〜4 秒。{LONG_GAP_WARN_SEC:.0f} 秒を超える無言を作らない"
+            f"- セリフ同士の間隔は {LINE_INTERVAL_MIN_SEC:.0f}〜{LINE_INTERVAL_MAX_SEC:.0f} 秒前後。"
+            f"{LONG_GAP_WARN_SEC:.0f} 秒を超える無言を作らない"
             "（数分の無言は「放送が止まった」ように聞こえる）。\n"
             "- 増やすのは新しい行（小さな出来事を挟む・別の話題へ移る・相手に問いかける）。"
             "同じ台詞や別れの挨拶を言い直して行数を増やさない。\n"

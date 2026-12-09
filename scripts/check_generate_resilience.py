@@ -112,8 +112,8 @@ def main() -> int:
 
     # 15 分あたりの下限（60 分枠の 1/4 が「ほぼ無音」にならない）
     low, high = generate.density_target(900)
-    check("chunk floor", low, 150)
-    check("chunk ceiling", high, 170)
+    check("chunk floor", low, 36)
+    check("chunk ceiling", high, 60)
 
     # 行数が足りない範囲だけを再生成する（全体を作り直さない）
     original_call = generate.call_gemini
@@ -545,11 +545,11 @@ def main() -> int:
     ):
         check(f"quota_kind → {expected}", generate.quota_kind(detail), expected)
 
-    # 「ほぼ無音の枠」の判定（60 分枠の目安は 600 行、しきい値は 300 行）
+    # 「ほぼ無音の枠」の判定（60 分枠の目安は 144 行、しきい値は 72 行）
     check("thin 28 lines", generate.is_thin_script(28, 3600), True)
-    check("thin 117 lines", generate.is_thin_script(117, 3600), True)
-    check("thin 299 lines", generate.is_thin_script(299, 3600), True)
-    check("thin 346 lines", generate.is_thin_script(346, 3600), False)
+    check("thin 60 lines", generate.is_thin_script(60, 3600), True)
+    check("thin 72 lines", generate.is_thin_script(72, 3600), False)
+    check("thin 117 lines", generate.is_thin_script(117, 3600), False)
     check("thin 600 lines", generate.is_thin_script(600, 3600), False)
     check("thin unknown count", generate.is_thin_script(None, 3600), False)
     check("thin zero duration", generate.is_thin_script(28, 0), False)

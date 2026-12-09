@@ -944,13 +944,13 @@ check(
     long_gap_findings([{"t": index * 6.0, "text": "静かですね。"} for index in range(600)]),
     [],
 )
-# 上限は `GAP_SEC_MAX`（8 秒）に合わせてある（旧既定の 30 秒では 12 秒の無言を見逃す）
+# 上限は `GAP_SEC_MAX`（30 秒）に合わせてある（セリフ同士は 15〜25 秒前後が目安）
 check(
-    "long_gap 8 秒超は拾う",
-    len(long_gap_findings([{"t": index * 12.0, "text": "静かですね。"} for index in range(60)])),
+    "long_gap 30 秒超は拾う",
+    len(long_gap_findings([{"t": index * 40.0, "text": "静かですね。"} for index in range(60)])),
     5,
 )
-check("long_gap 既定の上限", LINE_GAP_WARN_SEC, 8.0)
+check("long_gap 既定の上限", LINE_GAP_WARN_SEC, 30.0)
 
 
 # 9. TTS へ渡す文字だけが置き換わる（字幕の漢字は変えない）
