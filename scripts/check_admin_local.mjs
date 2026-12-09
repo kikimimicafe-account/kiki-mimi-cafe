@@ -21,6 +21,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -46,6 +47,30 @@ function check(label, ok, detail) {
 }
 const eq = (label, actual, expected) =>
   check(label, actual === expected, `actual=${JSON.stringify(actual)} expected=${JSON.stringify(expected)}`);
+
+/** 子プロセス（admin_local.mjs 本体）を最後まで走らせる。
+ * ここで spawnSync を使うと親のイベントループが止まり、同じプロセスで立てている
+ * テスト用サーバーが子の問い合わせに応答できなくなる（＝二重起動の判定が狂う）。 */
+function runChild(args) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, args, { cwd: ROOT });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    const timer = setTimeout(() => child.kill(), 30000);
+    child.on('close', (status) => {
+      clearTimeout(timer);
+      resolve({ status, stdout, stderr });
+    });
+  });
+}
 
 /* --- 1. 判定ヘルパー --- */
 eq('Host: 127.0.0.1:8789 → 127.0.0.1', hostnameOf('127.0.0.1:8789'), '127.0.0.1');
@@ -419,6 +444,64 @@ function requestSafe(method, targetPath, options) {
   eq('空の台本は 400', empty.status, 400);
   check('理由は missing_text', empty.body.includes('missing_text'), empty.body);
   eq('デバッグの実行は中継先へ流さない', upstreamSeen.length, 0);
+}
+
+/* --- 4h. 二重起動（前のウィンドウを閉じ忘れ）はエラーにしない --- */
+{
+  let code = '';
+  try {
+    await startAdminServer({
+      root: ROOT,
+      port: admin.port,
+      token: 'server-token',
+      upstream: `http://127.0.0.1:${upstreamPort}`,
+      log: () => {},
+    });
+  } catch (error) {
+    code = String((error && error.code) || error);
+  }
+  eq('使用中のポートは EADDRINUSE で返る', code, 'EADDRINUSE');
+
+  // 実際に起動を試みる（--open は付けない＝ブラウザは開かない）。
+  // 「既に起動しています」と言って 0 で終わること（ダブルクリックし直しても失敗に見えない）。
+  const busy = await runChild([
+    path.join(ROOT, 'scripts', 'admin_local.mjs'),
+    '--port',
+    String(admin.port),
+  ]);
+  eq('使用中のポートでも終了コードは 0', busy.status, 0);
+  check(
+    '既に起動していることを伝える（エラーにしない）',
+    /既に起動しています/.test(String(busy.stdout || '')),
+    String(busy.stderr || '')
+  );
+  check(
+    'そのまま使える URL を出す',
+    String(busy.stdout || '').includes(`http://127.0.0.1:${admin.port}/`),
+    String(busy.stdout || '')
+  );
+}
+
+/* --- 4i. ポートを掴んでいるのが別のアプリなら、URL は開かず終了コード 1 --- */
+{
+  const other = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"ok":true}');
+  });
+  await new Promise((resolve) => other.listen(0, '127.0.0.1', resolve));
+  const otherPort = other.address().port;
+  const run = await runChild([
+    path.join(ROOT, 'scripts', 'admin_local.mjs'),
+    '--port',
+    String(otherPort),
+  ]);
+  await new Promise((resolve) => other.close(resolve));
+  eq('別のアプリが使っているポートは終了コード 1', run.status, 1);
+  check(
+    '運用コンソールではないと伝える',
+    /別のアプリが使っています/.test(String(run.stdout || '')),
+    String(run.stderr || '')
+  );
 }
 
 /* --- 5. 後片付け --- */

@@ -714,6 +714,44 @@ function argValue(argv, name) {
   return argv[index + 1] || '';
 }
 
+/* 使用中のポートが「うちのコンソール」かどうか。
+ * 別のアプリが 8789 を掴んでいることもあるので、URL を開く前に確認する。 */
+async function isRunningConsole(port) {
+  try {
+    const response = await fetch(`http://${BIND_HOST}:${port}/local/status`, {
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!response.ok) return false;
+    const body = await response.json();
+    return Boolean(body && body.ok === true && 'tokenConfigured' in body);
+  } catch (error) {
+    return false;
+  }
+}
+
+/* 二重起動（前のウィンドウを閉じ忘れている）はエラーにしない。
+ * `admin.bat` をダブルクリックし直しただけで「起動できませんでした」と出ると、
+ * 動いている画面に気づけないため、使用中の URL をそのまま開いて正常終了する。
+ * ただしポートを掴んでいるのが別のアプリなら、開かずに終了コード 1 で知らせる。 */
+async function announceAlreadyRunning(port, shouldOpen) {
+  const url = `http://${BIND_HOST}:${port}/`;
+  const ours = await isRunningConsole(port);
+  console.log('');
+  if (!ours) {
+    console.log(`  ${BIND_HOST}:${port} は別のアプリが使っています（運用コンソールではありません）。`);
+    console.log(`  空いているポートで起動してください: node scripts\\admin_local.mjs --port ${port + 1}`);
+    console.log('');
+    process.exitCode = 1;
+    return;
+  }
+  console.log(`  既に起動しています（${BIND_HOST}:${port} は使用中）。`);
+  console.log(`  そのまま使えます: ${url}`);
+  console.log('  閉じるときは、起動中のウィンドウで Ctrl+C を押してください。');
+  console.log(`  別のポートで開くには: node scripts\\admin_local.mjs --port ${port + 1}`);
+  console.log('');
+  if (shouldOpen) openBrowser(url);
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const config = readLocalConfig();
@@ -724,12 +762,26 @@ async function main() {
     process.exit(1);
   }
 
-  const result = await startAdminServer({
-    port,
-    config,
-    openBrowser: argv.includes('--open'),
-    log: (line) => console.log(line),
-  });
+  console.log('');
+  console.log('  運用コンソールをローカル専用で起動します（127.0.0.1 のみ）。');
+  console.log('  終了するときは、このウィンドウで Ctrl+C を押してください。');
+
+  let result;
+  try {
+    result = await startAdminServer({
+      port,
+      config,
+      openBrowser: argv.includes('--open'),
+      log: (line) => console.log(line),
+    });
+  } catch (error) {
+    if (error && error.code === 'EADDRINUSE') {
+      // 起動中の画面を使う（終了コードは 0。二重起動を失敗にしない）。
+      await announceAlreadyRunning(port, argv.includes('--open'));
+      return;
+    }
+    throw error;
+  }
 
   console.log('');
   console.log('  運用コンソール（ローカル専用 / 127.0.0.1 のみ）');

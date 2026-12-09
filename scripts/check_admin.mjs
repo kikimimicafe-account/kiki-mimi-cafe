@@ -464,6 +464,15 @@ check(
     /path\.join\(root, 'tools', 'admin', 'admin\.js'\)/.test(local)
 );
 check('admin.bat が scripts\\admin_local.mjs を起動する', /node scripts\\admin_local\.mjs --open/.test(bat));
+check(
+  'admin.bat は ASCII だけで書く（chcp と日本語行を混ぜると cmd が行を見失う）',
+  /^[\x09\x0a\x0d\x20-\x7e]*$/.test(bat),
+  '日本語（UTF-8）が混ざっています'
+);
+check(
+  '二重起動はエラーにせず、起動中の URL を開く',
+  /error\.code === 'EADDRINUSE'/.test(local) && /既に起動しています/.test(local)
+);
 
 if (failed) {
   console.error(`\n${failed} 件の NG`);
