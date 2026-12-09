@@ -276,6 +276,11 @@ LINE_INTERVAL_MIN_SEC = 15.0  # これより密だと落ち着きが消える（
 # （推定 coverage 2〜20%。聞こえ方はほぼ無音）。無音よりは薄い台本を優先する
 # 設計（D1 の 11:00 失敗対策）は変えず、気づけるようにだけする。
 THIN_SCRIPT_RATIO = 0.5
+# 「詰まりすぎ（＝出力トークンの浪費）」の線引き。行数が目安（`density_target` の
+# 上限）のこの割合を超えたらログで知らせる。2026-12-09T19:00 の枠は旧 base_prompt の
+# まま 616 行（5〜7 秒間隔）で生成され、目標 144〜240 行の 2.5〜4 倍の出力トークンを
+# 使っていた（配信も「隣の席の会話」より速舌になる）。生成は止めない。
+DENSE_SCRIPT_RATIO = 1.25
 # 1 つの会話に同時に居る人数の上限（UI の「隣のテーブル」も 4 名まで）
 MAX_PRESENT = 4
 # これを超える無言は「詰め直す」うえで警告する（プロンプトも 35〜40 秒以上の間延びを禁じる）
@@ -299,6 +304,44 @@ EPISODE_SHORT_MAX_SEC = 360.0
 EPISODE_SHORT_SHARE = 0.18  # 枠のうちショートが占める割合（60 分で 5 分 × 2 本ほど）
 EPISODE_MAJOR_MAX_SEC = CHUNK_MINUTES * 60.0  # 本編 1 回の上限（15 分）
 EPISODE_MIN_DURATION = 1800.0  # これ未満は分割しない（1 回で作る）
+
+
+def generation_segment_minutes() -> float:
+    """本編 1 回の生成で受け持つ長さ（分）。`GENERATION_SEGMENT_MINUTES` で変える。
+
+    枠を細かく分けるほど Gemini の呼び出し回数が増える（＝入力トークンと
+    1 日あたりのリクエスト数 = RPD を食う）。無料枠（lite で 500 回/日）に
+    余裕を持たせたいときは 30 分へ広げる。60 分枠の本編は 4 回 → 2 回になる。
+
+    既定は 15 分（品質優先）。10 分未満・45 分超は受け付けない
+    （短すぎると呼び出しが増え、長すぎると「喋る→数分黙る」の山が戻る）。
+    """
+    value = to_float(env("GENERATION_SEGMENT_MINUTES"), CHUNK_MINUTES)
+    if value < 10.0 or value > 45.0:
+        print(
+            f"[WARN] GENERATION_SEGMENT_MINUTES={value:g} は範囲外です"
+            f"（10〜45 分）。{CHUNK_MINUTES:g} 分で続けます"
+        )
+        return CHUNK_MINUTES
+    return value
+
+
+def generation_short_count(explicit: int | None = None) -> int | None:
+    """枠に差し込むショートエピソードの本数（`None` は尺から自動＝60 分で 2 本）。
+
+    `--short-episodes`（CLI）が最優先。無ければ `GENERATION_SHORTS`（0 で無し）。
+    ショートは 1 本につき Gemini 1 回なので、減らすとそのぶん呼び出しが減る。
+    """
+    if explicit is not None:
+        return max(0, int(explicit))
+    raw = env("GENERATION_SHORTS").strip()
+    if not raw:
+        return None
+    try:
+        return max(0, int(float(raw)))
+    except ValueError:
+        print(f"[WARN] GENERATION_SHORTS={raw!r} は数値ではありません（自動に戻します）")
+        return None
 
 # --- 台本の構成（逆算）と効果音の役割 -------------------------------------
 # 退場の合図になる効果音。これを置いたあとに新しい話題を足させない
@@ -1285,7 +1328,8 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
         f"- lines[].t と se[].t は枠の先頭からの絶対秒。t は {start:.0f}〜{end:.0f} 秒に置く。",
         "- 会話はずっと続いているように置く。数分の無言を作らない"
         "（長い無言は「放送が止まった」ように聞こえる）。",
-        f"- 行数は必ず {low} 行以上（{high} 行程度まで）。{span / max(low, 1):.1f} 秒に 1 行の計算になる。",
+        f"- 行数は {low}〜{high} 行（{low} 行を下回ると無音が増え、{high} 行を超えると"
+        f"{LINE_INTERVAL_MIN_SEC:.0f} 秒より密になる）。{span / max(low, 1):.1f} 秒に 1 行が目安。",
         f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字（平均 {LINE_CHARS_TYPICAL} 文字・発話 3〜6 秒）。"
         f"セリフ同士の間隔は {LINE_INTERVAL_MIN_SEC:.0f}〜{LINE_INTERVAL_MAX_SEC:.0f} 秒前後"
         f"（無言は平均 {LINE_GAP_TARGET_SEC:.0f} 秒）あける。食い気味にしない。",
@@ -1351,9 +1395,10 @@ def episode_plan(
     digest = hashlib.sha256(f"episode:{seed}:{int(span)}".encode("utf-8")).hexdigest()
     rng = random.Random(int(digest[:12], 16))
 
+    explicit_shorts = generation_short_count(short_count)
     want = (
-        int(short_count)
-        if short_count is not None
+        int(explicit_shorts)
+        if explicit_shorts is not None
         else max(1, int(round(span * EPISODE_SHORT_SHARE / EPISODE_SHORT_SEC)))
     )
     want = max(0, want)
@@ -1363,7 +1408,9 @@ def episode_plan(
     short_len = min(short_len, max(EPISODE_SHORT_MIN_SEC, span * 0.35 / max(want, 1)))
 
     major_total = span - want * short_len
-    major_count = max(1, int(math.ceil(major_total / EPISODE_MAJOR_MAX_SEC)))
+    # 1 回の生成で受け持つ長さ（既定 15 分。`GENERATION_SEGMENT_MINUTES` で広げられる）
+    major_max_sec = generation_segment_minutes() * 60.0
+    major_count = max(1, int(math.ceil(major_total / major_max_sec)))
     major_len = major_total / major_count
 
     # ショートを差し込む「本編の間」をランダムに選ぶ（端＝先頭・最後には置かない）
@@ -1639,6 +1686,15 @@ def generate_raw_meta(
         # 全体を作り直す前に、その範囲だけ 1 回だけ増やし直す（Gemini 呼び出しを節約）。
         floor, _ceiling = density_target(end - start)
         count = len([item for item in (raw.get("lines") or []) if isinstance(item, dict)])
+        if count > _ceiling:
+            # 詰まりすぎ＝出力トークンの浪費（目安の 1.25 倍超）。作り直しはしない
+            # （行を削ると話が飛ぶ）。D1 の base_prompt が旧版のまま／プロンプトの
+            # 行数指定が効いていない疑いをログに残す。
+            print(
+                f"[WARN] gemini {label} lines={count} は目安の上限 {_ceiling} を超過"
+                f"（{LINE_INTERVAL_MIN_SEC:.0f}〜{LINE_INTERVAL_MAX_SEC:.0f} 秒間隔より密。"
+                "base_prompt の行数指定を確認）"
+            )
         if count < floor:
             retry_prompt = (
                 part_prompt
@@ -2587,6 +2643,15 @@ def build_prompt(
     base = (base if custom_base else prompt_config.get("basePrompt") or "").strip()
     if not base:
         raise GenerateError("missing_config", "base_prompt が D1 にありません")
+    if not custom_base and not template_mode_prompt(base):
+        # 旧 base_prompt のまま動かすと、行数・間隔・話題・属性の指定がコード側の
+        # 追記と食い違い、狙いの密度（144〜240 行 / 15〜25 秒間隔）にならない。
+        # 2026-12-09T19:00 は旧プロンプトのまま 616 行（5〜7 秒間隔）で生成された。
+        print(
+            "[WARN] base_prompt が旧テンプレートです（{cast_blocks} などの差し込み口なし）。"
+            "seed/update_base_prompt.sql を D1 へ適用してください"
+            "（行数・間隔・話題の指定が効かず、出力トークンが増えます）"
+        )
 
     theme = str(prompt_config.get("theme") or "").strip()
     brief = str(prompt_config.get("brief") or "").strip()
@@ -4626,6 +4691,14 @@ def proofread_meta(
             suspects.append(f"- i={index}: " + ", ".join(kinds))
     if not suspects:
         return meta, 0
+    if gemini_quota_tight():
+        # 枠が枯れかけているときは、誤字の校正より「本編の生成」を優先する
+        # （校正は 1 回で済むが、枯れると次の枠そのものが作れなくなる）。
+        print(
+            f"[WARN] proofread=skip（Gemini の枠が残り少ない。対象 {len(suspects)} 行は"
+            "そのまま配信し、PROOFREAD_MODE は次回以降に回します）"
+        )
+        return meta, 0
 
     payload = {"lines": [{"i": index, "text": line.get("text")} for index, line in enumerate(lines)]}
     prompt = (
@@ -4991,6 +5064,26 @@ def is_thin_script(count: object, duration: float) -> bool:
         return False
     floor, _ceiling = density_target(span)
     return lines < floor * THIN_SCRIPT_RATIO
+
+
+def is_script_too_dense(count: object, duration: float) -> bool:
+    """行数が目安（`density_target` の上限）の `DENSE_SCRIPT_RATIO` 倍を超えたか。
+
+    「詰まりすぎ」は 2 つの意味で損をする:
+      - 出力トークン（= 費用の 8 割）を目安の 2〜4 倍使う
+      - 5〜7 秒間隔になり、「隣の席の会話」ではなく速舌に聞こえる
+    プロンプト側で 15〜25 秒間隔を指定しているので、超えたら**ログで知らせる**
+    （生成は止めない。行を機械的に削ると話が飛ぶ）。件数が読めないときは False。
+    """
+    try:
+        lines = int(count)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    span = to_float(duration, 0.0)
+    if lines <= 0 or span <= 0:
+        return False
+    _floor, ceiling = density_target(span)
+    return lines > ceiling * DENSE_SCRIPT_RATIO
 
 
 def is_better_candidate(
@@ -5713,6 +5806,14 @@ def resolve_meta(
         lines = list(meta.get("lines") or [])
         count = len(lines)
         est_coverage = estimate_speech_sec(lines, voices) / max(1.0, duration)
+        if is_script_too_dense(count, duration):
+            # 生成は止めない（行を削ると話が飛ぶ）。次回のプロンプト／D1 の
+            # base_prompt を直すための手がかりとして行数だけ残す。
+            _floor, _ceiling = density_target(duration)
+            print(
+                f"[WARN] stage=density lines={count} は目安 {_floor}〜{_ceiling} 行を超過"
+                "（出力トークンの浪費・速舌。base_prompt の間隔指定を確認）"
+            )
         if is_better_candidate(best_valid, count, est_coverage):
             best_valid = (meta, count, est_coverage)
         if is_meta_dense(count, est_coverage, min_lines):

@@ -34,8 +34,10 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-/** 60 分枠で確保したい行数の下限（`generate.py` の `density_target()` と同じ式） */
-const THIN_LINES_60MIN = Math.max(4, Math.ceil(3600 / 30));
+/** 60 分枠で確保したい行数の目安（`generate.py` の `density_target()` と同じ式。
+ *  3600 / LINE_INTERVAL_MAX_SEC(25) = 144 行 〜 3600 / LINE_INTERVAL_MIN_SEC(15) = 240 行） */
+const LINES_60MIN_FLOOR = Math.max(4, Math.ceil(3600 / 25));
+const LINES_60MIN_CEILING = Math.max(LINES_60MIN_FLOOR + 10, Math.round(3600 / 15));
 
 const HELP = `使い方: node scripts/ai_usage_report.mjs [--limit N] [--local] [--json]
 
@@ -90,6 +92,15 @@ function buildSql(limit) {
     `SELECT 'errors' AS part, error_code AS error_code, COUNT(*) AS slots` +
       ` FROM broadcast_logs WHERE error_code IS NOT NULL AND error_code <> ''` +
       ` GROUP BY error_code ORDER BY slots DESC`,
+    // 行数 = 出力トークンの量。目安（60 分枠で 144〜240 行）から外れた枠を数える。
+    // 1 時間の枠だけを対象にする（デバッグの短い枠・復元で混ざらないように）。
+    `SELECT 'density' AS part, COUNT(*) AS slots,` +
+      ` CAST(ROUND(AVG(s.line_count)) AS INTEGER) AS avg_lines,` +
+      ` MIN(s.line_count) AS min_lines, MAX(s.line_count) AS max_lines,` +
+      ` SUM(CASE WHEN s.line_count > ${LINES_60MIN_CEILING} THEN 1 ELSE 0 END) AS too_dense,` +
+      ` SUM(CASE WHEN s.line_count < ${LINES_60MIN_FLOOR} THEN 1 ELSE 0 END) AS too_thin` +
+      ` FROM broadcast_logs b JOIN slot_scripts s ON s.slot = b.slot` +
+      ` WHERE s.line_count IS NOT NULL AND s.line_count > 0`,
   ].join('; ');
 }
 
@@ -186,18 +197,52 @@ function printReport(groups, options) {
     for (const row of errors) console.log(`  ${pad(row.error_code, 24)} ${padStart(row.slots, 3)} 枠`);
   }
 
+  // 行数 = 出力トークンの量（Gemini の費用の 8 割）。目安から外れた枠を先に見る。
+  const density = (groups.get('density') ?? [])[0] ?? {};
+  if (Number(density.slots ?? 0) > 0) {
+    console.log(
+      `\n■ 行数（＝出力トークンの量。60 分枠の目安 ${LINES_60MIN_FLOOR}〜${LINES_60MIN_CEILING} 行）`
+    );
+    console.log(
+      `  平均 ${num(density.avg_lines)} 行（最小 ${num(density.min_lines)} / 最大 ${num(density.max_lines)}）`
+    );
+    console.log(
+      `  詰まりすぎ（${LINES_60MIN_CEILING} 行超） ${num(density.too_dense)} 枠 / ` +
+        `薄い（${LINES_60MIN_FLOOR} 行未満） ${num(density.too_thin)} 枠`
+    );
+    if (Number(density.too_dense ?? 0) > 0) {
+      console.log(
+        '  → 詰まりすぎは出力トークンの浪費（目標の 2〜4 倍）。base_prompt の「15〜25 秒間隔」と\n' +
+          '    `[WARN] stage=density` / `[WARN] gemini chunk=... lines=... 超過` を確認'
+      );
+    }
+  }
+
   // 過剰利用の目安（判断は人。ここは「見るべき枠」を絞るだけ）
   const heavy = recent.filter((row) => Number(row.attempts ?? 0) >= 3);
   const slow = recent.filter((row) => Number(row.minutes ?? 0) >= 40);
   const thin = recent.filter(
-    (row) => row.lines !== null && row.lines !== undefined && Number(row.lines) < THIN_LINES_60MIN
+    (row) => row.lines !== null && row.lines !== undefined && Number(row.lines) < LINES_60MIN_FLOOR
+  );
+  const dense = recent.filter(
+    (row) =>
+      row.lines !== null && row.lines !== undefined && Number(row.lines) > LINES_60MIN_CEILING
   );
   console.log('\n■ 目安（気になる枠）');
   const note = (label, rows, format) =>
     console.log(`  ${label}: ${rows.length ? rows.map(format).join(', ') : 'なし'}`);
   note('attempts>=3', heavy, (row) => `${row.slot}(${row.attempts})`);
   note('所要 40 分以上', slow, (row) => `${row.slot}(${row.minutes}分)`);
-  note(`行数 < ${THIN_LINES_60MIN}（60 分枠の下限）`, thin, (row) => `${row.slot}(${row.lines}行)`);
+  note(
+    `行数 < ${LINES_60MIN_FLOOR}（60 分枠の下限）`,
+    thin,
+    (row) => `${row.slot}(${row.lines}行)`
+  );
+  note(
+    `行数 > ${LINES_60MIN_CEILING}（詰まりすぎ・出力トークン増）`,
+    dense,
+    (row) => `${row.slot}(${row.lines}行)`
+  );
 }
 
 
@@ -215,11 +260,22 @@ function printGuide() {
       → 音声検査から作り直した（--retake-on-audio。本番の workflow では未使用）
     [INFO] stage=proofread fixed=12 remaining=3
       → 誤字脱字の校正パス（Gemini を +1〜2 回）
+    [WARN] stage=density lines=616 は目安 144〜240 行を超過
+      → 詰まりすぎ（出力トークンの浪費・速舌）。base_prompt の間隔指定を確認
+    [WARN] base_prompt が旧テンプレートです
+      → D1 に seed/update_base_prompt.sql が未適用（行数・話題・属性が旧仕様のまま）
     [WARN] gemini model=A → B に切り替えました
       → 503 / 429 などでモデルを切り替えた（失敗の痕跡）
   保持期間は GitHub のログ保存設定（既定 90 日）まで。恒久的に残すなら
   「枠ごとの呼び出し数を D1 に書く」変更が要ります（docs/OVERVIEW.md の
   §「Gemini の呼び出し回数（クォータ設計）」）。
+
+■ 呼び出し回数（＝無料枠の RPD）を減らす設定
+  GENERATION_SEGMENT_MINUTES=30  … 本編 4 回 → 2 回（60 分枠。入力トークンも半減）
+  GENERATION_SHORTS=1            … ショート 2 本 → 1 本（-1 回）。0 で無し
+  PROOFREAD_MODE=off             … 誤字校正を止める（-0〜1 回）
+  GEMINI_SHORT_FILL_MAX=0        … 2 分以上の隙間の埋め直しを止める（-0〜3 回）
+  既定はどれも「品質優先」。GitHub の Variables で上書きできる。
 `);
 }
 

@@ -1034,6 +1034,8 @@ npm run dev     # http://localhost:8788
 | `GEMINI_QUOTA_RATIO` | `0.75` | 1 回の実行で、そのモデルの **日次上限の何割まで**使うか。残りは安全マージン（上限を超えると自然回復しないため）。日次上限（429 `PerDay`）に当たったモデルはその実行では使わない |
 | `GEMINI_PACE_FACTOR` | `1.0` | `GEMINI_MODEL_POOL` 使用時、同じモデルへの連続呼び出しの間隔（RPM から逆算）に掛ける倍率。`0` で無効 |
 | `GEMINI_SHORT_FILL_MAX` | `3` | 無音の穴を埋める小話（入店→会話→退店）の上限。枠が苦しいときは `1`〜`2` に下げる |
+| `GENERATION_SEGMENT_MINUTES` | `15` | 本編 1 回の生成で受け持つ長さ（分・10〜45）。60 分枠は 15 分＝**本編 4 回＋ショート 2 回**、30 分＝**本編 2 回＋ショート**。30 にすると Gemini の呼び出しが 3 回減り、入力トークンもほぼ半減する（無料枠の RPD 対策）。範囲外の値は 15 に戻す |
+| `GENERATION_SHORTS` | 自動（60 分で 2 本） | ショートエピソードの本数。`1` で 1 回減、`0` で無し（1 本＝Gemini 1 回）。`--short-episodes` が優先 |
 | `PROOFREAD_MODE` | `full`（Actions の既定） | 日本語の誤字脱字チェックの強さ。`suspect`＝機械の規則で疑いのある行だけ（追加コスト 0〜1 回）／`full`＝**全行**を AI に読ませる（1 枠 +1〜2 回）／`off`＝校正しない。`--proofread-mode` でも指定可 |
 | `PROOFREAD_CHUNK_LINES` | `400` | `PROOFREAD_MODE=full` で 1 回のプロンプトに載せる行数（下限 50）。実測の枠は 568〜660 行なので既定で 2 回 |
 | `PROOFREAD_FULL_MAX_CALLS` | `2` | 1 枠で全文校正に使う呼び出しの上限。超過分は `[WARN] proofread_full=unscanned …` として未検査のまま進む |
@@ -1069,6 +1071,28 @@ GEMINI_QUOTA_RATIO=0.75
 - 本番（Actions の `GEMINI_API_KEY`）と開発（ローカルの `.env`）を **別プロジェクトのキー**にすると、試行錯誤で本番の日次枠を削りません。同じプロジェクトの 2 本目のキーでは枠が増えないため、`GEMINI_API_KEY` のカンマ区切り（`key1,key2`）は「別プロジェクトのキーを混ぜたとき」だけ意味があります。
 - 使用量は実行ごとに 1 行でログに出ます（`[INFO] gemini usage stage=script gemini-3.5-flash-lite:calls=5/375,tokens=52000 ...`）。ここを見れば、どのモデルにどれだけ使ったか＝残りの目安が分かります。
 - 枠が苦しいとき（日次上限に当たったモデルがある、または実行内の上限の 8 割に達した）は、**会話量が足りない台本の作り直しを止めて** 1 回目の台本で進めます（`--force-retry` で強制できます）。
+
+### AI 使用量の見直し（2026-12）
+
+Gemini の費用（と無料枠の消費）は **出力トークン = 台本の行数** でほぼ決まります（lite の料金は入力 $0.30 / 出力 $2.50 per 1M なので、出力 1 トークンは入力の 8 倍）。60 分枠の目安は **144〜240 行（15〜25 秒に 1 行）** です。
+
+2026-12-09 時点の本番 D1 は **平均 507 行・69 枠中 54 枠が 240 行超**（最大 856 行）でした。原因は D1 の `system_configs.base_prompt` が **旧版（1858 字・`{duration_sec}` などの差し込み口なし）のまま**で、`seed/update_base_prompt.sql` が未適用だったことです（新しい 15〜25 秒の指定が効かず、コード側の行数目安とも食い違う）。
+
+```bash
+# 反映（base_prompt / topic_seeds / characters をまとめて更新。8 行）
+npx wrangler d1 execute kiki-mimi --remote --file=./seed/update_base_prompt.sql
+
+# 反映されたか（4894 字前後・テンプレートの差し込み口あり・topic_seeds に BGM が無い）
+npx wrangler d1 execute kiki-mimi --remote --json --command \
+  "SELECT config_key, length(config_value) AS len, instr(config_value,'{duration_sec}') AS tmpl FROM system_configs"
+```
+
+- 戻すときは `.tmp/d1_configs.json`（更新前の `system_configs`）と `.tmp/backup_characters_*.json` を使う。
+
+- 効かないまま生成すると、実行ログに **`[WARN] base_prompt が旧テンプレートです`** が出ます（`build_prompt` の検出）。行数が目安を超えた枠は **`[WARN] stage=density lines=…`**（全体）と **`[WARN] gemini chunk=… lines=… は目安の上限 … を超過`**（範囲ごと）で分かります。
+- 呼び出し回数を減らす設定（品質とのトレードオフ。どれも任意）: `GENERATION_SEGMENT_MINUTES=30`（本編 4→2 回）・`GENERATION_SHORTS=1`（-1 回）・`PROOFREAD_MODE=suspect`（全文校正をやめる）・`GEMINI_SHORT_FILL_MAX=0`（穴埋めをやめる）。全部入れると 1 枠 **3〜5 回**（24 枠/日で 72〜120 回）まで下がります。
+- 集計は `npm run report:ai-usage`（`■ 行数（＝出力トークンの量）` に平均行数と「詰まりすぎ／薄い」の枠数が出ます。`--limit 72` で期間を広げる）。
+- 枠が枯れかけているとき（`gemini_quota_tight()`）は、**誤字の校正パス（`suspect`）も飛ばして**本編の生成を優先します。
 
 ### VOICEVOX ENGINE の置き場所（ローカル依存にするか / サーバー側に置くか）
 

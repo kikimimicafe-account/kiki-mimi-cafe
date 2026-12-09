@@ -115,6 +115,48 @@ def main() -> int:
     check("chunk floor", low, 36)
     check("chunk ceiling", high, 60)
 
+    # 詰まりすぎ（出力トークンの浪費）の判定: 60 分枠の目安は 144〜240 行
+    check("dense ok at ceiling", generate.is_script_too_dense(240, 3600), False)
+    check("dense over ceiling", generate.is_script_too_dense(301, 3600), True)
+    check("dense 616 lines", generate.is_script_too_dense(616, 3600), True)
+    check("dense unknown count", generate.is_script_too_dense(None, 3600), False)
+    check("dense zero duration", generate.is_script_too_dense(616, 0), False)
+
+    # 分割数・ショート本数は環境変数で減らせる（Gemini の呼び出し回数 = 無料枠の RPD）
+    def plan_kinds(minutes: str | None, shorts: str | None) -> list[str]:
+        keep = {key: os.environ.get(key) for key in (
+            "GENERATION_SEGMENT_MINUTES",
+            "GENERATION_SHORTS",
+        )}
+        try:
+            if minutes is None:
+                os.environ.pop("GENERATION_SEGMENT_MINUTES", None)
+            else:
+                os.environ["GENERATION_SEGMENT_MINUTES"] = minutes
+            if shorts is None:
+                os.environ.pop("GENERATION_SHORTS", None)
+            else:
+                os.environ["GENERATION_SHORTS"] = shorts
+            return [segment[2] for segment in generate.episode_plan(3600.0, "2026-12-09T19:00")]
+        finally:
+            for key, value in keep.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    default_kinds = plan_kinds(None, None)
+    check("episode default segments", len(default_kinds), 6)
+    check("episode default shorts", default_kinds.count("short"), 2)
+    wide_kinds = plan_kinds("30", "1")
+    check("episode 30min segments", len(wide_kinds), 3)
+    check("episode 30min shorts", wide_kinds.count("short"), 1)
+    check("episode no shorts", plan_kinds("30", "0").count("short"), 0)
+    check("episode 30min no shorts segments", len(plan_kinds("30", "0")), 2)
+    # 範囲外の値は既定（15 分）へ戻す
+    check("episode rejects 5min", len(plan_kinds("5", "0")), 4)
+    check("episode rejects 90min", len(plan_kinds("90", "0")), 4)
+
     # 行数が足りない範囲だけを再生成する（全体を作り直さない）
     original_call = generate.call_gemini
     calls: list[str] = []
@@ -845,7 +887,7 @@ def main() -> int:
     check("template no duplicate cast block", template_prompt.count("【登場人物】"), 0)
     check("template no duplicate contract", template_prompt.count("【出力する JSON の形"), 0)
     check("template no duplicate sfx keys", template_prompt.count("【効果音キー"), 0)
-    check("template no duplicate timeline", "行数は必ず" in template_prompt, False)
+    check("template no duplicate timeline", "【タイムコード（最重要）】" in template_prompt, False)
 
     # 旧テンプレート（現行 D1・1858 字）は今までどおり: コード側の追記が入る
     old_config = dict(template_config)
@@ -860,7 +902,7 @@ def main() -> int:
     old_prompt = generate.build_prompt(old_config, duration=1200.0)
     check("old prompt appends cast", "【登場人物】" in old_prompt, True)
     check("old prompt appends contract", "【出力する JSON の形" in old_prompt, True)
-    check("old prompt appends timeline", "行数は必ず" in old_prompt, True)
+    check("old prompt appends timeline", "【タイムコード（最重要）】" in old_prompt, True)
     check("old prompt no placeholder", generate.unresolved_placeholders(old_prompt), [])
     check("old prompt aligns span", "（0〜1200）" in old_prompt, True)
 
