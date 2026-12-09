@@ -153,7 +153,7 @@ jobs:
           python-version: '3.12'
 
       - name: Python 構文チェック
-        run: python -m py_compile scripts/normalize_sfx.py scripts/validate_meta.py scripts/generate.py scripts/check_timeline.py scripts/check_scenario_quality.py scripts/audit_readings.py scripts/check_dictionary_license.py scripts/check_generate_resilience.py scripts/scenario_quality.py scripts/scenario_report.py scripts/sync_wrangler.py scripts/gen_pages.py scripts/asset_versions.py scripts/r2_lifecycle.py scripts/debug_track.py scripts/check_debug_track.py scripts/should_skip_generation.py
+        run: python -m py_compile scripts/normalize_sfx.py scripts/validate_meta.py scripts/generate.py scripts/check_timeline.py scripts/check_scenario_quality.py scripts/audit_readings.py scripts/readings_fix.py scripts/check_dictionary_license.py scripts/check_generate_resilience.py scripts/scenario_quality.py scripts/scenario_report.py scripts/sync_wrangler.py scripts/gen_pages.py scripts/asset_versions.py scripts/r2_lifecycle.py scripts/debug_track.py scripts/check_debug_track.py scripts/should_skip_generation.py
 
       - name: JS 参照の ?v= と /js/* のキャッシュ指定（デプロイ直後の新旧混在を防ぐ）
         run: python scripts/asset_versions.py --check
@@ -164,8 +164,11 @@ jobs:
       - name: 読み辞書・季節語・sceneNote 類似度のセルフテスト
         run: python scripts/check_scenario_quality.py
 
-      - name: 読み監査（VOICEVOX のモーラ照合）のセルフテスト
+      - name: 読み辞書（学習状況・未固定の読み・ユーザー辞書の書き出し）のセルフテスト
         run: python scripts/audit_readings.py --self-test
+
+      - name: 誤読の指摘を辞書へ反映する処理（承認 → 回帰 → 反映）のセルフテスト
+        run: python scripts/readings_fix.py --self-test
 
       - name: 形態素解析辞書（IPADic）を同梱していないことの検査
         run: python scripts/check_dictionary_license.py

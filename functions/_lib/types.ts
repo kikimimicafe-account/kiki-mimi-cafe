@@ -13,6 +13,12 @@ export interface Env {
   /** 空なら同一オリジンの /api/media 経由で配信する */
   MEDIA_BASE_URL?: string;
   /**
+   * `audio/` の保存日数（R2 ライフサイクルと同じ値を置く）。
+   * `/internal/audit-manifest` が「mp3 がいつ消えるか」を返すのに使う。
+   * 未設定は 7（scripts/r2_lifecycle.py の既定と同じ）。
+   */
+  AUDIO_RETENTION_DAYS?: string;
+  /**
    * 本番ホスト名（例: kikimimi.lifewarelab.com）。
    * これ以外のホスト（*.pages.dev のプレビュー等）では
    * クローズドテスト扱いで noindex / robots.txt Disallow になる。

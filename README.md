@@ -44,7 +44,8 @@ kikimimi/
 │   ├── check_mute.mjs            # ミュート／解除（音量だけ 0・再生は止めない・消音中の見せ方）＝npm run check:mute
 │   ├── check_notice.mjs          # 準備中・停止中の告知（次に開く時刻・カウントダウン）＝npm run check:notice
 │   ├── check_scenario_quality.py # 読み辞書・季節語・sceneNote 類似度のセルフテスト＝npm run check:quality
-│   ├── audit_readings.py         # VOICEVOX のモーラと読み辞書を照合し誤読候補を出す＝npm run check:readings / ユーザー辞書の書き出し＝npm run readings:export
+│   ├── audit_readings.py         # 読み辞書の点検（語数・未使用語・未固定の読み・--check-pins）と VOICEVOX ユーザー辞書の書き出し（誤読の検出は外部）
+│   ├── readings_fix.py           # 誤読の指摘（reading_issues）を承認 → 辞書へ反映＝npm run readings:fix
 │   ├── check_sfx_map.mjs         # 効果音のキー・音源・生成契約・プロンプトの一致＝npm run check:sfxmap
 │   ├── check_sfx_playback.mjs    # 合成キー（coffee_brew）・旧キー・アンロック競合・途中入店のシーク＝npm run check:sfx
 │   ├── check_schedule.mjs        # 字幕・効果音の進行（背面タブでの取りこぼし）＝npm run check:schedule
@@ -509,8 +510,10 @@ npx wrangler d1 execute kiki-mimi --remote --command \
   `DEFAULT_READINGS` は活用形をまるごと固定します（`行こっか`/`行こうか`/`行こう`/`行こ`/
   `行っとく`/`行っとこ`）。**「銀行」「流行」などを巻き込まないよう、`行` 1 文字は登録しません**
   （`scripts/check_scenario_quality.py` が「銀行に寄ってから行こう」で担保）。
-- 新しい誤読を見つけたら、まず `npm run check:readings -- --slot <枠>` で候補を出し、
-  **耳で確認した語だけ** を `DEFAULT_READINGS` か D1 `tts_readings` に足します。
+- 新しい誤読は `reading_issues` に溜まります（外部の比較プロジェクトが
+  `POST /internal/reading-issues` で書き、`npm run readings:fix -- --list` で見る）。
+  **耳で確認した語だけ** を `--approve` → `--apply` で `DEFAULT_READINGS` と D1
+  `tts_readings` へ入れます（`--slot` のモーラ照合は廃止しました）。
   2026-12 の試聴で見つかった誤読は、`焦る`（コゲル→アセル）・`一興`（イチオコ→イッキョウ）・
   `続き`（ゾクキ→ツヅキ）で、活用形ごと固定しています（`焦らない`/`焦らな`/`焦り`/`焦っ`、
   `続く`/`続け`/`続い`）。`焦れったい`（ジレッタイ）と `焦らす`（ジラス）は正しく読めるので
@@ -638,82 +641,101 @@ npx wrangler d1 execute kiki-mimi --remote --command \
 - 辞書を変えると TTS のキャッシュキーも変わるため、古い音声は再利用されません。
 - セルフテストは `npm run check:quality`。
 
-### 読みの自動監査（誤読候補の洗い出し）
+### 読み辞書の点検（誤読の検出は外部）と、ユーザー辞書への書き出し
 
-出力音声を音声認識で聞き直すのではなく、**VOICEVOX が合成に使う
-`audio_query` のモーラ列**（`accent_phrases[].moras[].text`）を、台本の読みと
-照合します。音声そのものより確実で、追加の音声認識モデルも要りません。
+**誤読の検出はこのリポジトリでは行いません。** mp3 を文字起こしして字幕と突き合わせる
+比較は別プロジェクトが担い、指摘は `POST /internal/reading-issues` で D1 の
+`reading_issues` に入ります（→「[誤読フィードバックの受け渡し](#誤読フィードバックの受け渡し外部の比較ツール向け)」）。
+ここに残るのは、**辞書の状態を見る道具**と、**承認済みの修正を辞書へ入れる処理**です。
+VOICEVOX の `/audio_query` を叩き直してモーラを比べる監査は行いません（生成バッチも
+日次レポートも VOICEVOX には問い合わせません）。
 
-**生成直後にも自動で照合します**（`scripts/generate.py` の `readings_audit_findings`）。
-TTS が `/audio_query` から受け取ったカナ列をそのまま使うので、監査のためだけに
-VOICEVOX を叩き直しません（通信ゼロ）。候補があればログに件数だけ出し、語・期待読み・
-実際のカナを Discord（`DISCORD_WEBHOOK_SCENARIO`）へ送ります。セリフ本文は出しません。
-辞書への自動登録は行いません（**耳で確認した語だけ**を足す方針）。
-
-- 辞書の語が正しく読めたか（`kind=dictionary`）は常に照合します。
-- 辞書に無い語の候補出しには **SudachiPy** を使います（任意依存）。毎時生成の
-  ワークフローは `sudachipy` / `sudachidict_core` を `continue-on-error` で入れるため、
-  入らない環境では辞書の語だけを監査します（生成は止まりません）。
-  `python -m pip install sudachipy sudachidict_core` で手元でも有効になります。
+- 辞書の語が正しく読めたかは、**外部の比較結果**（`reading_issues`）で判断します。
+- 辞書の健康診断（語数・未使用語・読みが未固定の箇所）は日次レポートと
+  `audit_readings.py --check-pins` で見られます。
 
 ```bash
-# 1 枠ぶんの候補を .tmp/readings/{slot}.json / .md に出す
-python scripts/audit_readings.py --slot 2026-12-07T15:00
-
-# SudachiPy を使わず、辞書に登録済みの語だけを監査する
-python scripts/audit_readings.py --slot 2026-12-07T15:00 --no-sudachi
-
-# IPADic（MeCab 辞書）を第 2 の基準として足す（任意）
-python scripts/audit_readings.py --slot 2026-12-07T15:00 --ipadic-dir ipadic
-
 # 固定した読みと参照辞書（SudachiPy / IPADic）の食い違いだけを見る（VOICEVOX 不要）
-python scripts/audit_readings.py --slot 2026-12-07T15:00 --check-pins
+python scripts/audit_readings.py --slot 2026-12-08T17:00 --check-pins
+
+# 既定辞書＋D1 の tts_readings を VOICEVOX のユーザー辞書（JSON）へ書き出す
+python scripts/audit_readings.py --slot 2026-12-09T15:00 --export-dict
+npm run readings:export          # 既定辞書だけ
 
 # ネットワークなしのセルフテスト
 npm run check:readings
-npm run check:dictlicense   # 辞書を同梱していないことの検査
+npm run check:dictlicense        # 辞書を同梱していないことの検査
 ```
 
-#### 少量ずつの登録手順（聞き取り／実データ監査 → 登録 → 検証）
+#### 誤読の修正を辞書へ反映する（`npm run readings:fix`）
 
-辞書は**一度に大量に入れない**のが原則です。アクセントや単語優先度のズレが出たときに
-原因を追えなくなるため、**1 バッチ 10〜20 語**で「棚卸し → 登録 → 実台本で検証」を回します。
-AI（Gemini）は使いません（RPD を消費しない）。
+外部の比較プロジェクトが書いた指摘（`reading_issues`）を、**人が承認してから**
+辞書へ入れます。検出と修正を分けるのは、ASR の誤りをそのまま辞書へ固定すると
+別の文脈でかえって不自然になるためです。
 
-1. **棚卸し（実データの誤読を頻度順に絞る）**
-   直近の枠を `audit_readings.py --slot` で監査し、`.tmp/readings/{slot}.json` の
-   `candidates`（語・期待読み・実際のモーラ・出現回数）を枠をまたいで合算します
-   （`merge_candidates()` が同じ形。本番 D1 のダンプがあるなら、全 `lines_json` を
-   `/audio_query` に流して同じことを 1 回で行えます＝2026-12-09 の第 1 バッチは
-   64 枠 31,834 行を走査）。**誤読の実績がある語**だけを残し、頻度×聞き取りへの
-   影響度で 10〜20 語に絞ります（参照辞書側が誤っている語＝実際の読みが正しい語は捨てる）。
-2. **登録（コードか D1）**
-   - 恒久的に直す語は `scripts/scenario_quality.py` の `DEFAULT_READINGS` へ（値をカタカナで）。
-     1 文字キー・カタカナだけのキーは登録しません（誤爆／無意味）。
+```bash
+# 1) 指摘を見る（slot / 行 / 語 / 期待読み / 実際に聞こえた読み）
+npm run readings:fix -- --list
+npm run readings:fix -- --list --slot 2026-12-09T15:00 --status open
+
+# 2) 耳で確認したものだけ承認する（却下も同じ形）
+npm run readings:fix -- --approve 12 15 --note "試聴で確認"
+npm run readings:fix -- --reject 18 --note "語尾の訛りで誤読ではない"
+
+# 3) 承認済みを辞書へ入れる（まず dry-run）
+npm run readings:fix -- --apply --dry-run
+npm run readings:fix -- --apply
+```
+
+`--apply` は次の順で動きます（**どこかで失敗したら辞書を元に戻します**）。
+
+1. 台本を作り直した枠の指摘（`scriptHash` が現在と違う）は当てずに `stale` にする
+2. 語 → 読みに畳む。同じ語に複数の読みが出たものは**機械では決めない**（`open` に戻す）
+3. `scripts/scenario_quality.py` の `DEFAULT_READINGS` へ追記
+4. `npm run check:quality`（置換の回帰テスト）を通す
+5. D1 `system_configs.tts_readings` を更新（`GET /internal/system-config?keys=tts_readings`
+   で現在値を読んでから追記。既存の語は消しません）
+6. 指摘を `applied` にし、影響した枠の `--rebuild` コマンドを表示
+
+- 反映先は**コードと D1 の両方**です。コードが正（レビュー可能な履歴）で、D1 は
+  「デプロイを待たずに効かせる」ための上書きです。
+- 1 文字の語・カナ以外の読みは API と `readings:fix` の両方で弾きます（誤爆するため）。
+- `--no-code` / `--no-d1` で片方だけ更新できます（切り分け用）。
+
+
+#### 辞書の棚卸しと登録の原則
+
+辞書は**一度に大量に入れない**のが原則です（アクセント・優先度のズレが出たときに原因を
+追えなくなる）。`readings:fix --apply` も承認済みだけを入れるので、`--list` で 10〜20 語に
+絞ってから承認してください（AI は使いません＝RPD を消費しません）。
+
+1. **棚卸し（どこが効いていないか）**
+   日次レポートの「読み（TTS）と辞書の学習状況」で未使用の登録語と「読みが未固定の箇所」を見ます。
+   実際の誤読は `reading_issues`（`npm run readings:fix -- --list`）に溜まるので、
+   頻度×聞き取りへの影響度で次のバッチ（10〜20 語）を決めます。
+2. **登録（コードと D1）**
+   - 恒久的に直す語は `scripts/scenario_quality.py` の `DEFAULT_READINGS`（値をカタカナで）。
+     `readings:fix --apply` が同じ場所へ追記します。
    - 運用中に切り替えたい語は D1 `system_configs.tts_readings`（既定より優先）。
-   - VOICEVOX の**ユーザー辞書**として ENGINE 側にも入れたい場合は
-     `npm run readings:export` で `voicevox-user_dict.json` を書き出し、ENGINE の GUI から
-     読み込みます（読み・アクセント・優先度は GUI で確認）。`accent_type` は 1 固定なので
-     アクセントは手で直し、ENGINE の内蔵辞書に負ける語は
-     `python scripts/audit_readings.py --export-dict --dict-priority 8` のように
-     **単語優先度を上げて**書き出し直します（0〜10。既定 5）。
-     **この経路は ENGINE の再起動（または辞書の再読み込み）が要ります**。
+   - 1 文字キーは登録しません（誤爆する）。`何` `車` のような語は**複合語の形**で固定します。
+   - ENGINE 側のユーザー辞書としても入れたい場合は `npm run readings:export` で書き出し、
+     VOICEVOX の GUI から読み込みます（`accent_type` は 1 固定なのでアクセントは手で直す。
+     内蔵辞書に負ける語は `--dict-priority 8` で書き出し直す。**ENGINE の再起動が要る**）。
      コード側の `DEFAULT_READINGS` は合成時の文字置換なので再起動は不要です。
-3. **検証（実際の台本の行で kana を確認）**
-   登録した語を含む実台本の行を `apply_readings()` に通し、その文字を `/audio_query` に
-   投げて**意図したモーラになるか**を 1 語ずつ確認します（`reading_found()` は連濁を許容、
-   長音は `normalize_reading()` で吸収）。意図したモーラにならない語は**登録をやめます**
-   （例: `売り場`→`ウリバ` は `手帳売り場` で ウ→オ に畳まれ無変化、`定位置` は
-   `テエイチ` ではなく `テイイチ` でないと直らない）。最後に
-   `npm run check:quality`（置換の回帰テスト）と `npm run check:readings` を通します。
+3. **検証**
+   `npm run check:quality` が**辞書の全語**を「その語だけの行で置き換わるか」まで見ます
+   （`readings:fix --apply` も同じ検査を通してから確定し、落ちたら辞書を元へ戻します）。
+   耳での最終確認は、直した語を含む枠を `python scripts/generate.py --rebuild <枠>` で
+   作り直して行います（`readings:fix --apply` が対象枠のコマンドを表示します）。
 
 #### IPADic を読みの第 2 基準にする（任意）
 
 YukkuriMovieMaker_ipadic（ゆっくりMovieMaker の「漢字→読み変換」を IPADic で行う
 パッチ。配布物は各自で入手）と同じ考え方で、**IPADic の読み**も参照できます。
-VOICEVOX（OpenJTalk）と完全には一致しないため、SudachiPy と同じく**候補出し専用**です
-（辞書への自動登録はしません）。SudachiPy と併用するときは、同じ位置の語は
-SudachiPy の読みを優先し、IPADic にしか無い語（固有名詞・複合名詞）だけを足します。
+VOICEVOX（OpenJTalk）と完全には一致しないため、**判定は人**に任せ、ここでは
+`--check-pins`（固定した読みの裏取り）に使うだけです（辞書への自動登録はしません）。
+SudachiPy と併用するときは、同じ位置の語は SudachiPy の読みを優先し、IPADic にしか
+無い語（固有名詞・複合名詞）だけを見ます。
 
 ```bash
 # 1) MeCab バインディング（任意依存・MIT ライセンス）
@@ -757,8 +779,8 @@ IPADic は奈良先端科学技術大学院大学（NAIST）と ICOT の成果�
   ICOT Free Software の条項）を配布物に同梱し、本節と `CREDITS.md` に
   出典を書いてください。`check_dictionary_license.py` はその状態を検出できます。
 
-`--slot` の実行には `.env` の `SITE_BASE_URL` / `INTERNAL_TOKEN` と、起動中の
-VOICEVOX ENGINE（既定 `http://127.0.0.1:50021`）が必要です。
+`--slot` の実行には `.env` の `SITE_BASE_URL` / `INTERNAL_TOKEN` が必要です
+（VOICEVOX ENGINE は不要になりました）。
 
 #### 固定した読みの裏取り（`--check-pins`、VOICEVOX 不要）
 
@@ -777,37 +799,14 @@ python scripts/audit_readings.py --slot 2026-12-08T17:00 --check-pins
   **台詞の本文は出しません**（ログや Discord に流しても本文が漏れない）。
 - `conflicts` が 0 なら「辞書の読みは 2 つの辞書と矛盾していない」という確認になります。
   1 件でも出たら、その語だけ耳で聞き直して直します（自動では書き換えません）。
-
-- 辞書に無い語の候補出しには **SudachiPy** を使います（任意依存）。
-  `python -m pip install sudachipy sudachidict_core` で有効になります。
-  SudachiPy が無い場合は、`tts_readings` に登録済みの語だけを監査します。
-- 出力はあくまで**候補**です。VOICEVOX と SudachiPy の読みが違っても、
-  文脈によってはどちらも正しいことがあります（「明日」＝アス/アシタ など）。
-  **聞いて確認した語だけ**を D1 `tts_readings` へ追加してください。
-  自動登録は、形態素解析の誤りを辞書へ固定してしまうため行いません。
-- `{slot}.suggested.json` には、辞書に無い語のうち**読みが 1 つに定まった
-  ものだけ**を `{"語":"カナ"}` の形で出します。これは貼り付け用の下書きで、
-  そのまま採用するものではありません。同じ語に複数の読み候補がある場合は
-  空になります（人が聞いて決めてください）。
-- SudachiPy の候補では、連濁（書き心地→カキゴコチ/ガキゴコチ）や 1 文字
-  だけの濁りは一致扱いにします（濁音→清音は誤読として残します）。一方、
-  辞書に登録した語は登録した読みそのものを照合します。複合語・文脈依存の
-  読み（家用＝カヨウ/イエヨウ、平積み＝ヒラズミ/タイラズミ）は候補に残る
-  ことがあります。候補は必ず耳で確認してください。実際に `行こっか` を
-  VOICEVOX が `クダリコッカ` と読んだ例もこの監査で検出できます
-  （`行こっ` → `イコッ` を辞書へ足す）。
 - 文脈で読みが変わる語（明日＝アス/アシタ、銀杏＝ギンナン/イチョウ）は
-  `scripts/audit_readings.py` の `SKIP_UNKNOWN_WORDS` で候補から外しています。
-  同種の語が増えたらここへ足してください（辞書に登録した語は別枠で監査されます）。
-- 監査できるのは**読み（カナ）**です。イントネーション・アクセントの誤りは
-  検出できません（必要なら将来 `accent_phrases` の pitch とアクセント辞書を
-  比べる拡張が考えられます）。
-- 過去枠の監査は現在の `tts_readings` で `/audio_query` を引き直します。
-  辞書を変えたあとに過去音声を監査すると、当時と違う読みが出る点に注意して
-  ください（将来の誤読防止の確認には使えます）。
-- 監査する前に過去 1 日ぶんの台本を通して読み返したいときは、下記
-  「シナリオの日次レポート」の Actions 手動実行（`hours=24` / `end_slot`）で
-  `.txt` を取得できます。
+  `scripts/audit_readings.py` の `SKIP_UNKNOWN_WORDS` で参照から外しています。
+- 見ているのは**読み（カナ）**だけです。イントネーション・アクセント、言い淀み・
+  語順のズレは、外部の比較プロジェクト（mp3 の文字起こし）が担当します。
+- 過去の枠を `--check-pins` で見るときは、**いまの辞書**で比べます。辞書を変えた
+  あとに過去の台本を見ると、当時と違う結果になる点に注意してください。
+- 過去 1 日ぶんの台本を通して読み返したいときは、下記「シナリオの日次レポート」の
+  Actions 手動実行（`hours=24` / `end_slot`）で `.txt` を取得できます。
 
 ### 辞書の学習状況（日次レポート）と VOICEVOX ユーザー辞書への書き出し
 
@@ -820,18 +819,14 @@ python scripts/audit_readings.py --slot 2026-12-08T17:00 --check-pins
 | `今日の適用: 48 語 / 221 回（未使用の登録語 69 語）` | 登録語が本文のどこかに出た数。未使用が多いほど辞書が過剰 |
 | `よく効いた語: 珈琲 ×21、焙煎 ×9 …` | どの補正が実際に効いたか |
 | `読みが未固定の箇所: 2 種（読みの割れる漢字）` | 辞書の語に一致しない「漢字＋送り仮名」。**次の誤読候補**（例: 行ってきます） |
-| `VOICEVOX 照合: … → 誤読候補 3 語` | ENGINE に繋がるときだけ。`⚠️` は**辞書が効いていない**語（表記揺れ・辞書漏れ） |
 
 - 「読みが未固定の箇所」は、`DEFAULT_READINGS` の語頭に出る漢字のうち **読みが割れる
   漢字**（行＝イ/ユ など）だけを対象にします。読みが 1 つに決まる漢字は
   出しません（＝雑音を増やさない）。直前が漢字の場合は複合語の後ろ側（銀行・流行）と
   みなして除きます。
-- ENGINE が無い環境（GitHub Actions の日次レポート）では ③ をスキップし、
-  ① ② だけを出します（`VOICEVOX 照合: スキップ（エンジンに接続できません: …）`）。
-  ローカルや常時起動のエンジンに向けたいときは `--readings-engine <URL>` を指定します。
-  ③ は **行数ぶん `/audio_query` を叩く**（1 日＝約 2,000 行）ので、軽く見たいときは
-  `--readings-lines 50`（1 枠 50 行まで）で絞ってください。SudachiPy を使わないなら
-  `--no-sudachi`。
+- 誤読そのものの件数・内容は、日次レポートではなく `reading_issues` を見ます
+  （`npm run readings:fix -- --list`。`GET /internal/reading-issues?summary=1` で状態別の件数）。
+  レポートは**辞書の健康診断**（語数・未使用語・未固定の読み）に絞っています。
 - 同じ辞書を **VOICEVOX のユーザー辞書（JSON）** として書き出せます。語 → UUID は
   固定なので、作り直しても差分が出ません（`accent_type` は 1 固定。ENGINE の GUI で
   聞いて直してください）。
@@ -1284,17 +1279,14 @@ Gemini の**呼び出し回数・リテイク回数そのもの**は D1 に残�
   `long_gap_findings()`、
   `validate_meta.py` の警告と同じ関数）。Discord の本文にも該当枠だけ 1 行で出します。
 - **読み（TTS）と辞書の学習状況:** 台本の直前に、辞書の語数・今日適用された語/回数・
-  未使用の登録語・**読みが未固定の箇所**・VOICEVOX の誤読候補を出します
-  （`--no-readings` で省略）。VOICEVOX のモーラ照合は ENGINE に到達できるときだけ
-  実行し、Actions のランナーには ENGINE が無いため通常はスキップします
-  （常時起動のエンジンへ向けるときは `--readings-engine https://…`）。詳しくは
-  「VOICEVOX の読み間違い（読み辞書）」の「辞書の学習状況」を参照してください。
+  未使用の登録語・**読みが未固定の箇所**を出します（`--no-readings` で省略）。
+  VOICEVOX へは問い合わせません（誤読の検出は外部の比較プロジェクト）。
+  詳しくは「VOICEVOX の読み間違い（読み辞書）」の「辞書の学習状況」を参照してください。
 - **VOICEVOX のユーザー辞書:** Actions の実行では毎回 `--export-dict` を付けており、
   辞書（既定＋D1 `tts_readings`）を `voicevox-user_dict.json` として残します。
   手動実行の成果物には `.txt` と一緒に入ります（定期実行は残しません）。
-- **誤読候補（VOICEVOX に繋がったときだけ）:** 照合できた場合は
-  `readings-candidates.json`（`suggestedReadings`・候補の語/期待/実際/回数・
-  読みが未固定の箇所）も残します。耳で確認した語だけを辞書へ足してください。
+- **誤読の指摘:** 外部の比較プロジェクトが `POST /internal/reading-issues` で書き、
+  `npm run readings:fix -- --list` で確認 → `--approve` → `--apply` で辞書へ入ります。
 
 ## 音声の保存期間（容量対策）と復元
 
@@ -1304,18 +1296,31 @@ Gemini の**呼び出し回数・リテイク回数そのもの**は D1 に残�
 
 | R2 キー / D1 | 保存期間 | 中身 |
 | --- | --- | --- |
-| `audio/{slot}.mp3` | **1 日で自動削除** | 会話音声（いつでも再生成できる） |
-| `meta/{slot}.json` | 3 日で自動削除 | 字幕・SE のタイムライン（D1 `slot_scripts.meta_json` と同一内容） |
+| `audio/{slot}.mp3` | **7 日で自動削除** | 会話音声（再生成できる。誤読・字幕ズレの比較に使う） |
+| `meta/{slot}.json` | 7 日で自動削除 | 字幕・SE のタイムライン（D1 `slot_scripts.meta_json` と同一内容） |
 | `logs/{date}/{slot}.txt` | 削除しない | 人が読むテキストアーカイブ（1 枠 20〜40KB） |
 | `sponsors/*` | 削除しない | 案件枠の固定音声（運用側で管理） |
 | D1 `slot_scripts` | 削除しない | 台本・キャスト・属性名・SE（**復元の元データ**） |
+| D1 `slot_audio` | 削除しない | mp3 の実体（サイズ・sha256）と**行ごとの TTS 文字**（整合情報） |
 
 ライフサイクルは Cloudflare のダッシュボード（R2 → 対象バケット → Settings →
 Object lifecycle rules）でも設定できますが、API からも入れられます。
 
 ```bash
 npm run r2:lifecycle          # 現在のルールを表示
-npm run r2:lifecycle:apply    # audio/ 1日・meta/ 3日・tmp/ 1日 を適用
+npm run r2:lifecycle:apply    # audio/ 7日・meta/ 7日・tmp/ 1日 を適用
+```
+
+`audio/` を 7 日にしているのは、**外部の誤読フィードバック（mp3 を文字起こしして
+字幕と突き合わせる）** が mp3 を読めるようにするためです（2026-12-09 まで 1 日）。
+容量の目安は 7 日 × 24 枠 × 28.8MB ≒ 4.8GB（無料枠 10GB）。日数は
+`AUDIO_RETENTION_DAYS`（Pages の環境変数）と `--audio-days` の**両方**を同じ値に
+してください（後述の整合情報 API が「いつ消えるか」をこの値で返します）。
+
+```bash
+# 容量を戻したいとき（両方そろえる）
+npm run r2:lifecycle:apply -- --audio-days 3
+#   Pages 側: AUDIO_RETENTION_DAYS=3
 ```
 
 ### 削除された音声を戻す（会話の復元）
@@ -1384,6 +1389,102 @@ npx wrangler d1 execute kiki-mimi --remote --command \
   `slot` を指定して手動再実行できます（`rebuild` は不要）。
 - 警告だけを NG にしたいときは `--strict-validate` を付けます（CI では使いません）。
 
+## 誤読フィードバックの受け渡し（外部の比較ツール向け）
+
+「mp3 を文字起こしして字幕と突き合わせ、誤読・言い淀み・語順のズレを見つける」処理は
+**別プロジェクト**（ローカル監視＋比較＋辞書候補の生成）が担い、このリポジトリは
+**読むための材料と、承認済み候補の取り込み口**だけを用意します（書き込み先を分けて衝突を防ぐ）。
+
+### 材料（読み取り専用 API）
+
+`Authorization: Bearer $INTERNAL_TOKEN` を付けて呼びます。どちらも**何も書き換えません**。
+
+| API | 返すもの |
+| --- | --- |
+| `GET /internal/audit-manifest?days=3&limit=20` | 直近の枠の一覧（`withAudio=0` で mp3 が消えた枠も含める） |
+| `GET /internal/audit-manifest?slot=2026-12-09T15:00` | 1 枠の対応表（字幕の行 × 実際に読まれた文字 × mp3） |
+
+```jsonc
+{
+  "slot": "2026-12-09T15:00",
+  "script": { "hash": "sha256:…", "updatedAt": "…" },   // 台本を作り直すと変わる
+  "audio": {
+    "key": "audio/2026-12-09T15:00.mp3",
+    "url": "/api/media/audio/2026-12-09T15:00.mp3",     // Range 対応（シーク可）
+    "exists": true, "size": 28800000, "etag": "…",
+    "retentionDays": 7, "expiresAt": "2026-12-16T06:00:00.000Z"
+  },
+  "readings": { "お守り": "おまもり" },                  // 合成時の辞書（無ければ null）
+  "lines": [
+    { "key": "2026-12-09T15:00#L1", "lineNo": 1, "t": 3.2, "nextT": 8.4,
+      "speakerId": "young_man", "attribute": "若い男性",
+      "text": "お守り、ありがとう", "tts": "おまもり、ありがとう" }
+  ],
+  "se": [ { "key": "2026-12-09T15:00#S1", "no": 1, "t": 12.4, "sound": "cup_put" } ]
+}
+```
+
+- **指摘のキーは `key`**（`{slot}#L{n}`）。`lineNo` は 1 始まりで、D1
+  `slot_scripts.lines_json` の並びと同じです。
+- `t` / `nextT` は**枠の先頭からの秒**。mp3 は会話だけをこの位置に置いているので、
+  そのまま音声の再生位置に対応します（効果音は mp3 に含まれず、フロントが `se` を見て別に鳴らす）。
+- `text` は字幕（漢字のまま）、`tts` は**読み辞書を当てたあとの文字**。`tts` が無い行は
+  置換なし（`text` と同じ）。つまり「字幕と音が違って聞こえる」の大半は `tts` を見れば
+  説明がつき、**`tts` どおりに読めていない行だけが本物の誤読**です。
+- `script.hash` が変わっていたら、その枠は作り直されています。**古い `key` への指摘は捨てて**ください。
+
+### 書き込み（整合情報の記録）と、誤読の指摘
+
+**本体は検出をしません。** 比較した結果は外部プロジェクトが
+`POST /internal/reading-issues` で D1 の `reading_issues` に書き、本体は
+人が承認したものだけを辞書へ入れます（`npm run readings:fix`）。
+
+生成バッチは mp3 を上げたあとに `POST /internal/slot-audio` を呼び、`slot_audio` に
+mp3 の実体（サイズ・sha256・実測長）と行ごとの TTS 文字を残します（失敗しても配信は止めません）。
+`generate.py --rebuild` でも同じ記録を行います（`--no-manifest` で省略可）。
+
+#### 指摘の書き込み（`POST /internal/reading-issues`）
+
+```jsonc
+// 外部 → 本体（1 リクエスト 200 件まで・同じ (slot, lineKey, kind, word) は UPSERT）
+{
+  "op": "report",                      // 省略時も report
+  "issues": [
+    {
+      "slot": "2026-12-09T15:00",
+      "lineKey": "2026-12-09T15:00#L12",   // GET /internal/audit-manifest の key
+      "kind": "misread",                    // misread / skip / extra / noise
+      "word": "焙煎",
+      "expected": "バイセン",               // 正しい読み（カタカナのみ・任意）
+      "heard": "ハイセン",                  // 実際に聞こえた読み（任意）
+      "confidence": 0.82,                   // 0〜1（任意）
+      "scriptHash": "sha256:…",             // 突き合わせたときの script.hash（推奨）
+      "evidence": { "asr": "ハイセンした珈琲", "model": "…" }
+    }
+  ]
+}
+// → { "ok": true, "received": 1, "stale": 0, "scriptHashes": { "2026-12-09T15:00": "sha256:…" } }
+```
+
+- `scriptHash` が現在の台本と違う指摘は **`stale`** で入ります（作り直した枠の古い指摘を
+  辞書へ入れないため）。`slot` が `slot_scripts` に無ければ **404 `slot_not_found`**。
+- 本体側の承認・却下は同じ API の `{ "op": "review", "updates": [{ "id": 12, "status": "approved", "note": "…" }] }`
+  （`status` は `open` / `approved` / `rejected` / `stale`）。`{ "op": "applied", "ids": [...] }` は
+  `readings:fix` が使います。
+- 読み取りは `GET /internal/reading-issues?status=open&slot=…&limit=100`（`?summary=1` で状態別件数）。
+- 外部から書き込めるのは `reading_issues` だけで、**台本・音声・配信状態は書き換えません**。
+
+#### 辞書・ルールの二重管理を避ける
+
+- **辞書の正はこのリポジトリ**（`scripts/scenario_quality.py` の `DEFAULT_READINGS` ＋
+  D1 `system_configs.tts_readings`）。別プロジェクトは**指摘を書くだけ**にして、
+  辞書ファイルを直接書き換えない。
+- 取り込みは `npm run readings:fix -- --apply` の 1 経路だけ。承認 → 追記 →
+  `npm run check:quality`（**辞書の全語**が置換されることの回帰）→ D1 更新 →
+  `applied` までを 1 コマンドで行い、失敗したら辞書を元へ戻す。
+- 表記ゆれの自動修正（autofix）も同じ扱い。指摘は DB に貯め、**承認した語だけ**を
+  本体へ入れ、入れた語は `DEFAULT_READINGS` と回帰テストで固定する。
+
 ## 運用スイッチ（メンテナンス・枠の休止・テーマ差し込み）
 
 デプロイもワークフロー停止もせず、**D1 の 1〜2 行だけ**で配信を止める／差し込める。
@@ -1418,7 +1519,7 @@ npx wrangler d1 execute kiki-mimi --remote --command \
 - **過去の台本（アーカイブ）**: さかのぼる日数（1〜30 日）を選ぶと、過去の枠を**状態つきで一覧**する
   （配信済み／台本あり／生成失敗／休止／記録なし。行数・長さ・場面・出演つき）。台本のある枠にチェックを入れ、
   **表示・コピー・`.txt` で保存**（選んだ枠は 1 本のファイルにまとまる）と、**枠 ID のコピー**（`generate.py --rebuild <枠>` にそのまま貼れる）ができる。
-  台本は D1 `slot_scripts` から**読むだけ**（書き換えない）。音声 `mp3` は容量対策で 1 日ほどで消えるが、台本は残るので聞き直せない枠もここで読める。
+  台本は D1 `slot_scripts` から**読むだけ**（書き換えない）。音声 `mp3` は容量対策で 7 日ほどで消えるが、台本は残るので聞き直せない枠もここで読める。
 - **トークンは画面に置きません**（`admin.bat` の中継がサーバー側で付けます）。手元で貼った場合だけ `sessionStorage`（タブを閉じれば消える。URL・localStorage・Cookie には残さない）。**欄は `type="password"` の伏字で、保存した値は入力欄に書き戻しません**（`••••••••` と読み込み元だけを表示。ブラウザの「表示」ボタン・パスワード保存の誘いも出しません）。ローカル配信も `noindex, nofollow` ＋ `no-store` ＋ `Referrer-Policy: no-referrer` ＋ CSP `default-src 'none'`（外部スクリプトを 1 本も読まない）。
 - 触れるのは `system_configs`（停止の 3 キー＋自動生成の `generation_paused`）と `slot_plans` だけ。`base_prompt` 等の秘匿キーと
   `script_text`（一字一句固定の告知）はコンソールからは変更できない＝SQL のみ（下の 3) の注記）。

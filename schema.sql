@@ -142,3 +142,73 @@ CREATE TABLE IF NOT EXISTS slot_scripts (
 
 CREATE INDEX IF NOT EXISTS idx_slot_scripts_created ON slot_scripts (created_at DESC);
 
+-- ------------------------------------------------------------
+-- 音声と字幕の整合情報（誤読フィードバックの突き合わせ用）
+--   POST /internal/slot-audio が UPSERT する（生成バッチの最後）。
+--   GET  /internal/audit-manifest が slot_scripts と突き合わせて返す。
+--
+--   slot_scripts.lines_json は「字幕のタイムライン」、こちらは「その音声の実体と、
+--   合成時に TTS へ渡した文字」を持つ。この 2 つを同じキー（slot ＋ 行番号）で
+--   並べれば、外部の比較ツールは
+--     ・字幕 text（人が読む文字）
+--     ・tts（読み辞書を当てたあとの文字＝実際に読まれた文字）
+--     ・mp3（実体・サイズ・sha256）
+--   を 1 か所で突き合わせられる。tts が無い行は「置換なし＝text と同じ」。
+--
+--   tts_json は lines_json と同じ並び（1 始まりの i を持つ）。
+--   例: [{"i":1,"tts":"おまもり、ありがとう"},{"i":2,"tts":"……"}]
+--   readings_json は合成時の読み辞書のスナップショット（後から辞書を変えても
+--   「そのとき何を当てたか」を再現できる）。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS slot_audio (
+  slot           TEXT PRIMARY KEY,                      -- slot_scripts.slot と同じ
+  mp3_key        TEXT NOT NULL,                         -- 例: audio/2026-12-09T15:00.mp3
+  size_bytes     INTEGER,                               -- mp3 の実サイズ（R2 と突き合わせる）
+  sha256         TEXT,                                  -- mp3 の内容ハッシュ（再生成の検出）
+  duration_ms    INTEGER,                               -- ffprobe の実測長
+  line_count     INTEGER NOT NULL DEFAULT 0,            -- tts_json の件数の目安
+  tts_json       TEXT NOT NULL DEFAULT '[]',            -- [{"i":1,"tts":"…"}]（lines_json と同じ並び）
+  readings_json  TEXT,                                  -- 合成時の読み辞書（JSON）
+  created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_slot_audio_updated ON slot_audio (updated_at DESC);
+
+-- ------------------------------------------------------------
+-- 誤読の指摘（外部の比較プロジェクト → 本体の修正プロセス）
+--   POST /internal/reading-issues が UPSERT する。書くのは外部（mp3 の文字起こしと
+--   字幕の突き合わせ）と本体のレビュー（承認・却下・反映）だけ。
+--
+--   本体は**検出をしない**（VOICEVOX のモーラ照合は行わない）。受け取った指摘を
+--   人が承認し、`npm run readings:fix` が `DEFAULT_READINGS` と D1 `tts_readings`
+--   へ反映して `status='applied'` にする。
+--
+--   line_key は audit-manifest と同じ `{slot}#L{n}`（1 始まり・lines の並び）。
+--   script_hash は指摘した時点の `slot_scripts.lines_json` のハッシュ。台本を
+--   作り直すと変わるので、`stale` にしてから当てる（古い指摘で辞書を汚さない）。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS reading_issues (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  slot          TEXT NOT NULL,                      -- 例: 2026-12-09T15:00
+  line_key      TEXT NOT NULL,                      -- 例: 2026-12-09T15:00#L12
+  line_no       INTEGER NOT NULL,                   -- 1 始まり
+  script_hash   TEXT,                               -- 指摘時の台本ハッシュ（sha256:…）
+  kind          TEXT NOT NULL DEFAULT 'misread',    -- misread / skip / extra / noise（外部の分類）
+  word          TEXT NOT NULL,                      -- 誤読された語（字幕側の表記）
+  expected      TEXT,                               -- 正しい読み（カナ）
+  heard         TEXT,                               -- 実際に聞こえた読み・文字起こし
+  confidence    REAL,                               -- 0〜1（任意）
+  source        TEXT NOT NULL DEFAULT 'external',   -- external / manual
+  status        TEXT NOT NULL DEFAULT 'open',       -- open / approved / rejected / applied / stale
+  note          TEXT,                               -- 人が書くメモ（承認理由・却下理由）
+  evidence_json TEXT,                               -- JSON（ASR の生テキスト・スコアなど）
+  created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (slot, line_key, kind, word)
+);
+
+CREATE INDEX IF NOT EXISTS idx_reading_issues_status ON reading_issues (status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_reading_issues_slot ON reading_issues (slot);
+
+

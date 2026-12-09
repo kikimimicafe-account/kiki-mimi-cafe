@@ -109,6 +109,18 @@ check(
     "銀行に寄ってから流行の店へ",
 )
 
+# 2c. 辞書の全語が「その語だけ」で必ず置換される（`readings:fix` が足した語の回帰）。
+#     1 語ずつ check するとログが埋まるので、外れた語だけをまとめて出す。
+check(
+    "readings dict self-apply",
+    {
+        word: apply_readings(word, DEFAULT_READINGS)
+        for word in DEFAULT_READINGS
+        if apply_readings(word, DEFAULT_READINGS) != DEFAULT_READINGS[word]
+    },
+    {},
+)
+
 # 2b-2. 2026-12-09 の試聴（12-09T06:00 の枠）で確認した誤読
 #   行こう→エコオ／動き始める→オゴキハジメル／持ち心地→モチココチ／
 #   持ち手→モチシュ／飲み頃→ノミコロ。

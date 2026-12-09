@@ -10,8 +10,8 @@ name: Daily scenario report
 # 読み（TTS）の学習状況ものせる:
 #   - 辞書（既定＋D1 tts_readings）が今日どれだけ効いたか／未使用の語
 #   - 読みが未固定の箇所（読みの割れる漢字の語。例: 行ってきます）
-#   - VOICEVOX のモーラ照合は、ENGINE に到達できるときだけ実行（このランナーには
-#     無いので通常はスキップ。ローカルや常時起動のエンジンがある環境では実行される）
+#   - VOICEVOX へは問い合わせない（誤読の検出は外部の比較プロジェクト。
+#     本体は reading_issues に溜まった指摘を `npm run readings:fix` で反映する）
 #   - --export-dict で辞書を VOICEVOX のユーザー辞書 JSON としても残す
 #
 # ※ このリポジトリは PUBLIC のため、workflow_dispatch の成果物（artifact）は

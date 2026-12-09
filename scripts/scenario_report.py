@@ -52,12 +52,8 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     require_env,
 )
 from audit_readings import (  # noqa: E402
-    Candidate,
-    audit_slots,
     count_unpinned,
     dictionary_usage,
-    engine_available,
-    make_reference,
     polyphonic_kanji,
     write_voicevox_dict,
 )
@@ -79,9 +75,7 @@ DEFAULT_HOURS = 24
 MAX_HOURS = 168  # 1 週間まで（それ以上は D1 を直接見る）
 DEFAULT_OUT_DIR = REPO_ROOT / ".tmp" / "reports"
 DEFAULT_READINGS_OUT = DEFAULT_OUT_DIR / "voicevox-user_dict.json"
-DEFAULT_READINGS_CANDIDATES = DEFAULT_OUT_DIR / "readings-candidates.json"
-DEFAULT_ENGINE = "http://127.0.0.1:50021"
-READINGS_LIST_LIMIT = 8  # レポートに並べる語数（全体は JSON 側）
+READINGS_LIST_LIMIT = 8  # レポートに並べる語数
 
 
 # =========================================================
@@ -267,18 +261,14 @@ def build_readings_block(
     *,
     usage: dict,
     unpinned: list[dict],
-    audit: dict | None,
     dict_sizes: dict,
-    engine_note: str = "",
-    suggested_count: int = 0,
     limit: int = READINGS_LIST_LIMIT,
 ) -> tuple[str, dict]:
     """「読み（TTS）と辞書の学習状況」の節と、Discord 用の集計を作る（I/O なし）。
 
-    辞書の学習状況＝登録語が今日どれだけ効いたか（未使用語の数）＋まだ読みを
-    固定していない箇所。VOICEVOX に繋がるときは実際のモーラ照合まで行う。
+    誤読の検出は外部プロジェクト（mp3 の文字起こし × 字幕）が担うので、ここでは
+    辞書が今日どれだけ効いたか（未使用語の数）と、まだ読みを固定していない箇所だけを出す。
     """
-    candidates = (audit or {}).get("candidates") or []
     used = usage.get("used") or {}
     lines = ["## 読み（TTS）と辞書の学習状況", ""]
     lines.append(
@@ -301,34 +291,12 @@ def build_readings_block(
     else:
         lines.append("- 読みが未固定の箇所: なし")
 
-    if audit is None:
-        lines.append(f"- VOICEVOX 照合: スキップ（{engine_note or 'エンジン未接続'}）")
-    else:
-        lines.append(
-            f"- VOICEVOX 照合: {len(audit.get('slots') or [])} 枠 /"
-            f" {_comma(audit.get('checked', 0))} 行（読みなし {_comma(audit.get('skipped', 0))} 行）"
-            f" → 誤読候補 {len(candidates)} 語"
-        )
-        for item in candidates[:limit]:
-            actuals = " / ".join(item.actuals) or "-"
-            kind = "辞書が効いていない" if item.kind == "dictionary" else "未登録"
-            mark = "⚠️ " if item.kind == "dictionary" else ""
-            lines.append(
-                f"  - {mark}{item.word}（{kind}）期待 {item.expected} / 実際 {actuals}"
-                f" ×{_comma(item.count)}"
-            )
-        if audit.get("errors"):
-            lines.append(f"  - クエリ失敗: {_comma(len(audit['errors']))} 行")
-        if suggested_count:
-            lines.append(
-                f"  - 辞書へ追記できる候補（読みが 1 つに定まった語）: {_comma(suggested_count)} 語"
-            )
-
     lines.append("")
     lines.append(
-        "> 候補は耳で確認してから `DEFAULT_READINGS` か D1 `tts_readings` へ足してください"
-        "（自動登録はしません）。辞書全体は `--export-dict` で VOICEVOX のユーザー辞書として"
-        "書き出せます。"
+        "> 誤読の検出は外部の比較ツール（`GET /internal/audit-manifest` の字幕・TTS 文字と"
+        " mp3 の突き合わせ → `POST /internal/reading-issues`）が行います。承認した修正は"
+        " `npm run readings:fix` で `DEFAULT_READINGS` と D1 `tts_readings` へ入ります。"
+        "辞書全体は `--export-dict` で VOICEVOX のユーザー辞書として書き出せます。"
     )
 
     summary = {
@@ -339,12 +307,6 @@ def build_readings_block(
         "hits": int(usage.get("hits", 0) or 0),
         "unused": int(usage.get("unused", 0) or 0),
         "unpinned": len(unpinned),
-        "engine": audit is not None,
-        "audited": len((audit or {}).get("slots") or []),
-        "checked": int((audit or {}).get("checked", 0) or 0),
-        "candidates": len(candidates),
-        "dictionaryIssues": sum(1 for item in candidates if item.kind == "dictionary"),
-        "suggested": int(suggested_count),
     }
     return "\n".join(lines), summary
 
@@ -358,23 +320,10 @@ def _first_readings(scripts: dict[str, dict | None]) -> object:
     return None
 
 
-def gather_readings(
-    scripts: dict[str, dict | None],
-    *,
-    engine: str = DEFAULT_ENGINE,
-    use_engine: bool = True,
-    use_sudachi: bool = True,
-    use_ipadic: bool = True,
-    ipadic_dir: str | Path | None = None,
-    limit: int = 0,
-    candidates_path: Path | None = None,
-) -> tuple[str, dict]:
-    """台本から読みの学習状況を集計し、節のテキストと集計を返す（I/O あり）。
+def gather_readings(scripts: dict[str, dict | None]) -> tuple[str, dict]:
+    """台本から読みの学習状況を集計し、節のテキストと集計を返す（I/O なし）。
 
-    VOICEVOX に到達できないとき（＝GitHub Actions の日次レポートなど）は
-    モーラ照合をスキップし、辞書の適用状況と未固定の読みだけを出す。
-    `candidates_path` を渡すと、照合できたときに誤読候補も JSON へ残す
-    （`{slot}.suggested.json` と同じ内容を 1 本にまとめたもの）。
+    VOICEVOX には問い合わせない（誤読の検出は外部プロジェクトが担う）。
     """
     texts = slot_texts(scripts)
     d1 = parse_readings(_first_readings(scripts))
@@ -383,64 +332,16 @@ def gather_readings(
     risky = polyphonic_kanji(merged)
     unpinned = count_unpinned(texts, merged, risky)
 
-    audit: dict | None = None
-    engine_note = ""
-    found_scripts = {slot: data for slot, data in scripts.items() if isinstance(data, dict)}
-    if not use_engine:
-        engine_note = "エンジン照合は無効"
-    elif not found_scripts:
-        engine_note = "台本なし"
-    elif not engine_available(engine):
-        engine_note = f"エンジンに接続できません: {engine}"
-    else:
-        # SudachiPy（任意）＋ IPADic（任意）。どちらも無ければ辞書語だけを照合する。
-        reference = make_reference(
-            use_sudachi=use_sudachi,
-            ipadic_dir=ipadic_dir or env("IPADIC_DIR", "") or None,
-            use_ipadic=use_ipadic,
-        )
-        audit = audit_slots(found_scripts, merged, engine, reference, limit)
-        if candidates_path is not None:
-            write_candidates(candidates_path, audit, unpinned)
-
     block, summary = build_readings_block(
         usage=usage,
         unpinned=unpinned,
-        audit=audit,
         dict_sizes={
             "default": len(DEFAULT_READINGS),
             "d1": len(d1),
             "merged": len(merged),
         },
-        engine_note=engine_note,
-        suggested_count=len((audit or {}).get("suggestedReadings") or {}),
     )
     return block, summary
-
-
-def write_candidates(path: Path, audit: dict, unpinned: list[dict]) -> None:
-    """誤読候補と「読みが未固定の箇所」を JSON に残す（人が確認するための下書き）。"""
-    payload = {
-        "generatedAt": datetime.datetime.now(JST).isoformat(timespec="seconds"),
-        "audited": audit.get("slots") or [],
-        "checked": audit.get("checked", 0),
-        "suggestedReadings": audit.get("suggestedReadings") or {},
-        "candidates": [
-            {
-                "word": item.word,
-                "expected": item.expected,
-                "actual": item.actuals,
-                "kind": item.kind,
-                "count": item.count,
-                "sample": item.sample,
-            }
-            for item in audit.get("candidates") or []
-        ],
-        "unpinned": unpinned,
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"[INFO] status=readings_candidates path={path} candidates={len(payload['candidates'])}")
 
 
 def build_report(
@@ -516,16 +417,10 @@ def build_discord_message(report: dict) -> str:
     ]
     readings = report.get("readings")
     if isinstance(readings, dict):
-        if readings.get("engine"):
-            detail = (
-                f"・読み: 辞書 {_comma(readings['dict'])} 語 / 誤読候補 {_comma(readings['candidates'])} 語"
-                f"（照合 {_comma(readings['audited'])} 枠・{_comma(readings['checked'])} 行）"
-            )
-        else:
-            detail = f"・読み: 辞書 {_comma(readings['dict'])} 語 / 照合なし（エンジン未接続）"
-        if readings.get("dictionaryIssues"):
-            detail += f" ⚠️ 辞書が効いていない語 {_comma(readings['dictionaryIssues'])} 件"
-        lines.append(detail)
+        lines.append(
+            f"・読み: 辞書 {_comma(readings['dict'])} 語"
+            f"（未使用 {_comma(readings.get('unused', 0))} 語）"
+        )
         lines.append(f"・読みが未固定の箇所: {_comma(readings['unpinned'])} 種")
     if report["missing"]:
         listed = ", ".join(report["missing"][:6])
@@ -647,27 +542,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--no-readings",
         action="store_true",
-        help="「読み（TTS）と辞書の学習状況」の節を出さない（VOICEVOX への問い合わせもしない）",
-    )
-    parser.add_argument(
-        "--readings-engine",
-        help=f"VOICEVOX ENGINE の URL（既定: VOICEVOX_ENGINE_URL か {DEFAULT_ENGINE}）",
-    )
-    parser.add_argument(
-        "--readings-lines",
-        type=int,
-        default=0,
-        help="1 枠あたり先頭 N 行だけモーラ照合する（0=全部）",
-    )
-    parser.add_argument(
-        "--no-sudachi", action="store_true", help="SudachiPy を読みの参照に使わない"
-    )
-    parser.add_argument(
-        "--ipadic-dir",
-        help="IPADic の辞書フォルダ（sys.dic 等）。既定は環境変数 IPADIC_DIR / リポジトリ直下 ipadic/",
-    )
-    parser.add_argument(
-        "--no-ipadic", action="store_true", help="IPADic を読みの参照に使わない"
+        help="「読み（TTS）と辞書の学習状況」の節を出さない",
     )
     parser.add_argument(
         "--export-dict",
@@ -725,22 +600,11 @@ def main(argv: list[str] | None = None) -> int:
     readings_block = ""
     readings_summary: dict | None = None
     if not args.no_readings:
-        engine = (args.readings_engine or "").strip() or env("VOICEVOX_ENGINE_URL", DEFAULT_ENGINE)
-        readings_block, readings_summary = gather_readings(
-            scripts,
-            engine=engine,
-            use_sudachi=not args.no_sudachi,
-            use_ipadic=not args.no_ipadic,
-            ipadic_dir=(args.ipadic_dir or "").strip() or None,
-            limit=max(0, int(args.readings_lines or 0)),
-            candidates_path=DEFAULT_READINGS_CANDIDATES,
-        )
+        readings_block, readings_summary = gather_readings(scripts)
         print(
             f"[INFO] status=readings dict={readings_summary['dict']}"
             f" used={readings_summary['usedWords']}/{readings_summary['hits']}"
             f" unpinned={readings_summary['unpinned']}"
-            f" engine={'on' if readings_summary['engine'] else 'off'}"
-            f" candidates={readings_summary['candidates']}"
         )
 
     if args.export_dict:
@@ -895,18 +759,7 @@ def self_test() -> int:
     check("Discord の上限内", len(message) <= DISCORD_MAX_LEN, True)
     check("Discord に件数", "台本あり: 1 枠 / 台本なし: 1 枠" in message, True)
 
-    # 読み（TTS）と辞書の学習状況
-    audit = {
-        "slots": ["2026-12-06T23:00"],
-        "checked": 120,
-        "skipped": 4,
-        "errors": [],
-        "candidates": [
-            Candidate("焙煎", "バイセン", ["ハイセン"], "dictionary", 3, 0, "焙煎した珈琲"),
-            Candidate("平積み", "ヒラズミ", ["タイラズミ"], "unknown", 1, 0, "平積みの本"),
-        ],
-        "suggestedReadings": {"平積み": "ヒラズミ"},
-    }
+    # 読み（TTS）と辞書の学習状況（誤読の検出は外部プロジェクト＝ここでは辞書の状態だけ）
     block, summary = build_readings_block(
         usage={
             "total": 150,
@@ -916,29 +769,22 @@ def self_test() -> int:
             "used": {"珈琲": 3, "焙煎": 2},
         },
         unpinned=[{"form": "行ってきます", "count": 2, "readings": ["イ", "ユ"]}],
-        audit=audit,
         dict_sizes={"default": 142, "d1": 8, "merged": 150},
-        suggested_count=1,
     )
     check("読みの見出し", "## 読み（TTS）と辞書の学習状況" in block, True)
     check("辞書の内訳", "- 辞書: 既定 142 語 + D1 8 語 = 150 語" in block, True)
     check("適用の件数", "- 今日の適用: 2 語 / 5 回（未使用の登録語 148 語）" in block, True)
     check("未固定の読み", "行ってきます ×2（イ/ユ）" in block, True)
-    check("辞書が効いていない語", "⚠️ 焙煎（辞書が効いていない）" in block, True)
-    check("照合の集計", "1 枠 / 120 行" in block, True)
-    check("追記できる候補", "1 語" in block and "suggested" in summary, True)
-    check("集計の候補数", (summary["candidates"], summary["engine"]), (2, True))
+    check("外部ツールの案内", "reading-issues" in block and "audit-manifest" in block, True)
+    check("集計", (summary["dict"], summary["unpinned"], summary["unused"]), (150, 1, 148))
 
-    skip_block, skip_summary = build_readings_block(
+    empty_block, empty_summary = build_readings_block(
         usage={"total": 150, "usedWords": 0, "hits": 0, "unused": 150, "used": {}},
         unpinned=[],
-        audit=None,
         dict_sizes={"default": 142, "d1": 8, "merged": 150},
-        engine_note="エンジンに接続できません: http://127.0.0.1:50021",
     )
-    check("照合スキップの表示", "VOICEVOX 照合: スキップ" in skip_block, True)
-    check("照合なしの集計", skip_summary["engine"], False)
-    check("未固定なしの表示", "- 読みが未固定の箇所: なし" in skip_block, True)
+    check("未固定なしの表示", "- 読みが未固定の箇所: なし" in empty_block, True)
+    check("未固定なしの集計", empty_summary["unpinned"], 0)
 
     # 台本からの集計（VOICEVOX に繋がない＝オフラインでも動く経路）
     readings_scripts = {
@@ -950,8 +796,7 @@ def self_test() -> int:
             "readings": {"濃厚": "ノウコウ"},
         }
     }
-    offline_block, offline_summary = gather_readings(readings_scripts, use_engine=False)
-    check("gather_readings（照合なし）", offline_summary["engine"], False)
+    offline_block, offline_summary = gather_readings(readings_scripts)
     check(
         "gather_readings の適用",
         (offline_summary["hits"], offline_summary["usedWords"]),
@@ -964,7 +809,6 @@ def self_test() -> int:
         len(DEFAULT_READINGS) + 1,
     )
     check("gather_readings の未固定", offline_summary["unpinned"], 0)
-    check("gather_readings のスキップ表示", "VOICEVOX 照合: スキップ" in offline_block, True)
     check("gather_readings の辞書内訳", "行こっか ×1" in offline_block, True)
 
     with_readings = build_report(
@@ -982,7 +826,11 @@ def self_test() -> int:
     )
     check("レポートの集計", with_readings["readings"]["dict"], 150)
     message_readings = build_discord_message(with_readings)
-    check("Discord に読みの集計", "・読み: 辞書 150 語 / 誤読候補 2 語" in message_readings, True)
+    check(
+        "Discord に読みの集計",
+        "・読み: 辞書 150 語（未使用 148 語）" in message_readings,
+        True,
+    )
     check("Discord の上限（読みあり）", len(message_readings) <= DISCORD_MAX_LEN, True)
 
     # multipart（payload_json + files[0]）

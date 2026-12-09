@@ -9,16 +9,23 @@
 
 方針:
   音声（mp3）は短命、会話の復元に必要なデータは残す。
-    audio/  1 日で削除    … 会話音声（mp3）。再生成できる
-    meta/   3 日で削除    … フロントが読む配信契約 JSON（D1 slot_scripts に同一内容）
+    audio/  7 日で削除    … 会話音声（mp3）。再生成できる。誤読・字幕ズレの比較に使う
+    meta/   7 日で削除    … フロントが読む配信契約 JSON（D1 slot_scripts に同一内容）
     tmp/    1 日で削除    … 検証用の一時オブジェクト
     logs/   削除しない    … 人が読むテキストアーカイブ（1 枠 20〜40KB）
     D1 slot_scripts      … 台本・キャスト・SE（削除しない。ここから音声を復元）
   音声を作り直すときは `python scripts/generate.py --rebuild <slot>` を使う。
 
+  audio/ は 2026-12-09 まで 1 日で消していた。誤読のフィードバック（外部プロジェクトが
+  mp3 を文字起こしして字幕と突き合わせる）に mp3 が要るため **7 日** へ延ばした。
+  容量の目安: 1 枠 約 28.8MB × 24 枠 × 7 日 ≒ 4.8GB（無料枠 10GB に収まる）。
+  延ばしすぎると課金されるので、上限は `AUDIO_RETENTION_DAYS` で管理する
+  （`/internal/audit-manifest` も同じ値で「いつ消えるか」を返す）。
+
 使い方:
   python scripts/r2_lifecycle.py --check     # 現在のルールを表示
   python scripts/r2_lifecycle.py --apply     # 上記の方針を適用（既存ルールは保持）
+  python scripts/r2_lifecycle.py --apply --audio-days 3   # 容量を戻したいとき
 
 必要な権限（Cloudflare API トークン）:
   Account → Workers R2 Storage:Edit
@@ -43,14 +50,46 @@ DEFAULT_BUCKET = "kikimimi-media"
 DAY_SEC = 24 * 60 * 60
 
 # prefix → 保存日数（0 は「削除しない」）
+# audio/ は 7 日: 外部の誤読フィードバック（mp3 の文字起こし × 字幕の突き合わせ）が
+#   読めるようにするため。7 日 × 24 枠 × 約 28.8MB ≒ 4.8GB（無料枠 10GB に収まる）。
+#   短くするときは `--audio-days` か AUDIO_RETENTION_DAYS で下げる。
 DEFAULT_RULES: list[tuple[str, int]] = [
-    ("audio/", 1),
-    ("meta/", 3),
+    ("audio/", 7),
+    ("meta/", 7),
     ("tmp/", 1),
     # デバッグ（収録）用の台本とボイスオーバー（scripts/debug_track.py）。
-    # 本番の台帳（D1）には残らないので、音声と同じ 1 日で消す。
+    # 本番の台帳（D1）には残らないので、音声より短い 1 日で消す。
     ("debug/", 1),
 ]
+
+# 1 枠あたりの mp3 の目安（3600 秒 × 64kbps モノラル ≒ 28.8MB）
+SLOT_MP3_BYTES = 28_800_000
+FREE_TIER_BYTES = 10 * 1000 * 1000 * 1000
+
+
+def _env_days(name: str, fallback: int) -> int:
+    """環境変数の日数（未設定・不正なら fallback）。"""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return fallback
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return fallback
+
+
+def estimate_audio_bytes(days: int, slots_per_day: int = 24) -> int:
+    """audio/ の保存量の目安（日数 × 枠数 × 1 枠の mp3）"""
+    return max(0, days) * max(0, slots_per_day) * SLOT_MP3_BYTES
+
+
+def audio_footprint(days: int) -> str:
+    """`audio/` の保存量を人が読める 1 行にする（無料枠との比較つき）"""
+    total = estimate_audio_bytes(days)
+    return (
+        f"audio/ {days} 日分 ≒ {total / 1e9:.1f}GB"
+        f"（24 枠/日 × 28.8MB。無料枠 {FREE_TIER_BYTES / 1e9:.0f}GB）"
+    )
 
 
 def load_dotenv(path: Path) -> None:
@@ -140,8 +179,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="R2 のライフサイクル（自動削除）を確認・適用する")
     parser.add_argument("--check", action="store_true", help="現在のルールを表示する（既定）")
     parser.add_argument("--apply", action="store_true", help="方針どおりにルールを書き込む")
-    parser.add_argument("--audio-days", type=int, default=1, help="audio/ の保存日数（既定: 1）")
-    parser.add_argument("--meta-days", type=int, default=3, help="meta/ の保存日数（既定: 3）")
+    parser.add_argument(
+        "--audio-days",
+        type=int,
+        default=_env_days("AUDIO_RETENTION_DAYS", 7),
+        help="audio/ の保存日数（既定: 7。AUDIO_RETENTION_DAYS で変更できる）",
+    )
+    parser.add_argument(
+        "--meta-days",
+        type=int,
+        default=_env_days("META_RETENTION_DAYS", 7),
+        help="meta/ の保存日数（既定: 7）",
+    )
     parser.add_argument("--tmp-days", type=int, default=1, help="tmp/ の保存日数（既定: 1）")
     parser.add_argument(
         "--debug-days",
@@ -172,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
         print("[INFO] --apply を付けると次の方針を適用します:")
         for line in summarize([build_delete_rule(p, d) for p, d in _plan(args)]):
             print(line)
+        print(f"[INFO] {audio_footprint(args.audio_days)}")
         return 0
 
     # こちらが管理する prefix の削除ルールだけを入れ替える。
@@ -198,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
     applied = (result.get("result") or {}).get("rules") or rules
     for line in summarize(applied):
         print(line)
+    print(f"[INFO] {audio_footprint(args.audio_days)}")
     print(
         "[INFO] audio/ は自動削除されます。会話を戻すときは "
         "`python scripts/generate.py --rebuild <slot>`（台本は D1 slot_scripts に残っています）"

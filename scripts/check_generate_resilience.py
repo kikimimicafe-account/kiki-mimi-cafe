@@ -625,35 +625,10 @@ def main() -> int:
     )
     check("alert hides raw json", "truncated" in plain, False)
 
-    # 誤読の自動フィードバック（合成したカナ列と辞書の照合）。
-    # `/audio_query` の応答をそのまま渡すので、VOICEVOX は呼ばない。
-    misread_query = {
-        "accent_phrases": [
-            {"moras": [{"text": char} for char in "アソコノカクヲマガルト"]},
-        ]
-    }
-    findings = generate.readings_audit_findings(
-        [{"t": 10.0, "speaker_id": "a", "text": "あそこの角を曲がると"}],
-        {"あそこの角を曲がると": misread_query},
-        {"あそこの角": "アソコノカド"},
-    )
-    check("readings audit catches pin miss", [item.word for item in findings], ["あそこの角"])
-    check(
-        "readings audit ignores correct kana",
-        generate.readings_audit_findings(
-            [{"t": 10.0, "speaker_id": "a", "text": "あそこの角を曲がると"}],
-            {
-                "あそこの角を曲がると": {
-                    "accent_phrases": [
-                        {"moras": [{"text": char} for char in "アソコノカドヲマガルト"]},
-                    ]
-                }
-            },
-            {"あそこの角": "アソコノカド"},
-        ),
-        [],
-    )
-    check("readings audit without queries", generate.readings_audit_findings([], {}, {}), [])
+    # 誤読の検出は本体では行わない（外部の比較プロジェクトが reading_issues へ書く）。
+    # 生成バッチがモーラ照合を持たないことを、関数の不在で担保する。
+    for name in ("readings_audit_findings", "notify_readings"):
+        check(f"{name} is removed", hasattr(generate, name), False)
 
     # ---------------------------------------------------------------------
     # 無料枠の配分（GEMINI_MODEL_POOL）

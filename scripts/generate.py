@@ -4224,85 +4224,6 @@ def log_audit(slot: str, audit: dict, retry: bool = False) -> None:
         )
 
 
-def readings_audit_findings(
-    lines: list[dict],
-    queries: dict[str, object],
-    readings: dict[str, str],
-    limit: int = 20,
-) -> list:
-    """合成に使ったカナ列と、辞書・SudachiPy の読みを比べる（通信しない）。
-
-    `queries` は `synth_line` が残した `/audio_query` の応答（**元の text** がキー）。
-    TTS がキャッシュに当たった行は入っていないので、その行は監査しない
-    （前回の生成で同じ入力を作っている＝そのとき監査済み）。
-
-    戻り値は `audit_readings.build_candidates` の候補（語・期待読み・実際のカナ・
-    件数）。セリフ本文は `sample` に 1 行だけ入るので、ログには出さず Discord へ送る。
-    読みの参照は SudachiPy（任意）と IPADic（任意・YukkuriMovieMaker_ipadic と同じ
-    考え方）を順に使い、どちらも無い環境では辞書の語だけを監査する（誤った読みを
-    固定しないため、候補を辞書へ自動登録はしない）。
-    """
-    if not queries:
-        return []
-    # audit_readings は generate を import しているため、循環を避けて遅延読み込みする
-    # （実行時には generate は読み込み済みなので問題ない）。
-    try:
-        import audit_readings as readings_audit
-    except Exception:  # pragma: no cover - 監査は本番の生成を止めない
-        return []
-    reference = None
-    try:
-        # SudachiPy（任意）＋ IPADic（任意）。どちらも無ければ辞書語だけを監査する。
-        reference = readings_audit.make_reference(
-            use_sudachi=True,
-            ipadic_dir=env("IPADIC_DIR", "") or None,
-            use_ipadic=True,
-        )
-    except Exception:  # 参照の初期化失敗で本番の生成を止めない
-        reference = None
-    rows: list[tuple[int, str, list]] = []
-    for index, line in enumerate(lines or []):
-        if not isinstance(line, dict):
-            continue
-        text = str(line.get("text") or "")
-        actual = queries.get(text)
-        if not text or not actual:
-            continue
-        issues = readings_audit.audit_line(
-            text,
-            readings,
-            readings_audit.extract_mora_reading(actual),
-            reference,
-        )
-        if issues:
-            rows.append((index, text, issues))
-    if not rows:
-        return []
-    return readings_audit.build_candidates(rows, limit=limit)
-
-
-def notify_readings(slot: str, findings: list) -> bool:
-    """誤読の候補を Discord へ送る（語・期待読み・実際のカナだけ。セリフは出さない）。
-
-    次に同じ語が出たときの再発を防ぐため、直し方（D1 `tts_readings`）まで書く。
-    送信先は台本と同じ `DISCORD_WEBHOOK_SCENARIO`（未設定なら何もしない）。
-    """
-    if not findings:
-        return False
-    rows = ["🔎 **読みの候補（耳で確認してから辞書へ）**", f"・slot: `{slot}`"]
-    for item in findings[:8]:
-        word = str(getattr(item, "word", "") or "")
-        expected = str(getattr(item, "expected", "") or "")
-        actuals = "/".join(str(value) for value in (getattr(item, "actuals", None) or [])[:2])
-        count = int(getattr(item, "count", 0) or 0)
-        rows.append(f"・{word} → {expected}（いま: {actuals or '-'}）×{count}")
-    rows.append(
-        "・直すときは D1 `tts_readings`（`{\"語\":\"ヨミ\"}`）か "
-        "`scripts/scenario_quality.py` の `DEFAULT_READINGS`"
-    )
-    return notify_topic("\n".join(rows))
-
-
 def coverage_hint(audit: dict, min_lines: int, duration: float) -> str:
     """TTS 後の実測値から台本の作り直しを指示する（--retake-on-audio 用）。"""
     return (
@@ -5401,6 +5322,15 @@ def ensure_engine(engine_url: str, timeout_sec: float = 120.0) -> None:
     raise GenerateError("voicevox_unavailable", f"{engine_url} に接続できません")
 
 
+def tts_text(text: str, readings: dict[str, str] | None = None) -> str:
+    """TTS へ渡す文字（字幕は漢字のまま・読み辞書を当てたあと）。
+
+    合成（`synth_line`）と整合情報の記録（`audio_manifest_payload`）が
+    **同じ文字**を見るよう、置換はこの 1 か所に寄せる。
+    """
+    return apply_readings(strip_scene_annotations(str(text or "")), readings)
+
+
 def synth_line(
     engine_url: str,
     text: str,
@@ -5408,21 +5338,14 @@ def synth_line(
     sample_rate: int,
     cache_dir: Path,
     readings: dict[str, str] | None = None,
-    queries: dict[str, object] | None = None,
 ) -> bytes:
     """1行ぶんの WAV を返す（同じ入力はキャッシュを使う）。
 
     `readings` は TTS へ渡す文字だけを置き換える（字幕・台本は漢字のまま）。
     読みを直すとキャッシュキーも変わるため、古い音声は使われない。
-
-    `queries` に辞書を渡すと、`/audio_query` の応答（実際に合成されるカナ列）を
-    **元の text** をキーに残す。生成直後の誤読監査（`readings_audit_findings`）が
-    これを見るので、監査のためだけに VOICEVOX を叩き直さない。キャッシュに当たった
-    行は残らない（同じ入力は前回の生成で監査済み）。
     """
     # 旧台本（--rebuild）でも括弧書きの演出を読まないよう、TTS の直前に再確認する。
-    original = str(text or "")
-    text = apply_readings(strip_scene_annotations(text), readings)
+    text = tts_text(text, readings)
     if not text:
         # 旧台本に「（ドアが開く）」だけの行が残っていても、再構築を止めず無音の間に置く。
         text = "……"
@@ -5449,10 +5372,6 @@ def synth_line(
         )
     except GenerateError as err:
         raise GenerateError("tts_query_failed", err.code) from None
-
-    if queries is not None and original:
-        # 誤読の監査用に、合成に使うカナ列（accent_phrases）を残す。
-        queries[original] = query
 
     query["speedScale"] = speed
     query["intonationScale"] = intonation
@@ -5518,13 +5437,11 @@ def synth_all(
     slot: str,
     workers: int,
     readings: dict[str, str] | None = None,
-    queries: dict[str, object] | None = None,
 ) -> dict[int, bytes]:
     """全行を TTS する（同じ入力はキャッシュ。進捗だけログに出す）。
 
     「……」だけの行は**合成しない**（無音を置く）。記号だけの行を読ませても
     中身が無いまま尺だけを食い、台本の水増しがそのまま音になるため。
-    `queries` を渡すと、`/audio_query` の応答を誤読の監査用に集める。
     """
     total = len(lines)
     wavs: dict[int, bytes] = {}
@@ -5550,7 +5467,6 @@ def synth_all(
             sample_rate,
             work / "tts",
             readings,
-            queries,
         )
         with lock:
             progress["done"] += 1
@@ -5580,17 +5496,13 @@ def prepare_audio(
     duration: float,
     speed_fix: bool = True,
     readings: dict[str, str] | None = None,
-    queries: dict[str, object] | None = None,
 ) -> tuple[dict[int, "np.ndarray"], dict[int, float], dict, dict[str, dict]]:
     """TTS → 速さの検査 →（遅ければ speedScale を上げて TTS だけやり直す）。
 
     戻り値は (サンプル, 実測長, 検査結果, 調整後の voices)。
     Gemini は呼ばないので、この工程は何度やり直してもクォータを消費しない。
-    `queries` を渡すと、誤読の監査に使う `/audio_query` の応答が貯まる。
     """
-    wavs = synth_all(
-        engine, lines, voices, sample_rate, work, slot, workers, readings, queries
-    )
+    wavs = synth_all(engine, lines, voices, sample_rate, work, slot, workers, readings)
     samples = {index: wav_to_mono_int16(wavs[index], sample_rate) for index in sorted(wavs)}
     durations = {index: item.size / float(sample_rate) for index, item in samples.items()}
     audit = audit_speech(lines, durations, duration, voices)
@@ -5606,7 +5518,7 @@ def prepare_audio(
             )
             voices = bumped
             wavs = synth_all(
-                engine, lines, voices, sample_rate, work, slot, workers, readings, queries
+                engine, lines, voices, sample_rate, work, slot, workers, readings
             )
             samples = {index: wav_to_mono_int16(wavs[index], sample_rate) for index in sorted(wavs)}
             durations = {index: item.size / float(sample_rate) for index, item in samples.items()}
@@ -5770,6 +5682,63 @@ def upload_mp3(mp3_path: Path, key: str, bucket: str, local: bool) -> None:
     run_external(cmd, "upload_failed", timeout=300.0)
 
 
+def audio_manifest_payload(
+    *,
+    slot: str,
+    mp3_key: str,
+    mp3_path: Path,
+    lines: list[dict],
+    readings: dict[str, str] | None = None,
+    duration_sec: float | None = None,
+) -> dict:
+    """`/internal/slot-audio` へ送る「音声と字幕の整合情報」。
+
+    外部の比較ツール（mp3 の文字起こし × 字幕）が
+    「どの行を・どんな文字で読ませたか」を引けるように、
+    mp3 の実体（サイズ・sha256）と行ごとの TTS 文字を 1 つの JSON にする。
+    行番号（`i`）は台本の並び（1 始まり）で、D1 `lines_json` と同じ順。
+    """
+    data = Path(mp3_path).read_bytes()
+    tts_entries: list[dict] = []
+    for index, line in enumerate(lines, start=1):
+        spoken = tts_text(str(line.get("text") or ""), readings)
+        if spoken:
+            tts_entries.append({"i": index, "tts": spoken})
+    payload: dict = {
+        "slot": slot,
+        "mp3Key": mp3_key,
+        "sizeBytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "durationMs": int(round(max(0.0, float(duration_sec or 0.0)) * 1000)),
+        "tts": tts_entries,
+    }
+    if readings:
+        payload["readings"] = dict(readings)
+    return payload
+
+
+def record_audio_manifest(
+    api: "InternalApi", *, slot: str, mp3_key: str, mp3_path: Path, lines: list[dict], readings, duration_sec
+) -> None:
+    """整合情報の記録。失敗しても配信は止めない（比較ツールが使えないだけ）。"""
+    payload = audio_manifest_payload(
+        slot=slot,
+        mp3_key=mp3_key,
+        mp3_path=mp3_path,
+        lines=lines,
+        readings=readings,
+        duration_sec=duration_sec,
+    )
+    try:
+        api.post("slot-audio", payload, timeout=120.0)
+        print(
+            f"[INFO] slot={slot} stage=manifest lines={len(payload['tts'])} "
+            f"bytes={payload['sizeBytes']}"
+        )
+    except Exception as err:  # noqa: BLE001 — 記録の失敗で枠を落とさない
+        print(f"[WARN] slot={slot} stage=manifest error={type(err).__name__}")
+
+
 # =========================================================
 # エントリポイント
 # =========================================================
@@ -5811,6 +5780,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--local-r2", action="store_true", help="wrangler r2 object put --local")
     parser.add_argument("--skip-upload", action="store_true", help="R2 への MP3 配置を行わない")
     parser.add_argument("--no-complete", action="store_true", help="/internal/complete-slot を呼ばない")
+    parser.add_argument(
+        "--no-manifest",
+        action="store_true",
+        help="/internal/slot-audio（音声と字幕の整合情報）を記録しない",
+    )
     parser.add_argument("--dry-run", action="store_true", help="台本の生成・保存までで止める（音声なし）")
     parser.add_argument("--max-seconds", type=float, help="音声をこの秒数で打ち切る（ローカル検証用）")
     parser.add_argument("--workers", type=int, default=4, help="TTS の並列数（既定: 4）")
@@ -6223,6 +6197,19 @@ def rebuild_from_archive(args: argparse.Namespace, api: "InternalApi") -> int:
         upload_mp3(mp3_path, mp3_key, env("R2_BUCKET", "kikimimi-media"), args.local_r2)
         print(f"[INFO] slot={slot} stage=upload key={mp3_key}")
 
+    # 音声と字幕の整合情報（mp3 の実体＋行ごとの TTS 文字）を D1 に残す。
+    # 外部の比較ツールは GET /internal/audit-manifest で同じ行番号から引ける。
+    if not args.skip_upload and not args.no_manifest:
+        record_audio_manifest(
+            api,
+            slot=slot,
+            mp3_key=mp3_key,
+            mp3_path=mp3_path,
+            lines=lines,
+            readings=readings,
+            duration_sec=duration,
+        )
+
     if not args.no_complete:
         api.post(
             "complete-slot",
@@ -6462,7 +6449,6 @@ def main(argv: list[str] | None = None) -> int:
         # --retake-on-audio のときだけ、それでも会話量が足りない場合に台本を作り直す
         # （Gemini を 1 回多く呼ぶ。既定は音声側の調整だけで完結させ、クォータを増やさない）。
         retakes = 0
-        queries: dict[str, object] = {}
         while True:
             samples_by_index, durations, audit, voices = prepare_audio(
                 engine=engine,
@@ -6475,7 +6461,6 @@ def main(argv: list[str] | None = None) -> int:
                 duration=duration_span,
                 speed_fix=not args.no_speed_fix,
                 readings=readings,
-                queries=queries,
             )
             if not (
                 args.retake_on_audio
@@ -6552,6 +6537,19 @@ def main(argv: list[str] | None = None) -> int:
             upload_mp3(mp3_path, mp3_key, env("R2_BUCKET", "kikimimi-media"), args.local_r2)
             print(f"[INFO] slot={slot} stage=upload key={mp3_key}")
 
+        # 音声と字幕の整合情報（mp3 の実体＋行ごとの TTS 文字）を D1 に残す。
+        # 外部の比較ツールは GET /internal/audit-manifest で同じ行番号から引ける。
+        if not args.skip_upload and not args.no_manifest:
+            record_audio_manifest(
+                api,
+                slot=slot,
+                mp3_key=mp3_key,
+                mp3_path=mp3_path,
+                lines=lines,
+                readings=readings,
+                duration_sec=duration,
+            )
+
         if not args.no_complete:
             api.post(
                 "complete-slot",
@@ -6567,22 +6565,6 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 timeout=60.0,
             )
-
-        # 誤読の自動フィードバック（生成直後のモーラ照合）。
-        # 合成に使ったカナ列（`queries`）と辞書・SudachiPy の読みを比べ、食い違った語を
-        # 候補として Discord へ送る。辞書への自動登録はしない（耳で確認してから足す）。
-        # 監査は通信しない（`/audio_query` の応答を使い回す）ので、失敗しても生成は止めない。
-        try:
-            findings = readings_audit_findings(lines, queries, readings)
-        except Exception:  # pragma: no cover - 監査の失敗で配信を止めない
-            findings = []
-        if findings:
-            print(
-                f"[WARN] slot={slot} stage=readings candidates={len(findings)}"
-                "（誤読の候補。語は Discord に送ります）"
-            )
-            if not args.no_notify:
-                notify_readings(slot, findings)
 
         if not args.keep_work:
             shutil.rmtree(work, ignore_errors=True)
