@@ -78,6 +78,14 @@ npm run sfx:normalize -- --only cup_put chair_pull
 `sound` として指定できるようになります。キー・ファイル・プロンプトの対応が
 ずれていないかは `npm run check:sfxmap` で検証できます。
 
+同じ動作の**別テイク**（素材が複数ある場合）はキーを増やさず `SFX_TAKES` に並べます
+（例: `cup_put` = `cup-put.mp3` → `cup-put-2.mp3` を順番に鳴らす）。キーは増えないので
+プロンプト・`SFX_KEYS` はそのままで、同じ「置く音」が続いても機械的に聞こえません。
+
+環境音は `system_configs.ambience_key` で切り替えます（空＝`cafe-ambience.mp3`、
+`rain-ambience.mp3` / `chatter-ambience.mp3` を指定可）。音量差は `AMBIENCE_GAIN` で
+補正するので、新しい環境音を足したときは実測 LUFS から倍率を決めてください。
+
 ### 効果音が鳴らないとき
 
 | 症状 | 原因 | 対策（実装済み） |
@@ -261,7 +269,7 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
 | 退店後に店の外の描写 | 途中の退店から 60 秒以内に「外の風」「帰り道」「駅まで」など（聞き手は店内の席にいる） |
 | 店内 BGM を話題にしている | 「店内のBGM」「有線」「音楽が流れ」など（実際には流していない） |
 | 括弧書きが残っている | `（ドアが開く）` や `積読（つんどく）` のような演出・読み（TTS がそのまま読む） |
-| 動作に合わない効果音 | 手書き・メモに `typing`、スマホに `typing` など。**音源が無い動作は効果音を置かない（無音）**。ある音に当てはまれば差し替え（スマホ → `phone_tap`） |
+| 動作に合わない効果音 | 手書き・食事に `typing`、スマホに `typing` など。**音源が無い動作は効果音を置かない（無音）**。ある音に当てはまれば差し替え（スマホ → `phone_tap`、物を置く → `put_item`、鞄 → `bag_open` / `bag_put`、ファスナー → `zipper`、紙を広げる → `paper_rustle`、スプーンで混ぜる → `cup_stir`） |
 | 誤字脱字の疑い | 同じ語の二重（「今日は今日は」）・句読点の連続（「、、」「。。」）・文末の読点・括弧の開閉不一致・助詞の重複（「をを」）。**文法の崩れ**（「かもしれないだけど」＝接続の重なり、「ペースが忘れた」＝無生物を「が」で受ける）も拾う。畳語（いろいろ・ますます）と話し言葉の省略は拾わない |
 | 同じ語の繰り返し | 15 分の窓で同じ内容語（漢字・カタカナ）が 8 行以上、または枠全体で 20 行以上かつ内容語を含む行の 6% 以上（同じ話題を引き延ばしている） |
 | 枠の終わりを「……」で埋めている | 最後の 90 秒に「……」だけの行がある／末尾が「……。」（残り時間を記号で埋めない） |
@@ -419,8 +427,11 @@ D1 の `base_prompt` は 2 世代あり、コード側の扱いが変わりま�
   店内 BGM・有線は**話題にしない**（実際には流していない）。
   スマホの操作音に `typing`（キーボード音）を使わず `phone_tap` にする。
   布は `cloth_rustle`（座り直す・上着を直す）と `cloth_fall`（上着を脱いで膝に置く）。
-  **音源の無い動作（ノートに手で書く・メモを取る・食事など）は効果音を置かない**
-  （無音でよい。`typing` や `page_turn` で代用すると「違う音」と分かる）。
+  手元の動作にも専用の音がある（2026-12 追加）: `put_item`（物を置く）・
+  `bag_open` / `bag_put`（鞄を開ける・置く）・`zipper`（ファスナー）・
+  `cup_stir`（スプーンで混ぜる）・`paper_rustle`（紙を広げる・包みを開ける）。
+  **音源の無い動作（ペンで手書きする・食事をする）は効果音を置かない**
+  （無音でよい。`typing` や `paper_rustle` で代用すると「違う音」と分かる）。
   生成後は `repair_sfx_fit()` が `SFX_FIT_RULES`（`scripts/scenario_quality.py`）と
   ラベル・近くのセリフを突き合わせ、当てはまる音へ差し替え／音源が無ければ**その
   効果音を落とす**（`[INFO] scenario repair sfx_fit=… sfx_silent=…`）。
@@ -454,7 +465,7 @@ D1 の `base_prompt` は 2 世代あり、コード側の扱いが変わりま�
 | 隙間 | 埋め方 |
 |---|---|
 | 20 秒未満 | そのまま（切れ目の呼吸） |
-| 20〜120 秒 | 15〜20 秒ごとに環境音を 1 つ（`cup_put` / `page_turn` / `pour_water` / `cloth_rustle`） |
+| 20〜120 秒 | 15〜20 秒ごとに環境音を 1 つ（`cup_put` / `page_turn` / `pour_water` / `cloth_rustle` / `put_item` / `cup_stir` / `paper_rustle`） |
 | 2 分以上 | **ショートエピソードを 1 話差し込む**（`fill_short_episodes()`）。残りは環境音 |
 
 環境音は `se[].role = "ambience"` を付けた「店内の気配」で、台詞に反応させません
@@ -1098,6 +1109,24 @@ npm run report:scenario:test
 python scripts/scenario_report.py --export-dict
 ```
 
+**生成（AI）の使いすぎ調査:** `scripts/ai_usage_report.mjs`（`npm run report:ai-usage`）が
+D1 から `broadcast_logs.attempts`（その枠を生成のために確保した回数）・所要時間・
+`slot_scripts.line_count`・`error_code` を集計し、**読み取りだけで** 1 枚に出します
+（`attempts` は 1 が正常、2 以上は「毎時 10 分の失敗 → `:25` の再試行」か手動の作り直し）。
+
+```bash
+npm run report:ai-usage                 # 直近 24 枠（本番 D1）
+npm run report:ai-usage -- --limit 72   # 直近 72 枠
+npm run report:ai-usage -- --local      # ローカル D1
+```
+
+Gemini の**呼び出し回数・リテイク回数そのもの**は D1 に残していないため、正確な値は
+`Actions → Hourly generate → Run generation` のログ（`[INFO] gemini usage stage=script …`
+＝モデル別の calls/tokens、`[WARN] 会話量が不足しています …（1/2 回目）`＝作り直し、
+`[WARN] slot=… stage=retake`＝音声検査からの作り直し）で確認します（保持は GitHub の
+ログ保存設定まで）。枠ごとの使用量を恒久的に残すなら、`complete-slot` に使用量を
+渡して D1 に書く変更が必要です。
+
 - **手動取得（Actions）:** `Actions → Daily scenario report → Run workflow`。`hours`（既定 24）と
   必要なら `end_slot` を指定して実行し、実行結果ページの成果物
   `scenario-report-<run_number>` をダウンロードします。Discord にも送りたいときは
@@ -1253,13 +1282,17 @@ npx wrangler d1 execute kiki-mimi --remote --command \
 - **配信キュー**: いまの枠から 24 時間ぶんを上から順に並べる（いまの枠は経過バーと「残り◯分」、次以降は「あと◯時間◯分」）。
   テーマ・休止の予約と 24 時間より先の予約も同じ並びに入り、時間が来た枠から消えて自然に消化されていく。
 - **全枠の停止**: 停止（解除予定は JST で入力）／解除／解除予定だけ更新。メッセージは空なら既定文。
+- **シナリオの自動生成の停止**: 同じカードの「自動生成を止める／再開する」で、**配信は止めずに台本の生成だけ**を止める
+  （`system_configs.generation_paused`。Gemini のポリシー違反・障害・クォータで使えないとき）。毎時 10 分のバッチは
+  VOICEVOX を起動する前にスキップし、`next-slot-config` も `status: "generation_paused"` を早期返却する。
+  止めている間に始まる枠は音声が無くなるので、長く止めるなら**停止（メンテナンス）も併用**する（期限は無く、解除は手動）。
 - **枠の予約**: `theme`（お題＋ひとことメモ）か `rest`（休止の一文）を登録・取消。有効な予約 50 件を一覧。
 - **過去の台本（アーカイブ）**: さかのぼる日数（1〜30 日）を選ぶと、過去の枠を**状態つきで一覧**する
   （配信済み／台本あり／生成失敗／休止／記録なし。行数・長さ・場面・出演つき）。台本のある枠にチェックを入れ、
   **表示・コピー・`.txt` で保存**（選んだ枠は 1 本のファイルにまとまる）と、**枠 ID のコピー**（`generate.py --rebuild <枠>` にそのまま貼れる）ができる。
   台本は D1 `slot_scripts` から**読むだけ**（書き換えない）。音声 `mp3` は容量対策で 1 日ほどで消えるが、台本は残るので聞き直せない枠もここで読める。
 - **トークンは画面に置きません**（`admin.bat` の中継がサーバー側で付けます）。手元で貼った場合だけ `sessionStorage`（タブを閉じれば消える。URL・localStorage・Cookie には残さない）。**欄は `type="password"` の伏字で、保存した値は入力欄に書き戻しません**（`••••••••` と読み込み元だけを表示。ブラウザの「表示」ボタン・パスワード保存の誘いも出しません）。ローカル配信も `noindex, nofollow` ＋ `no-store` ＋ `Referrer-Policy: no-referrer` ＋ CSP `default-src 'none'`（外部スクリプトを 1 本も読まない）。
-- 触れるのは `system_configs`（停止の 3 キー）と `slot_plans` だけ。`base_prompt` 等の秘匿キーと
+- 触れるのは `system_configs`（停止の 3 キー＋自動生成の `generation_paused`）と `slot_plans` だけ。`base_prompt` 等の秘匿キーと
   `script_text`（一字一句固定の告知）はコンソールからは変更できない＝SQL のみ（下の 3) の注記）。
   読み取りだけ `slot_scripts`（台本）と `broadcast_logs`（生成の成否）を参照する（アーカイブ。書き込みはしない）。
 - 期限は 31 日先まで、過去の枠・過去の解除予定は 400。レート制限は `/internal/admin` だけ 60 回 / 分
@@ -1314,6 +1347,21 @@ npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO sys
 npx wrangler d1 execute kiki-mimi --remote --command "UPDATE system_configs SET config_value='false', updated_at=datetime('now') WHERE config_key='maintenance_mode'"
 ```
 
+#### 1b) 台本（シナリオ）の自動生成だけを止める
+
+Gemini がポリシー違反・障害などで使えないときに、**配信は止めずに生成だけ**を止める（管理画面の「自動生成を止める」と同じ）。
+
+```bash
+# 止める（毎時 10 分のバッチは VOICEVOX を起動する前にスキップする）
+npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('generation_paused','true',datetime('now'))"
+
+# 再開（キーを消す＝既定の「生成する」）
+npx wrangler d1 execute kiki-mimi --remote --command "DELETE FROM system_configs WHERE config_key='generation_paused'"
+```
+
+- 止めている間も**配信・停止・休止はそのまま**（いま流れている枠は続く）。ただし**その間に始まる枠は音声が無く「準備中」**になるので、長く止めるなら `maintenance_mode` も併用する。
+- 解除予定（期限）は無い。直したら必ず戻す（`POST /internal/system-config` に `{"updates":{"generation_paused":null}}` でも同じ）。
+
 - 再生中は 450ms のフェードで止まり、**いったん席を立たされる**（店内に残したまま無音にはしない。エラー画面は出さない）。
   入店前画面へ戻り、#entrance-alert に「お席のご案内を中断しました」＋店内アナウンス＋再開予定を出す。
 - **停止中は席に着けない（締め出し）**: 停止・休止・準備中に「席に着く」を押すと、店内へ通さず
@@ -1357,6 +1405,7 @@ npx wrangler d1 execute kiki-mimi --remote --command "UPDATE system_configs SET 
 - **再開の準備（メンテナンス中の例外生成）**: `maintenance_until` があるとき、その時刻に**重なる枠**だけは生成バッチが生成を許可する（`next-slot-config` の `resumable` 判定＋ `scripts/should_skip_generation.py` が `/api/current` の `maintenanceUntil` を見て `SKIP_GENERATE` を決める）。これにより再開後の台本と音声が用意でき、`resumeLabel` を出せる。解除予定が無い（手動停止の）ときは従来どおり何も生成しない。
 - 生成バッチは開始直後の判定で終了し、Gemini / VOICEVOX / R2 を消費しない。
 - **期限つき停止（自動復旧）**: `maintenance_until`（ISO8601 UTC）を併記すると、その時刻を過ぎた時点で `/api/current` は通常配信へ自動で戻る（止めっぱなし防止）。
+- **自動生成の停止（`generation_paused`）**: `'true'` の間は**配信を止めずに台本の生成だけ**を止める（Gemini のポリシー違反・障害・クォータ用）。`/api/current` が `generationPaused: true` を返し、`scripts/should_skip_generation.py` はそれを最優先で `skip` にする（VOICEVOX を起動しない）。`next-slot-config` も `status: "generation_paused"` を早期返却し、`generate.py` は `status=skip generation_paused` で終わる（`attempts` は汚れない）。`--rebuild` とデバッグ（`dryRun`）は止めない。
 - **クォータ枯渇時の自動停止**: 生成バッチが Gemini の **日次クォータ枯渇（429 / `PerDay`）** を検知すると、自分で `POST /internal/system-config` を叩いて `maintenance_mode='true'`（`maintenance_message`＝臨時休業の一文、`maintenance_until`＝翌 08:15 UTC）へ切り替え、Discord へ通知する。**毎分のレート制限（`PerMinute`）では停止しない**（次の枠で自然回復するため）。`GEMINI_MODEL_POOL` を使っているときは、**プールの全モデルが尽きた場合だけ**停止する（1 本尽きても他のモデルで生成を続ける。`gemini_quota_day`）。止めたくないときは `scripts/generate.py --no-auto-stop`。
 - **D1 を直接触らずに切り替える**: 同じ更新は `POST /internal/system-config`（Bearer）でもできる。`{"updates":{"maintenance_mode":"true","maintenance_message":"…","maintenance_until":"…"}}` を送り、解除は `null` を渡す（キーは allowlist のみ・それ以外は 400）。
 

@@ -5,14 +5,17 @@
  * これまで `wrangler d1 execute` で叩いていた運用操作を、
  * ブラウザから（＝SQL を手で書かずに）行うための API。
  *
- *   GET  … いまの状態（停止中か／解除予定／次の 24 枠の生成状況と予約）
+ *   GET  … いまの状態（停止中か／解除予定／自動生成の停止／次の 24 枠の生成状況と予約）
  *   POST … action で 1 つだけ操作する
  *     maintenance  … 中断オン（mode='on'）／解除（mode='off'）／
  *                    再開予定だけ更新（mode='schedule'）
+ *     generation   … 台本の自動生成を止める（mode='on'）／再開する（mode='off'）
+ *                    配信（停止・休止）とは独立。Gemini のポリシー違反・障害で
+ *                    「新しい台本を作らない」ときに使う（system_configs.generation_paused）
  *     plan         … 枠にテーマ（kind='theme'）／休止（kind='rest'）を予約
  *     cancel-plan  … 予約を取り消す（slot_plans.is_active = 0）
  *
- * 書き込み先は `system_configs`（停止の 3 キー）と `slot_plans` だけ。
+ * 書き込み先は `system_configs`（停止の 3 キー＋自動生成の 1 キー）と `slot_plans` だけ。
  * 秘匿プロンプト（base_prompt 等）には触れない（キーは固定で外から選べない）。
  * 応答は必ず no-store。書き込み後は GET と同じ形の状態を返すので、
  * コンソールは 1 往復で表示を更新できる。
@@ -22,6 +25,7 @@ import { isAuthorized } from '../_lib/auth';
 import {
   DEFAULT_MAINTENANCE_MESSAGE,
   DEFAULT_REST_MESSAGE,
+  readGeneration,
   readMaintenance,
 } from '../_lib/config';
 import {
@@ -61,14 +65,18 @@ const MAX_NOTE_LEN = 200;
 /** コンソールが扱う枠プラン（台本 kind='script' は SQL で入れる） */
 const PLAN_KINDS = ['theme', 'rest'] as const;
 const MAINTENANCE_MODES = ['on', 'off', 'schedule'] as const;
-const ACTIONS = ['maintenance', 'plan', 'cancel-plan'] as const;
+/** 自動生成の停止は「止める／再開する」の 2 つだけ（期限なし） */
+const GENERATION_MODES = ['on', 'off'] as const;
+const ACTIONS = ['maintenance', 'generation', 'plan', 'cancel-plan'] as const;
 
 type PlanKind = (typeof PLAN_KINDS)[number];
 type MaintenanceMode = (typeof MAINTENANCE_MODES)[number];
+type GenerationMode = (typeof GENERATION_MODES)[number];
 
 interface AdminRequest {
   action?: unknown;
   /** maintenance: 'on'（中断） / 'off'（解除） / 'schedule'（再開予定だけ更新） */
+  /** generation: 'on'（自動生成を止める） / 'off'（再開する） */
   mode?: unknown;
   /** maintenance: 店内アナウンス。未指定なら今の値のまま、null/空で既定文へ戻す */
   message?: unknown;
@@ -121,6 +129,11 @@ export interface AdminState {
     /** 解除予定（ISO8601 UTC）。無期限・未設定は null */
     until: string | null;
     untilLabel: string | null;
+  };
+  /** 台本の自動生成（配信・停止とは独立。system_configs.generation_paused） */
+  generation: {
+    paused: boolean;
+    mode: 'on' | 'off';
   };
   defaults: { maintenanceMessage: string; restMessage: string };
   slots: Array<{
@@ -183,6 +196,11 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       await applyUpdates(env, result.updates);
       warnings.push(...result.warnings);
       applied = { action, mode: result.mode };
+    } else if (action === 'generation') {
+      const result = normalizeGeneration(body);
+      if (!result.ok) return errorResponse(400, result.code);
+      await applyUpdates(env, result.updates);
+      applied = { action, mode: result.mode };
     } else if (action === 'plan') {
       const result = normalizePlan(body, nowMs);
       if (!result.ok) return errorResponse(400, result.code);
@@ -228,6 +246,7 @@ async function buildState(env: Env): Promise<AdminState> {
   const lastSlot = slots[slots.length - 1];
 
   const maintenance = await readMaintenance(env);
+  const generation = await readGeneration(env);
 
   const [logs, plansInRange, sponsors, plans] = await Promise.all([
     env.DB.prepare(
@@ -271,6 +290,10 @@ async function buildState(env: Env): Promise<AdminState> {
       message: maintenance.message,
       until: maintenance.until,
       untilLabel: maintenance.until ? jstDateTimeLabel(Date.parse(maintenance.until)) : null,
+    },
+    generation: {
+      paused: generation.paused,
+      mode: generation.paused ? 'on' : 'off',
     },
     defaults: {
       maintenanceMessage: DEFAULT_MAINTENANCE_MESSAGE,
@@ -380,6 +403,34 @@ function normalizeMaintenance(
     }
   }
   return { ok: true, mode, updates, warnings };
+}
+
+/* ---------------------------------------------------------
+ * 自動生成の停止（台本の生成だけを止める）
+ * ------------------------------------------------------- */
+
+interface GenerationPlan {
+  ok: true;
+  mode: GenerationMode;
+  updates: Array<[string, string | null]>;
+}
+
+/**
+ * 入力の検証と system_configs への更新内容づくり。
+ *
+ * `on` は `generation_paused='true'` を書き、`off` はキーを消す（＝既定の「生成する」）。
+ * メンテナンス（maintenance_mode）とは独立していて、**配信は止めない**。
+ * 期限（自動解除）は持たない: Gemini 側の復旧は人が判断するため。
+ */
+function normalizeGeneration(body: AdminRequest): GenerationPlan | { ok: false; code: string } {
+  const rawMode = typeof body.mode === 'string' ? body.mode.trim() : '';
+  if (!(GENERATION_MODES as readonly string[]).includes(rawMode)) {
+    return { ok: false, code: 'invalid_mode' };
+  }
+  const mode = rawMode as GenerationMode;
+  const updates: Array<[string, string | null]> =
+    mode === 'on' ? [['generation_paused', 'true']] : [['generation_paused', null]];
+  return { ok: true, mode, updates };
 }
 
 /** system_configs の UPSERT / DELETE（1 トランザクションでまとめて） */
@@ -514,6 +565,24 @@ function stateWarnings(state: AdminState, applied: Record<string, unknown>): str
       warnings.push('停止中です。解除後、再開に使う枠として生成されます');
     }
     return warnings;
+  }
+
+  if (action === 'generation') {
+    if (state.generation.paused) {
+      warnings.push(
+        '自動生成を止めました。この間に始まる枠は音声が用意されず、客には「準備中」が出ます（止めるなら停止（メンテナンス）も併用してください）'
+      );
+      if (state.maintenance.active) {
+        warnings.push('停止（メンテナンス）中です。解除すると、止めている間の枠は音声がありません');
+      }
+    } else {
+      warnings.push('自動生成を再開しました。次の毎時 10 分の生成から反映されます');
+    }
+    return warnings;
+  }
+
+  if (action === 'maintenance' && state.generation.paused) {
+    warnings.push('自動生成も止めています。解除しても、止めている間の枠は音声がありません');
   }
 
   if (action === 'maintenance' && state.maintenance.until) {

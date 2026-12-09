@@ -14,12 +14,18 @@
  * 再開の目処が立っている（＝再開後の枠の台本と音声が用意済み）ときは
  * resumeAt（枠）と resumeLabel（「2026年12月6日 19時00分より営業を再開いたします」）
  * を返す。フロントはこれをアナウンスの 2 行目に出す。
+ *
+ * generationPaused は「台本の自動生成を止めている」（system_configs.generation_paused）。
+ * **配信の状態（status）は変えない**。生成バッチが VOICEVOX を起動する前に
+ * 「いまは作らない」を判断するためだけに返す（プレイヤーは参照しない）。
  * ========================================================= */
 
 import {
   DEFAULT_REST_MESSAGE,
+  GENERATION_KEYS,
   MAINTENANCE_KEYS,
   normalizeMessage,
+  parseGeneration,
   parseMaintenance,
   readSystemConfigs,
 } from '../_lib/config';
@@ -73,6 +79,8 @@ interface CurrentSnapshot {
   maintenanceMessage: string | null;
   /** 自動停止の解除予定（ISO8601 UTC）。手動停止・未設定は null */
   maintenanceUntil: string | null;
+  /** 台本の自動生成を止めている（system_configs.generation_paused） */
+  generationPaused: boolean;
 }
 
 /** 停止中に出す「再開の目処」（台本と音声が用意済みの枠だけを対象にする） */
@@ -104,6 +112,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   let maintenance = false;
   let maintenanceMessage: string | null = null;
   let maintenanceUntil: string | null = null;
+  let generationPaused = false;
 
   try {
     // 同時アクセスが集中しても D1 読み取りは 5 秒に 1 回で済む（L2 防御）
@@ -116,6 +125,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
     maintenance = snapshot.maintenance;
     maintenanceMessage = snapshot.maintenanceMessage;
     maintenanceUntil = snapshot.maintenanceUntil;
+    generationPaused = snapshot.generationPaused;
   } catch {
     // 詳細はログに出さない（秘匿情報の漏洩防止）
     return errorResponse(500, 'database_error');
@@ -136,7 +146,8 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
       REFRESH_HINT_SEC,
       credits,
       resume,
-      maintenanceUntil
+      maintenanceUntil,
+      generationPaused
     );
   }
 
@@ -153,7 +164,9 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
       normalizeMessage(plan.message, DEFAULT_REST_MESSAGE),
       untilSlotEnd,
       credits,
-      resume
+      resume,
+      null,
+      generationPaused
     );
   }
 
@@ -210,6 +223,8 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
       message: null,
       resumeAt: null,
       resumeLabel: null,
+      // 台本の自動生成を止めているか（配信の状態は変えない。生成バッチだけが見る）
+      generationPaused,
       retryAfterSec: REFRESH_HINT_SEC,
       events: isReady ? buildPublicEvents(meta, nameById, attributeById, fromSec) : [],
     },
@@ -232,7 +247,8 @@ function offlineResponse(
   retryAfterSec: number,
   credits: string[],
   resume: ResumeInfo | null = null,
-  maintenanceUntil: string | null = null
+  maintenanceUntil: string | null = null,
+  generationPaused = false
 ): Response {
   return jsonResponse(
     {
@@ -259,6 +275,8 @@ function offlineResponse(
       resumeLabel: resume ? resume.label : null,
       /** 解除予定（ISO8601 UTC）。生成バッチが「再開準備の枠か」を判断するのに使う */
       maintenanceUntil,
+      /** 台本の自動生成を止めているか（生成バッチだけが見る。プレイヤーは参照しない） */
+      generationPaused,
       retryAfterSec,
       events: [],
     },
@@ -360,10 +378,11 @@ async function readSnapshot(env: Env, slot: string): Promise<CurrentSnapshot> {
     env.DB.prepare(
       'SELECT id, display_name, voicevox_credit_name FROM characters WHERE is_active = 1 ORDER BY sort_order'
     ).all<CharacterRow>(),
-    readSystemConfigs(env, ['ambience_key', ...MAINTENANCE_KEYS]),
+    readSystemConfigs(env, ['ambience_key', ...MAINTENANCE_KEYS, ...GENERATION_KEYS]),
   ]);
 
   const maintenanceState = parseMaintenance(configs);
+  const generationState = parseGeneration(configs);
   return {
     sponsor: sponsorResult,
     log: logResult,
@@ -373,6 +392,7 @@ async function readSnapshot(env: Env, slot: string): Promise<CurrentSnapshot> {
     maintenance: maintenanceState.active,
     maintenanceMessage: maintenanceState.message,
     maintenanceUntil: maintenanceState.until,
+    generationPaused: generationState.paused,
   };
 }
 

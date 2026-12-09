@@ -10,16 +10,22 @@
  * 何度呼んでも枠を消費しない。尺（durationSec）・人数（members）・お題（theme）
  * だけをデバッグ側の指定で差し替えて返す（本番の枠は 1 時間・抽選のまま）。
  *
- * 生成しない枠（`skipGeneration: true`）は 3 種類。呼び出し側は
+ * 生成しない枠（`skipGeneration: true`）は 4 種類。呼び出し側は
  * status / plan.kind を見て complete-slot を呼ぶかどうかを変える。
- *   - maintenance … system_configs.maintenance_mode = 'true'（全枠停止）
- *   - paused      … slot_plans.kind = 'rest'（その枠だけ休止）
- *   - sponsor     … sponsor_schedules（固定 MP3 を確定するだけ）
+ *   - maintenance       … system_configs.maintenance_mode = 'true'（全枠停止）
+ *   - generation_paused … system_configs.generation_paused = 'true'（台本の自動生成だけ停止）
+ *   - paused            … slot_plans.kind = 'rest'（その枠だけ休止）
+ *   - sponsor           … sponsor_schedules（固定 MP3 を確定するだけ）
  * ========================================================= */
 
 import { isAuthorized } from '../_lib/auth';
 import { pickCastSize, selectCast, type CastSelection } from '../_lib/casting';
-import { DEFAULT_REST_MESSAGE, normalizeMessage, readMaintenance } from '../_lib/config';
+import {
+  DEFAULT_REST_MESSAGE,
+  normalizeMessage,
+  readGeneration,
+  readMaintenance,
+} from '../_lib/config';
 import {
   errorResponse,
   jsonResponse,
@@ -122,6 +128,22 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
           maintenanceUntil: maintenance.until,
         });
       }
+    }
+
+    // 0.5) 自動生成の停止（管理画面の「自動生成を止める」）。
+    //      Gemini のポリシー違反・障害などで「新しい台本を作らない」ときの切り替え。
+    //      配信（/api/current）の状態は変えない。attempts も汚さない。
+    //      Gemini を呼ばない復元（--rebuild）とデバッグ（dryRun）は止めない。
+    const generation = await readGeneration(env);
+    if (generation.paused && !dryRun) {
+      return noStoreJson({
+        ok: true,
+        slot,
+        status: 'generation_paused',
+        skipGeneration: true,
+        maintenance: false,
+        generationPaused: true,
+      });
     }
 
     const existing = await env.DB.prepare(
@@ -269,6 +291,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       skipGeneration: isSponsor,
       isSponsor,
       maintenance: false,
+      // ここへ来る時点で「自動生成の停止」は解除されている（上で早期 return 済み）
+      generationPaused: false,
       // 枠プラン（テーマ／台本）。休止は上で早期 return 済みなのでここでは null か theme/script。
       plan: effectivePlan ? serializePlan(effectivePlan) : null,
       // デバッグ（収録用）の読み出しで、本番の台帳を書いていないことを示す

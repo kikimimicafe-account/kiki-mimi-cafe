@@ -186,6 +186,9 @@ jobs:
 
           cases = [
               ({"status": "live"}, "generate"),
+              ({"status": "live", "generationPaused": True}, "skip"),
+              ({"status": "live", "generationPaused": False}, "generate"),
+              ({"status": "maintenance", "generationPaused": True, "maintenanceUntil": "2026-12-06T10:00:00.000Z", "nextSlot": "2026-12-06T19:00"}, "skip"),
               ({"status": "maintenance", "maintenanceUntil": None, "nextSlot": "2026-12-06T19:00"}, "skip"),
               ({"status": "maintenance", "maintenanceUntil": "2026-12-06T10:00:00.000Z", "nextSlot": "2026-12-06T19:00"}, "generate"),
               ({"status": "maintenance", "maintenanceUntil": "2026-12-06T10:00:00.000Z", "nextSlot": "2026-12-06T18:00"}, "skip"),

@@ -4,7 +4,8 @@
 
 契約（docs/OVERVIEW.md §7.1）:
   1. POST /internal/next-slot-config   設定・キャスト・秘匿プロンプトを取得
-     ※ maintenance_mode='true'（全枠停止）/ slot_plans.kind='rest'（枠休止）/
+     ※ maintenance_mode='true'（全枠停止）/ generation_paused='true'
+        （台本の自動生成だけ停止）/ slot_plans.kind='rest'（枠休止）/
         案件枠はここで終了する（Gemini・VOICEVOX・R2 を一切使わない）
   2. Gemini（または --from-meta）      台本 JSON（meta）を生成
      ※ slot_plans.kind='theme' は base_prompt に「お題」を差し込んで自由に喋らせる
@@ -328,6 +329,14 @@ INDOOR_SFX = (
     "coffee_brew",
     "chair_pull",
     "door_close",
+    # 2026-12 追加。これまで「音源が無い」として無音にしていた動作
+    # （物を置く・鞄・ファスナー・紙・スプーン）に専用の音を用意した。
+    "put_item",
+    "bag_open",
+    "bag_put",
+    "zipper",
+    "cup_stir",
+    "paper_rustle",
 )
 # 背景の作業音（マスターがコーヒーを淹れている）。
 # ミル → エスプレッソの順に鳴ると「1 杯ぶん」に聞こえるため、合成キー
@@ -385,6 +394,13 @@ ACTION_SFX = (
     "cloth_rustle",
     "cloth_fall",
     "footsteps",
+    # 2026-12 追加（客の手元の動作）
+    "put_item",
+    "bag_open",
+    "bag_put",
+    "zipper",
+    "cup_stir",
+    "paper_rustle",
 )
 # 1 人枠を「電話（屋外）」とみなすかの手がかり。cast が 1 人なら相手
 # （電話の相手・マスター）は cast に居ない＝台詞を書けないため、原則は電話。
@@ -2076,8 +2092,11 @@ def sfx_hint(phone: bool = False, span: float = 3600.0) -> str:
         "スマホの操作音に typing を使わない（キーボードの音になる）。"
         "音が鳴らない枠は「隣の席が静かすぎる」と感じられる。",
         "- 布の音は cloth_rustle（座り直す・上着を直す）と cloth_fall（上着を脱いで膝に置く）。"
-        "**音源の無い動作（ノートに手で書く・メモを取る・食事など）は効果音を置かない**"
-        "（無音のままでよい。typing や page_turn で代用しない）。",
+        "手元の動作にも専用の音がある: put_item（物を置く）・bag_open / bag_put（鞄を開ける・置く）・"
+        "zipper（ファスナー）・cup_stir（スプーンで混ぜる）・paper_rustle（紙を広げる・包みを開ける）。"
+        "「鞄から財布を出す」「上着のファスナーを下ろす」「包みを開ける」のような動作にはこれらを使う。"
+        "**音源の無い動作（ペンで手書きする・食事をする）は効果音を置かない**"
+        "（無音のままでよい。typing や paper_rustle で代用しない）。",
         "- 店内 BGM・有線・流れている曲を話題にしない（実際には流していない）。"
         "音の話をするなら、ドアベル・カップ・足音など実際に鳴る音にする。",
         f"- 背景でマスターがコーヒーを淹れている音は `coffee_brew` を 1 時間に {low}〜{high} 回。"
@@ -5953,6 +5972,13 @@ def main(argv: list[str] | None = None) -> int:
         # メンテナンス（maintenance_mode='true'）: 生成も API 消費もしない
         if config.get("maintenance") or str(config.get("status") or "") == "maintenance":
             print(f"[INFO] slot={slot} status=skip maintenance")
+            return 0
+
+        # 自動生成の停止（管理画面の「自動生成を止める」= system_configs.generation_paused）。
+        # Gemini のポリシー違反・障害などで台本を作らない間の切り替え。配信はそのまま。
+        # ここへ来るのは next-slot-config を直接叩いた場合（ワークフローは手前でスキップする）。
+        if config.get("generationPaused") or str(config.get("status") or "") == "generation_paused":
+            print(f"[INFO] slot={slot} status=skip generation_paused")
             return 0
 
         plan = config.get("plan") or {}

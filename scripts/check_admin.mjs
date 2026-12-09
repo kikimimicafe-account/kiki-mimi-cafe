@@ -87,6 +87,26 @@ const off = A.buildMaintenancePayload({ mode: 'off' });
 check('解除は mode だけ送る（メッセージを消さない）', off.ok && !('message' in off.payload), JSON.stringify(off));
 check('未知のモードは拒否', !A.buildMaintenancePayload({ mode: 'stop' }).ok);
 
+/* --- 2b. 自動生成の停止（配信は止めない別 action） --- */
+const genOn = A.buildGenerationPayload('on');
+check(
+  '自動生成を止めるのは action=generation / mode=on',
+  genOn.ok && genOn.payload.action === 'generation' && genOn.payload.mode === 'on',
+  JSON.stringify(genOn)
+);
+const genOff = A.buildGenerationPayload('off');
+check(
+  '自動生成の再開は action=generation / mode=off',
+  genOff.ok && genOff.payload.action === 'generation' && genOff.payload.mode === 'off'
+);
+check('自動生成に未知のモードは拒否', !A.buildGenerationPayload('schedule').ok);
+check(
+  '自動生成の状態を 1 行で出す（停止中／稼働中）',
+  A.describeGeneration({ paused: true }).startsWith('停止中') &&
+    A.describeGeneration({ paused: false }).startsWith('稼働中') &&
+    A.describeGeneration(null).startsWith('稼働中')
+);
+
 const themeMissing = A.buildPlanPayload({ slot: '2026-12-08T09:00', kind: 'theme', theme: '  ' });
 check('テーマ予約はお題が必須', !themeMissing.ok && themeMissing.error === 'theme_required');
 const badSlot = A.buildPlanPayload({ slot: '2026-12-08 09:00', kind: 'theme', theme: '雨' });
@@ -252,6 +272,10 @@ check(
   '3 つの操作（停止／枠プラン／取消）を持つ',
   /'maintenance'/.test(apiSource) && /'cancel-plan'/.test(apiSource)
 );
+check(
+  '自動生成の停止（action=generation）は配信を止めない別操作',
+  /'generation'/.test(apiSource) && /generation_paused/.test(apiSource)
+);
 check('予約は 31 日先まで', /const MAX_PLAN_DAYS = 31;/.test(apiSource));
 check('解除予定も 31 日先まで', /const MAX_UNTIL_DAYS = 31;/.test(apiSource));
 check('枠の形式を検証する', /isValidSlot\(slot\)/.test(apiSource));
@@ -283,6 +307,10 @@ check(`admin.html が JS の id をすべて持つ（${ids.length} 個）`, miss
 check(
   '停止の 3 操作（中断・再開予定の更新・解除）がボタンにある',
   ['on', 'schedule', 'off'].every((mode) => new RegExp(`data-maintenance-mode="${mode}"`).test(html))
+);
+check(
+  '自動生成の停止／再開のボタンがある（配信は止めない）',
+  /id="generation-pause"/.test(html) && /id="generation-resume"/.test(html)
 );
 check(
   'JS を相対パスで読み込む（ローカル配信が /js/* を差し替える）',

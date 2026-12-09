@@ -180,6 +180,14 @@
     return { label: '準備中', tone: '' };
   }
 
+  /** 自動生成の状態を 1 行で（いまの状態カードと停止カードの両方に出す） */
+  function describeGeneration(generation) {
+    if (generation && generation.paused === true) {
+      return '停止中（新しい台本を作りません。配信と停止はそのまま）';
+    }
+    return '稼働中（毎時 10 分に次の枠を用意します）';
+  }
+
   /** 停止の操作ペイロード（mode: 'on' | 'off' | 'schedule'） */
   function buildMaintenancePayload(input) {
     const mode = input && input.mode;
@@ -208,6 +216,15 @@
     }
     if (mode === 'schedule' && !payload.until) return { ok: false, error: 'until_required' };
     return { ok: true, payload };
+  }
+
+  /**
+   * 自動生成の停止ペイロード（mode: 'on' | 'off'）。
+   * 配信（停止・休止）とは独立した切り替えで、`maintenance` とは別の action を送る。
+   */
+  function buildGenerationPayload(mode) {
+    if (mode !== 'on' && mode !== 'off') return { ok: false, error: 'invalid_mode' };
+    return { ok: true, payload: { action: 'generation', mode } };
   }
 
   /** 枠プランの操作ペイロード（kind: 'theme' | 'rest'） */
@@ -689,7 +706,9 @@
     debugSecToMinutes,
     buildDebugUrl,
     normalizeDebugTrack,
+    describeGeneration,
     buildMaintenancePayload,
+    buildGenerationPayload,
     buildPlanPayload,
     errorText,
     authHeaders,
@@ -720,6 +739,7 @@
     statusNote: byId('admin-status-note'),
     currentSlot: byId('admin-current-slot'),
     maintenanceView: byId('admin-maintenance-view'),
+    generationView: byId('admin-generation-view'),
     messageView: byId('admin-message-view'),
     updated: byId('admin-updated'),
     refresh: byId('admin-refresh'),
@@ -735,6 +755,9 @@
     untilCustomField: byId('maintenance-until-custom-field'),
     untilCustom: byId('maintenance-until-custom'),
     untilNote: byId('maintenance-until-note'),
+    generationViewInCard: byId('generation-view'),
+    generationPause: byId('generation-pause'),
+    generationResume: byId('generation-resume'),
     planForm: byId('plan-form'),
     planSlot: byId('plan-slot'),
     planThemeField: byId('plan-theme-field'),
@@ -914,6 +937,14 @@
     ]) {
       button.disabled = busy;
     }
+    syncGenerationButtons();
+  }
+
+  /** 自動生成の 2 ボタンは、いまの状態に合わせて片方だけ押せるようにする */
+  function syncGenerationButtons() {
+    const paused = Boolean(state.data && state.data.generation && state.data.generation.paused);
+    if (ui.generationPause) ui.generationPause.disabled = state.busy || paused;
+    if (ui.generationResume) ui.generationResume.disabled = state.busy || !paused;
   }
 
   function setConn(text) {
@@ -1154,6 +1185,9 @@
     ui.maintenanceView.textContent = maintenance.active
       ? `停止中（${maintenance.untilLabel ? `${maintenance.untilLabel} に再開予定` : '無期限'}）`
       : '稼働中';
+    const generationText = describeGeneration(data.generation);
+    ui.generationView.textContent = generationText;
+    if (ui.generationViewInCard) ui.generationViewInCard.textContent = generationText;
     ui.messageView.textContent = maintenance.message || '（既定文）';
     ui.updated.textContent = `${data.nowLabel} 時点の状態`;
 
@@ -1170,6 +1204,7 @@
     syncMaintenanceFields();
     syncPlanFields();
     updatePlanHint();
+    syncGenerationButtons();
   }
 
 
@@ -1683,6 +1718,23 @@
     );
   }
 
+  async function submitGeneration(mode) {
+    const built = buildGenerationPayload(mode);
+    if (!built.ok) {
+      showError(errorText(built.error));
+      return;
+    }
+    if (
+      mode === 'on' &&
+      !confirm(
+        'シナリオの自動生成を止めます（配信・停止はそのまま）。止めている間に始まる枠は音声が無くなります。よろしいですか？'
+      )
+    ) {
+      return;
+    }
+    await apply(built.payload, mode === 'on' ? '自動生成を止めました' : '自動生成を再開しました');
+  }
+
   async function cancelPlan(plan) {
     if (!confirm(`${plan.label} の予約（${kindText(plan.kind)}）を取り消します。よろしいですか？`)) return;
     await apply({ action: 'cancel-plan', slot: plan.slot }, '予約を取り消しました');
@@ -1730,6 +1782,8 @@
     ui.statusNote.textContent = '';
     ui.currentSlot.textContent = '—';
     ui.maintenanceView.textContent = '—';
+    ui.generationView.textContent = '—';
+    if (ui.generationViewInCard) ui.generationViewInCard.textContent = '—';
     ui.messageView.textContent = '—';
     ui.updated.textContent = '—';
     ui.queueBody.replaceChildren();
@@ -1747,6 +1801,9 @@
     ui.archiveNote.textContent = '';
     ui.archiveOutput.textContent = '';
     ui.archiveOutput.hidden = true;
+    // 未接続では「止める」も「再開する」も押せない（状態が分からないため）
+    if (ui.generationPause) ui.generationPause.disabled = true;
+    if (ui.generationResume) ui.generationResume.disabled = true;
   }
 
   /* --- タブ（1 枚ずつ出す。URL の #archive などで直接開ける） --- */
@@ -2284,6 +2341,9 @@
     const mode = button && button.dataset ? button.dataset.maintenanceMode : '';
     submitMaintenance(mode);
   });
+
+  ui.generationPause.addEventListener('click', () => submitGeneration('on'));
+  ui.generationResume.addEventListener('click', () => submitGeneration('off'));
 
   ui.planForm.addEventListener('submit', (event) => {
     event.preventDefault();

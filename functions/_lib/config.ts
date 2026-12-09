@@ -28,11 +28,23 @@ export const MAINTENANCE_KEYS = [
   'maintenance_until',
 ] as const;
 
+/**
+ * 自動生成の停止で読むキー（/api/current・next-slot-config・system-config で共通）。
+ * メンテナンス（全枠停止）とは別のフラグで、**配信は止めずに台本の生成だけ**を止める。
+ * Gemini のポリシー違反・障害などで「新しい台本を作らない」ときに使う。
+ */
+export const GENERATION_KEYS = ['generation_paused'] as const;
+
 export interface MaintenanceState {
   active: boolean;
   message: string | null;
   /** 自動停止の解除予定（ISO8601 UTC）。手動停止・未設定は null（＝無期限） */
   until: string | null;
+}
+
+export interface GenerationState {
+  /** true = 台本の自動生成を止めている（配信・メンテナンスのフラグとは無関係） */
+  paused: boolean;
 }
 
 /** maintenance_mode の真とみなす値（大文字小文字は無視） */
@@ -99,6 +111,22 @@ export function parseMaintenance(
 /** system_configs から直接メンテナンス状態を読む */
 export async function readMaintenance(env: Env): Promise<MaintenanceState> {
   return parseMaintenance(await readSystemConfigs(env, [...MAINTENANCE_KEYS]));
+}
+
+/**
+ * 自動生成の停止フラグを読む。未設定・読み取り失敗は「止めていない」（fail-open）。
+ *
+ * メンテナンス（maintenance_mode）と違い**期限は持たない**。Gemini 側が直ったか
+ * どうかは人が判断するため、解除は管理画面（または /internal/system-config）で行う。
+ */
+export function parseGeneration(configs: Map<string, string>): GenerationState {
+  const flag = (configs.get('generation_paused') ?? '').trim().toLowerCase();
+  return { paused: TRUTHY.includes(flag) };
+}
+
+/** system_configs から直接「自動生成の停止」を読む */
+export async function readGeneration(env: Env): Promise<GenerationState> {
+  return parseGeneration(await readSystemConfigs(env, [...GENERATION_KEYS]));
 }
 
 /**

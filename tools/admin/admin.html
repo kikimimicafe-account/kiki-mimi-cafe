@@ -52,6 +52,10 @@
     }
     .card h2 { font-size: 16px; margin: 0 0 4px; }
     .card > p.lead { margin: 0 0 16px; color: var(--on-surface-variant); font-size: 13px; }
+    /* 停止カードの中の「自動生成」だけの切り替え（配信・停止とは独立） */
+    .subsection { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--outline); }
+    .subsection h3 { margin: 0 0 8px; font-size: 15px; }
+    .subsection > p.lead { margin: 0 0 8px; color: var(--on-surface-variant); font-size: 13px; }
     .grid { display: grid; gap: 12px; }
     @media (min-width: 640px) { .grid.two { grid-template-columns: 1fr 1fr; } }
     .field { display: block; }
@@ -231,7 +235,7 @@
   <div class="wrap">
     <header class="page">
       <h1>運用コンソール</h1>
-      <p>KIKI-MIMI（聞き耳カフェ メアリー）／関係者専用。会話テーマの予約・枠の休止・停止（メンテナンス）の切り替えと、起動画面のデバッグ（条件つきで別ウィンドウに開く）を行います。</p>
+      <p>KIKI-MIMI（聞き耳カフェ メアリー）／関係者専用。会話テーマの予約・枠の休止・停止（メンテナンス）の切り替え・シナリオの自動生成の停止と、起動画面のデバッグ（条件つきで別ウィンドウに開く）を行います。</p>
     </header>
 
     <p id="admin-error" role="alert" hidden></p>
@@ -321,6 +325,7 @@
         <dl class="kv">
           <dt>現在の枠</dt><dd id="admin-current-slot">—</dd>
           <dt>停止の状態</dt><dd id="admin-maintenance-view">—</dd>
+          <dt>自動生成</dt><dd id="admin-generation-view">—</dd>
           <dt>店内アナウンス</dt><dd id="admin-message-view">—</dd>
           <dt>最終更新</dt><dd id="admin-updated">—</dd>
         </dl>
@@ -382,6 +387,22 @@
           </div>
         </form>
         <p class="hint">解除予定を過ぎると、配信は自動で通常に戻ります（フラグの戻し忘れ防止）。再開の枠は、その音声が用意できていれば枠の頭から、間に合わなければ次の用意済みの枠から開きます。</p>
+
+        <!-- 4b. 台本（シナリオ）の自動生成だけを止める（配信・停止とは独立） -->
+        <div class="subsection" id="generation-block">
+          <h3>シナリオの自動生成</h3>
+          <p class="lead">
+            Gemini が止まったとき（ポリシー違反・障害・クォータ）に、<strong>台本の自動生成だけ</strong>を止めます。配信と停止はそのままなので、いま流れている枠は続きます（止めている間に始まる枠は音声が無く「準備中」になります）。毎時 10 分のバッチは VOICEVOX を起動する前にスキップします。
+          </p>
+          <p class="hint" id="generation-view">—</p>
+          <div class="actions">
+            <button type="button" class="danger" id="generation-pause" disabled>自動生成を止める</button>
+            <button type="button" id="generation-resume" disabled>自動生成を再開する</button>
+          </div>
+          <p class="hint">
+            復元（rebuild）とデバッグタブの台本づくりは止めません（Gemini を使わない／手元で試すため）。止めっぱなし防止の期限は無いので、直ったら「自動生成を再開する」を押してください。
+          </p>
+        </div>
       </section>
 
 

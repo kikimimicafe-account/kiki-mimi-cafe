@@ -8,13 +8,14 @@
  *   maintenance_mode    = 'true'   全枠停止（/api/current が status: "maintenance"）
  *   maintenance_message = '...'    プレイヤー・入店前画面に出す一文
  *   maintenance_until   = ISO8601  解除予定。過ぎれば自動で復旧する（止めっぱなし防止）
+ *   generation_paused   = 'true'   台本の自動生成だけを止める（配信はそのまま）
  *
  * 秘匿キー（base_prompt / ng_words 等）は allowlist に無いので**書き換えできない**。
  * 値に null（または空文字）を渡すとそのキーを削除する（＝既定へ戻す）。
  * ========================================================= */
 
 import { isAuthorized } from '../_lib/auth';
-import { MAINTENANCE_KEYS, readMaintenance } from '../_lib/config';
+import { GENERATION_KEYS, MAINTENANCE_KEYS, readMaintenance } from '../_lib/config';
 import {
   errorResponse,
   jsonResponse,
@@ -26,7 +27,7 @@ import {
 import type { Env } from '../_lib/types';
 
 /** 書き換えを許可するキー（この一覧以外は 400 invalid_key） */
-const ALLOWED_KEYS: readonly string[] = MAINTENANCE_KEYS;
+const ALLOWED_KEYS: readonly string[] = [...MAINTENANCE_KEYS, ...GENERATION_KEYS];
 
 /** 一度に更新できるキーの上限 */
 const MAX_UPDATES = 5;
@@ -116,6 +117,13 @@ function normalizeValue(key: string, raw: unknown, nowMs: number): string | null
 
   switch (key) {
     case 'maintenance_mode': {
+      const flag = value.toLowerCase();
+      if (TRUE_TOKENS.includes(flag)) return 'true';
+      if (FALSE_TOKENS.includes(flag)) return 'false';
+      return false;
+    }
+    // 台本の自動生成を止める（配信は止めない）。maintenance_mode と同じ真偽値だけを受ける。
+    case 'generation_paused': {
       const flag = value.toLowerCase();
       if (TRUE_TOKENS.includes(flag)) return 'true';
       if (FALSE_TOKENS.includes(flag)) return 'false';

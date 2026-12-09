@@ -63,6 +63,9 @@ jobs:
       # （system_configs.maintenance_mode='true' が /api/current の status に出る）。
       # ただし maintenance_until に重なる枠だけは「再開の準備」として生成を許可する
       # （解除後に resumeLabel を出せるようにするため）。
+      # 同じ手順で「自動生成の停止」（system_configs.generation_paused='true'、
+      # 管理画面の「自動生成を止める」）も見る。配信は止めずに台本の生成だけを止める
+      # 切り替えで、こちらは解除予定に関係なく常にスキップする。
       - name: メンテナンス判定
         env:
           # Variables タブ推奨（Secret でも可）。未設定だと生成が missing_env で落ちるため
@@ -101,17 +104,24 @@ jobs:
           current=$(curl -fsS "$SITE_BASE_URL/api/current" || echo '{}')
           status=$(printf '%s' "$current" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status',''))" 2>/dev/null || echo "")
           echo "current_status=$status"
+          paused=$(printf '%s' "$current" | python3 -c "import json,sys; print(json.load(sys.stdin).get('generationPaused', False))" 2>/dev/null || echo "False")
+          echo "generation_paused=$paused"
 
           # 復元（rebuild）はメンテナンス中でも実行できる（止まっている枠の音声を戻すため）
           # 通常生成は、maintenance_until に重なる枠（＝再開に使う枠）だけ許可する。
           # → 再開後の台本と音声が用意できていれば /api/current が resumeLabel を返せる。
+          # 「自動生成を止める」（generationPaused）は解除予定に関係なく常にスキップする。
           if [ "$REBUILD" = "1" ]; then
             echo "::notice::復元（rebuild=1）のためメンテナンス判定をスキップします"
           else
             decision=$(printf '%s' "$current" | python3 scripts/should_skip_generation.py 2>/dev/null || echo "generate")
             echo "generation_decision=$decision"
             if [ "$decision" = "skip" ]; then
-              echo "::notice::メンテナンス中のため生成をスキップしました"
+              if [ "$paused" = "True" ]; then
+                echo "::notice::自動生成を止めているため生成をスキップしました（管理画面の「自動生成を再開する」で戻せます）"
+              else
+                echo "::notice::メンテナンス中のため生成をスキップしました"
+              fi
               echo "SKIP_GENERATE=1" >> "$GITHUB_ENV"
             fi
           fi

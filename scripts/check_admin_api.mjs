@@ -8,6 +8,7 @@
  *
  *   - Bearer 認証・メソッド制限・no-store
  *   - 停止（解除予定つき）→ 解除 → メッセージは残す
+ *   - 自動生成の停止（generation）→ 再開（キーを消す・配信の停止は変えない）
  *   - 再開予定の検証（過去・解除予定なしは 400）
  *   - 枠のテーマ予約／休止／取消（過去の枠・31 日より先は 400）
  *   - 書き込み先が system_configs と slot_plans だけ
@@ -197,6 +198,27 @@ check('解除は 200', resume.status === 200);
 check('解除が反映される', resume.json.maintenance.active === false);
 check('解除予定が消える', store.configs.get('maintenance_until') === undefined);
 check('メッセージは残す（次回の停止で再利用）', store.configs.get('maintenance_message') === '* 調整中です *');
+
+/* --- 4b. 自動生成の停止（配信は止めない） --- */
+check('自動生成は止まっていない', initial.json.generation.paused === false);
+const genOn = await call('POST', { action: 'generation', mode: 'on' });
+check('自動生成の停止は 200', genOn.status === 200, JSON.stringify(genOn.json));
+check('generation_paused = true を書く', store.configs.get('generation_paused') === 'true');
+check('状態に反映される', genOn.json.generation.paused === true);
+check('配信（停止）は変わらない', genOn.json.maintenance.active === false);
+check(
+  '止めている間は音声が無い枠が出ることを注意で返す',
+  (genOn.json.warnings || []).some((line) => line.includes('準備中')),
+  JSON.stringify(genOn.json.warnings)
+);
+check(
+  '未知のモード（schedule）は 400',
+  (await call('POST', { action: 'generation', mode: 'schedule' })).status === 400
+);
+const genOff = await call('POST', { action: 'generation', mode: 'off' });
+check('自動生成の再開は 200', genOff.status === 200);
+check('キーを消して既定へ戻す', store.configs.get('generation_paused') === undefined);
+check('状態に反映される（再開）', genOff.json.generation.paused === false);
 
 /* --- 5. 再開予定の検証 --- */
 check(

@@ -6,6 +6,10 @@
 ワークフロー（.github/workflows/hourly-generate.yml）が VOICEVOX を起動する前に使う。
 
 判定:
+  - 自動生成の停止中（`generationPaused: true`）     … skip
+    管理画面の「自動生成を止める」（system_configs.generation_paused）。
+    Gemini のポリシー違反・障害などで台本を作らない間の切り替えで、
+    メンテナンス判定より優先する（配信は止めていないので status は live のまま）。
   - 配信中・生成待ち（maintenance 以外）            … generate
   - メンテナンス中（解除予定なし＝手動停止）          … skip
   - メンテナンス中 + `maintenance_until` があり、
@@ -50,6 +54,11 @@ def parse_until(value: object) -> datetime.datetime | None:
 
 
 def decide(payload: dict) -> str:
+    # 自動生成の停止（管理画面の「自動生成を止める」）はメンテナンスより優先する。
+    # 配信は続いている（status: live）ことがあるので、status を見る前に判定する。
+    if payload.get("generationPaused") is True:
+        return "skip"
+
     if payload.get("status") != "maintenance":
         return "generate"
 
