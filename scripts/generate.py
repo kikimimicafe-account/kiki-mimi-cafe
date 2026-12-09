@@ -343,6 +343,7 @@ def generation_short_count(explicit: int | None = None) -> int | None:
         print(f"[WARN] GENERATION_SHORTS={raw!r} は数値ではありません（自動に戻します）")
         return None
 
+
 # --- 台本の構成（逆算）と効果音の役割 -------------------------------------
 # 退場の合図になる効果音。これを置いたあとに新しい話題を足させない
 # （validate_meta.py も同じ定義で「退場の音のあとにセリフがある」を警告する）。
@@ -1328,8 +1329,9 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
         f"- lines[].t と se[].t は枠の先頭からの絶対秒。t は {start:.0f}〜{end:.0f} 秒に置く。",
         "- 会話はずっと続いているように置く。数分の無言を作らない"
         "（長い無言は「放送が止まった」ように聞こえる）。",
-        f"- 行数は {low}〜{high} 行（{low} 行を下回ると無音が増え、{high} 行を超えると"
-        f"{LINE_INTERVAL_MIN_SEC:.0f} 秒より密になる）。{span / max(low, 1):.1f} 秒に 1 行が目安。",
+        f"- 行数は必ず {low} 行以上・{high} 行まで（{low} 行を下回ると無音が増え、"
+        f"{high} 行を超えると{LINE_INTERVAL_MIN_SEC:.0f} 秒より密になる）。"
+        f"{span / max(low, 1):.1f} 秒に 1 行が目安。",
         f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字（平均 {LINE_CHARS_TYPICAL} 文字・発話 3〜6 秒）。"
         f"セリフ同士の間隔は {LINE_INTERVAL_MIN_SEC:.0f}〜{LINE_INTERVAL_MAX_SEC:.0f} 秒前後"
         f"（無言は平均 {LINE_GAP_TARGET_SEC:.0f} 秒）あける。食い気味にしない。",
