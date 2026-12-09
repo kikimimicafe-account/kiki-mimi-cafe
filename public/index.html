@@ -537,8 +537,8 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
           </div>
 
           <!-- ご案内リンク / クレジット / 運営ロゴ（再生画面ではロゴを中央に置く） -->
-          <footer class="pt-gutter-xs border-t border-outline-variant/20 flex flex-col items-center gap-y-gutter-xs">
-            <nav aria-label="ご案内" class="flex flex-wrap items-center justify-center gap-x-gutter-sm gap-y-1 font-body text-label-sm text-outline/80" data-design-text-token="label-sm">
+          <footer class="pt-gutter-xs border-t border-outline-variant/20 flex flex-col items-center gap-y-gutter-xs" id="seated-footer">
+            <nav aria-label="ご案内" id="seated-footer-nav" class="flex flex-wrap items-center justify-center gap-x-gutter-sm gap-y-1 font-body text-label-sm text-outline/80" data-design-text-token="label-sm">
               <a href="./about.html" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">KIKI-MIMIについて</a>
               <a href="./terms.html" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">利用規約</a>
               <a href="./privacy.html" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">プライバシーポリシー</a>
@@ -560,6 +560,8 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
   <!-- 音響エンジン / 告知の時刻計算 / プレイヤーUI -->
   <script src="./js/audio-engine.js?v=5326312b"></script>
   <script src="./js/notice-time.js?v=d116190e"></script>
-  <script src="./js/app.js?v=fde1b9e6"></script>
+  <!-- 運用コンソールの「デバッグ」タブから ?debug=1&… で開かれたときの条件（app.js が読む） -->
+  <script src="./js/debug-options.js?v=527f46f3"></script>
+  <script src="./js/app.js?v=2841b510"></script>
 
 </body></html>

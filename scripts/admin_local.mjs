@@ -18,8 +18,16 @@
  *   5) 中継するのは `/internal/*` だけ（オープンプロキシにしない）
  *   6) トークンは .dev.vars / .env から読み、画面（HTML/JS）には出さない
  *      ※ 画面が Authorization を付けた場合はそちらを優先（手元の別トークンで試せる）
- *   7) `/local/status` は「読めているか・どこから読んだか」だけを返す
+ *   7) デバッグ（収録）の台本生成とボイスオーバーだけは手元の Python を起こす
+ *      （`POST /local/debug/scenario` / `POST /local/debug/voice`）。
+ *      VOICEVOX と Gemini の鍵はこの端末にしか無いため、中継はしない。
+ *      台本の生成は `.env` の**開発用キー**（`GEMINI_API_KEY_DEV` → `GEMINI_API_KEY`）で走る。
+ *      `prompt` を渡すと D1 の base_prompt を使わず、その本文（直置き）で作る。
+ *      作った台本と音声は本番と別系統（R2 の debug/）へ置かれ、D1 は触らない。
+ *   8) `/local/status` は「読めているか・どこから読んだか」だけを返す
  *      （画面は伏字＝•••••••• と読み込み元を出す。値・桁数は渡さない）
+ *      ＋ 画面の「デバッグ」タブが別ウィンドウで開く**起動先**（中継先のオリジン）
+ *      ＋ デバッグの台本生成に使う**開発用キーの名前**（値は渡さない）
  *
  *   npm run admin:local          # admin.bat からも起動できる
  *   node scripts/admin_local.mjs --port 8790
@@ -37,6 +45,14 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_PORT = 8789;
 const BIND_HOST = '127.0.0.1';
 const MAX_PROXY_BYTES = 1024 * 1024;
+/** 台本テキスト（POST の本文）の上限。台本 1 本は数百 KB で足りる */
+const MAX_DEBUG_BODY_BYTES = 2 * 1024 * 1024;
+/** 直置きプロンプトの上限（文字）。D1 の base_prompt（約 3,000 字）の 10 倍以上あれば足りる */
+const MAX_DEBUG_PROMPT_CHARS = 40_000;
+/** 台本生成・ボイスオーバーの待ち時間（Gemini + VOICEVOX で数分かかる） */
+const DEBUG_RUN_TIMEOUT_MS = 15 * 60 * 1000;
+/** 画面に返すログの末尾（失敗したときの手がかり） */
+const DEBUG_LOG_TAIL = 4000;
 const PROXY_TIMEOUT_MS = 20_000;
 
 /** 画面の URL（末尾スラッシュ・拡張子あり・なし） */
@@ -108,6 +124,25 @@ export function readLocalConfig({ root = ROOT, env = process.env } = {}) {
 
   const token = pick('INTERNAL_TOKEN');
   const explicitUpstream = pick('ADMIN_UPSTREAM');
+  // デバッグの台本生成に使う**開発用**キーの名前（値は返さない）。
+  // `scripts/debug_track.py` と同じ出どころ（環境変数 > .env）だけを見る
+  // （`.dev.vars` は Pages 用なので、Python 側は読まない）。
+  const pickGemini = (key) => {
+    if (String(env[key] ?? '').trim()) return true;
+    return Boolean((dotEnv.get(key) || '').trim());
+  };
+  const debugGeminiKey = pickGemini('GEMINI_API_KEY_DEV')
+    ? 'GEMINI_API_KEY_DEV'
+    : pickGemini('GEMINI_API_KEY')
+      ? 'GEMINI_API_KEY'
+      : '';
+
+  // デバッグの台本生成が**設定を読みに行く先**（`scripts/debug_track.py` の `open_api` と同じ順）:
+  // `DEBUG_SITE_BASE_URL`（手元の dev）→ `SITE_BASE_URL`（本番）。`.dev.vars` は見ない
+  // （Python 側も `.env` しか読まない）。URL は秘密ではないので画面に出してよい。
+  const envOrDot = (key) => String(env[key] ?? '').trim() || (dotEnv.get(key) || '').trim();
+  const debugSiteBaseUrl = (envOrDot('DEBUG_SITE_BASE_URL') || envOrDot('SITE_BASE_URL')).replace(/\/+$/, '');
+  const debugSiteLocal = /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(debugSiteBaseUrl);
 
   let productionHost = pick('PRODUCTION_HOST').value;
   if (!productionHost) {
@@ -129,6 +164,11 @@ export function readLocalConfig({ root = ROOT, env = process.env } = {}) {
     upstreamSource: explicitUpstream.value ? explicitUpstream.source : 'PRODUCTION_HOST',
     productionHost,
     port,
+    // 画面に出すのは「どのキーで走るか」の名前だけ（値・桁数は渡さない）
+    debugGeminiKey,
+    // デバッグの台本生成が設定を読みに行く先（URL だけ。トークンは返さない）
+    debugSiteBaseUrl,
+    debugSiteLocal,
   };
 }
 
@@ -243,6 +283,127 @@ function openBrowser(url) {
   }
 }
 
+/**
+ * 手元の Python を 1 回だけ走らせる（デバッグの台本生成・ボイスオーバー用）。
+ *
+ * 標準出力・標準エラーをまとめて返す（画面に出すのは末尾だけ）。
+ * 15 分で終わらなければ止める（VOICEVOX が落ちていると待ち続けるため）。
+ */
+export function runPython(root, args, timeoutMs) {
+  return new Promise((resolve) => {
+    const binary = String(process.env.PYTHON || '').trim() || (process.platform === 'win32' ? 'python' : 'python3');
+    let output = '';
+    let timedOut = false;
+    let settled = false;
+    let child;
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, output, timedOut });
+    };
+    let timer;
+    try {
+      child = spawn(binary, args, {
+        cwd: root,
+        windowsHide: true,
+        // Windows の既定（cp932）のままだと、画面（UTF-8）に混ざって日本語が化ける
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1' },
+      });
+    } catch (error) {
+      return resolve({
+        code: -1,
+        output: `Python を起動できませんでした（${binary}）: ${error && error.message ? error.message : error}`,
+        timedOut: false,
+      });
+    }
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill();
+      } catch {
+        /* 既に終わっていれば何もしない */
+      }
+    }, Math.max(1000, Number(timeoutMs) || 0));
+    for (const stream of [child.stdout, child.stderr]) {
+      if (!stream) continue;
+      stream.on('data', (chunk) => {
+        // ログは末尾だけ使うので、伸び続けないよう切り詰める
+        output += chunk.toString('utf8');
+        if (output.length > 200_000) output = output.slice(-100_000);
+      });
+    }
+    child.on('error', (error) => {
+      output += `\nPython を起動できませんでした（${binary}）: ${error && error.message ? error.message : error}`;
+      finish(-1);
+    });
+    child.on('close', (code) => finish(typeof code === 'number' ? code : -1));
+  });
+}
+
+/** 画面に返すログの末尾（長すぎるログで画面を埋めない） */
+export function tailText(text, limit) {
+  const value = String(text || '');
+  return value.length <= limit ? value : `…${value.slice(-limit)}`;
+}
+
+/**
+ * デバッグの実行（`scripts/debug_track.py`）の引数を組み立てる。
+ *
+ * 画面からは `{minutes, members, theme, prompt, withTimeline}`（台本の生成）か
+ * `{text}`（ボイスオーバー）を受け取る。**直置きのプロンプトと台本テキストは
+ * ファイルで渡す**（コマンドライン長の上限を踏まない）。書き出しは呼び出し側が行う。
+ *
+ * 戻り値: `{ ok, mode, args, files }`（`files` は `{ path, text }` の並び）。
+ * 入力が足りないときは `{ ok: false, error }`（HTTP の 400 に対応）を返す。
+ */
+export function buildDebugArgs(options = {}) {
+  const mode = options.mode === 'voice' ? 'voice' : 'scenario';
+  const payload =
+    options.payload && typeof options.payload === 'object' && !Array.isArray(options.payload)
+      ? options.payload
+      : {};
+  const scriptPath = String(options.scriptPath || path.join(ROOT, 'scripts', 'debug_track.py'));
+  const jsonOut = String(options.jsonOut || '');
+  const args = [scriptPath, mode];
+  if (jsonOut) args.push('--json-out', jsonOut);
+  const files = [];
+
+  if (mode === 'voice') {
+    const text = typeof payload.text === 'string' ? payload.text : '';
+    const textPath = String(options.textPath || '');
+    if (!text.trim() || !textPath) {
+      return { ok: false, error: 'missing_text', mode, args: [], files: [] };
+    }
+    files.push({ path: textPath, text });
+    args.push('--text-file', textPath);
+    return { ok: true, mode, args, files };
+  }
+
+  const minutes = Number(payload.minutes);
+  if (Number.isFinite(minutes) && minutes > 0) {
+    args.push('--minutes', String(Math.round(minutes)));
+  }
+  const members = Number(payload.members);
+  if (Number.isInteger(members) && members >= 2 && members <= 4) {
+    args.push('--members', String(members));
+  }
+  if (typeof payload.theme === 'string' && payload.theme.trim()) {
+    args.push('--theme', payload.theme.trim().slice(0, 120));
+  }
+
+  const prompt = typeof payload.prompt === 'string' ? payload.prompt : '';
+  const promptPath = String(options.promptPath || '');
+  if (prompt.trim()) {
+    if (!promptPath) return { ok: false, error: 'prompt_path_missing', mode, args: [], files: [] };
+    files.push({ path: promptPath, text: prompt.slice(0, MAX_DEBUG_PROMPT_CHARS) });
+    args.push('--prompt-file', promptPath);
+    // 貼った本文だけで作るのが既定。行数・タイムコードの補足は画面で選んだときだけ足す
+    if (payload.withTimeline === true) args.push('--prompt-timeline');
+  }
+  return { ok: true, mode, args, files };
+}
+
 /* ---------------------------------------------------------
  * サーバー
  * ------------------------------------------------------- */
@@ -297,6 +458,15 @@ export async function startAdminServer(options = {}) {
       return proxy(req, res, url);
     }
 
+    // 5a) デバッグ（収録）用のローカル実行
+    //     VOICEVOX / Gemini の鍵は手元にしかないので、この 2 つだけ Python を起こす。
+    if (url.pathname === '/local/debug/scenario' || url.pathname === '/local/debug/voice') {
+      if (req.method !== 'POST') {
+        return sendJson(res, 405, { ok: false, error: 'method_not_allowed' }, { allow: 'POST' });
+      }
+      return runDebugScript(req, res, url);
+    }
+
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       return sendJson(res, 405, { ok: false, error: 'method_not_allowed' }, { allow: 'GET, HEAD' });
     }
@@ -307,6 +477,16 @@ export async function startAdminServer(options = {}) {
         ok: true,
         tokenConfigured: Boolean(token),
         tokenSource,
+        // 「デバッグ」タブが起動画面（プレイヤー）を別ウィンドウで開くときの既定。
+        // 本番ホストか ADMIN_UPSTREAM（ローカルの wrangler 等）。トークンは返さない。
+        playerOrigin: upstream,
+        // デバッグの台本生成に使う**開発用キーの名前**（GEMINI_API_KEY_DEV /
+        // GEMINI_API_KEY / 空）。値も桁数も返さない（画面は「どのキーか」だけ出す）。
+        debugGeminiKey: String(config.debugGeminiKey || ''),
+        // デバッグの台本生成が設定を読みに行く先（DEBUG_SITE_BASE_URL → SITE_BASE_URL）。
+        // 「古い配信を見ている」ことに画面で気づけるようにする（URL だけ。トークンは返さない）。
+        debugSiteBaseUrl: String(config.debugSiteBaseUrl || ''),
+        debugSiteLocal: config.debugSiteLocal === true,
       });
     }
     if (ADMIN_PATHS.has(url.pathname)) {
@@ -331,6 +511,89 @@ export async function startAdminServer(options = {}) {
       return serveFile(req, res, path.join(root, 'public', 'favicon.ico'), 'image/x-icon');
     }
     return sendJson(res, 404, { ok: false, error: 'not_found' });
+  }
+
+  /**
+   * デバッグの台本生成（scenario）とボイスオーバー（voice）を手元の Python で走らせる。
+   *
+   * 画面からは `{minutes, members, theme}` か `{text}` を受け取り、
+   * `scripts/debug_track.py` を 1 回だけ起こして、結果の JSON をそのまま返す。
+   * 失敗しても 200 で `{ok:false, error, detail, log}` を返す（画面が理由を出せるように）。
+   */
+  async function runDebugScript(req, res, url) {
+    const mode = url.pathname === '/local/debug/voice' ? 'voice' : 'scenario';
+    let body;
+    try {
+      body = await readBody(req, MAX_DEBUG_BODY_BYTES);
+    } catch {
+      return sendJson(res, 413, { ok: false, error: 'payload_too_large' });
+    }
+
+    let payload;
+    try {
+      payload = JSON.parse(body.toString('utf8') || '{}');
+    } catch {
+      payload = null;
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return sendJson(res, 400, { ok: false, error: 'invalid_json' });
+    }
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const outDir = path.join(root, '.tmp', 'debug');
+    try {
+      fs.mkdirSync(outDir, { recursive: true });
+    } catch {
+      return sendJson(res, 500, { ok: false, error: 'work_dir_failed' });
+    }
+    const jsonOut = path.join(outDir, `${stamp}-${mode}.json`);
+    const built = buildDebugArgs({
+      mode,
+      payload,
+      jsonOut,
+      scriptPath: path.join(root, 'scripts', 'debug_track.py'),
+      textPath: path.join(outDir, `${stamp}-scenario.txt`),
+      promptPath: path.join(outDir, `${stamp}-prompt.txt`),
+    });
+    if (!built.ok) {
+      return sendJson(res, 400, { ok: false, error: built.error });
+    }
+    for (const file of built.files) {
+      try {
+        fs.writeFileSync(file.path, file.text, 'utf8');
+      } catch {
+        return sendJson(res, 500, { ok: false, error: 'write_failed' });
+      }
+    }
+
+    const promptChars = built.files
+      .filter((file) => file.path.endsWith('-prompt.txt'))
+      .reduce((total, file) => total + file.text.length, 0);
+    log(
+      `[admin-local] 実行: debug_track.py ${mode}` +
+        (promptChars ? `（直置きのプロンプト ${promptChars} 文字）` : '')
+    );
+    const run = await runPython(root, built.args, DEBUG_RUN_TIMEOUT_MS);
+    const logTail = tailText(run.output, DEBUG_LOG_TAIL);
+    if (logTail) log(logTail);
+
+    let result = null;
+    try {
+      result = JSON.parse(fs.readFileSync(jsonOut, 'utf8'));
+    } catch {
+      result = null;
+    }
+    if (!result || typeof result !== 'object') {
+      return sendJson(res, 200, {
+        ok: false,
+        error: run.timedOut ? 'timeout' : 'script_failed',
+        detail: run.timedOut
+          ? `デバッグの実行が ${Math.round(DEBUG_RUN_TIMEOUT_MS / 60000)} 分で終わりませんでした`
+          : 'デバッグの実行結果を読めませんでした（Python の導入と .env を確認してください）',
+        log: logTail,
+      });
+    }
+    return sendJson(res, 200, { ...result, log: logTail });
   }
 
   function serveFile(req, res, file, contentType) {
@@ -476,6 +739,16 @@ async function main() {
     result.tokenLoaded
       ? `  トークン : ${config.tokenSource || '環境変数'} から読み込み（画面には出しません）`
       : '  トークン : 未設定（.env / .dev.vars の INTERNAL_TOKEN を入れてください）'
+  );
+  console.log(
+    config.debugGeminiKey
+      ? `  開発用キー: ${config.debugGeminiKey}（デバッグの台本生成はこれで走ります）`
+      : '  開発用キー: 未設定（デバッグの台本生成には .env の GEMINI_API_KEY_DEV か GEMINI_API_KEY が要ります）'
+  );
+  console.log(
+    config.debugSiteBaseUrl
+      ? `  デバッグの接続先: ${config.debugSiteBaseUrl}${config.debugSiteLocal ? '（手元の dev）' : '（本番。dryRun 対応の配信が要ります）'}`
+      : '  デバッグの接続先: 未設定（.env の SITE_BASE_URL / DEBUG_SITE_BASE_URL）'
   );
   console.log('  終了     : Ctrl+C');
   console.log('');

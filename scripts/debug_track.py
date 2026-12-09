@@ -1,0 +1,712 @@
+#!/usr/bin/env python3
+"""scripts/debug_track.py — デバッグ（収録）用の台本とボイスオーバーを、本番と別系統で作る。
+
+本番の枠（`broadcast_logs` / `slot_scripts` / `audio/{slot}.mp3`）には**触らない**。
+作ったものは R2 の `debug/{id}/track.json` と `debug/{id}/voice.mp3` に置かれ、
+プレイヤーは `?debug=1&track=<id>` でそれを読む（`/api/debug-track`）。
+
+    python scripts/debug_track.py scenario --minutes 15 [--members 2] [--theme "…"]
+        … Gemini で台本を作り、テキスト（`.tmp/debug/<日時>/scenario.txt`）に出す
+    python scripts/debug_track.py voice --text-file .tmp/debug/<日時>/scenario.txt
+        … テキストを読み、VOICEVOX で声を作って公開する（id を返す）
+    python scripts/debug_track.py scenario --prompt-file .tmp/debug/prompt.txt
+        … D1 の base_prompt を使わず、**貼り付けたプロンプト**（直置き）で作る
+
+台本の生成は必ず **`.env` の開発用キー**で走る（`GEMINI_API_KEY_DEV` → 無ければ
+`GEMINI_API_KEY`）。本番の GitHub Secret とは別のキーにしておくと、試行錯誤で
+本番の日次枠を削らない（`GEMINI_MODEL_DEV` でモデルだけ変えることもできる）。
+
+どちらも `--json-out <path>` を付けると結果を 1 枚の JSON に書く
+（運用コンソールのローカル中継 `scripts/admin_local.mjs` がこれを読む）。
+
+テキスト形式（`scenario` の出力＝`voice` の入力。手で直してよい）:
+
+    # kikimimi-debug-scenario v1
+    label: 収録テスト A
+    duration: 900
+    scene: 夕方の窓際で、店員と常連が今日のことを話しています
+    cast: young_man=店員, schoolgirl=女子高生
+    ---
+    [12.5] young_man: ……ここ、静かでいいですね。
+    [16.0] schoolgirl: そうですね。今日は人が少ないですし。
+    [30.2] se: cup_put カップを置く音
+
+    - 1 行 = 1 セリフ（`[秒] 話者ID: セリフ`）。効果音は `[秒] se: キー 説明`。
+    - `cast:` の `id=属性名` が字幕に出る名前。話者 ID は characters.id。
+    - `---` より上はヘッダ（`#` で始まる行はコメント）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import secrets
+import sys
+import time
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import generate as gen  # noqa: E402  （同じディレクトリの生成スクリプトを再利用する）
+from validate_meta import load_sound_keys  # noqa: E402
+
+REPO_ROOT = gen.REPO_ROOT
+WORK_ROOT = REPO_ROOT / ".tmp" / "debug"
+
+TEXT_VERSION = "kikimimi-debug-scenario-v1"
+DEFAULT_MINUTES = 15
+MAX_MINUTES = 20
+MIN_DURATION_SEC = 60
+MAX_DURATION_SEC = MAX_MINUTES * 60
+MAX_LINES = 900
+MAX_SFX = 300
+CAST_PATTERN = re.compile(r"^[a-z0-9_]{1,40}$")
+LINE_RE = re.compile(r"^\[(\d+(?:\.\d+)?)\]\s*([^:：]+?)\s*[:：]\s*(.+)$")
+SE_RE = re.compile(r"^\[(\d+(?:\.\d+)?)\]\s*se\s*[:：]\s*([A-Za-z0-9_]+)\s*(.*)$")
+
+# 台本の生成に使う**開発用**の Gemini キー（`.env`）。本番の GitHub Secret とは別にしておく。
+DEV_KEY_ENV = "GEMINI_API_KEY_DEV"
+DEV_MODEL_ENV = "GEMINI_MODEL_DEV"
+# 接続先の上書き（手元の `npm run dev` を見る）。`.env` の SITE_BASE_URL は本番のままにする。
+SITE_OVERRIDE_ENV = "DEBUG_SITE_BASE_URL"
+
+
+class DebugTrackError(Exception):
+    """想定内の失敗（コードと人が読める説明を持つ）。"""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(detail or code)
+        self.code = code
+        self.detail = detail
+
+
+# =========================================================
+# 開発用の Gemini 設定（`.env`）と直置きプロンプト
+# =========================================================
+
+
+def debug_gemini_key() -> tuple[str, str]:
+    """台本の生成に使う**開発用**キーを `.env` から選ぶ。
+
+    `GEMINI_API_KEY_DEV`（開発用）→ `GEMINI_API_KEY`（ローカルの控え）の順。
+    どちらも無ければ空文字を返す（呼び出し側が理由を出して止める）。
+    戻り値の 2 つ目は「どのキーを使ったか」（画面・ログに出す名前だけ。値は出さない）。
+    """
+    dev = gen.env(DEV_KEY_ENV)
+    if dev:
+        return dev, DEV_KEY_ENV
+    base = gen.env("GEMINI_API_KEY")
+    return (base, "GEMINI_API_KEY") if base else ("", "")
+
+
+def debug_gemini_model(args: argparse.Namespace | None = None) -> str:
+    """台本の生成に使うモデル（`--model` → `GEMINI_MODEL_DEV` → `GEMINI_MODEL`）。"""
+    explicit = str(getattr(args, "model", "") or "").strip() if args else ""
+    return (
+        explicit
+        or gen.env(DEV_MODEL_ENV)
+        or gen.env("GEMINI_MODEL", gen.DEFAULT_GEMINI_MODEL)
+    )
+
+
+def read_prompt(args: argparse.Namespace) -> str:
+    """直置きのプロンプト（`--prompt` / `--prompt-file`）を読む（無ければ ''）。"""
+    inline = str(getattr(args, "prompt", "") or "").strip()
+    if inline:
+        return inline
+    path = str(getattr(args, "prompt_file", "") or "").strip()
+    if not path:
+        return ""
+    try:
+        text = Path(path).read_text(encoding="utf-8").strip()
+    except OSError as err:
+        raise DebugTrackError(
+            "prompt_missing", f"プロンプトを読めません: {path}（{err}）"
+        ) from None
+    if not text:
+        raise DebugTrackError("prompt_missing", f"プロンプトが空です: {path}")
+    return text
+
+
+# =========================================================
+# テキスト形式（シナリオの入出力）
+# =========================================================
+
+
+def format_scenario(meta: dict, label: str = "") -> str:
+    """meta（台本）を、手で直せるテキストにする（`parse_scenario` と往復する）。"""
+    cast_ids = [str(cid) for cid in (meta.get("cast") or []) if str(cid).strip()]
+    attributes = meta.get("attributes") if isinstance(meta.get("attributes"), dict) else {}
+    duration = int(round(gen.to_float(meta.get("durationSec"), DEFAULT_MINUTES * 60)))
+    if duration <= 0:
+        duration = DEFAULT_MINUTES * 60
+    cast_line = ", ".join(
+        f"{cid}={str(attributes.get(cid) or cid).strip()}" for cid in cast_ids
+    )
+
+    header = [
+        f"# {TEXT_VERSION}",
+        "# 1 行 = 1 セリフ（[秒] 話者ID: セリフ / [秒] se: キー 説明）。",
+        "# 数字と話者IDを直してから「ボイスオーバー出力」を押すと、その内容で作り直します。",
+        f"label: {label or 'デバッグ'}",
+        f"duration: {duration}",
+        f"scene: {str(meta.get('sceneNote') or '').strip()}",
+        f"cast: {cast_line}",
+        "---",
+    ]
+
+    items: list[tuple[float, str]] = []
+    for line in meta.get("lines") or []:
+        if not isinstance(line, dict):
+            continue
+        text = str(line.get("text") or "").strip()
+        speaker = str(line.get("speaker_id") or "").strip()
+        if not text or not speaker:
+            continue
+        at = gen.to_float(line.get("t"), 0.0)
+        items.append((at, f"[{at:.1f}] {speaker}: {text}"))
+    for entry in meta.get("se") or []:
+        if not isinstance(entry, dict):
+            continue
+        sound = str(entry.get("sound") or "").strip()
+        if not sound:
+            continue
+        at = gen.to_float(entry.get("t"), 0.0)
+        label_text = str(entry.get("label") or "").strip()
+        suffix = f" {label_text}" if label_text else ""
+        items.append((at, f"[{at:.1f}] se: {sound}{suffix}"))
+    items.sort(key=lambda item: item[0])
+
+    return "\n".join(header + [row for _t, row in items]) + "\n"
+
+
+def parse_scenario(text: str) -> dict:
+    """テキストを台本へ戻す（`format_scenario` の逆）。壊れていれば行番号つきで落とす。"""
+    header: dict[str, str] = {}
+    rows: list[tuple[int, str]] = []
+    in_body = False
+
+    for number, raw in enumerate(str(text or "").replace("\r\n", "\n").split("\n"), start=1):
+        line = raw.strip()
+        if not in_body:
+            if line == "---":
+                in_body = True
+                continue
+            if not line or line.startswith("#"):
+                continue
+            key, separator, value = line.partition(":")
+            if not separator:
+                raise DebugTrackError(
+                    "invalid_header", f"{number} 行目: ヘッダは `key: value` の形にしてください"
+                )
+            header[key.strip().lower()] = value.strip()
+            continue
+        if not line or line.startswith("#"):
+            continue
+        rows.append((number, line))
+
+    if not in_body:
+        raise DebugTrackError("missing_separator", "`---` の行がありません（ヘッダと本文の区切り）")
+    if not rows:
+        raise DebugTrackError("missing_lines", "セリフが 1 行もありません")
+
+    cast, attributes = parse_cast_line(header.get("cast", ""))
+    if not cast:
+        raise DebugTrackError(
+            "missing_cast",
+            "`cast: 話者ID=属性名, …` が必要です（例: cast: young_man=店員, schoolgirl=女子高生）",
+        )
+
+    raw_duration = header.get("duration", "")
+    duration = int(gen.to_float(raw_duration, 0.0)) if raw_duration.strip() else 0
+    if duration <= 0:
+        # 尺の指定が無ければ「最後の行 + 20 秒」にする（短すぎる台本を弾かない）
+        duration = int(max((_time_of(row) for _n, row in rows), default=0.0) + 20)
+    duration = max(MIN_DURATION_SEC, min(MAX_DURATION_SEC, duration))
+
+    sound_keys = load_sound_keys()
+    lines: list[dict] = []
+    se: list[dict] = []
+    for number, row in rows:
+        matched_se = SE_RE.match(row)
+        if matched_se:
+            at, sound, label_text = matched_se.groups()
+            if sound_keys and sound not in sound_keys:
+                raise DebugTrackError(
+                    "unknown_sound",
+                    f"{number} 行目: `{sound}` は効果音のキーではありません"
+                    "（public/js/audio-engine.js の SFX_FILES を参照）",
+                )
+            entry: dict = {"t": _clamp_time(at, duration), "sound": sound}
+            if label_text.strip():
+                entry["label"] = label_text.strip()[:60]
+            se.append(entry)
+            continue
+
+        matched = LINE_RE.match(row)
+        if not matched:
+            raise DebugTrackError(
+                "invalid_line",
+                f"{number} 行目: `[12.5] speaker_id: セリフ` の形にしてください（{row[:40]}）",
+            )
+        at, speaker, body = matched.groups()
+        speaker = speaker.strip()
+        if speaker not in cast:
+            raise DebugTrackError(
+                "unknown_speaker",
+                f"{number} 行目: `{speaker}` は cast にありません（cast: {', '.join(cast)}）",
+            )
+        lines.append(
+            {"t": _clamp_time(at, duration), "speaker_id": speaker, "text": body.strip()[:400]}
+        )
+        if len(lines) > MAX_LINES:
+            raise DebugTrackError("too_many_lines", f"セリフが多すぎます（{MAX_LINES} 行まで）")
+
+    if not lines:
+        raise DebugTrackError("missing_lines", "セリフが 1 行もありません")
+    lines.sort(key=lambda item: item["t"])
+    se.sort(key=lambda item: item["t"])
+    if len(se) > MAX_SFX:
+        raise DebugTrackError("too_many_sfx", f"効果音が多すぎます（{MAX_SFX} 個まで）")
+
+    return {
+        "label": str(header.get("label") or "").strip()[:60],
+        "durationSec": duration,
+        "sceneNote": str(header.get("scene") or "").strip()[:120],
+        "cast": cast,
+        "attributes": attributes,
+        "lines": lines,
+        "se": se,
+    }
+
+
+def parse_cast_line(raw: str) -> tuple[list[str], dict[str, str]]:
+    """`a=店員, b=常連` を (id の並び, id → 属性名) にする。"""
+    cast: list[str] = []
+    attributes: dict[str, str] = {}
+    for part in str(raw or "").replace("、", ",").split(","):
+        item = part.strip()
+        if not item:
+            continue
+        cid, separator, name = item.partition("=")
+        cid = cid.strip()
+        if not separator:
+            raise DebugTrackError(
+                "invalid_cast", f"`cast:` は `id=属性名` の形にしてください（{item}）"
+            )
+        if not CAST_PATTERN.match(cid):
+            raise DebugTrackError(
+                "invalid_cast", f"話者 ID は英小文字・数字・_ の 1〜40 文字です（{cid}）"
+            )
+        if cid not in attributes:
+            cast.append(cid)
+        attributes[cid] = name.strip()[:40] or cid
+    return cast, attributes
+
+
+def _time_of(row: str) -> float:
+    matched = SE_RE.match(row) or LINE_RE.match(row)
+    return float(matched.group(1)) if matched else 0.0
+
+
+def _clamp_time(value: object, duration: int) -> float:
+    number = gen.to_float(value, 0.0)
+    return round(max(0.0, min(number, float(duration))), 2)
+
+
+# =========================================================
+# 設定の読み出し（本番の台帳は書かない: dryRun）
+# =========================================================
+
+
+def open_api(args: argparse.Namespace) -> tuple["gen.InternalApi", str, str]:
+    """`/internal/*` を叩くための API と接続先（.env の SITE_BASE_URL / INTERNAL_TOKEN）。
+
+    `--site-base-url` か `DEBUG_SITE_BASE_URL`（`.env` 可）があればそちらを使う。
+    手元の `npm run dev`（＝dryRun 対応）を、本番の配信を待たずに見るための逃げ道で、
+    `.env` の `SITE_BASE_URL` は本番のままにできる（本番の生成バッチを壊さない）。
+    """
+    explicit = (getattr(args, "site_base_url", "") or "").strip()
+    override = explicit or gen.env(SITE_OVERRIDE_ENV)
+    site = override or gen.require_env("SITE_BASE_URL")
+    token = gen.require_env("INTERNAL_TOKEN")
+    if override:
+        where = "--site-base-url" if explicit else SITE_OVERRIDE_ENV
+        print(f"[INFO] site={site}（{where}。本番ではない）")
+    return gen.InternalApi(site, token), site, token
+
+
+def fetch_debug_config(
+    api: "gen.InternalApi",
+    *,
+    duration_sec: int,
+    members: int | None = None,
+    theme: str = "",
+) -> dict:
+    """デバッグ用の設定（プロンプト・人格・声）を読む。
+
+    `dryRun: true` なので `broadcast_logs` の attempts も status も動かない
+    （＝何度作り直しても本番の枠を消費しない）。尺・人数・お題だけ差し替える。
+    """
+    payload: dict[str, object] = {"dryRun": True, "durationSec": int(duration_sec)}
+    if members:
+        payload["members"] = int(members)
+    if theme.strip():
+        payload["theme"] = theme.strip()
+    config = api.post("next-slot-config", payload, timeout=90.0)
+    if config.get("ok") is False:
+        raise DebugTrackError("config_failed", str(config.get("error") or ""))
+    if config.get("dryRun") is not True:
+        # 古いデプロイ（dryRun 非対応）だと本番の台帳を書いてしまうので、そこで止める
+        raise DebugTrackError(
+            "dry_run_unsupported",
+            "接続先の /internal/next-slot-config が dryRun に対応していません（配信が古い）。"
+            "先に配信する（npm run pages:deploy:prod）か、配信前に手元で見るなら "
+            "`npm run dev` を起動して .env に "
+            f"{SITE_OVERRIDE_ENV}=http://127.0.0.1:8788 を入れてください。"
+            "この 1 回で次の枠の attempts が 1 増えている可能性があります"
+            "（status は次の生成で上書きされます）",
+        )
+    return config
+
+
+# =========================================================
+# 1) シナリオ（台本テキスト）を作る
+# =========================================================
+
+
+def run_scenario(args: argparse.Namespace) -> dict:
+    minutes = int(args.minutes or DEFAULT_MINUTES)
+    minutes = max(1, min(MAX_MINUTES, minutes))
+    duration_sec = minutes * 60
+
+    # 直置きのプロンプト（貼り付けた本文）。空なら D1 の base_prompt で作る。
+    prompt_text = read_prompt(args)
+    api_key, key_source = debug_gemini_key()
+    if not api_key:
+        raise DebugTrackError(
+            "missing_env",
+            f"{DEV_KEY_ENV}（開発用）も GEMINI_API_KEY も .env にありません。"
+            "デバッグの台本生成は手元の開発用キーで走ります",
+        )
+    model = debug_gemini_model(args)
+
+    api, _site, _token = open_api(args)
+    print(f"[INFO] mode=scenario minutes={minutes} members={args.members or 'all'}")
+    print(f"[INFO] gemini key={key_source} model={model}")
+    if prompt_text:
+        print(f"[INFO] prompt=直置き（{len(prompt_text)} 文字・D1 の base_prompt は使わない）")
+    config = fetch_debug_config(
+        api, duration_sec=duration_sec, members=args.members, theme=args.theme or ""
+    )
+    print(
+        f"[INFO] cast={len(config.get('cast') or [])} duration={config.get('durationSec')}s"
+        f" slot={config.get('slot')}"
+    )
+
+    # 生成の引数は本番と同じ既定（--dry-run 相当）から作り、尺だけデバッグの値にする
+    gen_args = gen.parse_args([])
+    gen_args.slot = None
+    gen_args.from_meta = None
+    gen_args.max_seconds = float(duration_sec)
+    gen_args.no_notify = True
+    gen_args.no_complete = True
+    gen_args.skip_upload = True
+    gen_args.dry_run = True
+    gen_args.work_dir = None
+    gen_args.meta_out = None
+    gen_args.model = model
+    # 直置きのプロンプトは build_prompt がプレースホルダだけ差し込んで使う
+    gen_args.prompt = prompt_text
+    gen_args.prompt_file = None
+    gen_args.prompt_timeline = bool(getattr(args, "prompt_timeline", False))
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    work = WORK_ROOT / stamp / "work"
+    (work / "tts").mkdir(parents=True, exist_ok=True)
+    if prompt_text:
+        # 同じプロンプトで作り直せるように、使った本文を残す（手で直して再実行できる）
+        (WORK_ROOT / stamp / "prompt.txt").write_text(prompt_text, encoding="utf-8")
+        (WORK_ROOT / "latest-prompt.txt").write_text(prompt_text, encoding="utf-8")
+
+    gen.start_gemini_budget()
+    meta, source, _window = gen.resolve_meta(gen_args, config, work, api_key=api_key)
+    gen.log_gemini_usage("debug")
+
+    text = format_scenario(meta, label=args.label or f"デバッグ {stamp}")
+    scenario_path = WORK_ROOT / stamp / "scenario.txt"
+    scenario_path.write_text(text, encoding="utf-8")
+    # 直近の 1 本は固定名でも置く（手で `voice --text-file` するときに楽）
+    (WORK_ROOT / "latest.txt").write_text(text, encoding="utf-8")
+    if not args.keep_work:
+        # 台本の中間ファイル（meta.json）は残さない（テキストがあれば足りる）
+        for leftover in (work / "meta.json",):
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
+
+    print(f"[INFO] scenario lines={len(meta.get('lines') or [])} source={source}")
+    print(f"[INFO] saved {scenario_path}")
+    return {
+        "ok": True,
+        "mode": "scenario",
+        "text": text,
+        "path": str(scenario_path),
+        "label": args.label or f"デバッグ {stamp}",
+        "durationSec": int(gen.to_float(meta.get("durationSec"), duration_sec)),
+        "lineCount": len(meta.get("lines") or []),
+        "sfxCount": len(meta.get("se") or []),
+        "cast": list(meta.get("cast") or []),
+        "source": source,
+        # どう作ったか（画面に出す。キーの値そのものは返さない）
+        "promptSource": "custom" if prompt_text else "d1",
+        "promptChars": len(prompt_text),
+        "geminiKey": key_source,
+        "model": model,
+    }
+
+
+# =========================================================
+# 2) ボイスオーバーを作って公開する（本番の枠とは別のキー）
+# =========================================================
+
+
+def read_scenario_text(args: argparse.Namespace) -> str:
+    """`--text`（直接）か `--text-file`（既定は .tmp/debug/latest.txt）から読む。"""
+    if getattr(args, "text", ""):
+        return str(args.text)
+    path = Path(args.text_file) if getattr(args, "text_file", "") else WORK_ROOT / "latest.txt"
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as err:
+        raise DebugTrackError("text_missing", f"台本のテキストを読めません: {path}（{err}）") from None
+
+
+def run_voice(args: argparse.Namespace) -> dict:
+    track = parse_scenario(read_scenario_text(args))
+    duration = float(track["durationSec"])
+    lines = list(track["lines"])
+    cast_ids = list(track["cast"])
+    print(f"[INFO] mode=voice lines={len(lines)} cast={','.join(cast_ids)} duration={duration:.0f}s")
+
+    api, site, token = open_api(args)
+    # 声のパラメータ（話者 ID → VOICEVOX の設定）は本番と同じ人物設定から読む
+    config = fetch_debug_config(api, duration_sec=int(duration))
+    voices = gen.voice_map(config)
+    missing = [cid for cid in cast_ids if cid not in voices]
+    if missing:
+        raise DebugTrackError(
+            "unknown_cast",
+            f"声が見つからない話者 ID です: {', '.join(missing)}"
+            f"（使える ID: {', '.join(sorted(voices))[:200]}）",
+        )
+
+    engine = args.voicevox_url or gen.env("VOICEVOX_ENGINE_URL", "http://127.0.0.1:50021")
+    gen.ensure_engine(engine)
+    tts = (config.get("config") or {}).get("tts") or {}
+    bitrate = int(gen.to_float(tts.get("bitrateKbps"), 64))
+    channels = int(gen.to_float(tts.get("channels"), 1))
+    sample_rate = int(args.sample_rate)
+    readings = gen.merge_readings((config.get("config") or {}).get("readings"))
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    name = f"{stamp}-{secrets.token_hex(3)}"
+    work = WORK_ROOT / name / "work"
+    (work / "tts").mkdir(parents=True, exist_ok=True)
+
+    samples, durations, audit, voices = gen.prepare_audio(
+        engine=engine,
+        lines=lines,
+        voices=voices,
+        sample_rate=sample_rate,
+        work=work,
+        slot=f"debug-{name}",
+        workers=int(args.workers),
+        duration=duration,
+        speed_fix=True,
+        readings=readings,
+    )
+    retimed_lines, retimed_se, moved, overlapped = gen.retime_timeline(
+        lines, list(track["se"]), durations, duration
+    )
+    if overlapped:
+        print(f"[WARN] 尺に収まらない行があります overlapped={overlapped}")
+
+    clips = [
+        (float(line.get("t") or 0.0), samples[index])
+        for index, line in enumerate(retimed_lines)
+        if index in samples
+    ]
+    last_end = max(
+        (offset + item.size / float(sample_rate) for offset, item in clips), default=0.0
+    )
+    total_sec = min(duration, max(last_end + 1.0, 30.0))
+
+    wav_path = work / "voice.wav"
+    mp3_path = work / "voice.mp3"
+    gen.build_dialogue_wav(clips, total_sec, sample_rate, wav_path, gain=float(args.voice_gain))
+    gen.encode_mp3(wav_path, mp3_path, bitrate, channels, sample_rate)
+    print(f"[INFO] audio duration={total_sec:.1f}s mp3={mp3_path.stat().st_size}B")
+
+    saved = api.post(
+        "debug-track",
+        {
+            "label": track["label"] or f"デバッグ {stamp}",
+            "durationSec": int(round(total_sec)),
+            "sceneNote": track["sceneNote"],
+            "cast": cast_ids,
+            "attributes": track["attributes"],
+            "lines": retimed_lines,
+            "se": retimed_se,
+            "source": "debug",
+        },
+        timeout=120.0,
+    )
+    if saved.get("ok") is not True:
+        raise DebugTrackError("save_failed", str(saved.get("error") or saved))
+    track_id = str(saved.get("id") or "")
+    if not track_id:
+        raise DebugTrackError("save_failed", "id が返りませんでした")
+
+    upload = post_audio(site, token, track_id, mp3_path)
+    print(f"[INFO] published id={track_id} bytes={upload.get('bytes')}")
+    if not args.keep_work:
+        for leftover in (wav_path,):
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
+
+    return {
+        "ok": True,
+        "mode": "voice",
+        "id": track_id,
+        "trackUrl": f"/api/debug-track?id={track_id}",
+        "audioUrl": f"/api/media/debug/{track_id}/voice.mp3",
+        "playerQuery": f"track={track_id}",
+        "label": track["label"],
+        "durationSec": int(round(total_sec)),
+        "lineCount": len(retimed_lines),
+        "sfxCount": len(retimed_se),
+        "audioBytes": upload.get("bytes"),
+        "cps": round(float(audit.get("cps") or 0.0), 2),
+        "coverage": round(float(audit.get("coverage") or 0.0), 3),
+        "moved": moved,
+    }
+
+
+def post_audio(site: str, token: str, track_id: str, mp3_path: Path) -> dict:
+    """mp3 を生のバイト列で `POST /internal/debug-track?id=…` へ送る。"""
+    url = f"{site.rstrip('/')}/internal/debug-track?id={track_id}"
+    raw = gen.http_request(
+        url,
+        method="POST",
+        raw_body=mp3_path.read_bytes(),
+        headers={
+            "authorization": f"Bearer {token}",
+            "content-type": "audio/mpeg",
+        },
+        timeout=300.0,
+    )
+    parsed = json.loads(raw.decode("utf-8")) if raw else {}
+    if not isinstance(parsed, dict) or parsed.get("ok") is not True:
+        raise DebugTrackError("upload_failed", str(parsed))
+    return parsed
+
+
+# =========================================================
+# 3) エントリポイント
+# =========================================================
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="デバッグ（収録）用の台本・ボイスオーバーを、本番と別系統で作る"
+    )
+    sub = parser.add_subparsers(dest="mode", required=True)
+
+    scenario = sub.add_parser("scenario", help="Gemini で台本を作り、テキストに出す")
+    scenario.add_argument("--minutes", type=int, default=DEFAULT_MINUTES, help="尺（分・1〜20）")
+    scenario.add_argument("--members", type=int, choices=(2, 3, 4), help="登場させる人数（既定: 全員）")
+    scenario.add_argument("--theme", help="お題（本番の slot_plans は触らない）")
+    scenario.add_argument("--label", help="台本の名前（既定: デバッグ <日時>）")
+    scenario.add_argument(
+        "--prompt", help="プロンプトを直置きする（D1 の base_prompt を使わない）"
+    )
+    scenario.add_argument(
+        "--prompt-file", help="直置きするプロンプトをこのファイルから読む（既定: 使わない）"
+    )
+    scenario.add_argument(
+        "--prompt-timeline",
+        action="store_true",
+        help="直置きのプロンプトにも行数・タイムコードの指示を足す（既定は足さない）",
+    )
+    scenario.add_argument(
+        "--model", help=f"Gemini モデル（既定: {DEV_MODEL_ENV} → GEMINI_MODEL）"
+    )
+    scenario.add_argument("--keep-work", action="store_true", help="中間ファイルを残す")
+
+    voice = sub.add_parser("voice", help="テキストからボイスオーバーを作って公開する")
+    voice.add_argument("--text-file", help="台本テキスト（既定: .tmp/debug/latest.txt）")
+    voice.add_argument("--text", help="台本テキストを直接渡す（--text-file より優先）")
+    voice.add_argument("--workers", type=int, default=4, help="TTS の並列数（既定: 4）")
+    voice.add_argument("--sample-rate", type=int, default=gen.DEFAULT_SAMPLE_RATE)
+    voice.add_argument("--voice-gain", type=float, default=1.0)
+    voice.add_argument("--voicevox-url", help="VOICEVOX ENGINE の URL（既定: VOICEVOX_ENGINE_URL）")
+    voice.add_argument("--keep-work", action="store_true", help="中間ファイルを残す")
+
+    for item in (scenario, voice):
+        item.add_argument("--site-base-url", help="SITE_BASE_URL を上書き（既定: .env の値）")
+        item.add_argument("--json-out", help="結果をこの JSON に書く（運用コンソール用）")
+
+    return parser.parse_args(list(argv) if argv is not None else sys.argv[1:])
+
+
+def write_result(path: str, result: dict) -> None:
+    if not path:
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def main(argv: list[str] | None = None) -> int:
+    gen.load_dotenv(REPO_ROOT / ".env")
+    args = parse_args(argv)
+    WORK_ROOT.mkdir(parents=True, exist_ok=True)
+
+    if gen.np is None:
+        result = {
+            "ok": False,
+            "error": "missing_dependency",
+            "detail": "numpy が必要です（pip install -r scripts/requirements.txt）",
+        }
+        write_result(getattr(args, "json_out", ""), result)
+        print(json.dumps(result, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+    try:
+        result = run_scenario(args) if args.mode == "scenario" else run_voice(args)
+        write_result(getattr(args, "json_out", ""), result)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except DebugTrackError as err:
+        result = {"ok": False, "error": err.code, "detail": err.detail}
+    except gen.GenerateError as err:
+        result = {"ok": False, "error": err.code, "detail": err.detail}
+    except KeyboardInterrupt:
+        result = {"ok": False, "error": "aborted", "detail": "中断しました"}
+    except Exception as err:  # pragma: no cover - 想定外でも JSON を残す
+        result = {"ok": False, "error": "unexpected_error", "detail": f"{type(err).__name__}: {err}"}
+
+    write_result(getattr(args, "json_out", ""), result)
+    print(json.dumps(result, ensure_ascii=False), file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -74,6 +74,12 @@ jobs:
       - name: 運用コンソールのローカル配信（admin.bat・127.0.0.1 だけ）のセルフテスト
         run: node scripts/check_admin_local.mjs
 
+      - name: デバッグモード（条件を決めて開く・台本の差し替え）のセルフテスト
+        run: node scripts/check_debug.mjs
+
+      - name: デバッグの台本 API（本番と別系統）のセルフテスト
+        run: node scripts/check_debug_api.mjs
+
       - name: ミドルウェア（/admin は 404・レート制限・no-store）のセルフテスト
         run: node scripts/check_security.mjs
 
@@ -147,7 +153,7 @@ jobs:
           python-version: '3.12'
 
       - name: Python 構文チェック
-        run: python -m py_compile scripts/normalize_sfx.py scripts/validate_meta.py scripts/generate.py scripts/check_timeline.py scripts/check_scenario_quality.py scripts/audit_readings.py scripts/check_dictionary_license.py scripts/check_generate_resilience.py scripts/scenario_quality.py scripts/scenario_report.py scripts/sync_wrangler.py scripts/gen_pages.py scripts/asset_versions.py scripts/r2_lifecycle.py scripts/should_skip_generation.py
+        run: python -m py_compile scripts/normalize_sfx.py scripts/validate_meta.py scripts/generate.py scripts/check_timeline.py scripts/check_scenario_quality.py scripts/audit_readings.py scripts/check_dictionary_license.py scripts/check_generate_resilience.py scripts/scenario_quality.py scripts/scenario_report.py scripts/sync_wrangler.py scripts/gen_pages.py scripts/asset_versions.py scripts/r2_lifecycle.py scripts/debug_track.py scripts/check_debug_track.py scripts/should_skip_generation.py
 
       - name: JS 参照の ?v= と /js/* のキャッシュ指定（デプロイ直後の新旧混在を防ぐ）
         run: python scripts/asset_versions.py --check
@@ -166,6 +172,9 @@ jobs:
 
       - name: 生成の再試行・契約エラー要約のセルフテスト
         run: python scripts/check_generate_resilience.py
+
+      - name: デバッグの台本（テキストの往復・直置き・キーの優先順位）のセルフテスト
+        run: python scripts/check_debug_track.py
 
       - name: シナリオレポート（日次取得）のセルフテスト
         run: python scripts/scenario_report.py --self-test

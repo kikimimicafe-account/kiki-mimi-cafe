@@ -24,8 +24,8 @@ import {
   readSystemConfigs,
 } from '../_lib/config';
 import { memo } from '../_lib/edge-cache';
+import { buildPublicEvents } from '../_lib/events';
 import { errorResponse, jsonResponse } from '../_lib/http';
-import { sfxCaption } from '../_lib/sfx';
 import {
   elapsedSeconds,
   jstDateTimeLabel,
@@ -47,10 +47,7 @@ import type {
 
 const CACHE_CONTROL = 'public, max-age=15';
 const NO_STORE = 'no-store';
-const MAX_LINES = 2000;
-const MAX_SFX = 500;
 const UNKNOWN_SPEAKER = '誰か';
-const FALLBACK_SFX_LABEL = '物音';
 /** メンテナンス中にプレイヤーへ再確認を促す間隔（秒） */
 const REFRESH_HINT_SEC = 60;
 /**
@@ -86,17 +83,6 @@ interface ResumeInfo {
   atMs: number;
   /** 「2026年12月6日 19時00分より営業を再開いたします」 */
   label: string;
-}
-
-interface PublicEvent {
-  type: 'dialogue' | 'sfx';
-  text: string;
-  delayMs: number;
-  speaker?: string;
-  speakerId?: string;
-  sound?: string;
-  /** その行の時点で席に居る cast（UI の人数表示を途中で更新する） */
-  presentIds?: string[];
 }
 
 interface PublicCastMember {
@@ -225,7 +211,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
       resumeAt: null,
       resumeLabel: null,
       retryAfterSec: REFRESH_HINT_SEC,
-      events: isReady ? buildEvents(meta, nameById, attributeById, fromSec) : [],
+      events: isReady ? buildPublicEvents(meta, nameById, attributeById, fromSec) : [],
     },
     200,
     { 'cache-control': CACHE_CONTROL }
@@ -446,76 +432,6 @@ function resolveAttributes(meta: SlotMetaFile | null): Map<string, string> {
 function resolveSceneNote(meta: SlotMetaFile | null): string | null {
   const raw = typeof meta?.sceneNote === 'string' ? meta.sceneNote.trim() : '';
   return raw ? raw.slice(0, 120) : null;
-}
-
-/** meta の lines / se を絶対秒 → 相対 delayMs のイベント列へ変換する */
-function buildEvents(
-  meta: SlotMetaFile | null,
-  nameById: Map<string, string>,
-  attributeById: Map<string, string>,
-  fromSec: number
-): PublicEvent[] {
-  if (!meta) return [];
-
-  const lines = Array.isArray(meta.lines) ? meta.lines.slice(0, MAX_LINES) : [];
-  const sfx = Array.isArray(meta.se) ? meta.se.slice(0, MAX_SFX) : [];
-
-  const items: Array<{ t: number; type: 'dialogue' | 'sfx'; raw: unknown }> = [
-    ...lines.map((line) => ({ t: toSeconds(line.t), type: 'dialogue' as const, raw: line })),
-    ...sfx.map((se) => ({ t: toSeconds(se.t), type: 'sfx' as const, raw: se })),
-  ].sort((a, b) => a.t - b.t);
-
-  const events: PublicEvent[] = [];
-  let previousT = fromSec;
-
-  for (const item of items) {
-    // 入店時点で既に過ぎたイベントは配信しない
-    if (item.t + 0.25 < fromSec) continue;
-
-    const delayMs = Math.max(0, Math.round((item.t - previousT) * 1000));
-    previousT = item.t;
-
-    if (item.type === 'dialogue') {
-      const line = item.raw as {
-        speaker_id?: unknown;
-        text?: unknown;
-        attribute?: unknown;
-        present?: unknown;
-      };
-      const text = typeof line.text === 'string' ? line.text.trim() : '';
-      if (!text) continue;
-      const speakerId = typeof line.speaker_id === 'string' ? line.speaker_id : '';
-      // 行単位の attribute があれば最優先（無ければ枠の attributes → display_name）
-      const lineAttribute = typeof line.attribute === 'string' ? line.attribute.trim() : '';
-      const presentIds = Array.isArray(line.present)
-        ? line.present.filter((id): id is string => typeof id === 'string' && id.length > 0)
-        : [];
-      events.push({
-        type: 'dialogue',
-        speakerId,
-        speaker: lineAttribute || attributeById.get(speakerId) || nameById.get(speakerId) || UNKNOWN_SPEAKER,
-        text,
-        delayMs,
-        ...(presentIds.length ? { presentIds } : {}),
-      });
-      continue;
-    }
-
-    const se = item.raw as { sound?: unknown; label?: unknown };
-    const sound = typeof se.sound === 'string' ? se.sound : '';
-    if (!sound) continue;
-    const label = typeof se.label === 'string' ? se.label.trim() : '';
-    // 字幕は `* … *` でそのまま出る。「背景音」「環境音」のような制作側の
-    // 言葉はキーの既定文（「コーヒーを淹れる音」など）へ置き換える。
-    events.push({ type: 'sfx', sound, text: sfxCaption(sound, label) || FALLBACK_SFX_LABEL, delayMs });
-  }
-
-  return events;
-}
-
-function toSeconds(value: unknown): number {
-  const num = Number(value);
-  return Number.isFinite(num) && num >= 0 ? num : 0;
 }
 
 function resolveMediaBase(env: Env, request: Request): string {

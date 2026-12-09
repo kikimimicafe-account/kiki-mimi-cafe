@@ -56,7 +56,7 @@
     @media (min-width: 640px) { .grid.two { grid-template-columns: 1fr 1fr; } }
     .field { display: block; }
     .field > span { display: block; font-size: 12.5px; letter-spacing: 0.04em; color: var(--on-surface-variant); margin-bottom: 6px; }
-    input[type="text"], input[type="password"], input[type="datetime-local"], select, textarea {
+    input[type="text"], input[type="password"], input[type="datetime-local"], input[type="number"], select, textarea {
       width: 100%;
       padding: 10px 12px;
       border-radius: 10px;
@@ -135,6 +135,95 @@
       overflow: hidden;
     }
     .progress > span { display: block; height: 100%; background: var(--primary); }
+    /* 過去の台本（アーカイブ）: 一覧のチェックと、書き出した本文の表示 */
+    #archive-rows input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--primary); }
+    #archive-card td:last-child button { padding: 6px 12px; font-size: 12.5px; }
+    #archive-output {
+      margin: 12px 0 0;
+      max-height: 480px;
+      overflow: auto;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--outline);
+      background: var(--surface-high);
+      color: var(--on-surface);
+      font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
+      font-size: 12.5px;
+      line-height: 1.65;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    #archive-output[hidden] { display: none; }
+    /* デバッグモード（起動画面を決めた条件で開く）: チェックは行頭に、URL は折り返して出す */
+    #debug-card input[type="checkbox"] {
+      width: 18px;
+      height: 18px;
+      accent-color: var(--primary);
+      margin-right: 6px;
+      vertical-align: -3px;
+    }
+    #debug-url { color: var(--on-surface); word-break: break-all; }
+    #debug-note[hidden] { display: none; }
+    /* 起動先が未入力のときは押せない（待ち状態のカーソルにしない） */
+    #debug-launch[disabled] { cursor: not-allowed; }
+    /* デバッグの台本: 等幅で行を読みやすく。状態の行は折り返して出す */
+    #debug-scenario {
+      width: 100%;
+      min-height: 220px;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
+      font-size: 12.5px;
+      line-height: 1.6;
+      white-space: pre;
+      overflow: auto;
+    }
+    /* 直置きのプロンプト（長文を貼る）: 台本と同じ読みやすさで、高さは控えめに */
+    #debug-prompt {
+      width: 100%;
+      min-height: 150px;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
+      font-size: 12.5px;
+      line-height: 1.6;
+      white-space: pre-wrap;
+      overflow: auto;
+    }
+    #debug-prompt-count { font-variant-numeric: tabular-nums; }
+    #debug-scenario-status {
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    #debug-scenario-status[hidden] { display: none; }
+    #debug-scenario-status[data-kind="error"] { color: var(--error, #B3261E); }
+    #debug-scenario-generate[disabled],
+    #debug-voiceover[disabled],
+    #debug-track-clear[disabled] { cursor: not-allowed; opacity: .6; }
+    /* タブ（「いまの状態」／「操作」／「過去の台本」を 1 枚ずつ出す） */
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 20px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--outline);
+    }
+    .tab {
+      appearance: none;
+      border: 1px solid var(--outline);
+      background: var(--surface);
+      color: var(--on-surface-variant);
+      border-radius: 999px;
+      padding: 8px 16px;
+      font: inherit;
+      font-size: 13px;
+      line-height: 1.4;
+      cursor: pointer;
+    }
+    .tab[aria-selected="true"] {
+      border-color: var(--primary);
+      background: var(--surface-high);
+      color: var(--on-surface);
+    }
+    .tab:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+    .tabpanel[hidden] { display: none; }
     footer.page { margin-top: 32px; font-size: 12px; color: var(--on-surface-variant); }
   </style>
 </head>
@@ -142,12 +231,53 @@
   <div class="wrap">
     <header class="page">
       <h1>運用コンソール</h1>
-      <p>KIKI-MIMI（聞き耳カフェ メアリー）／関係者専用。会話テーマの予約・枠の休止・停止（メンテナンス）の切り替えを行います。</p>
+      <p>KIKI-MIMI（聞き耳カフェ メアリー）／関係者専用。会話テーマの予約・枠の休止・停止（メンテナンス）の切り替えと、起動画面のデバッグ（条件つきで別ウィンドウに開く）を行います。</p>
     </header>
 
     <p id="admin-error" role="alert" hidden></p>
 
     <main>
+      <!-- 画面の切り替え（1 枚ずつ表示する。URL の #archive などで直接開ける） -->
+      <nav class="tabs" id="admin-tabs" role="tablist" aria-label="画面の切り替え">
+        <button
+          type="button"
+          class="tab"
+          id="tab-live"
+          role="tab"
+          aria-controls="panel-live"
+          aria-selected="true"
+        >いまの状態</button>
+        <button
+          type="button"
+          class="tab"
+          id="tab-ops"
+          role="tab"
+          aria-controls="panel-ops"
+          aria-selected="false"
+          tabindex="-1"
+        >操作（停止・予約）</button>
+        <button
+          type="button"
+          class="tab"
+          id="tab-archive"
+          role="tab"
+          aria-controls="panel-archive"
+          aria-selected="false"
+          tabindex="-1"
+        >過去の台本</button>
+        <button
+          type="button"
+          class="tab"
+          id="tab-debug"
+          role="tab"
+          aria-controls="panel-debug"
+          aria-selected="false"
+          tabindex="-1"
+        >デバッグ</button>
+      </nav>
+
+      <!-- A. いまの状態（接続・状態・配信キュー） -->
+      <div class="tabpanel" id="panel-live" role="tabpanel" aria-labelledby="tab-live">
       <!-- 1. 接続 -->
       <section class="card" id="connect-card">
         <h2>接続</h2>
@@ -214,6 +344,9 @@
         <p class="hint" id="queue-empty">接続すると、ここに配信のキューが出ます。</p>
       </section>
 
+      </div>
+      <!-- B. 操作（停止・予約） -->
+      <div class="tabpanel" id="panel-ops" role="tabpanel" aria-labelledby="tab-ops" hidden>
       <!-- 4. 停止（メンテナンス） -->
       <section class="card" id="maintenance-card" aria-labelledby="maintenance-heading">
         <h2 id="maintenance-heading">停止（メンテナンス）</h2>
@@ -307,10 +440,244 @@
         </table>
         <p class="hint" id="plans-empty">予約はありません。</p>
       </section>
+
+      </div>
+      <!-- C. 過去の台本（アーカイブ） -->
+      <div class="tabpanel" id="panel-archive" role="tabpanel" aria-labelledby="tab-archive" hidden>
+      <!-- 7. 過去の台本（アーカイブ） -->
+      <section class="card" id="archive-card" aria-labelledby="archive-heading">
+        <h2 id="archive-heading">過去の台本（アーカイブ）</h2>
+        <p class="lead">
+          生成した台本は D1（<code>slot_scripts</code>）に残っています（音声 <code>mp3</code> は容量対策で 1 日ほどで消えます）。
+          ここで<strong>どの枠に台本があるか・生成できたか</strong>を一覧し、読む・コピーする・<code>.txt</code> で保存できます。
+          枠の ID はそのまま <code>python scripts/generate.py --rebuild &lt;枠&gt;</code> に貼れます。
+        </p>
+        <div class="grid two">
+          <label class="field">
+            <span>さかのぼる日数</span>
+            <select id="archive-days">
+              <option value="1">1 日</option>
+              <option value="3" selected>3 日</option>
+              <option value="7">7 日</option>
+              <option value="14">14 日</option>
+              <option value="30">30 日</option>
+            </select>
+          </label>
+          <div class="actions" style="margin-top: 0;">
+            <button type="button" class="primary" id="archive-load">一覧を読み込む</button>
+          </div>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">選ぶ</th>
+              <th scope="col">枠（JST）</th>
+              <th scope="col">状態</th>
+              <th scope="col">量</th>
+              <th scope="col">場面・出演</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
+          <tbody id="archive-rows"></tbody>
+        </table>
+        <p class="hint" id="archive-empty">「一覧を読み込む」を押すと、ここに過去の枠が出ます。</p>
+        <div class="actions">
+          <button type="button" id="archive-select-all">台本のある枠をすべて選ぶ</button>
+          <button type="button" class="primary" id="archive-preview">選択した枠を表示</button>
+          <button type="button" id="archive-copy">コピー</button>
+          <button type="button" id="archive-download">.txt で保存</button>
+          <button type="button" id="archive-copy-slots">枠 ID をコピー</button>
+        </div>
+        <p class="hint" id="archive-note"></p>
+        <pre id="archive-output" hidden></pre>
+        <p class="hint">
+          台本は D1 から読むだけで、書き換えはしません（読み取り専用）。<code>.txt</code> 保存は選んだ枠を 1 本のファイルにまとめます。
+        </p>
+      </section>
+      </div>
+      <!-- D. デバッグ（起動画面を決めた条件で別ウィンドウに開く） -->
+      <div class="tabpanel" id="panel-debug" role="tabpanel" aria-labelledby="tab-debug" hidden>
+      <!-- 8. デバッグモード -->
+      <section class="card" id="debug-card" aria-labelledby="debug-heading">
+        <h2 id="debug-heading">デバッグモード（起動画面の確認）</h2>
+        <p class="lead">
+          下の条件で<strong>起動画面（プレイヤー）を別ウィンドウに開きます</strong>。本番の配信を、
+          音量・字幕・途中参加・入店演出まで決めた状態で確かめられます。
+          条件は URL（<code>?debug=1&amp;…</code>）で渡すだけなので、
+          <strong>プレイヤー側の端末設定（お客さんの音量・トグル）は読み書きしません</strong>（窓を閉じれば元通り）。
+        </p>
+        <form id="debug-form" class="grid" autocomplete="off">
+          <label class="field">
+            <span>起動する画面（プレイヤーの URL。admin.bat から開くと自動で入ります）</span>
+            <input
+              type="text"
+              id="debug-origin"
+              placeholder="https://kikimimi.lifewarelab.com"
+              spellcheck="false"
+              autocapitalize="off"
+            >
+          </label>
+          <label class="field">
+            <span>再生するシナリオ</span>
+            <select id="debug-source">
+              <option value="production" selected>本番環境の流用（いまの枠をそのまま再生）</option>
+              <option value="debug">デバッグの台本とボイスオーバー（このタブで作った台本）</option>
+            </select>
+          </label>
+          <div class="grid two">
+            <label class="field">
+              <span>開始位置（枠の頭から何秒後か）</span>
+              <input type="number" id="debug-seek" min="0" max="3600" step="5" value="0">
+            </label>
+            <label class="field">
+              <span>目標時間（分・0 で無制限）</span>
+              <input type="number" id="debug-duration" min="0" max="60" step="0.5" value="0">
+            </label>
+            <label class="field">
+              <span>隣のテーブルのメンバー</span>
+              <select id="debug-members">
+                <option value="all" selected>全員（そのまま）</option>
+                <option value="1">1 人だけ</option>
+                <option value="2">2 人だけ</option>
+                <option value="3">3 人だけ</option>
+                <option value="random">ランダム（2〜4 人）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>会話の音量（0〜100）</span>
+              <input type="number" id="debug-voice" min="0" max="100" step="5" value="80">
+            </label>
+            <label class="field">
+              <span>環境音・効果音の音量（0〜100）</span>
+              <input type="number" id="debug-ambience" min="0" max="100" step="5" value="30">
+            </label>
+            <label class="field">
+              <span>再生画面のフッター</span>
+              <select id="debug-footer">
+                <option value="full" selected>標準（ご案内リンク + 運営ロゴ）</option>
+                <option value="simple">簡易（LifeWareLab のロゴだけ）</option>
+              </select>
+            </label>
+          </div>
+          <fieldset class="grid" style="border: 0; padding: 0; margin: 0;">
+            <legend class="field"><span>入り方</span></legend>
+            <label class="field"><span><input type="checkbox" id="debug-voice-on" checked> 会話の音を出す</span></label>
+            <label class="field"><span><input type="checkbox" id="debug-ambience-on" checked> 環境音・効果音を出す</span></label>
+            <label class="field"><span><input type="checkbox" id="debug-subtitles" checked> 字幕を出す</span></label>
+            <label class="field"><span><input type="checkbox" id="debug-space" checked> スペースキーで入店する（自動では入らない）</span></label>
+            <label class="field"><span><input type="checkbox" id="debug-exit"> 目標時間に達したら退店する（入店前の画面へ戻る）</span></label>
+            <label class="field"><span><input type="checkbox" id="debug-mute"> 消音のまま入店する（音を確かめない）</span></label>
+            <label class="field"><span><input type="checkbox" id="debug-log" checked> 画面右上にログを出す</span></label>
+          </fieldset>
+          <div class="actions">
+            <button type="submit" class="primary" id="debug-launch">起動（別ウィンドウ）</button>
+            <button type="button" id="debug-copy">URL をコピー</button>
+            <button type="button" id="debug-reset">既定に戻す</button>
+          </div>
+        </form>
+        <p class="hint">この URL を開きます: <code id="debug-url">—</code></p>
+        <p class="hint" id="debug-note" hidden></p>
+        <p class="hint">
+          入店は<strong>スペースキー</strong>（録画の合図）で行います。押すまでは入店前の画面で待つので、
+          録画を始めてから席に着けます（「席に着く」ボタンでも入れます）。目標時間に達したときに退店するかは
+          上のチェックで選べます。停止中・生成待ちの枠では、押しても断りの文と再開予定が出ます（それが正しい動きです）。
+        </p>
+      </section>
+      <section class="card" id="debug-scenario-card" aria-labelledby="debug-scenario-heading">
+        <h2 id="debug-scenario-heading">デバッグの台本とボイスオーバー（本番とは別系統）</h2>
+        <p class="lead">
+          収録用の台本をここで作り、<strong>ボイスオーバー（声）</strong>まで作れます。本番の枠
+          （D1 の台帳・<code>audio/</code> の音声）は<strong>触りません</strong>。作った台本は
+          <code>debug/{id}/track.json</code>、声は <code>debug/{id}/voice.mp3</code> に置かれ、
+          1 日で消えます。台本は<strong>手で直して作り直せます</strong>（読み込み・コピー・保存もできます）。
+          台本の生成は <code>.env</code> の<strong>開発用キー</strong>（<code>GEMINI_API_KEY_DEV</code> →
+          無ければ <code>GEMINI_API_KEY</code>）で走ります。
+        </p>
+        <div class="grid two">
+          <label class="field">
+            <span>尺（分・1〜20）</span>
+            <input type="number" id="debug-scenario-minutes" min="1" max="20" step="1" value="15">
+          </label>
+          <label class="field">
+            <span>登場させる人数</span>
+            <select id="debug-scenario-members">
+              <option value="all" selected>全員（キャスト全員）</option>
+              <option value="2">2 人</option>
+              <option value="3">3 人</option>
+              <option value="4">4 人</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span>お題（任意。空なら日常の雑談）</span>
+          <input
+            type="text"
+            id="debug-scenario-theme"
+            maxlength="120"
+            placeholder="例: 最近買った道具の話"
+          >
+        </label>
+        <label class="field">
+          <span>
+            プロンプトを直置き（任意。<strong>空なら D1 の base_prompt</strong>。貼った本文だけで台本を作ります）
+          </span>
+          <textarea
+            id="debug-prompt"
+            rows="8"
+            spellcheck="false"
+            placeholder="D1 の base_prompt の代わりに使う本文を貼り付けてください（{cast_blocks} などのプレースホルダは差し込まれます）"
+          ></textarea>
+        </label>
+        <div class="actions">
+          <button type="button" id="debug-prompt-load">プロンプトを読み込む</button>
+          <button type="button" id="debug-prompt-clear">プロンプトを消す</button>
+          <label class="field" style="margin: 0;">
+            <span>
+              <input type="checkbox" id="debug-prompt-timeline">
+              行数・タイムコードの指示も足す（貼った本文に無いとき用）
+            </span>
+          </label>
+          <span class="hint">直置き: <code id="debug-prompt-count">0</code> 文字</span>
+        </div>
+        <input type="file" id="debug-prompt-file" accept=".txt,.md,text/plain" hidden>
+        <label class="field">
+          <span>台本（1 行 = 1 セリフ。<code>[秒] 話者ID: セリフ</code>）</span>
+          <textarea
+            id="debug-scenario"
+            rows="14"
+            spellcheck="false"
+            placeholder="「シナリオを生成」を押すか、保存した .txt を読み込む／貼り付けてください"
+          ></textarea>
+        </label>
+        <div class="actions">
+          <button type="button" class="primary" id="debug-scenario-generate">シナリオを生成</button>
+          <button type="button" id="debug-voiceover">ボイスオーバー出力</button>
+          <button type="button" id="debug-scenario-copy">台本をコピー</button>
+          <button type="button" id="debug-scenario-save">台本を保存（.txt）</button>
+          <button type="button" id="debug-scenario-load">台本を読み込む</button>
+          <button type="button" id="debug-scenario-clear">台本を消す</button>
+          <button type="button" id="debug-track-clear">台本の指定を外す</button>
+        </div>
+        <input type="file" id="debug-scenario-file" accept=".txt,text/plain" hidden>
+        <p class="hint">
+          設定の読み出し先: <code id="debug-config-site">—</code>
+          （<code>dryRun</code> 対応の <code>/internal/next-slot-config</code> が要ります。配信前に手元で見るときは
+          <code>.env</code> の <code>DEBUG_SITE_BASE_URL=http://127.0.0.1:8788</code>）
+        </p>
+        <p class="hint" id="debug-scenario-status" aria-live="polite" hidden></p>
+        <p class="hint">
+          台本の生成と声作りは、この画面を開いている端末の Python（Gemini / VOICEVOX）で走ります。
+          <code>admin.bat</code> から開いてください。出力した台本は、上の「起動」URL に
+          <code>&amp;track=…</code> が付いて再生されます（プレイヤーは <code>/api/debug-track</code>
+          を読み、本番の <code>/api/current</code> は読みません）。上の「再生するシナリオ」で
+          <strong>本番環境の流用</strong>に戻すと、<code>&amp;track=…</code> が外れていまの枠を再生します。
+        </p>
+      </section>
+      </div>
     </main>
 
     <footer class="page">
-      <p>この画面は公開サイトには置いていません（<code>tools/admin</code> / ローカル配信のみ）。操作はすべて D1（system_configs / slot_plans）に記録され、解除予定は「過ぎたら自動で通常配信へ戻る」ため、止めっぱなしになりません。</p>
+      <p>この画面は公開サイトには置いていません（<code>tools/admin</code> / ローカル配信のみ）。操作はすべて D1（system_configs / slot_plans）に記録され、解除予定は「過ぎたら自動で通常配信へ戻る」ため、止めっぱなしになりません。デバッグタブは起動画面を開くだけで、D1 には書きません（台本の生成とボイスオーバーは手元の Python で走り、R2 の <code>debug/</code> にだけ 1 日置きます）。</p>
     </footer>
   </div>
 

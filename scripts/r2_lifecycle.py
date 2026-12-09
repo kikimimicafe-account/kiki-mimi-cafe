@@ -43,7 +43,14 @@ DEFAULT_BUCKET = "kikimimi-media"
 DAY_SEC = 24 * 60 * 60
 
 # prefix → 保存日数（0 は「削除しない」）
-DEFAULT_RULES: list[tuple[str, int]] = [("audio/", 1), ("meta/", 3), ("tmp/", 1)]
+DEFAULT_RULES: list[tuple[str, int]] = [
+    ("audio/", 1),
+    ("meta/", 3),
+    ("tmp/", 1),
+    # デバッグ（収録）用の台本とボイスオーバー（scripts/debug_track.py）。
+    # 本番の台帳（D1）には残らないので、音声と同じ 1 日で消す。
+    ("debug/", 1),
+]
 
 
 def load_dotenv(path: Path) -> None:
@@ -120,6 +127,7 @@ def _plan(args: argparse.Namespace) -> list[tuple[str, int]]:
         ("audio/", args.audio_days),
         ("meta/", args.meta_days),
         ("tmp/", args.tmp_days),
+        ("debug/", args.debug_days),
     ):
         if isinstance(days, int) and days > 0:
             plan.append((prefix, days))
@@ -135,6 +143,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--audio-days", type=int, default=1, help="audio/ の保存日数（既定: 1）")
     parser.add_argument("--meta-days", type=int, default=3, help="meta/ の保存日数（既定: 3）")
     parser.add_argument("--tmp-days", type=int, default=1, help="tmp/ の保存日数（既定: 1）")
+    parser.add_argument(
+        "--debug-days",
+        type=int,
+        default=1,
+        help="debug/（デバッグの台本と声）の保存日数（既定: 1）",
+    )
     args = parser.parse_args(argv)
 
     account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()

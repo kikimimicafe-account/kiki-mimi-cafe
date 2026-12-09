@@ -30,6 +30,13 @@ const NOINDEX = 'noindex, nofollow';
 
 /** `/internal/*` のボディ上限（Workers 側でも早めに弾く） */
 const MAX_INTERNAL_BODY_BYTES = 1024 * 1024;
+/**
+ * デバッグのボイスオーバー（`POST /internal/debug-track?id=…`）だけは例外。
+ * 20 分・64kbps モノラル ≒ 9.6MB になるため、`/internal/debug-track` への
+ * `content-type: audio/*` だけ 24MB まで通す（台本の JSON は 1MB のまま）。
+ */
+const MAX_DEBUG_AUDIO_BYTES = 24 * 1024 * 1024;
+const DEBUG_AUDIO_PATH = '/internal/debug-track';
 
 /** 運用コンソールの URL（拡張子あり・なし・末尾スラッシュ） */
 const ADMIN_PATHS = new Set(['/admin', '/admin/', '/admin.html']);
@@ -55,7 +62,10 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         })
       );
     }
-    if (url.pathname.startsWith('/internal/') && hasOversizedBody(context.request)) {
+    if (
+      url.pathname.startsWith('/internal/') &&
+      hasOversizedBody(context.request, bodyLimitFor(context.request, url.pathname))
+    ) {
       return withSecurityHeaders(errorResponse(413, 'payload_too_large'));
     }
   }
@@ -111,9 +121,18 @@ function applySecurityHeaders(headers: Headers): void {
   }
 }
 
+/** 経路ごとのボディ上限（デバッグの音声だけ大きい） */
+function bodyLimitFor(request: Request, pathname: string): number {
+  const isAudio = (request.headers.get('content-type') || '')
+    .toLowerCase()
+    .startsWith('audio/');
+  if (pathname === DEBUG_AUDIO_PATH && isAudio) return MAX_DEBUG_AUDIO_BYTES;
+  return MAX_INTERNAL_BODY_BYTES;
+}
+
 /** `/internal/*` への巨大なボディを本文読み取り前に弾く */
-function hasOversizedBody(request: Request): boolean {
+function hasOversizedBody(request: Request, limit: number): boolean {
   if (request.method === 'GET' || request.method === 'HEAD') return false;
   const length = Number(request.headers.get('content-length'));
-  return Number.isFinite(length) && length > MAX_INTERNAL_BODY_BYTES;
+  return Number.isFinite(length) && length > limit;
 }

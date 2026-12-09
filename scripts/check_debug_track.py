@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""デバッグの台本（シナリオ）とボイスオーバーのセルフテスト。
+
+`scripts/debug_track.py` は「デバッグ（収録）用の台本」を作り、その台本から声を作って
+**本番とは別系統**（R2 の `debug/`）へ置く。ここでは次を固定する。
+
+  - 台本テキストの往復（`format_scenario` → `parse_scenario` で元に戻る）
+  - 壊れたテキストは行番号つきで断る（`---` 無し・cast 無し・未知の話者・未知の効果音）
+  - 尺の丸め（1〜20 分）と秒の丸め
+  - 別系統の契約（D1 を書かない・`debug/` に置く・`/api/current` を読まない・
+    プレイヤーは本番へ落とさない・ローカル中継だけが Python を起こす・R2 は 1 日で消す）
+
+Gemini も VOICEVOX も呼ばない（ネットワークなしで終わる）。
+
+    npm run check:debug:track
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import debug_track  # noqa: E402
+import generate as gen  # noqa: E402
+
+SAMPLE = {
+    "durationSec": 900,
+    "sceneNote": "夕方の窓際で、店員と常連が今日のことを話しています",
+    "cast": ["young_man", "schoolgirl"],
+    "attributes": {"young_man": "店員", "schoolgirl": "女子高生"},
+    "lines": [
+        {"t": 12.5, "speaker_id": "young_man", "text": "……ここ、静かでいいですね。"},
+        {"t": 16.0, "speaker_id": "schoolgirl", "text": "そうですね。今日は人が少ないですし。"},
+    ],
+    "se": [{"t": 30.2, "sound": "cup_put", "label": "カップを置く音"}],
+}
+
+
+def read(rel: str) -> str:
+    return (REPO_ROOT / rel).read_text(encoding="utf-8").replace("\r\n", "\n")
+
+
+def main() -> int:
+    failed = 0
+
+    def check(label: str, actual, expected) -> None:
+        nonlocal failed
+        if actual != expected:
+            failed += 1
+            print(f"[NG] {label}: actual={actual!r} expected={expected!r}")
+        else:
+            print(f"[OK] {label}")
+
+    def check_true(label: str, value) -> None:
+        check(label, bool(value), True)
+
+    # ---------------------------------------------------------
+    # 1. テキスト形式の往復（入力＝出力）
+    # ---------------------------------------------------------
+    text = debug_track.format_scenario(SAMPLE, "test")
+    check_true("出力にヘッダ（version）が入る", debug_track.TEXT_VERSION in text)
+    check_true("出力に区切り `---` が入る", "\n---\n" in text)
+    parsed = debug_track.parse_scenario(text)
+    check("往復: 尺", parsed["durationSec"], 900)
+    check("往復: 場面", parsed["sceneNote"], SAMPLE["sceneNote"])
+    check("往復: 出演", parsed["cast"], SAMPLE["cast"])
+    check("往復: 属性名", parsed["attributes"], SAMPLE["attributes"])
+    check("往復: セリフ", parsed["lines"], SAMPLE["lines"])
+    check("往復: 効果音", parsed["se"], SAMPLE["se"])
+    check("往復: ラベル", parsed["label"], "test")
+
+    # 手で直した台本（全角コロン・全角カンマ・コメント）も読める
+    edited = (
+        "# 手で直した台本\n"
+        "duration: 120\n"
+        "cast: a=店員、 b=常連\n"
+        "---\n"
+        "[0] a：おはよう\n"
+        "[5.5] b: おはようございます # 行末コメントは本文\n"
+    )
+    manual = debug_track.parse_scenario(edited)
+    check("全角コロンを読む", manual["lines"][0]["text"], "おはよう")
+    check("全角カンマの cast を読む", manual["cast"], ["a", "b"])
+    check("尺はヘッダのとおり", manual["durationSec"], 120)
+
+    # ---------------------------------------------------------
+    # 2. 壊れたテキストは行番号つきで断る
+    # ---------------------------------------------------------
+    broken = {
+        "missing_separator": "duration: 900\ncast: a=店員\n[0] a: やあ\n",
+        "missing_cast": "duration: 900\n---\n[0] a: やあ\n",
+        "unknown_speaker": "duration: 900\ncast: a=店員\n---\n[0] b: やあ\n",
+        "unknown_sound": "duration: 900\ncast: a=店員\n---\n[0] a: やあ\n[1] se: not_a_sound 音\n",
+        "invalid_line": "duration: 900\ncast: a=店員\n---\nこんにちは\n",
+    }
+    for code, source in broken.items():
+        try:
+            debug_track.parse_scenario(source)
+            check(f"壊れた台本を断る（{code}）", "通ってしまった", code)
+        except debug_track.DebugTrackError as err:
+            check(f"壊れた台本を断る（{code}）", err.code, code)
+
+    # ---------------------------------------------------------
+    # 3. 丸め（尺・秒）
+    # ---------------------------------------------------------
+    short = debug_track.parse_scenario("duration: 5\ncast: a=店員\n---\n[0] a: やあ\n")
+    check("尺の下限は 60 秒", short["durationSec"], 60)
+    long = debug_track.parse_scenario("duration: 99999\ncast: a=店員\n---\n[0] a: やあ\n")
+    check("尺の上限は 20 分", long["durationSec"], debug_track.MAX_DURATION_SEC)
+    check("負の秒は 0", debug_track._clamp_time(-5, 900), 0.0)
+    check("尺より後の秒は尺へ", debug_track._clamp_time(9999, 900), 900.0)
+    check("秒は小数 2 桁", debug_track._clamp_time(12.345, 900), 12.35)
+
+    # ---------------------------------------------------------
+    # 4. 直置きのプロンプトと開発用キー（.env）
+    # ---------------------------------------------------------
+    import argparse
+
+    def args_with(**kwargs):
+        values = {"prompt": "", "prompt_file": "", "prompt_timeline": False, "model": ""}
+        values.update(kwargs)
+        return argparse.Namespace(**values)
+
+    check("直置きの本文（--prompt）", debug_track.read_prompt(args_with(prompt=" 本文 ")), "本文")
+    check("指定が無ければ空（D1 の base_prompt）", debug_track.read_prompt(args_with()), "")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "prompt.txt"
+        path.write_text("ファイルの本文", encoding="utf-8")
+        check(
+            "直置きの本文（--prompt-file）",
+            debug_track.read_prompt(args_with(prompt_file=str(path))),
+            "ファイルの本文",
+        )
+        check(
+            "--prompt が --prompt-file より優先",
+            debug_track.read_prompt(args_with(prompt="直接", prompt_file=str(path))),
+            "直接",
+        )
+        empty = Path(tmp) / "empty.txt"
+        empty.write_text("  \n", encoding="utf-8")
+        for label, target in (
+            ("空のプロンプトは断る", empty),
+            ("無いプロンプトは断る", Path(tmp) / "none.txt"),
+        ):
+            try:
+                debug_track.read_prompt(args_with(prompt_file=str(target)))
+                check(label, "通ってしまった", "prompt_missing")
+            except debug_track.DebugTrackError as err:
+                check(label, err.code, "prompt_missing")
+
+    # 開発用キー: GEMINI_API_KEY_DEV → GEMINI_API_KEY（値は出さない）
+    watched = ("GEMINI_API_KEY_DEV", "GEMINI_API_KEY", "GEMINI_MODEL_DEV", "GEMINI_MODEL")
+    saved_env = {name: os.environ.get(name) for name in watched}
+    try:
+        for name in watched:
+            os.environ.pop(name, None)
+        check("どちらのキーも無ければ空", debug_track.debug_gemini_key(), ("", ""))
+        os.environ["GEMINI_API_KEY"] = "main-key"
+        check(
+            "開発用キーが無ければ GEMINI_API_KEY",
+            debug_track.debug_gemini_key(),
+            ("main-key", "GEMINI_API_KEY"),
+        )
+        os.environ["GEMINI_API_KEY_DEV"] = "dev-key"
+        check(
+            "GEMINI_API_KEY_DEV を優先する",
+            debug_track.debug_gemini_key(),
+            ("dev-key", "GEMINI_API_KEY_DEV"),
+        )
+        os.environ.pop("GEMINI_API_KEY_DEV", None)
+        os.environ.pop("GEMINI_API_KEY", None)
+
+        # モデル: --model → GEMINI_MODEL_DEV → GEMINI_MODEL → 既定
+        check(
+            "モデルは GEMINI_MODEL_DEV を優先",
+            debug_track.debug_gemini_model(args_with(model="cli-model")),
+            "cli-model",
+        )
+        os.environ["GEMINI_MODEL"] = "base-model"
+        check("--model が無ければ GEMINI_MODEL", debug_track.debug_gemini_model(args_with()), "base-model")
+        os.environ["GEMINI_MODEL_DEV"] = "dev-model"
+        check("GEMINI_MODEL_DEV が GEMINI_MODEL より優先", debug_track.debug_gemini_model(args_with()), "dev-model")
+    finally:
+        for name, value in saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    # generate 側: base を差し替えても差し込みは同じように行う
+    config = {
+        "slot": "2026-12-09T13:00",
+        "durationSec": 900,
+        "timeOfDay": "afternoon",
+        "season": {"label": "冬", "month": 12},
+        "cast": [
+            {
+                "id": "a",
+                "gender": "male",
+                "ageGroup": "20s",
+                "attributeHint": "店員",
+                "persona": "p",
+            }
+        ],
+        "config": {"basePrompt": "D1 の本文 {slot_time}", "topicSeeds": "[]"},
+        "recent": [],
+    }
+    custom = gen.build_prompt(
+        config, include_timeline=False, duration=900, base="直置き {slot_time} / {cast_blocks}"
+    )
+    check_true("直置きの本文を使う（D1 は使わない）", "直置き 2026-12-09T13:00" in custom)
+    check_true("D1 の base_prompt は混ざらない", "D1 の本文" not in custom)
+    check_true("直置きでもプレースホルダを差し込む", "speaker_id: a" in custom)
+    check_true("出力契約が無ければ足す", "コードフェンスを付けない" in custom)
+    # 接続先の D1 が旧テンプレート（`{cast_blocks}` が無い）でも台本は作れる。
+    # ここが壊れると、モデルが `A` / `B` の仮 id を書いて全行が捨てられ、
+    # 「0 行 → validate NG」になる（2026-12-08 のデバッグで起きた）。
+    legacy = gen.build_prompt(config, include_timeline=False, duration=900)
+    check_true("旧テンプレートでも話者 ID を渡す（デバッグ）", "speaker_id: a" in legacy)
+    plain = gen.build_prompt(config, include_timeline=False, duration=900, base="直置き")
+    with_timeline = gen.build_prompt(config, include_timeline=True, duration=900, base="直置き")
+    check_true("直置きはタイムコードの指示を足さない（既定）", len(with_timeline) > len(plain))
+    check(
+        "generate 側の直置き読み取り",
+        gen.prompt_override_text(args_with(prompt="本文")),
+        "本文",
+    )
+
+    # ---------------------------------------------------------
+    # 5. 別系統の契約（本番の台帳・音声に触らない）
+    # ---------------------------------------------------------
+    internal = read("functions/internal/debug-track.ts")
+    api = read("functions/api/debug-track.ts")
+    player = read("public/js/app.js")
+    options = read("public/js/debug-options.js")
+    local = read("scripts/admin_local.mjs")
+    config = read("functions/internal/next-slot-config.ts")
+    middleware = read("functions/_middleware.ts")
+    http = read("functions/_lib/http.ts")
+    current = read("functions/api/current.ts")
+    lifecycle = read("scripts/r2_lifecycle.py")
+    readme = read("README.md")
+
+    check_true("台本は debug/{id}/track.json に置く", "debug/${id}/track.json" in internal)
+    check_true("声は debug/{id}/voice.mp3 に置く", "debug/${id}/voice.mp3" in internal)
+    check_true("内部 API は D1 を読まない（本番の台帳を汚さない）", "env.DB" not in internal)
+    check_true("公開 API も D1 を読まない", "env.DB" not in api)
+    check_true("公開 API は本番と同じイベント組み立てを使う", "buildPublicEvents" in api)
+    check_true(
+        "イベント組み立ては 1 か所（本番と共有）",
+        "buildPublicEvents" in current and "_lib/events" in current,
+    )
+    check_true("current.ts に組み立ての重複が無い", "function buildEvents(" not in current)
+    check_true("デバッグの設定読み出しは dryRun", "dryRun" in config)
+    check_true(
+        "dryRun では attempts を書かない",
+        "if (!dryRun) {" in config and "ON CONFLICT(slot) DO UPDATE SET attempts" in config,
+    )
+    check_true("音声の口は content-type: audio/ で分ける", "startsWith('audio/')" in internal)
+    check_true("/api/media が debug/ を配信できる", "|debug)" in http)
+    check_true("内部 API の本文上限は 1MB のまま", "MAX_INTERNAL_BODY_BYTES = 1024 * 1024" in middleware)
+    check_true(
+        "デバッグの音声だけ上限を上げる",
+        "MAX_DEBUG_AUDIO_BYTES" in middleware and "/internal/debug-track" in middleware,
+    )
+    check_true("プレイヤーは track のとき /api/debug-track を読む", "/api/debug-track?id=" in player)
+    check_true("プレイヤーは track のとき本番へ落とさない", "debugTrackFailurePayload" in player)
+    check_true("URL の track は形を検証する", "dbg_" in options and "function trackParam(" in options)
+    check_true(
+        "ローカル中継だけが Python を起こす",
+        "/local/debug/scenario" in local
+        and "/local/debug/voice" in local
+        and "debug_track.py" in local,
+    )
+    check_true("debug/ は 1 日で消す", '("debug/", 1)' in lifecycle)
+    check_true("README にデバッグの台本の説明がある", "デバッグの台本" in readme)
+    # 直置きのプロンプトと「本番環境の流用」の切り替え（画面 → 中継 → Python）
+    admin_html = read("tools/admin/admin.html")
+    admin_js = read("tools/admin/admin.js")
+    check_true(
+        "コンソールに直置きの欄と切り替えがある",
+        'id="debug-prompt"' in admin_html and 'id="debug-source"' in admin_html,
+    )
+    check_true(
+        "コンソールは直置きと切り替えを配線する",
+        "prompt: prompt," in admin_js
+        and "withTimeline: withTimeline," in admin_js
+        and "function syncDebugSource()" in admin_js,
+    )
+    check_true(
+        "ローカル中継は直置きをファイルで渡す（--prompt-file）",
+        "buildDebugArgs" in local and "'--prompt-file'" in local,
+    )
+    check_true(
+        "開発用キーの名前だけを画面へ返す（値は返さない）",
+        "debugGeminiKey" in local and "GEMINI_API_KEY_DEV" in local,
+    )
+    check_true(
+        "README に直置きのプロンプトの説明がある",
+        "直置き" in readme and debug_track.DEV_KEY_ENV in readme,
+    )
+
+    # 古い配信（dryRun 未対応）で止まったときの逃げ道
+    env_example = read(".env.example")
+    check_true(
+        "接続先を差し替えられる（DEBUG_SITE_BASE_URL）",
+        debug_track.SITE_OVERRIDE_ENV == "DEBUG_SITE_BASE_URL"
+        and "DEBUG_SITE_BASE_URL" in env_example
+        and "DEBUG_SITE_BASE_URL" in readme,
+    )
+    check_true(
+        "dryRun 未対応のときは配信とローカル dev の両方を案内する",
+        "dry_run_unsupported" in read("scripts/debug_track.py")
+        and "pages:deploy:prod" in read("scripts/debug_track.py")
+        and "DEBUG_SITE_BASE_URL" in read("scripts/debug_track.py"),
+    )
+    check_true(
+        "画面は失敗の直し方を出す（文字化けしない UTF-8 で受ける）",
+        "localErrorHint" in admin_js
+        and "dry_run_unsupported" in admin_js
+        and "PYTHONIOENCODING" in local,
+    )
+
+    # 接続先の優先順: --site-base-url > DEBUG_SITE_BASE_URL > SITE_BASE_URL
+    original_env, original_require, original_api = gen.env, gen.require_env, gen.InternalApi
+    try:
+        gen.InternalApi = lambda site, token: {"site": site, "token": token}  # type: ignore[assignment]
+        gen.require_env = lambda name, default="": {  # type: ignore[assignment]
+            "SITE_BASE_URL": "https://prod.example",
+            "INTERNAL_TOKEN": "tok",
+        }.get(name) or default
+        gen.env = lambda name, default="": {  # type: ignore[assignment]
+            "DEBUG_SITE_BASE_URL": "http://127.0.0.1:8788"
+        }.get(name, default)
+        _, site, _ = debug_track.open_api(debug_track.parse_args(["scenario"]))
+        check("DEBUG_SITE_BASE_URL で接続先を差し替える", site, "http://127.0.0.1:8788")
+        _, site, _ = debug_track.open_api(
+            debug_track.parse_args(["scenario", "--site-base-url", "http://local.example"])
+        )
+        check("--site-base-url が最優先", site, "http://local.example")
+        gen.env = lambda name, default="": default  # type: ignore[assignment]
+        _, site, _ = debug_track.open_api(debug_track.parse_args(["scenario"]))
+        check("未指定なら SITE_BASE_URL（本番）", site, "https://prod.example")
+    finally:
+        gen.env, gen.require_env, gen.InternalApi = original_env, original_require, original_api
+
+
+    return finish(failed)
+
+
+def finish(failed: int) -> int:
+    if failed:
+        print(f"結果: NG（{failed} 件）")
+        return 1
+    print("結果: OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

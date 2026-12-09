@@ -772,6 +772,101 @@ def main() -> int:
     check("key rotation returns json", rotated, {"ok": 1})
     check("single bad key raises", single_key_code, "gemini_unauthorized")
 
+    # 新テンプレート（{cast_blocks} などを持つ base_prompt）を D1 に置いたときの組立。
+    # 2026-12-08 の 20 分デバッグが「前半 4 人会話 → 後半 103 行の young_man 独白
+    # （帰り道・自宅・布団）」になったのは、プレースホルダが未置換のまま送られ、
+    # 60 分前提の「600 行前後」がそのまま残ったため。ここでは
+    #   ① 未置換を残さない ② キャスト・履歴・季節が本文に入る
+    #   ③ 行数の目標が尺から逆算される ④ キャスト/契約/効果音を二重に足さない
+    # を確かめる（Gemini は呼ばない）。
+    new_template = (
+        "対象の時間枠: {slot_time}（時間帯: {time_of_day}）\n"
+        "【世界観とトーン】舞台は店内のみ。\n"
+        "【登場人物と属性・人数】\n- 候補キャストと設定:\n{cast_blocks}\n"
+        "- 季節（{season_label}・{month}月）と時間帯の空気（{time_of_day_hint}）。\n"
+        "【季節感・過去枠との差別化・話題の種】\n- 話題の種: {topic_seeds}\n"
+        "- 時期を問わない種: {evergreen_seeds}\n{recent_slots}\n"
+        "【日本語と効果音】door_open, cup_put のみ。\n"
+        "【タイムコードと出力形式】\n"
+        "- `lines[].t` と `se[].t` は 0〜3600 の絶対秒。"
+        "1行は18〜38文字程度を目安に、全体で600行前後（600〜679行）を目標に"
+        "テンポよく配置する。\n"
+        '{"slot": "{slot_time}", "durationSec": 3600, "sceneNote": "…"}\n'
+    )
+    template_config = {
+        "slot": "2026-12-09T15:00",
+        "durationSec": 1200,
+        "timeOfDay": "daytime",
+        "nextIsSponsor": False,
+        "season": {"label": "冬", "month": 12, "note": "乾いた冷気"},
+        "cast": [
+            {
+                "id": "office_man",
+                "gender": "male",
+                "ageGroup": "thirties",
+                "name": "会社員の男性",
+            },
+            {
+                "id": "calm_woman",
+                "gender": "female",
+                "ageGroup": "thirties",
+                "name": "落ち着いた女性",
+            },
+        ],
+        "recent": [{"slot": "2026-12-09T13:00", "sceneNote": "手帳とペンの話"}],
+        "config": {
+            "basePrompt": new_template,
+            "topicSeeds": '["年賀状", "手袋"]',
+            "ngWords": "",
+            "styleRules": "",
+        },
+        "metaContract": {
+            "example": {"sceneNote": "…", "lines": []},
+            "notes": ["店内のみ"],
+            "soundKeys": ["door_open", "cup_put"],
+        },
+    }
+    template_prompt = generate.build_prompt(template_config, duration=1200.0)
+    check("template no placeholder", generate.unresolved_placeholders(template_prompt), [])
+    check(
+        "template fills cast",
+        "speaker_id: office_man" in template_prompt
+        and "speaker_id: calm_woman" in template_prompt,
+        True,
+    )
+    check("template fills season", "冬" in template_prompt and "12" in template_prompt, True)
+    check("template fills recent", "手帳とペンの話" in template_prompt, True)
+    check("template fills seeds", "年賀状" in template_prompt, True)
+    check("template aligns duration", '"durationSec": 1200' in template_prompt, True)
+    check("template aligns span", "0〜1200 の絶対秒" in template_prompt, True)
+    check("template drops 60min rows", "600行前後" in template_prompt, False)
+    low1200, _high1200 = generate.density_target(1200)
+    check("template row target from span", f"全体で{low1200}行前後" in template_prompt, True)
+    check("template no duplicate cast block", template_prompt.count("【登場人物】"), 0)
+    check("template no duplicate contract", template_prompt.count("【出力する JSON の形"), 0)
+    check("template no duplicate sfx keys", template_prompt.count("【効果音キー"), 0)
+    check("template no duplicate timeline", "行数は必ず" in template_prompt, False)
+
+    # 旧テンプレート（現行 D1・1858 字）は今までどおり: コード側の追記が入る
+    old_config = dict(template_config)
+    old_config["config"] = {
+        "basePrompt": "対象の時間枠: {slot_time}（時間帯: {time_of_day}）\n"
+        "- t は枠内の絶対秒（0〜3600）。\n"
+        '{"durationSec": 3600}\n',
+        "topicSeeds": "",
+        "ngWords": "",
+        "styleRules": "",
+    }
+    old_prompt = generate.build_prompt(old_config, duration=1200.0)
+    check("old prompt appends cast", "【登場人物】" in old_prompt, True)
+    check("old prompt appends contract", "【出力する JSON の形" in old_prompt, True)
+    check("old prompt appends timeline", "行数は必ず" in old_prompt, True)
+    check("old prompt no placeholder", generate.unresolved_placeholders(old_prompt), [])
+    check("old prompt aligns span", "（0〜1200）" in old_prompt, True)
+
+    generate.reset_gemini_usage()
+    generate.reset_gemini_pool_cursor()
+
     generate.reset_gemini_usage()
     generate.reset_gemini_pool_cursor()
 

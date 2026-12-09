@@ -377,6 +377,290 @@
     return rows;
   }
 
+  /* ---------------------------------------------------------
+   * 過去の台本（アーカイブ）
+   *   API は GET ?archive=<日数>（一覧）と GET ?script=<枠>（台本 1 本）。
+   *   ここは「受け取ったものをどう読ませるか」だけを決める純粋関数。
+   * ------------------------------------------------------- */
+
+  /** 秒 → 「12:34」（1 時間以上は h:mm:ss） */
+  function timecode(seconds) {
+    const total = Math.max(0, Math.round(Number(seconds) || 0));
+    const pad = (num) => String(num).padStart(2, '0');
+    const hour = Math.floor(total / 3600);
+    const minute = Math.floor(total / 60) % 60;
+    const second = total % 60;
+    return hour ? `${hour}:${pad(minute)}:${pad(second)}` : `${pad(minute)}:${pad(second)}`;
+  }
+
+  /** アーカイブ 1 行の状態（台本の有無・生成の成否・休止） */
+  function describeArchive(row) {
+    if (!row || !row.slot) return { text: '—', tone: '' };
+    if (row.planKind === 'rest') return { text: '休止', tone: 'stop' };
+    if (row.isSponsor) return { text: '案件', tone: 'ready' };
+    if (row.hasScript) {
+      return row.logStatus === 'done'
+        ? { text: '配信済み', tone: 'live' }
+        : { text: '台本あり', tone: 'ready' };
+    }
+    if (row.logStatus === 'failed') return { text: '生成失敗', tone: 'failed' };
+    if (row.logStatus === 'pending') return { text: '生成中', tone: 'pending' };
+    return { text: '記録なし', tone: 'empty' };
+  }
+
+  /** 台本 1 行の表示（属性名が無ければ speaker_id を attributes で解決し、それも無ければ ID のまま） */
+  function lineText(line, names) {
+    if (!line || typeof line !== 'object') return '';
+    const text = typeof line.text === 'string' ? line.text : '';
+    if (!text) return '';
+    const map = names && typeof names === 'object' ? names : {};
+    const who = String(line.attribute || map[line.speaker_id] || line.speaker_id || '');
+    return who ? `${who}: ${text}` : text;
+  }
+
+  /**
+   * 台本 1 本を読めるテキストにする（コピー・保存用）。
+   * 行と効果音を時刻順に混ぜ、頭に枠・生成元・行数・出演・場面を置く。
+   */
+  function formatScriptText(script) {
+    if (!script || !script.slot) return '';
+    const lines = Array.isArray(script.lines) ? script.lines : [];
+    const se = Array.isArray(script.se) ? script.se : [];
+    const header = [
+      `# KIKI-MIMI 台本 ${script.slot}`,
+      `slot: ${script.slot}`,
+      `label: ${script.label || script.slot}`,
+      `source: ${script.source || 'llm'}`,
+      `lines: ${Number(script.lineCount) || lines.length} / se: ${Number(script.sfxCount) || se.length} / duration: ${timecode(script.durationSec)}`,
+    ];
+    const cast = (Array.isArray(script.cast) ? script.cast : []).filter(
+      (name) => typeof name === 'string' && name
+    );
+    if (cast.length) header.push(`cast: ${cast.join(' / ')}`);
+    if (script.sceneNote) header.push(`sceneNote: ${script.sceneNote}`);
+
+    const entries = [];
+    const names =
+      script.attributes && typeof script.attributes === 'object' ? script.attributes : {};
+    lines.forEach((line, index) => {
+      entries.push({
+        t: Number(line && line.t) || 0,
+        sound: false,
+        index,
+        text: lineText(line, names),
+      });
+    });
+    se.forEach((sound, index) => {
+      const label = String((sound && (sound.label || sound.sound)) || '');
+      entries.push({
+        t: Number(sound && sound.t) || 0,
+        sound: true,
+        index,
+        text: label ? `SE: ${label}` : 'SE',
+      });
+    });
+    entries.sort((a, b) =>
+      a.t === b.t ? Number(a.sound) - Number(b.sound) || a.index - b.index : a.t - b.t
+    );
+
+    const body = entries
+      .filter((entry) => entry.text)
+      .map((entry) => `[${timecode(entry.t)}] ${entry.text}`);
+    return [...header, '---', ...body].join('\n');
+  }
+
+  /** まとめて書き出すときの本文（枠ごとに 1 本ずつ） */
+  function formatArchiveText(list) {
+    const scripts = (Array.isArray(list) ? list : []).filter((script) => script && script.slot);
+    if (!scripts.length) return '';
+    const parts = scripts.map((script) => formatScriptText(script));
+    if (parts.length === 1) return parts[0];
+    return [`# KIKI-MIMI 台本 ${parts.length} 枠`, '', parts.join('\n\n')].join('\n');
+  }
+
+  /** 枠 ID だけの一覧（`generate.py --rebuild <枠>` に貼る用） */
+  function formatSlotList(rows) {
+    return (Array.isArray(rows) ? rows : [])
+      .map((row) => (typeof row === 'string' ? row : row && row.slot))
+      .filter((slot) => typeof slot === 'string' && slot)
+      .join('\n');
+  }
+
+  /** 保存するファイル名（枠から作る。日本語を避けてどの環境でも開ける形に） */
+  function scriptFileName(list) {
+    const scripts = (Array.isArray(list) ? list : []).filter((script) => script && script.slot);
+    const first = scripts[0];
+    const stamp = first ? String(first.slot).replace(/[-:]/g, '').replace('T', '-') : '';
+    const prefix = scripts.length > 1 ? 'kikimimi-scripts' : 'kikimimi-script';
+    return `${prefix}${stamp ? `-${stamp}` : ''}.txt`;
+  }
+
+  /** 一覧のクエリ（1〜30 日に丸める） */
+  function archiveQuery(days) {
+    const value = Number(days);
+    const safe = Number.isFinite(value) ? Math.min(30, Math.max(1, Math.round(value))) : 3;
+    return `?archive=${safe}`;
+  }
+
+  /** 台本 1 本のクエリ */
+  function scriptQuery(slot) {
+    return `?script=${encodeURIComponent(String(slot || ''))}`;
+  }
+
+  /* ---------------------------------------------------------
+   * デバッグモード（起動画面を決めた条件で別ウィンドウに開く）
+   * ---------------------------------------------------------
+   * 画面の条件を URL（`?debug=1&seek=…`）に載せてプレイヤーを開くだけ。
+   * プレイヤー側の端末設定（音量・トグル）は読み書きしない（app.js が判断する）。
+   * キーは public/js/debug-options.js と 1 対 1 で揃える。
+   * ------------------------------------------------------- */
+
+  /** デバッグモードの設定を置く場所（このタブのメモリだけ。トークンは置かない） */
+  const DEBUG_KEY = 'kikimimi.admin.debug.v1';
+
+  /** 既定値（public/js/debug-options.js の DEFAULTS と揃える） */
+  const DEBUG_DEFAULTS = {
+    origin: '',
+    seekSec: 0,
+    voice: 80,
+    voiceOn: true,
+    ambience: 30,
+    ambienceOn: true,
+    subtitles: true,
+    // 入店はスペースキー（録画の合図）。押すまでは入店前の画面で待つ
+    space: true,
+    mute: false,
+    log: true,
+    // 隣のテーブルに出す人数（all / random / 1〜4）
+    members: 'all',
+    // 目標時間（秒）。0 は無制限
+    targetSec: 0,
+    exitAtEnd: false,
+    footer: true,
+    // デバッグの台本（`dbg_…`）。'' なら本番の枠を再生する（本番とは別系統）
+    track: '',
+  };
+
+  /** 数値を min〜max の整数へ丸める（空・読めない値は既定へ） */
+  function debugNumber(value, fallback, min, max) {
+    if (value === null || value === undefined || String(value).trim() === '') return fallback;
+    const number = Number(value);
+    if (!Number.isFinite(number)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(number)));
+  }
+
+  /** boolean だけを受け付ける（文字列や undefined は既定へ倒す） */
+  function debugFlag(value, fallback) {
+    return typeof value === 'boolean' ? value : fallback;
+  }
+
+  /** メンバーの人数だけを受け付ける（`all` / `random` / 1〜4。それ以外は既定へ） */
+  function debugMembers(value, fallback) {
+    const text = String(value == null ? '' : value).trim().toLowerCase();
+    if (text === 'all' || text === 'random') return text;
+    const count = Number(text);
+    if (Number.isInteger(count) && count >= 1 && count <= 4) return count;
+    return fallback;
+  }
+
+  /** 目標時間（秒）。URL の `dur`（分）と往復で一致するよう 6 秒単位に丸める */
+  function debugTargetSec(value) {
+    const seconds = debugNumber(value, DEBUG_DEFAULTS.targetSec, 0, 3600);
+    return Math.round(seconds / 6) * 6;
+  }
+
+  /** 画面の「分」を秒へ（空・0 以下は無制限＝0。小数も受ける） */
+  function debugMinutesToSec(value) {
+    const minutes = Number(value);
+    if (!Number.isFinite(minutes) || minutes <= 0) return 0;
+    return Math.min(3600, Math.max(1, Math.round(minutes * 60)));
+  }
+
+  /** 秒を画面の「分」へ（0 は '0'。10 分の 1 分まで） */
+  function debugSecToMinutes(seconds) {
+    const value = Number(seconds);
+    if (!Number.isFinite(value) || value <= 0) return '0';
+    return String(Math.round((value / 60) * 10) / 10);
+  }
+
+  /**
+   * 起動する画面の URL（スキーム + ホスト + パス）。
+   * 画面から開く URL なので http/https 以外（`javascript:` / `data:`）は空にする。
+   * クエリ・ハッシュは落とす（こちらで組み立てる）。
+   */
+  function normalizeDebugOrigin(value) {
+    const text = String(value == null ? '' : value).trim();
+    if (!text) return '';
+    try {
+      const url = new URL(text);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+      const path = url.pathname.replace(/\/+$/, '');
+      return `${url.origin}${path === '/' ? '' : path}`;
+    } catch (error) {
+      return ''; // 相対パス・壊れた URL は起動先にしない（押しても何も起きない方が安全）
+    }
+  }
+
+  /**
+   * デバッグの台本 id（`dbg_` + 英小文字・数字）。
+   *
+   * 本番の枠（`YYYY-MM-DDTHH:00`）とは別の、収録用に作った台本。
+   * 形が違う値は捨てる（手で書き換えても本番の枠へは落ちない＝'' は本番）。
+   */
+  function normalizeDebugTrack(value) {
+    const text = String(value == null ? '' : value).trim().toLowerCase();
+    return /^dbg_[a-z0-9]{8,32}$/.test(text) ? text : '';
+  }
+
+  /** 画面の入力・保存した値を安全な形にそろえる */
+  function normalizeDebugSettings(input) {
+    const source = input && typeof input === 'object' ? input : {};
+    return {
+      origin: normalizeDebugOrigin(source.origin),
+      seekSec: debugNumber(source.seekSec, DEBUG_DEFAULTS.seekSec, 0, 3600),
+      voice: debugNumber(source.voice, DEBUG_DEFAULTS.voice, 0, 100),
+      voiceOn: debugFlag(source.voiceOn, DEBUG_DEFAULTS.voiceOn),
+      ambience: debugNumber(source.ambience, DEBUG_DEFAULTS.ambience, 0, 100),
+      ambienceOn: debugFlag(source.ambienceOn, DEBUG_DEFAULTS.ambienceOn),
+      subtitles: debugFlag(source.subtitles, DEBUG_DEFAULTS.subtitles),
+      space: debugFlag(source.space, DEBUG_DEFAULTS.space),
+      mute: debugFlag(source.mute, DEBUG_DEFAULTS.mute),
+      log: debugFlag(source.log, DEBUG_DEFAULTS.log),
+      members: debugMembers(source.members, DEBUG_DEFAULTS.members),
+      targetSec: debugTargetSec(source.targetSec),
+      exitAtEnd: debugFlag(source.exitAtEnd, DEBUG_DEFAULTS.exitAtEnd),
+      footer: debugFlag(source.footer, DEBUG_DEFAULTS.footer),
+      track: normalizeDebugTrack(source.track),
+    };
+  }
+
+  /**
+   * デバッグモードの URL を組み立てる（`?debug=1&seek=…&voice=…`）。
+   * 起動先が決まっていなければ空文字（＝起動ボタンを押せない）。
+   */
+  function buildDebugUrl(origin, input) {
+    const settings = normalizeDebugSettings({ ...(input || {}), origin: origin });
+    if (!settings.origin) return '';
+    const params = new URLSearchParams();
+    params.set('debug', '1');
+    params.set('seek', String(settings.seekSec));
+    params.set('voice', String(settings.voice));
+    params.set('voiceOn', settings.voiceOn ? '1' : '0');
+    params.set('ambience', String(settings.ambience));
+    params.set('ambienceOn', settings.ambienceOn ? '1' : '0');
+    params.set('subtitles', settings.subtitles ? '1' : '0');
+    params.set('space', settings.space ? '1' : '0');
+    params.set('mute', settings.mute ? '1' : '0');
+    params.set('log', settings.log ? '1' : '0');
+    params.set('members', String(settings.members));
+    params.set('dur', debugSecToMinutes(settings.targetSec));
+    params.set('exit', settings.exitAtEnd ? '1' : '0');
+    params.set('footer', settings.footer ? '1' : '0');
+    // デバッグの台本（別系統）を選んでいれば、その id を載せる
+    if (settings.track) params.set('track', settings.track);
+    return `${settings.origin}/?${params.toString()}`;
+  }
+
   // ブラウザ無し（node からのテスト）ではここで終わる
   global.cafeAdmin = {
     TOKEN_KEY,
@@ -387,6 +671,24 @@
     describeStatus,
     durationText,
     queueRows,
+    timecode,
+    describeArchive,
+    formatScriptText,
+    formatArchiveText,
+    formatSlotList,
+    scriptFileName,
+    archiveQuery,
+    scriptQuery,
+    DEBUG_KEY,
+    DEBUG_DEFAULTS,
+    normalizeDebugOrigin,
+    normalizeDebugSettings,
+    debugMembers,
+    debugTargetSec,
+    debugMinutesToSec,
+    debugSecToMinutes,
+    buildDebugUrl,
+    normalizeDebugTrack,
     buildMaintenancePayload,
     buildPlanPayload,
     errorText,
@@ -407,6 +709,7 @@
 
   const byId = (id) => document.getElementById(id);
   const ui = {
+    tabs: byId('admin-tabs'),
     tokenForm: byId('token-form'),
     token: byId('admin-token'),
     tokenStatus: byId('admin-token-status'),
@@ -446,9 +749,92 @@
     planHint: byId('plan-hint'),
     planRows: byId('plan-rows'),
     plansEmpty: byId('plans-empty'),
+    archiveDays: byId('archive-days'),
+    archiveLoad: byId('archive-load'),
+    archiveSelectAll: byId('archive-select-all'),
+    archivePreview: byId('archive-preview'),
+    archiveCopy: byId('archive-copy'),
+    archiveDownload: byId('archive-download'),
+    archiveCopySlots: byId('archive-copy-slots'),
+    archiveRows: byId('archive-rows'),
+    archiveEmpty: byId('archive-empty'),
+    debugForm: byId('debug-form'),
+    debugOrigin: byId('debug-origin'),
+    debugSeek: byId('debug-seek'),
+    debugVoice: byId('debug-voice'),
+    debugAmbience: byId('debug-ambience'),
+    debugVoiceOn: byId('debug-voice-on'),
+    debugAmbienceOn: byId('debug-ambience-on'),
+    debugSubtitles: byId('debug-subtitles'),
+    debugSpace: byId('debug-space'),
+    debugExit: byId('debug-exit'),
+    debugMembers: byId('debug-members'),
+    debugDuration: byId('debug-duration'),
+    debugFooter: byId('debug-footer'),
+    debugMute: byId('debug-mute'),
+    debugLogToggle: byId('debug-log'),
+    debugLaunch: byId('debug-launch'),
+    debugCopy: byId('debug-copy'),
+    debugReset: byId('debug-reset'),
+    debugUrl: byId('debug-url'),
+    debugNote: byId('debug-note'),
+    debugSource: byId('debug-source'),
+    debugPrompt: byId('debug-prompt'),
+    debugPromptCount: byId('debug-prompt-count'),
+    debugPromptTimeline: byId('debug-prompt-timeline'),
+    debugPromptLoad: byId('debug-prompt-load'),
+    debugPromptClear: byId('debug-prompt-clear'),
+    debugPromptFile: byId('debug-prompt-file'),
+    debugScenario: byId('debug-scenario'),
+    debugScenarioMinutes: byId('debug-scenario-minutes'),
+    debugScenarioMembers: byId('debug-scenario-members'),
+    debugScenarioTheme: byId('debug-scenario-theme'),
+    debugScenarioGenerate: byId('debug-scenario-generate'),
+    debugScenarioCopy: byId('debug-scenario-copy'),
+    debugScenarioSave: byId('debug-scenario-save'),
+    debugScenarioLoad: byId('debug-scenario-load'),
+    debugScenarioClear: byId('debug-scenario-clear'),
+    debugScenarioFile: byId('debug-scenario-file'),
+    debugScenarioStatus: byId('debug-scenario-status'),
+    debugConfigSite: byId('debug-config-site'),
+    debugVoiceover: byId('debug-voiceover'),
+    debugTrackClear: byId('debug-track-clear'),
+    archiveNote: byId('archive-note'),
+    archiveOutput: byId('archive-output'),
   };
 
-  const state = { token: '', data: null, busy: false, prefilled: false, localStatus: null };
+  /* タブは 4 枚（id は HTML 側と 1 対 1）。JS からは hidden の付け替えだけ行う */
+  const TABS = ['live', 'ops', 'archive', 'debug'];
+  const tabButtons = {
+    live: byId('tab-live'),
+    ops: byId('tab-ops'),
+    archive: byId('tab-archive'),
+    debug: byId('tab-debug'),
+  };
+  const tabPanels = {
+    live: byId('panel-live'),
+    ops: byId('panel-ops'),
+    archive: byId('panel-archive'),
+    debug: byId('panel-debug'),
+  };
+
+  const state = {
+    token: '',
+    data: null,
+    busy: false,
+    prefilled: false,
+    localStatus: null,
+    /** いま出しているタブ（live / ops / archive / debug） */
+    tab: 'live',
+    /** デバッグモードの設定（画面の入力。保存した値を戻したもの） */
+    debug: null,
+    /** アーカイブ（過去の台本）: { days, slots, selected, loadedAt } */
+    archive: null,
+    /** 取得済みの台本（枠 → AdminScript） */
+    scripts: new Map(),
+    /** 画面に出している書き出し本文（コピー用） */
+    exportText: '',
+  };
 
   /** 失敗を「コード + HTTP ステータス」で持ち回す（表示文は errorText が決める） */
   class AdminError extends Error {
@@ -518,6 +904,16 @@
     for (const button of ui.maintenanceForm.querySelectorAll('button')) button.disabled = busy;
     ui.planSubmit.disabled = busy;
     ui.refresh.disabled = busy;
+    for (const button of [
+      ui.archiveLoad,
+      ui.archiveSelectAll,
+      ui.archivePreview,
+      ui.archiveCopy,
+      ui.archiveDownload,
+      ui.archiveCopySlots,
+    ]) {
+      button.disabled = busy;
+    }
   }
 
   function setConn(text) {
@@ -554,11 +950,31 @@
       state.localStatus = null;
     }
     renderTokenStatus();
+    // 起動先（プレイヤー）の既定が来たら「デバッグ」タブの欄へ入れる
+    fillDebugOrigin();
+    renderDebugConfigSite();
     return state.localStatus;
   }
 
-  /** API 呼び出し（失敗は AdminError で投げる） */
-  async function api(method, payload) {
+  /**
+   * デバッグの台本生成が**設定を読みに行く先**を 1 行で出す（`/local/status` の
+   * `debugSiteBaseUrl`＝`DEBUG_SITE_BASE_URL` → `SITE_BASE_URL`）。
+   * 「古い配信を見ている」ことに気づけるようにするためのもの（値は URL だけ）。
+   */
+  function renderDebugConfigSite() {
+    if (!ui.debugConfigSite) return;
+    const status = state.localStatus;
+    const site = status && typeof status.debugSiteBaseUrl === 'string' ? status.debugSiteBaseUrl.trim() : '';
+    if (!site) {
+      ui.debugConfigSite.textContent = '—';
+      return;
+    }
+    const local = status.debugSiteLocal === true || /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(site);
+    ui.debugConfigSite.textContent = `${site}（${local ? '手元の dev' : '本番'}）`;
+  }
+
+  /** API 呼び出し（失敗は AdminError で投げる）。`query` は '?archive=3' のような読み取り用の指定 */
+  async function api(method, payload, query) {
     // トークンが無いときは Authorization を付けない
     // （ローカル中継がサーバー側で付ける。空の `Bearer ` を送ると意図が伝わらない）
     const headers = authHeaders(state.token);
@@ -569,7 +985,7 @@
     }
     let response;
     try {
-      response = await fetch(ENDPOINT, init);
+      response = await fetch(`${ENDPOINT}${query || ''}`, init);
     } catch (error) {
       throw new AdminError('network', 0);
     }
@@ -757,6 +1173,105 @@
   }
 
 
+  /* ---------------------------------------------------------
+   * アーカイブ（過去の台本）の描画
+   * ------------------------------------------------------- */
+
+  /** 選択中の枠（台本があるものだけ） */
+  function archiveSelected() {
+    const archive = state.archive;
+    if (!archive) return [];
+    return archive.slots
+      .filter((row) => row.hasScript && archive.selected.has(row.slot))
+      .map((row) => row.slot);
+  }
+
+  /** 「○ 日ぶん: 24 枠（台本あり 20 枠）／選択 0 枠」の 1 行 */
+  function updateArchiveNote() {
+    const archive = state.archive;
+    if (!archive) {
+      ui.archiveNote.textContent = '';
+      return;
+    }
+    const total = archive.slots.length;
+    const withScript = archive.slots.filter((row) => row.hasScript).length;
+    const picked = archiveSelected().length;
+    const loadedAt = archive.loadedAt ? `（${archive.loadedAt} に読み込み）` : '';
+    ui.archiveNote.textContent = `${archive.days} 日ぶん: ${total} 枠（台本あり ${withScript} 枠）／選択 ${picked} 枠${loadedAt}`;
+  }
+
+  /** 一覧（枠・状態・量・場面）を描く。台本のある枠だけチェックできる */
+  function renderArchive() {
+    const archive = state.archive;
+    const rows = archive ? archive.slots : [];
+    ui.archiveRows.replaceChildren(
+      ...rows.map((row) => {
+        const tr = document.createElement('tr');
+
+        const checkCell = document.createElement('td');
+        checkCell.className = 'nowrap';
+        if (row.hasScript) {
+          const box = document.createElement('input');
+          box.type = 'checkbox';
+          box.checked = archive.selected.has(row.slot);
+          box.setAttribute('aria-label', `${row.label} を選ぶ`);
+          box.addEventListener('change', () => {
+            if (box.checked) archive.selected.add(row.slot);
+            else archive.selected.delete(row.slot);
+            updateArchiveNote();
+          });
+          checkCell.appendChild(box);
+        } else {
+          checkCell.className = 'nowrap muted';
+          checkCell.textContent = '—';
+        }
+        tr.appendChild(checkCell);
+
+        const slotCell = document.createElement('td');
+        slotCell.className = 'nowrap';
+        slotCell.textContent = row.label;
+        tr.appendChild(slotCell);
+
+        const status = describeArchive(row);
+        const statusCell = document.createElement('td');
+        statusCell.className = 'nowrap';
+        const badge = document.createElement('span');
+        badge.className = `badge${status.tone ? ` ${status.tone}` : ''}`;
+        badge.textContent = status.text;
+        statusCell.appendChild(badge);
+        tr.appendChild(statusCell);
+
+        const sizeCell = document.createElement('td');
+        sizeCell.className = 'nowrap';
+        sizeCell.textContent = row.hasScript
+          ? `${row.lineCount} 行${row.durationSec ? ` / ${timecode(row.durationSec)}` : ''}`
+          : '—';
+        tr.appendChild(sizeCell);
+
+        const noteCell = document.createElement('td');
+        noteCell.className = 'muted';
+        noteCell.textContent =
+          row.sceneNote || (Array.isArray(row.cast) && row.cast.length ? row.cast.join('・') : '');
+        tr.appendChild(noteCell);
+
+        const actionCell = document.createElement('td');
+        actionCell.className = 'nowrap';
+        if (row.hasScript) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = '表示';
+          button.addEventListener('click', () => previewScripts([row.slot]));
+          actionCell.appendChild(button);
+        }
+        tr.appendChild(actionCell);
+
+        return tr;
+      })
+    );
+    ui.archiveEmpty.hidden = rows.length > 0;
+    updateArchiveNote();
+  }
+
   /* --- 画面の連動（入力に応じた出し分け） --- */
 
   function syncMaintenanceFields() {
@@ -820,6 +1335,274 @@
     }
     if (slot.plan) notes.push(`いまの予約: ${kindText(slot.plan.kind)} / ${planSummary(slot.plan)}`);
     ui.planHint.textContent = notes.join('');
+  }
+
+  /* ---------------------------------------------------------
+   * アーカイブ（過去の台本）の操作
+   * ------------------------------------------------------- */
+
+  /** 一覧を読み直す（日数は画面の選択） */
+  async function loadArchive() {
+    if (!canConnect(state.token, LOCAL_PROXY)) {
+      showError(errorText('not_connected'));
+      return;
+    }
+    clearError();
+    setBusy(true);
+    try {
+      const data = await api('GET', null, archiveQuery(ui.archiveDays.value));
+      const archive = data.archive || {};
+      state.archive = {
+        days: Number(archive.days) || Number(ui.archiveDays.value) || 3,
+        slots: Array.isArray(archive.slots) ? archive.slots : [],
+        selected: new Set(),
+        loadedAt: data.nowLabel || '',
+      };
+      // 日数を変えたら取り直す（古い台本を混ぜない）
+      state.scripts.clear();
+      state.exportText = '';
+      ui.archiveOutput.textContent = '';
+      ui.archiveOutput.hidden = true;
+      renderArchive();
+      setResult(
+        state.archive.slots.length
+          ? ''
+          : 'この期間に記録がありません（さかのぼる日数を広げてください）'
+      );
+    } catch (error) {
+      showError(errorText(error.code, error.status));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** 選んだ枠の台本を取る（同じ枠は 1 回しか取らない） */
+  async function fetchScripts(slots) {
+    const scripts = [];
+    for (const slot of slots) {
+      const cached = state.scripts.get(slot);
+      if (cached) {
+        scripts.push(cached);
+        continue;
+      }
+      const data = await api('GET', null, scriptQuery(slot));
+      if (data.script) {
+        state.scripts.set(slot, data.script);
+        scripts.push(data.script);
+      }
+    }
+    return scripts;
+  }
+
+  /** 選んだ枠（指定があればそれ）を読みやすいテキストにして画面に出す */
+  async function previewScripts(slots) {
+    const picked = Array.isArray(slots) && slots.length ? slots : archiveSelected();
+    if (!picked.length) {
+      showError('枠を選んでください（台本のある枠だけ選べます）');
+      return null;
+    }
+    clearError();
+    setBusy(true);
+    try {
+      const scripts = await fetchScripts(picked);
+      const text = formatArchiveText(scripts);
+      state.exportText = text;
+      ui.archiveOutput.textContent = text;
+      ui.archiveOutput.hidden = !text;
+      setResult(text ? `${scripts.length} 枠を表示しました（${text.length} 文字）` : '');
+      return { scripts, text };
+    } catch (error) {
+      showError(errorText(error.code, error.status));
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** 選んだ枠を 1 つの .txt として保存する */
+  async function downloadSelected() {
+    const prepared = await previewScripts([]);
+    if (!prepared || !prepared.text) return;
+    const name = scriptFileName(prepared.scripts);
+    if (downloadText(name, prepared.text)) setResult(`${prepared.scripts.length} 枠を保存しました（${name}）`);
+  }
+
+  /** 表示中の本文をクリップボードへ */
+  async function copySelected() {
+    const prepared = await previewScripts([]);
+    if (!prepared || !prepared.text) return;
+    await copyText(prepared.text);
+  }
+
+  /** 台本のある枠の ID だけをコピー（`generate.py --rebuild <枠>` 用） */
+  async function copySlotList() {
+    const archive = state.archive;
+    const rows = archive ? archive.slots.filter((row) => row.hasScript) : [];
+    if (!rows.length) {
+      showError('台本のある枠がありません（先に一覧を読み込んでください）');
+      return;
+    }
+    await copyText(formatSlotList(rows));
+  }
+
+  /** クリップボードへ（使えない環境では画面の枠からコピーしてもらう） */
+  async function copyText(text) {
+    try {
+      if (
+        global.navigator &&
+        global.navigator.clipboard &&
+        typeof global.navigator.clipboard.writeText === 'function'
+      ) {
+        await global.navigator.clipboard.writeText(text);
+        setResult(`コピーしました（${text.length} 文字）`);
+        return true;
+      }
+    } catch (error) {
+      /* 下の案内へ */
+    }
+    showError('コピーできませんでした。下のプレビューを選んでコピーしてください');
+    return false;
+  }
+
+  /** テキストを .txt として保存する（Blob → a[download]） */
+  function downloadText(name, text) {
+    try {
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+      const url = global.URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = name;
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      global.setTimeout(() => global.URL.revokeObjectURL(url), 1000);
+      return true;
+    } catch (error) {
+      showError('保存できませんでした。プレビューからコピーしてください');
+      return false;
+    }
+  }
+
+  /* --- デバッグモード（起動画面を決めた条件で別ウィンドウに開く） --- */
+
+  /**
+   * 保存した設定（壊れていても既定で動く）。
+   * トークンと同じく `sessionStorage`（このタブのメモリ）にだけ置く
+   * ＝ 端末に残さない（共有端末・クラウド同期に設定を残さない）。
+   */
+  function debugStorageRead() {
+    try {
+      const raw = global.sessionStorage.getItem(DEBUG_KEY);
+      if (!raw) return null;
+      return normalizeDebugSettings(JSON.parse(raw));
+    } catch (error) {
+      return null; // sessionStorage が使えない・JSON が壊れている
+    }
+  }
+
+  function debugStorageWrite(settings) {
+    try {
+      global.sessionStorage.setItem(DEBUG_KEY, JSON.stringify(normalizeDebugSettings(settings)));
+    } catch (error) {
+      /* 保存できなくても、この画面の入力だけで起動できる */
+    }
+  }
+
+  /** 画面の入力を設定に変える（数値は範囲へ丸める） */
+  function debugSettingsFromForm() {
+    return normalizeDebugSettings({
+      origin: ui.debugOrigin ? ui.debugOrigin.value : '',
+      seekSec: ui.debugSeek ? ui.debugSeek.value : DEBUG_DEFAULTS.seekSec,
+      voice: ui.debugVoice ? ui.debugVoice.value : DEBUG_DEFAULTS.voice,
+      voiceOn: ui.debugVoiceOn ? ui.debugVoiceOn.checked : DEBUG_DEFAULTS.voiceOn,
+      ambience: ui.debugAmbience ? ui.debugAmbience.value : DEBUG_DEFAULTS.ambience,
+      ambienceOn: ui.debugAmbienceOn ? ui.debugAmbienceOn.checked : DEBUG_DEFAULTS.ambienceOn,
+      subtitles: ui.debugSubtitles ? ui.debugSubtitles.checked : DEBUG_DEFAULTS.subtitles,
+      space: ui.debugSpace ? ui.debugSpace.checked : DEBUG_DEFAULTS.space,
+      mute: ui.debugMute ? ui.debugMute.checked : DEBUG_DEFAULTS.mute,
+      log: ui.debugLogToggle ? ui.debugLogToggle.checked : DEBUG_DEFAULTS.log,
+      members: ui.debugMembers ? ui.debugMembers.value : DEBUG_DEFAULTS.members,
+      targetSec: ui.debugDuration
+        ? debugMinutesToSec(ui.debugDuration.value)
+        : DEBUG_DEFAULTS.targetSec,
+      exitAtEnd: ui.debugExit ? ui.debugExit.checked : DEBUG_DEFAULTS.exitAtEnd,
+      footer: ui.debugFooter ? ui.debugFooter.value !== 'simple' : DEBUG_DEFAULTS.footer,
+      track: state.debug && state.debug.track ? state.debug.track : '',
+    });
+  }
+
+  /** 設定を画面へ戻す */
+  function renderDebugForm(settings) {
+    const value = normalizeDebugSettings(settings);
+    state.debug = value;
+    if (ui.debugOrigin) ui.debugOrigin.value = value.origin;
+    if (ui.debugSeek) ui.debugSeek.value = String(value.seekSec);
+    if (ui.debugVoice) ui.debugVoice.value = String(value.voice);
+    if (ui.debugAmbience) ui.debugAmbience.value = String(value.ambience);
+    if (ui.debugVoiceOn) ui.debugVoiceOn.checked = value.voiceOn;
+    if (ui.debugAmbienceOn) ui.debugAmbienceOn.checked = value.ambienceOn;
+    if (ui.debugSubtitles) ui.debugSubtitles.checked = value.subtitles;
+    if (ui.debugSpace) ui.debugSpace.checked = value.space;
+    if (ui.debugMute) ui.debugMute.checked = value.mute;
+    if (ui.debugLogToggle) ui.debugLogToggle.checked = value.log;
+    if (ui.debugMembers) ui.debugMembers.value = String(value.members);
+    if (ui.debugDuration) ui.debugDuration.value = debugSecToMinutes(value.targetSec);
+    if (ui.debugExit) ui.debugExit.checked = value.exitAtEnd;
+    if (ui.debugFooter) ui.debugFooter.value = value.footer ? 'full' : 'simple';
+    // 台本の id は入力欄ではなく状態なので、表示だけ合わせる
+    renderDebugTrack(value.track);
+    // 「再生するシナリオ」（本番の流用 / デバッグの台本）も状態から決める
+    syncDebugSource();
+  }
+
+  function setDebugNote(message) {
+    if (!ui.debugNote) return;
+    const text = String(message || '').trim();
+    ui.debugNote.textContent = text;
+    ui.debugNote.hidden = !text;
+  }
+
+  /** 組み立てた URL を出し、押せるかどうかを合わせる */
+  function updateDebugPreview() {
+    const settings = debugSettingsFromForm();
+    state.debug = settings;
+    const url = buildDebugUrl(settings.origin, settings);
+    if (ui.debugUrl) ui.debugUrl.textContent = url || '（起動する画面の URL を入れてください）';
+    if (ui.debugLaunch) ui.debugLaunch.disabled = !url;
+    return url;
+  }
+
+  /**
+   * 起動先の既定を埋める（admin.bat のローカル中継が `/local/status` で返す playerOrigin）。
+   * 手で書き換えたあとは上書きしない（60 秒ごとの更新で戻らないように）。
+   */
+  function fillDebugOrigin() {
+    if (!ui.debugOrigin || ui.debugOrigin.value.trim()) return;
+    const origin = normalizeDebugOrigin(state.localStatus && state.localStatus.playerOrigin);
+    if (!origin) return;
+    ui.debugOrigin.value = origin;
+    updateDebugPreview();
+  }
+
+  /** 画面の条件で別ウィンドウを開く（設定はこの端末のコンソールにだけ保存） */
+  function openDebugWindow() {
+    const url = updateDebugPreview();
+    if (!url) {
+      showError('起動する画面の URL（http か https）を入れてください');
+      return '';
+    }
+    clearError();
+    debugStorageWrite(debugSettingsFromForm());
+    try {
+      if (global.open) global.open(url, '_blank', 'noopener');
+    } catch (error) {
+      /* 下の案内（URL をコピーして開く）へ */
+    }
+    // noopener 付きの window.open は戻り値が null（ブロックの判定に使えない）ため、
+    // 「開いた」と言い切らず、ブロックされたときの逃げ道も一緒に出す
+    setDebugNote(`別ウィンドウで開きました（ブロックされたときは下の URL をコピーして開いてください）: ${url}`);
+    return url;
   }
 
   /* --- 操作 --- */
@@ -955,6 +1738,82 @@
     ui.plansEmpty.hidden = false;
     ui.planHint.textContent = '';
     ui.untilNote.textContent = '';
+    // アーカイブ（過去の台本）は接続し直したら取り直す
+    state.archive = null;
+    state.scripts.clear();
+    state.exportText = '';
+    ui.archiveRows.replaceChildren();
+    ui.archiveEmpty.hidden = false;
+    ui.archiveNote.textContent = '';
+    ui.archiveOutput.textContent = '';
+    ui.archiveOutput.hidden = true;
+  }
+
+  /* --- タブ（1 枚ずつ出す。URL の #archive などで直接開ける） --- */
+
+  /** 出すタブを切り替える（hidden と aria-selected の付け替えだけ。書き込みはしない） */
+  function activateTab(name, options = {}) {
+    const target = TABS.includes(name) ? name : 'live';
+    for (const key of TABS) {
+      const selected = key === target;
+      const button = tabButtons[key];
+      const panel = tabPanels[key];
+      if (button) {
+        button.setAttribute('aria-selected', selected ? 'true' : 'false');
+        button.tabIndex = selected ? 0 : -1;
+      }
+      if (panel) panel.hidden = !selected;
+    }
+    state.tab = target;
+    // 開き直したときに同じタブが出るように #名前 を残す（履歴は増やさない）
+    if (!options.silent && global.location && global.history && global.history.replaceState) {
+      const rest = `${global.location.pathname}${global.location.search}`;
+      global.history.replaceState(null, '', target === 'live' ? rest : `${rest}#${target}`);
+    }
+    // 過去の台本は、開いたときにまだ読んでいなければ読む（空の表を出さない）
+    if (target === 'archive') queueArchiveLoad();
+    // デバッグは、開いたときに URL を組み直して出す（古い URL を残さない）
+    if (target === 'debug') {
+      fillDebugOrigin();
+      updateDebugPreview();
+    }
+    return target;
+  }
+
+  /** アーカイブの初回読み込み（状態の読み込みと重ならないよう、少し待ってから） */
+  function queueArchiveLoad(attempt = 0) {
+    if (state.archive || !canConnect(state.token, LOCAL_PROXY) || attempt > 40) return;
+    if (state.busy) {
+      global.setTimeout(() => queueArchiveLoad(attempt + 1), 250);
+      return;
+    }
+    loadArchive();
+  }
+
+  ui.tabs.addEventListener('click', (event) => {
+    const target = event.target;
+    const button = target && target.closest ? target.closest('.tab') : null;
+    if (!button) return;
+    activateTab(String(button.id || '').replace(/^tab-/, ''));
+  });
+
+  ui.tabs.addEventListener('keydown', (event) => {
+    const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+    if (!step) return;
+    const current = TABS.indexOf(state.tab);
+    const next = TABS[(current + step + TABS.length) % TABS.length];
+    event.preventDefault();
+    activateTab(next);
+    const button = tabButtons[next];
+    if (button) button.focus();
+  });
+
+  if (global.addEventListener && global.location) {
+    // アドレス欄の #名前 を変えたときも追従する
+    global.addEventListener('hashchange', () => {
+      const name = String(global.location.hash || '').replace(/^#/, '');
+      if (name !== state.tab) activateTab(name, { silent: true });
+    });
   }
 
   ui.tokenForm.addEventListener('submit', (event) => {
@@ -993,6 +1852,432 @@
 
   ui.refresh.addEventListener('click', () => load());
 
+  /* アーカイブ（過去の台本）: 日数を変えたら読み直し、選んだ枠を表示・保存する */
+  ui.archiveDays.addEventListener('change', () => loadArchive());
+  ui.archiveLoad.addEventListener('click', () => loadArchive());
+  ui.archiveSelectAll.addEventListener('click', () => {
+    const archive = state.archive;
+    if (!archive) {
+      showError('先に一覧を読み込んでください');
+      return;
+    }
+    const targets = archive.slots.filter((row) => row.hasScript);
+    const allPicked =
+      targets.length > 0 && targets.every((row) => archive.selected.has(row.slot));
+    for (const row of targets) {
+      if (allPicked) archive.selected.delete(row.slot);
+      else archive.selected.add(row.slot);
+    }
+    renderArchive();
+  });
+  ui.archivePreview.addEventListener('click', () => previewScripts([]));
+  ui.archiveDownload.addEventListener('click', () => downloadSelected());
+  ui.archiveCopy.addEventListener('click', () => copySelected());
+  ui.archiveCopySlots.addEventListener('click', () => copySlotList());
+
+  /* デバッグモード: 条件を変えたら URL を組み直し、この端末のコンソールにだけ保存する */
+  const debugInputs = [
+    ui.debugOrigin,
+    ui.debugSeek,
+    ui.debugVoice,
+    ui.debugAmbience,
+    ui.debugVoiceOn,
+    ui.debugAmbienceOn,
+    ui.debugSubtitles,
+    ui.debugSpace,
+    ui.debugMute,
+    ui.debugLogToggle,
+    ui.debugMembers,
+    ui.debugDuration,
+    ui.debugExit,
+    ui.debugFooter,
+  ].filter(Boolean);
+  for (const input of debugInputs) {
+    input.addEventListener('input', () => {
+      updateDebugPreview();
+      debugStorageWrite(debugSettingsFromForm());
+    });
+  }
+
+  /* ---------------------------------------------------------
+   * デバッグの台本（本番と別系統）とボイスオーバー
+   * ---------------------------------------------------------
+   * 台本の生成と声作りは、ローカル中継（admin.bat）が手元の Python を起こす
+   * （Gemini と VOICEVOX はこの端末にしかない）。作ったものは R2 の debug/ に
+   * 置かれ、本番の枠（D1 の台帳・audio/ の音声）は触らない。
+   *
+   * 画面の役割:
+   *   1. 台本を「生成」して表示する（入力）
+   *   2. 手で直す・読み込む・コピーする・保存する（入力と出力）
+   *   3. 「ボイスオーバー出力」で声を作り、起動 URL に `&track=` を載せる
+   * ------------------------------------------------------- */
+
+  /** ボタンを押せない状態にする（実行中・ローカル中継でないとき） */
+  function setScenarioBusy(busy) {
+    const disabled = Boolean(busy) || LOCAL_PROXY !== true;
+    for (const button of [ui.debugScenarioGenerate, ui.debugVoiceover]) {
+      if (button) button.disabled = disabled;
+    }
+  }
+
+  /** 台本まわりの状態を 1 行で出す（失敗したときはログの末尾も添える） */
+  function setScenarioStatus(message, options = {}) {
+    if (!ui.debugScenarioStatus) return;
+    const text = String(message || '').trim();
+    ui.debugScenarioStatus.textContent = text;
+    ui.debugScenarioStatus.hidden = !text;
+    ui.debugScenarioStatus.dataset.kind = options.kind === 'error' ? 'error' : 'info';
+  }
+
+  /** 台本の入力欄の中身 */
+  function scenarioText() {
+    return ui.debugScenario ? String(ui.debugScenario.value || '') : '';
+  }
+
+  /** 直置きプロンプトの入力欄の中身 */
+  function scenarioPrompt() {
+    return ui.debugPrompt ? String(ui.debugPrompt.value || '') : '';
+  }
+
+  /** 直置きプロンプトの文字数を出す（空なら「D1 の base_prompt を使う」） */
+  function updatePromptCount() {
+    if (!ui.debugPromptCount) return;
+    const chars = scenarioPrompt().trim().length;
+    ui.debugPromptCount.textContent = chars
+      ? `${chars}（D1 の base_prompt は使わない）`
+      : '0（D1 の base_prompt）';
+  }
+
+  /**
+   * 「再生するシナリオ」の切り替えを状態に合わせる。
+   *
+   * 台本 id（`dbg_…`）があればデバッグの台本、無ければ本番の流用。
+   * 選び直したときは `setDebugTrack()` / `debug-track-clear` が状態を変える。
+   */
+  function syncDebugSource() {
+    if (!ui.debugSource) return;
+    const track = normalizeDebugTrack(state.debug && state.debug.track);
+    ui.debugSource.value = track ? 'debug' : 'production';
+  }
+
+  /** 台本 id を画面と URL に反映する（`''` で本番の枠へ戻す） */
+  function setDebugTrack(id, note) {
+    const track = normalizeDebugTrack(id);
+    const current = state.debug ? state.debug : normalizeDebugSettings(DEBUG_DEFAULTS);
+    state.debug = { ...normalizeDebugSettings(current), track: track };
+    const url = updateDebugPreview();
+    debugStorageWrite(debugSettingsFromForm());
+    if (ui.debugTrackClear) ui.debugTrackClear.disabled = !track;
+    syncDebugSource();
+    setDebugNote(
+      note === undefined
+        ? track
+          ? `台本 ${track} を再生します（本番の枠とは別系統）`
+          : ''
+        : note
+    );
+    return url;
+  }
+
+  /** 画面を開いたとき・戻したときに、台本 id の表示を合わせる */
+  function renderDebugTrack(track) {
+    const value = normalizeDebugTrack(track);
+    if (ui.debugTrackClear) ui.debugTrackClear.disabled = !value;
+    if (!value) {
+      setScenarioStatus('');
+      return;
+    }
+    setScenarioStatus(`いま選んでいる台本: ${value}（「起動」でこの台本を再生します）`);
+  }
+  /** `/local/debug/*`（ローカル中継）を叩く。失敗も `{ok:false, error, detail}` で返す */
+  async function runLocalDebug(pathname, payload, busyText) {
+    if (LOCAL_PROXY !== true) {
+      return {
+        ok: false,
+        error: 'local_only',
+        detail:
+          'admin.bat（ローカル中継）から開いてください。台本生成と声作りは、この端末の Python で走ります',
+      };
+    }
+    setScenarioBusy(true);
+    setScenarioStatus(`${busyText}…（数分かかることがあります）`);
+    try {
+      const response = await fetch(pathname, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload || {}),
+      });
+      const data = await response.json().catch(() => null);
+      if (!data || typeof data !== 'object') {
+        return { ok: false, error: `http_${response.status}`, detail: '応答を読み取れませんでした' };
+      }
+      return data;
+    } catch (error) {
+      return {
+        ok: false,
+        error: 'local_failed',
+        detail: `${error && error.message ? error.message : error}（admin.bat が動いているか確認してください）`,
+      };
+    } finally {
+      setScenarioBusy(false);
+    }
+  }
+
+  /** 失敗の理由を 1 つの文にする（Python のログの末尾も添える） */
+  /**
+   * 失敗の表示（コード・説明・末尾のログ）に、よくある原因の直し方を 1 行だけ添える。
+   * 画面のログは UTF-8 で受け取る（`runPython` が `PYTHONIOENCODING=utf-8` を渡す）。
+   */
+  function localErrorHint(code) {
+    if (code === 'dry_run_unsupported') {
+      return (
+        '\n直し方: 先に配信してください（npm run pages:deploy:prod）。' +
+        '配信前に手元で見るなら `npm run dev` を起動し、.env に ' +
+        'DEBUG_SITE_BASE_URL=http://127.0.0.1:8788 を入れて作り直します。'
+      );
+    }
+    if (code === 'missing_env') {
+      return '\n直し方: .env に GEMINI_API_KEY_DEV（無ければ GEMINI_API_KEY）を入れてください。';
+    }
+    if (code === 'gemini_unauthorized' || code === 'gemini_invalid_key') {
+      return '\n直し方: .env の開発用キー（GEMINI_API_KEY_DEV）が正しいか確認してください。';
+    }
+    if (code === 'missing_config') {
+      return '\n直し方: D1 に base_prompt がありません。「プロンプトを直置き」に本文を貼ってください。';
+    }
+    if (code === 'voicevox_unavailable' || code === 'tts_failed' || code === 'tts_query_failed') {
+      return '\n直し方: VOICEVOX ENGINE が起動しているか確認してください（VOICEVOX_ENGINE_URL）。';
+    }
+    if (code === 'unauthorized') {
+      return '\n直し方: .env の INTERNAL_TOKEN が接続先の INTERNAL_TOKEN と一致しているか確認してください。';
+    }
+    return '';
+  }
+
+  function describeLocalError(data) {
+    const code = data && typeof data.error === 'string' ? data.error : 'unknown';
+    const detail = data && typeof data.detail === 'string' ? data.detail.trim() : '';
+    const log = data && typeof data.log === 'string' ? data.log.trim() : '';
+    const tail = log ? `\n---\n${log.slice(-1200)}` : '';
+    return `失敗しました（${code}）${detail ? `: ${detail}` : ''}${localErrorHint(code)}${tail}`;
+  }
+
+  /** シナリオを生成して入力欄に出す（本番の台帳は書かない: dryRun） */
+  async function generateDebugScenario() {
+    const minutes = ui.debugScenarioMinutes ? ui.debugScenarioMinutes.value : '15';
+    const members = ui.debugScenarioMembers ? ui.debugScenarioMembers.value : 'all';
+    const theme = ui.debugScenarioTheme ? ui.debugScenarioTheme.value.trim() : '';
+    // 直置きのプロンプト（空なら D1 の base_prompt で作る）
+    const prompt = scenarioPrompt();
+    const withTimeline = Boolean(ui.debugPromptTimeline && ui.debugPromptTimeline.checked);
+    const data = await runLocalDebug(
+      '/local/debug/scenario',
+      {
+        minutes: debugNumber(minutes, 15, 1, 20),
+        members: members === 'all' ? 0 : debugNumber(members, 0, 2, 4),
+        theme: theme,
+        prompt: prompt,
+        withTimeline: withTimeline,
+      },
+      prompt.trim() ? '直置きのプロンプトで台本を生成しています' : '台本を生成しています'
+    );
+    if (data.ok !== true) {
+      setScenarioStatus(describeLocalError(data), { kind: 'error' });
+      return;
+    }
+    if (ui.debugScenario) ui.debugScenario.value = String(data.text || '');
+    const minutesDone = Math.round(Number(data.durationSec || 0) / 60);
+    // どのプロンプト・どのキーで作ったかを 1 行に残す（キーの値は出さない）
+    const promptLabel =
+      data.promptSource === 'custom'
+        ? `直置きのプロンプト ${Number(data.promptChars || 0)} 文字`
+        : 'D1 の base_prompt';
+    const keyLabel = data.geminiKey ? `開発用キー ${data.geminiKey}` : '開発用キー';
+    setScenarioStatus(
+      `台本を生成しました（${data.lineCount} 行 / ${minutesDone} 分 / 効果音 ${data.sfxCount} 個・` +
+        `${promptLabel} / ${keyLabel}${data.model ? ` / ${data.model}` : ''}）。` +
+        '直してから「ボイスオーバー出力」を押してください。'
+    );
+  }
+
+  /** 入力欄の台本から声を作り、起動 URL に `&track=` を載せる */
+  async function generateDebugVoiceover() {
+    const text = scenarioText();
+    if (!text.trim()) {
+      showError('台本が空です（「シナリオを生成」か「台本を読み込む」を先にしてください）');
+      return;
+    }
+    const data = await runLocalDebug(
+      '/local/debug/voice',
+      { text: text },
+      'ボイスオーバーを作っています'
+    );
+    if (data.ok !== true) {
+      setScenarioStatus(describeLocalError(data), { kind: 'error' });
+      return;
+    }
+    setDebugTrack(data.id);
+    setScenarioStatus(
+      `ボイスオーバーを出力しました（${data.lineCount} 行 / ${Math.round(
+        Number(data.durationSec || 0)
+      )} 秒）。「起動」でこの台本と声を再生します（本番の枠はそのまま）。`
+    );
+    setResult('デバッグの台本を公開しました（本番とは別系統）');
+  }
+
+  /** 台本をファイルから読み込む（ローカルだけで読む。どこにも送らない） */
+  function loadScenarioFile(file) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (ui.debugScenario) ui.debugScenario.value = String(reader.result || '');
+      setScenarioStatus(
+        `台本を読み込みました（${file.name}）。「ボイスオーバー出力」で声を作れます。`
+      );
+    };
+    reader.onerror = () => showError('ファイルを読み込めませんでした');
+    reader.readAsText(file, 'utf-8');
+  }
+
+  /** 直置きのプロンプトをファイルから読み込む（ローカルだけで読む。どこにも送らない） */
+  function loadPromptFile(file) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (ui.debugPrompt) ui.debugPrompt.value = String(reader.result || '');
+      updatePromptCount();
+      setScenarioStatus(
+        `プロンプトを読み込みました（${file.name}・${scenarioPrompt().trim().length} 文字）。` +
+          '「シナリオを生成」でこの本文から作ります（D1 の base_prompt は使いません）。'
+      );
+    };
+    reader.onerror = () => showError('プロンプトを読み込めませんでした');
+    reader.readAsText(file, 'utf-8');
+  }
+
+  setScenarioBusy(false);
+  updatePromptCount();
+  syncDebugSource();
+
+  if (ui.debugScenarioGenerate) {
+    ui.debugScenarioGenerate.addEventListener('click', () => void generateDebugScenario());
+  }
+  if (ui.debugVoiceover) {
+    ui.debugVoiceover.addEventListener('click', () => void generateDebugVoiceover());
+  }
+  if (ui.debugScenarioCopy) {
+    ui.debugScenarioCopy.addEventListener('click', () => {
+      const text = scenarioText();
+      if (!text.trim()) {
+        showError('コピーする台本がありません');
+        return;
+      }
+      void copyText(text);
+    });
+  }
+  if (ui.debugScenarioSave) {
+    ui.debugScenarioSave.addEventListener('click', () => {
+      const text = scenarioText();
+      if (!text.trim()) {
+        showError('保存する台本がありません');
+        return;
+      }
+      if (downloadText('kikimimi-debug-scenario.txt', text)) {
+        setScenarioStatus('台本を .txt で保存しました（「台本を読み込む」で戻せます）');
+      }
+    });
+  }
+  if (ui.debugScenarioLoad && ui.debugScenarioFile) {
+    ui.debugScenarioLoad.addEventListener('click', () => ui.debugScenarioFile.click());
+    ui.debugScenarioFile.addEventListener('change', () => {
+      const file = ui.debugScenarioFile.files && ui.debugScenarioFile.files[0];
+      loadScenarioFile(file);
+      ui.debugScenarioFile.value = '';
+    });
+  }
+  if (ui.debugScenarioClear) {
+    ui.debugScenarioClear.addEventListener('click', () => {
+      if (ui.debugScenario) ui.debugScenario.value = '';
+      setScenarioStatus('台本を消しました（「シナリオを生成」で作り直せます）');
+    });
+  }
+  if (ui.debugTrackClear) {
+    ui.debugTrackClear.addEventListener('click', () => {
+      setDebugTrack('', '台本の指定を外しました（起動すると本番の枠を再生します）');
+      setScenarioStatus('');
+    });
+  }
+
+  /* --- 直置きのプロンプト（D1 の base_prompt の代わりに使う本文） --- */
+
+  if (ui.debugPrompt) {
+    ui.debugPrompt.addEventListener('input', updatePromptCount);
+  }
+  if (ui.debugPromptClear) {
+    ui.debugPromptClear.addEventListener('click', () => {
+      if (ui.debugPrompt) ui.debugPrompt.value = '';
+      if (ui.debugPromptTimeline) ui.debugPromptTimeline.checked = false;
+      updatePromptCount();
+      setScenarioStatus('直置きのプロンプトを消しました（D1 の base_prompt で作ります）');
+    });
+  }
+  if (ui.debugPromptLoad && ui.debugPromptFile) {
+    ui.debugPromptLoad.addEventListener('click', () => ui.debugPromptFile.click());
+    ui.debugPromptFile.addEventListener('change', () => {
+      const file = ui.debugPromptFile.files && ui.debugPromptFile.files[0];
+      loadPromptFile(file);
+      ui.debugPromptFile.value = '';
+    });
+  }
+
+  /* --- 再生するシナリオ（本番の流用 / デバッグの台本とボイスオーバー） --- */
+
+  if (ui.debugSource) {
+    ui.debugSource.addEventListener('change', () => {
+      const value = String(ui.debugSource.value || '');
+      if (value === 'production') {
+        setDebugTrack('', '本番環境の流用にしました（いまの枠をそのまま再生します）');
+        setScenarioStatus('');
+        return;
+      }
+      const track = normalizeDebugTrack(state.debug && state.debug.track);
+      if (track) {
+        setDebugTrack(track, `デバッグの台本とボイスオーバー（${track}）を再生します`);
+        return;
+      }
+      // 台本がまだ無い: 嘘の URL を作らず、作り方を案内する
+      syncDebugSource();
+      setDebugNote(
+        'デバッグの台本がまだありません。「ボイスオーバー出力」で作ると、ここが自動で切り替わります'
+      );
+      setScenarioStatus(
+        '「シナリオを生成」→「ボイスオーバー出力」で台本と声を作ってください（作り終わると「再生するシナリオ」が自動で「デバッグの台本とボイスオーバー」に変わります）。'
+      );
+    });
+  }
+
+  ui.debugForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    openDebugWindow();
+  });
+
+  ui.debugCopy.addEventListener('click', () => {
+    const url = updateDebugPreview();
+    if (!url) {
+      showError('起動する画面の URL（http か https）を入れてください');
+      return;
+    }
+    void copyText(url);
+  });
+
+  ui.debugReset.addEventListener('click', () => {
+    const origin = ui.debugOrigin ? ui.debugOrigin.value : '';
+    renderDebugForm({ ...DEBUG_DEFAULTS, origin: origin });
+    const url = updateDebugPreview();
+    debugStorageWrite(debugSettingsFromForm());
+    setDebugNote(url ? '既定に戻しました（起動先はそのまま）' : '');
+  });
+
   ui.maintenanceForm.addEventListener('submit', (event) => {
     event.preventDefault();
     const button = event.submitter;
@@ -1020,8 +2305,16 @@
     load();
   }, REFRESH_MS);
 
+  // デバッグモードの設定を戻す（起動先が空なら /local/status の playerOrigin を待つ）
+  renderDebugForm(debugStorageRead() || DEBUG_DEFAULTS);
+  updateDebugPreview();
+
   state.token = sessionRead();
   renderTokenStatus();
+  // URL の #archive などで開かれたら、そのタブを先に出す（無ければ「いまの状態」）
+  activateTab(String((global.location && global.location.hash) || '').replace(/^#/, ''), {
+    silent: true,
+  });
   if (state.token) {
     // 保存した値は入力欄に書き戻さない（placeholder と伏字の 1 行だけ）
     setConn('このタブに保存したトークンで接続します…');

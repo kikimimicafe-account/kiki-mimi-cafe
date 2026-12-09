@@ -5,6 +5,11 @@
  * 指定枠の生成に必要な「秘匿プロンプト・人格・音声パラメータ」を
  * D1 から取得して返す。プロンプトはリポジトリにもログにも出さない。
  *
+ * `dryRun: true` は**デバッグ（収録用）の台本**を作るときの読み出し専用モード。
+ * 本番の台帳（broadcast_logs の attempts・status）には**書かない**ので、
+ * 何度呼んでも枠を消費しない。尺（durationSec）・人数（members）・お題（theme）
+ * だけをデバッグ側の指定で差し替えて返す（本番の枠は 1 時間・抽選のまま）。
+ *
  * 生成しない枠（`skipGeneration: true`）は 3 種類。呼び出し側は
  * status / plan.kind を見て complete-slot を呼ぶかどうかを変える。
  *   - maintenance … system_configs.maintenance_mode = 'true'（全枠停止）
@@ -39,7 +44,24 @@ import type { BroadcastLogRow, CharacterRow, Env, SlotPlanRow, SponsorRow } from
 
 interface NextSlotRequest {
   slot?: string;
+  /** デバッグ（収録用）。true なら D1 へ書かず、尺・人数・お題だけ差し替える */
+  dryRun?: unknown;
+  /** dryRun のときの尺（秒）。60〜1200 に丸める */
+  durationSec?: unknown;
+  /** dryRun のときの人数（1〜4）。省略時は有効なキャスト全員 */
+  members?: unknown;
+  /** dryRun のときのお題（本番の slot_plans は読むだけ） */
+  theme?: unknown;
+  brief?: unknown;
 }
+
+/** デバッグの尺の上限（20 分。TTS と転送の時間を抑える） */
+const DEBUG_MAX_DURATION_SEC = 1200;
+/** デバッグの人数の上限（プレイヤーの 2 行 2 列に合わせる） */
+const DEBUG_MAX_MEMBERS = 4;
+/** dryRun のお題・補足の文字数上限 */
+const DEBUG_MAX_THEME = 120;
+const DEBUG_MAX_BRIEF = 400;
 
 interface ConfigRow {
   config_key: string;
@@ -72,6 +94,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 
   const body = (await parseJsonBody<NextSlotRequest>(request)) ?? {};
   const slot = resolveSlot(body.slot);
+  // デバッグ（収録用）の読み出し。本番の生成バッチはこのフラグを付けない
+  const dryRun = body.dryRun === true;
   if (!slot) return errorResponse(400, 'invalid_slot');
 
   const slotStart = slotStartMs(slot);
@@ -82,7 +106,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
     //    「再開の準備」として生成を許可する（そうしないと再開後の枠が無く、
     //    プレイヤーに「19時00分より営業を再開いたします」を出せない）。
     const maintenance = await readMaintenance(env);
-    if (maintenance.active) {
+    // デバッグ（dryRun）は停止中でも台本を作れる（D1 には書かない）
+    if (maintenance.active && !dryRun) {
       const untilMs = maintenance.until ? Date.parse(maintenance.until) : Number.NaN;
       const resumable = Number.isFinite(untilMs) && slotEndMs(slot) > untilMs;
       if (!resumable) {
@@ -105,7 +130,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       .bind(slot)
       .first<BroadcastLogRow>();
 
-    if (existing && existing.status === 'done') {
+    if (!dryRun && existing && existing.status === 'done') {
       return noStoreJson({ ok: true, slot, alreadyGenerated: true, status: 'done' });
     }
 
@@ -117,8 +142,25 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       .bind(slot)
       .first<SlotPlanRow>();
 
+    // デバッグ（dryRun）: お題を指定されたときだけ、D1 の予約の代わりに
+    // この応答へ「テーマ枠」を差し込む（本番の slot_plans は読むだけ）。
+    const debugTheme = dryRun ? normalizeDebugText(body.theme, DEBUG_MAX_THEME) : '';
+    const debugBrief = dryRun ? normalizeDebugText(body.brief, DEBUG_MAX_BRIEF) : '';
+    const effectivePlan: SlotPlanRow | null = debugTheme
+      ? {
+          target_slot: slot,
+          kind: 'theme',
+          theme: debugTheme,
+          brief: debugBrief || null,
+          script_text: null,
+          message: null,
+          pr_label: null,
+          is_active: 1,
+        }
+      : plan;
+
     // 休止枠: 生成せず、プレイヤーへ出す一文だけ返す（broadcast_logs も作らない）
-    if (plan && plan.kind === 'rest') {
+    if (plan && plan.kind === 'rest' && !dryRun) {
       return noStoreJson({
         ok: true,
         slot,
@@ -130,11 +172,14 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       });
     }
 
-    const sponsor = await env.DB.prepare(
-      'SELECT target_slot, r2_mp3_key, r2_json_key, pr_label FROM sponsor_schedules WHERE target_slot = ? AND is_active = 1'
-    )
-      .bind(slot)
-      .first<SponsorRow>();
+    // デバッグ（dryRun）は案件枠でも台本を作る（本番の案件は固定 MP3 のまま）
+    const sponsor = dryRun
+      ? null
+      : await env.DB.prepare(
+          'SELECT target_slot, r2_mp3_key, r2_json_key, pr_label FROM sponsor_schedules WHERE target_slot = ? AND is_active = 1'
+        )
+          .bind(slot)
+          .first<SponsorRow>();
 
     // 次の枠が案件かどうか（直前の枠を「心穏やかなトーン」で締めるために使う）
     const followingSlot = nextSlot(slot);
@@ -145,16 +190,21 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       .first<{ target_slot: string }>();
 
     // 生成開始を記録（二重実行・再実行の追跡用）
-    await env.DB.prepare(
-      "INSERT INTO broadcast_logs (slot, cast_ids, status, attempts, is_sponsor) VALUES (?, '[]', 'pending', 1, ?) " +
-        'ON CONFLICT(slot) DO UPDATE SET attempts = broadcast_logs.attempts + 1'
-    )
-      .bind(slot, sponsor ? 1 : 0)
-      .run();
+    // デバッグ（dryRun）は本番の台帳を汚さないよう、ここでは何も書かない。
+    let attempts = 0;
+    if (!dryRun) {
+      await env.DB.prepare(
+        "INSERT INTO broadcast_logs (slot, cast_ids, status, attempts, is_sponsor) VALUES (?, '[]', 'pending', 1, ?) " +
+          'ON CONFLICT(slot) DO UPDATE SET attempts = broadcast_logs.attempts + 1'
+      )
+        .bind(slot, sponsor ? 1 : 0)
+        .run();
 
-    const claim = await env.DB.prepare('SELECT attempts FROM broadcast_logs WHERE slot = ?')
-      .bind(slot)
-      .first<{ attempts: number }>();
+      const claim = await env.DB.prepare('SELECT attempts FROM broadcast_logs WHERE slot = ?')
+        .bind(slot)
+        .first<{ attempts: number }>();
+      attempts = claim?.attempts ?? 1;
+    }
 
     const previous = await env.DB.prepare(
       'SELECT cast_ids FROM broadcast_logs WHERE slot < ? ORDER BY slot DESC LIMIT 1'
@@ -194,7 +244,9 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
     const pool = characters.results ?? [];
     const selection: CastSelection = sponsor
       ? { cast: [], reusedIds: [] }
-      : selectCast(pool, pickCastSize(Math.random, allowSolo), parseIdList(previous?.cast_ids));
+      : dryRun
+        ? { cast: debugCast(pool, body.members), reusedIds: [] }
+        : selectCast(pool, pickCastSize(Math.random, allowSolo), parseIdList(previous?.cast_ids));
 
     const tts = parseTts(configMap.get('tts_settings'));
     const isSponsor = Boolean(sponsor);
@@ -206,19 +258,21 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       slotStartMs: slotStart,
       slotStartUnix: Math.floor(slotStart / 1000),
       slotEndUnix: Math.floor(slotEndMs(slot) / 1000),
-      durationSec: SLOT_DURATION_MS / 1000,
+      durationSec: dryRun ? debugDurationSec(body.durationSec) : SLOT_DURATION_MS / 1000,
       timeOfDay: timeOfDay(slot),
-      // 季節感（月・行事）。生成側はプロンプトの {season} / {season_note} と
-      // 【季節感】ブロックに差し込む（docs/SPEC.md §シナリオ）。
+      // 季節感（月・行事）。生成側はプロンプトの {season_label} / {month}
+      // （互換で {season} / {season_note}）へ差し込む（docs/SPEC.md §3.4）。
       season: seasonOf(slot),
       nextIsSponsor: Boolean(nextSponsor),
       alreadyGenerated: false,
-      attempts: claim?.attempts ?? 1,
+      attempts,
       skipGeneration: isSponsor,
       isSponsor,
       maintenance: false,
       // 枠プラン（テーマ／台本）。休止は上で早期 return 済みなのでここでは null か theme/script。
-      plan: plan ? serializePlan(plan) : null,
+      plan: effectivePlan ? serializePlan(effectivePlan) : null,
+      // デバッグ（収録用）の読み出しで、本番の台帳を書いていないことを示す
+      dryRun,
       // 直近 12 枠の sceneNote（新しい順）。生成側は重複回避にだけ使う。
       recent,
       sponsor: sponsor
@@ -259,12 +313,17 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
             // VOICEVOX の読みの上書き（TTS へ渡す文字だけ。字幕は漢字のまま）
             readings: parseReadings(configMap.get('tts_readings')),
             // 枠プラン（テーマ／台本の差し込み）。無ければ null。
-            theme: plan?.kind === 'theme' ? plan.theme ?? null : null,
-            brief: plan?.kind === 'theme' ? plan.brief ?? null : null,
-            scriptText: plan?.kind === 'script' ? plan.script_text ?? null : null,
+            theme: effectivePlan?.kind === 'theme' ? effectivePlan.theme ?? null : null,
+            brief: effectivePlan?.kind === 'theme' ? effectivePlan.brief ?? null : null,
+            scriptText: effectivePlan?.kind === 'script' ? effectivePlan.script_text ?? null : null,
             tts,
           },
-      metaContract: buildMetaContract(slot, selection.cast, sponsor?.r2_json_key ?? undefined, plan),
+      metaContract: buildMetaContract(
+        slot,
+        selection.cast,
+        sponsor?.r2_json_key ?? undefined,
+        effectivePlan
+      ),
     });
   } catch {
     return errorResponse(500, 'internal_error');
@@ -274,6 +333,29 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 /* ---------------------------------------------------------
  * 内部処理
  * ------------------------------------------------------- */
+
+/** dryRun の尺（秒）。60〜1200 に丸める（指定が無ければ 15 分） */
+function debugDurationSec(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return 900;
+  return Math.min(DEBUG_MAX_DURATION_SEC, Math.max(60, Math.round(num)));
+}
+
+/**
+ * dryRun のキャスト。人数の指定があれば先頭から N 人（抽選しない＝同じ入力で
+ * 同じ台本）、無ければ有効なキャスト全員を返す（誰を話させるかは台本側が決める）。
+ */
+function debugCast(pool: CharacterRow[], members: unknown): CharacterRow[] {
+  const num = Number(members);
+  if (!Number.isFinite(num) || num < 1) return pool;
+  return pool.slice(0, Math.min(DEBUG_MAX_MEMBERS, Math.round(num)));
+}
+
+/** dryRun のお題・補足（空白を 1 つに畳んで長さを切る） */
+function normalizeDebugText(value: unknown, max: number): string {
+  if (typeof value !== 'string') return '';
+  return value.replace(/\s+/g, ' ').trim().slice(0, max);
+}
 
 function noStoreJson(payload: unknown): Response {
   return jsonResponse(payload, 200, { 'cache-control': NO_STORE });

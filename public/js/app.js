@@ -1,6 +1,9 @@
 /* =========================================================
  * KIKI-MIMI — プレイヤー UI コントローラ（app.js）
  * ---------------------------------------------------------
+ * Copyright (c) 2026 LifeWareLab. All rights reserved.
+ * 無断の再配布・商用利用・類似サービスへの流用を禁じます（LICENSE を参照）。
+ * ---------------------------------------------------------
  * 「席に着く」→ 入店演出 → 疑似ライブ字幕 の状態遷移を担当する。
  * 音響（ドア・ベル・環境音・会話）は audio-engine.js に委譲。
  * ========================================================= */
@@ -10,6 +13,237 @@
   const audio = window.cafeAudio;
   // 告知（停止・準備中）に出す「次に開く時刻」の計算（public/js/notice-time.js）
   const noticeTime = window.cafeNoticeTime;
+
+  // =========================================================
+  // 0. デバッグモード（運用コンソール →「デバッグ」タブ →「起動」）
+  // ---------------------------------------------------------
+  // 起動画面を「決めた条件」で開くためのスイッチ（public/js/debug-options.js）。
+  //
+  //   /?debug=1&seek=120&voice=40&voiceOn=1&ambience=0&ambienceOn=0
+  //     &subtitles=0&space=1&mute=0&log=1&members=2&dur=15&exit=1&footer=0
+  //
+  //   - デバッグ中は**端末の設定（localStorage）を読まない・書かない**
+  //     （お客さんの音量・トグルを汚さずに確かめられる。閉じれば元通り）
+  //   - 値が無い・壊れている項目は既定のまま（画面は壊れない）
+  //   - 画面右上に進行のログを出す（`log=1`。既定はオン）
+  //   - `space=1` は「自動では入店しない」。**スペースキーを押したとき**に席へ着く
+  //     （録画の合図を自分で出せる。押すまでは入店前の画面のまま待つ）
+  //   - `members` / `dur` / `exit` / `footer` は収録向けの顔ぶれ・尺・フッターの調整
+  //   - `track` はデバッグの台本（`dbg_…`）。本番の枠ではなく、コンソールで作った
+  //     台本とボイスオーバーを読む（取得先も `/api/debug-track` に変わる）
+  //   - URL を消せばいつもの画面（この分岐が全部 null になるだけ）
+  // =========================================================
+  const debugApi = window.cafeDebugOptions;
+  const debug = (function () {
+    const api = debugApi;
+    if (!api || typeof api.parse !== 'function') return null;
+    const search = window.location && typeof window.location.search === 'string' ? window.location.search : '';
+    return api.parse(search);
+  })();
+
+  /** デバッグログの行数上限（1 枠ぶんの字幕を積んでも古い行から捨てる） */
+  const DEBUG_LOG_MAX = 240;
+
+  /** デバッグログの入れ物（初回だけ作る） */
+  let debugLogBox = null;
+
+  /**
+   * デバッグモードのログ（`?debug=1&log=1` のときだけ、画面右上に出す）。
+   * 画面に出すだけで、どこにも送らない・保存しない。
+   */
+  function debugLog(label, detail) {
+    if (!debug || !debug.log) return;
+    try {
+      if (!debugLogBox) {
+        debugLogBox = document.createElement('div');
+        debugLogBox.id = 'debug-log';
+        debugLogBox.setAttribute('role', 'log');
+        debugLogBox.setAttribute('aria-live', 'polite');
+        debugLogBox.style.cssText = [
+          'position:fixed',
+          'top:8px',
+          'right:8px',
+          'z-index:2147483647',
+          'width:min(320px,46vw)',
+          'max-height:42vh',
+          'overflow:auto',
+          'padding:8px 10px',
+          'border-radius:10px',
+          'background:rgba(24,18,13,.88)',
+          'color:#EEE0D7',
+          'font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace',
+          'white-space:pre-wrap',
+          'word-break:break-word',
+          'pointer-events:none',
+        ].join(';');
+        document.body.appendChild(debugLogBox);
+      }
+      const line = document.createElement('div');
+      line.textContent = `${label}: ${detail === undefined ? '' : detail}`;
+      debugLogBox.appendChild(line);
+      while (debugLogBox.childNodes.length > DEBUG_LOG_MAX) debugLogBox.removeChild(debugLogBox.firstChild);
+      debugLogBox.scrollTop = debugLogBox.scrollHeight;
+    } catch (error) {
+      /* ログが出せなくても再生には影響させない */
+    }
+  }
+
+  /**
+   * 会話音声のシーク位置（秒）。デバッグモードの `seek` を足すだけ。
+   * 字幕の基準（`state.audioBaseSec`）も同じ値を使うので、途中から始めても
+   * 音声と字幕がずれない（`tick` の「追いつき」が現在の行へ飛ばす）。
+   */
+  function dialogueOffsetSec(payload) {
+    const raw = Number(payload && payload.startOffsetSec);
+    const base = Number.isFinite(raw) && raw > 0 ? raw : 0;
+    const extra = debug && debug.seekSec > 0 ? debug.seekSec : 0;
+    return base + extra;
+  }
+
+  /** デバッグモードの `subtitles=0`: 字幕を消して音だけ確かめる */
+  function hideSubtitles() {
+    const stage = document.getElementById('subtitle-stage');
+    if (stage) stage.style.display = 'none'; // [hidden] は Tailwind の flex に負けるのでインラインで消す
+  }
+
+  /** デバッグモードの条件を `state` へ入れる（localStorage には触らない） */
+  function applyDebugOptions() {
+    if (!debug) return;
+    if (debug.voiceOn === false) state.voiceEnabled = false;
+    if (debug.ambienceOn === false) state.ambienceEnabled = false;
+    if (Number.isFinite(debug.voice)) state.voiceVolume = clamp(debug.voice, 0, 100);
+    if (Number.isFinite(debug.ambience)) state.ambienceVolume = clamp(debug.ambience, 0, 100);
+    if (debug.mute) state.muted = true;
+    if (debug.subtitles === false) hideSubtitles();
+    // 再生画面のフッター: `footer=0` は簡易表示（LifeWareLab のロゴだけ残す）
+    if (debug.footer === false) {
+      const footerNav = document.getElementById('seated-footer-nav');
+      if (footerNav) footerNav.style.display = 'none'; // [hidden] は Tailwind の flex に負ける
+    }
+    if (debug.log) {
+      debugLog('デバッグ', Object.keys(debug).map((key) => `${key}=${debug[key]}`).join(' '));
+    }
+  }
+
+  /**
+   * 席に着かせるメンバー（`members=2` などで顔ぶれを絞る）。
+   * 台本の `cast` は枠ごとに同じ並びなので、選んだ結果は覚えておく
+   * （字幕のたびに選び直すと、`random` でチップが入れ替わってしまう）。
+   */
+  let debugCastKey = '';
+  let debugCastMembers = null;
+  function rosterCast(cast) {
+    if (!debug || !debugApi || debug.members === 'all' || !Array.isArray(cast)) return cast;
+    const key = `${debug.members}|${cast.map((member) => (member && member.id) || '').join(',')}`;
+    if (key !== debugCastKey) {
+      debugCastKey = key;
+      debugCastMembers = debugApi.pickCast(cast, debug.members);
+      debugLog(
+        'メンバー',
+        `${debug.members} → ${debugCastMembers.map((member) => member.id).join(',') || 'なし'}`
+      );
+    }
+    return debugCastMembers;
+  }
+
+  // =========================================================
+  // 0.5 収録（録画）向けの操作（スペースキーで入店・目標時間で退店）
+  // ---------------------------------------------------------
+  // `?debug=1&space=1`: 入店は自動で押さない。**スペースキー**を押したときに
+  // 「席に着く」と同じ処理を走らせる（録画の合図を自分で出せる）。
+  // `?debug=1&dur=15&exit=1`: 着席から 15 分で退店し、入店前の画面へ戻る
+  // （目標時間は「撮りたい尺」に合わせる。`0` は無制限）。
+  // =========================================================
+
+  /** 「スペースキーで入店」の案内（`space=1` のときだけ作る） */
+  let debugSeatHint = null;
+
+  /** 枠の情報を読み終えるまでは、スペースキーを受けても入らない */
+  let debugSeatReady = false;
+
+  /** 目標時間のタイマー（退席・退店で止める） */
+  let debugEndTimer = null;
+
+  /** 「スペースキーで入店」の案内を出す／消す */
+  function updateDebugSeatHint() {
+    if (!debug || !debug.space) return;
+    try {
+      if (!debugSeatHint) {
+        debugSeatHint = document.createElement('div');
+        debugSeatHint.id = 'debug-seat-hint';
+        debugSeatHint.setAttribute('role', 'status');
+        debugSeatHint.style.cssText = [
+          'position:fixed',
+          'left:50%',
+          'bottom:72px',
+          'transform:translateX(-50%)',
+          'z-index:2147483647',
+          'padding:6px 12px',
+          'border-radius:9999px',
+          'border:1px solid rgba(255,183,120,.6)',
+          'background:rgba(24,18,13,.86)',
+          'color:#EEE0D7',
+          'font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace',
+          'pointer-events:none',
+        ].join(';');
+        document.body.appendChild(debugSeatHint);
+      }
+      const show = !state.seated && debugSeatReady;
+      debugSeatHint.textContent = show ? 'スペースキーで入店（Space to take a seat）' : '';
+      debugSeatHint.style.display = show ? 'block' : 'none';
+    } catch (error) {
+      /* 案内が出せなくてもスペースキーは効く（入店できないより良い） */
+    }
+  }
+
+  /** スペースキーの押下を「席に着く」に読み替える */
+  function onDebugSeatKey(event) {
+    if (!debug || !debug.space || !event) return;
+    const isSpace = event.key === ' ' || event.key === 'Spacebar' || event.code === 'Space';
+    if (!isSpace) return;
+    // 入力欄に打っているスペースは奪わない（コンソールから開いた直後など）
+    const target = event.target;
+    const tag = target && target.tagName ? String(target.tagName).toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (target && target.isContentEditable) return;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    if (state.seated) return; // 着席中のスペースは何もしない（誤操作で席を立たせない）
+    if (!debugSeatReady) {
+      debugLog('入店', '枠の情報を読み込み中です（少し待ってからもう一度押してください）');
+      return;
+    }
+    debugLog('入店', 'スペースキーで「席に着く」');
+    takeSeat(); // 停止中・準備中は takeSeat がアラートで断る
+    updateDebugSeatHint();
+  }
+
+  /** 目標時間（`dur`）のタイマーを張る。着席のたびに張り直す */
+  function startDebugEndTimer() {
+    if (!debug || !(debug.targetSec > 0)) return;
+    stopDebugEndTimer();
+    const minutes = Math.round((debug.targetSec / 60) * 10) / 10;
+    debugLog(
+      '目標時間',
+      `${minutes} 分後に${debug.exitAtEnd ? '退店します' : '到達します（退店しません）'}`
+    );
+    debugEndTimer = setTimeout(function () {
+      debugEndTimer = null;
+      if (!state.seated) return;
+      if (debug.exitAtEnd) {
+        debugLog('目標時間', '到達 → 退店します');
+        leaveSeat();
+        return;
+      }
+      debugLog('目標時間', '到達 → このまま続けます（退店しません）');
+    }, debug.targetSec * 1000);
+  }
+
+  /** 目標時間のタイマーを止める（退席したら不要） */
+  function stopDebugEndTimer() {
+    if (!debugEndTimer) return;
+    clearTimeout(debugEndTimer);
+    debugEndTimer = null;
+  }
 
   /**
    * エンジンの外側（OS のメディアキー・ブラウザの再生パネルなど）で会話・環境音が
@@ -161,6 +395,10 @@
     // 入らないので、その値を保持して効果音の行・省略された行にも引き継ぐ。
     // 毎回 null に戻すと、抜けた人が一瞬だけ復帰して見える（2026-12-08 の観察）。
     presentIds: null,
+    // 字幕に出した属性名を話者 id ごとに覚える（「隣のテーブル」のチップを字幕と
+    // 同じ名前にするため。行ごとの `attribute` が枠の `attributes` と違う枠でも
+    // 一覧と字幕が食い違わない）。枠が変わったら空に戻す。
+    speakerLabels: {},
     // 字幕の進行位置（ミリ秒）。posMarkAt 時点の経過を posMs に持ち、そこからの実時間を足す
     posMs: 0,
     posMarkAt: 0,
@@ -306,9 +544,15 @@
   `;
 
   // =========================================================
-  // 4. 設定の保存（音量・トグルのみ端末内に保持）
+  // 4. 設定の保存（音量・トグルのみ端末内に保持。デバッグモードでは触らない）
   // =========================================================
   function loadPrefs() {
+    // デバッグモード（`?debug=1`）は端末の設定を読まず、URL の条件で動かす
+    // （お客さんの音量・トグルを借りて確かめると、閉じたあとに設定が残ってしまう）
+    if (debug) {
+      applyDebugOptions();
+      return;
+    }
     try {
       const raw = window.localStorage.getItem(PREFS_KEY);
       if (!raw) return;
@@ -331,6 +575,8 @@
   }
 
   function savePrefs() {
+    // デバッグモードは端末に書き戻さない（この窓の条件を次の来店者に残さない）
+    if (debug) return;
     try {
       window.localStorage.setItem(
         PREFS_KEY,
@@ -523,6 +769,47 @@
   // =========================================================
   const API_ENDPOINT = '/api/current';
 
+  /**
+   * 取得先。`?debug=1&track=dbg_…` のときは、コンソールで作った台本
+   * （本番の枠とは別系統）を読む。付いていなければいつもの `/api/current`。
+   */
+  function apiEndpoint() {
+    const track = debug && typeof debug.track === 'string' ? debug.track : '';
+    return track ? `/api/debug-track?id=${encodeURIComponent(track)}` : API_ENDPOINT;
+  }
+
+  /**
+   * デバッグの台本が読めなかったときの告知。
+   *
+   * `track=` 付きの画面では**本番の枠へ落とさない**（別系統の台本を見ているのに
+   * 本番の音が流れると、収録したものが何なのか分からなくなる）。読み直しを促す
+   * 一文だけ出して、`retryAfterSec` 後に同じ id を取り直す。
+   */
+  function debugTrackFailurePayload() {
+    return {
+      status: 'pending',
+      channel: 'cafe-mary',
+      slot: null,
+      nextSlot: null,
+      serverNowMs: Date.now(),
+      maintenanceUntil: null,
+      audioUrl: null,
+      ambienceUrl: null,
+      startOffsetSec: 0,
+      isSponsor: false,
+      prLabel: null,
+      message:
+        '* この台本を読み込めませんでした（コンソールで「ボイスオーバー出力」をやり直してください）*',
+      resumeAt: null,
+      resumeLabel: null,
+      retryAfterSec: 30,
+      sceneNote: null,
+      cast: [],
+      credits: [],
+      events: [],
+    };
+  }
+
   /** /api/current の cast（[{id, name}]）を安全に取り出す（属性名のみ） */
   function normalizeCast(raw) {
     if (!Array.isArray(raw)) return [];
@@ -560,7 +847,7 @@
 
   async function fetchCurrentStream() {
     try {
-      const res = await fetch(API_ENDPOINT, {
+      const res = await fetch(apiEndpoint(), {
         cache: 'no-store',
         headers: { accept: 'application/json' },
       });
@@ -571,6 +858,7 @@
         console.warn(
           `[kiki-mimi] アクセスが集中しています。${Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec : 60} 秒ほど待って再確認します。`
         );
+        debugLog('API', '429（アクセス集中）。待って再確認します');
         return currentPayload;
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -612,9 +900,20 @@
 
       // 端末の時計とのズレを記録する（告知のカウントダウンをサーバ基準にする）
       state.serverSkewMs = normalized.serverNowMs > 0 ? normalized.serverNowMs - Date.now() : 0;
+      debugLog(
+        'API',
+        `status=${normalized.status} slot=${normalized.slot || '-'} offset=${normalized.startOffsetSec}s lines=${normalized.events.length} 音声=${normalized.audioUrl ? 'あり' : 'なし'}`
+      );
       return normalized;
     } catch (err) {
+      // デバッグの台本（`track=`）は本番の枠へ落とさない（別系統のまま、読み直しを促す）
+      if (debug && debug.track) {
+        console.warn('[kiki-mimi] デバッグの台本を読み込めませんでした:', err.message);
+        debugLog('API', `デバッグの台本を読み込めませんでした（${err.message}）`);
+        return debugTrackFailurePayload();
+      }
       console.warn('[kiki-mimi] /api/current を取得できませんでした。フォールバックで再生します:', err.message);
+      debugLog('API', `取得できませんでした（${err.message}）。フォールバックで再生します`);
       return MOCK_STREAM_PAYLOAD;
     }
   }
@@ -862,6 +1161,7 @@
     updatePrBanner(null);
     setMuteEnabled(false);
     updateMuteButton();
+    debugLog('告知', `${payload && payload.status}${payload && payload.message ? `｜${payload.message}` : ''}`);
   }
 
   /** ミュートボタンの有効・無効（休止中は押しても意味がないので無効化） */
@@ -888,14 +1188,57 @@
     return state.presentIds;
   }
 
-  /** 隣のテーブルの着席メンバー（属性名のみ・最大4名を2行2列で）描き直す */
+  /**
+   * チップに出す名前。字幕と同じ属性名を最優先する（`state.speakerLabels` は
+   * 字幕に出した名前を話者ごとに覚えたもの）。台本の行に `attribute` が付いている枠や、
+   * 枠の `attributes` と字幕がずれた枠でも、**字幕と一覧の名前が食い違わない**。
+   */
+  function rosterName(member) {
+    return state.speakerLabels[member.id] || member.name || member.id;
+  }
+
+  /** 点灯（いま話している人）だけを付け替える。構造は作り直さない（明滅を巻き戻さない） */
+  function paintRosterActive(activeSpeakerId) {
+    if (!rosterEl) return;
+    const chips = rosterEl.querySelectorAll('[data-member-id]');
+    for (const chip of chips) {
+      const speaking = Boolean(activeSpeakerId) && chip.dataset.memberId === activeSpeakerId;
+      const next = speaking ? 'true' : 'false';
+      if (chip.dataset.speaking === next) continue; // 変わらないチップは触らない
+      chip.dataset.speaking = next;
+    }
+  }
+
+  /**
+   * 隣のテーブルの着席メンバー（属性名のみ・最大4名を2行2列で）描き直す。
+   *
+   * 2026-12-09 の試聴で 2 つ壊れていた。
+   *  1) `lines[].present` に話し手が入っていない枠（実測 2026-12-09T06:00 は 549 行中
+   *     66 行、2026-12-07T22:00 は 613 行中 20 行）では、話し手のチップが一覧から
+   *     消えて**点灯する人が居なくなる**（＝シナリオと表記が連動していないように見える）。
+   *     → 話している人は `present` に居なくても必ず出す。
+   *  2) 話者が変わるたびに innerHTML を作り直していたため、点灯の明滅（2.4 秒周期）が
+   *     毎回 0 秒に巻き戻り、**点いたまま動かない**ように見えていた。
+   *     → 構造は顔ぶれが変わったときだけ描き、点灯は `data-speaking` の付け替えで行う
+   *     （色と明滅は index.html の CSS が持つ＝Tailwind CDN の生成順に左右されない）。
+   */
   function renderRoster(cast, activeSpeakerId, presentIds) {
     if (!rosterSection || !rosterEl) return;
 
     const activeIds = Array.isArray(presentIds) ? presentIds : null;
-    const members = (cast || [])
-      .filter((member) => !activeIds || activeIds.includes(member.id))
-      .slice(0, MAX_ROSTER);
+    const everyone = (cast || []).filter((member) => member && member.id);
+    let members = activeIds
+      ? everyone.filter((member) => activeIds.includes(member.id))
+      : everyone.slice();
+
+    // 話している人が present に居ない台本でも、点灯する人を消さない
+    const speaker = activeSpeakerId
+      ? everyone.find((member) => member.id === activeSpeakerId) || null
+      : null;
+    if (speaker && !members.some((member) => member.id === speaker.id)) {
+      members = members.concat([speaker]);
+    }
+
     if (!members.length) {
       rosterEl.innerHTML = '';
       rosterEl.dataset.rosterKey = '';
@@ -905,46 +1248,46 @@
       return;
     }
 
-    // 同じメンバー・同じ属性名・同じ話者なら描き直さない（字幕のたびの再描画と読み上げを防ぐ）
-    // 属性名は枠ごとに変わるため、id だけでなく name もキーに入れる。
-    // 人数の表示は「いま席に居る人数」だけ（キャスティング上限は分母に出さない）。
-    const rosterKey =
-      members.map((member) => `${member.id}:${member.name}`).join(',') +
-      '|' +
-      String(activeSpeakerId || '') +
-      '|' +
-      (activeIds ? activeIds.join(',') : 'all');
-    if (rosterEl.dataset.rosterKey === rosterKey) return;
-    rosterEl.dataset.rosterKey = rosterKey;
-
-    // 席の組が変わった（人が入れ替わった）ときだけ、入店時と同じように
-    // フェード＋せり上がりで見せる。話者が変わるたびに動かすと落ち着かない。
-    const memberSignature = members.map((member) => member.id).join(',');
-    const groupChanged =
-      rosterEl.dataset.memberSignature !== undefined &&
-      rosterEl.dataset.memberSignature !== memberSignature;
-    rosterEl.dataset.memberSignature = memberSignature;
-    if (groupChanged) {
-      rosterSection.classList.remove('animate-dialogue-in');
-      void rosterSection.offsetWidth; // アニメーションを再生し直すためのリフロー
-      rosterSection.classList.add('animate-dialogue-in');
+    members = members.slice(0, MAX_ROSTER);
+    // 5 人目以降に話し手が居たら、末尾と入れ替えて必ず見せる
+    if (speaker && !members.some((member) => member.id === speaker.id)) {
+      members = members.slice(0, MAX_ROSTER - 1).concat([speaker]);
     }
 
-    rosterEl.innerHTML = members
-      .map((member) => {
-        const speaking = Boolean(activeSpeakerId) && member.id === activeSpeakerId;
-        const chipClass = speaking
-          ? 'border-primary bg-surface-container-high text-primary'
-          : 'border-outline-variant/40 bg-surface-container text-on-surface-variant';
-        const dotClass = speaking ? 'bg-primary animate-live-dot' : 'bg-outline-variant';
-        return `
-          <div class="flex items-center justify-center gap-1 min-w-0 px-gutter-xs py-gutter-xs rounded-sm border ${chipClass} transition-colors duration-state-change" title="${escapeHtml(member.name)}">
-            <span class="h-1.5 w-1.5 rounded-full shrink-0 ${dotClass}" aria-hidden="true"></span>
-            <span class="font-label text-label-sm min-w-0 text-center leading-snug break-words" data-design-text-token="label-sm">${escapeHtml(member.name)}</span>
+    // 同じ顔ぶれ・同じ属性名なら描き直さない（字幕のたびの再描画と読み上げを防ぐ）。
+    // 属性名は枠ごとに変わるため、id だけでなく name もキーに入れる。
+    // 人数の表示は「いま席に居る人数」だけ（キャスティング上限は分母に出さない）。
+    const rosterKey = members.map((member) => `${member.id}:${rosterName(member)}`).join(',');
+    if (rosterEl.dataset.rosterKey !== rosterKey) {
+      rosterEl.dataset.rosterKey = rosterKey;
+
+      // 席の組が変わった（人が入れ替わった）ときだけ、入店時と同じように
+      // フェード＋せり上がりで見せる。話者が変わるたびに動かすと落ち着かない。
+      const memberSignature = members.map((member) => member.id).join(',');
+      const groupChanged =
+        rosterEl.dataset.memberSignature !== undefined &&
+        rosterEl.dataset.memberSignature !== memberSignature;
+      rosterEl.dataset.memberSignature = memberSignature;
+      if (groupChanged) {
+        rosterSection.classList.remove('animate-dialogue-in');
+        void rosterSection.offsetWidth; // アニメーションを再生し直すためのリフロー
+        rosterSection.classList.add('animate-dialogue-in');
+      }
+
+      rosterEl.innerHTML = members
+        .map((member) => {
+          const name = rosterName(member);
+          return `
+          <div data-member-id="${escapeHtml(member.id)}" data-speaking="false" class="roster-chip flex items-center justify-center gap-1 min-w-0 px-gutter-xs py-gutter-xs rounded-sm border border-outline-variant/40 bg-surface-container text-on-surface-variant" title="${escapeHtml(name)}">
+            <span class="roster-dot h-1.5 w-1.5 rounded-full shrink-0" aria-hidden="true"></span>
+            <span class="font-label text-label-sm min-w-0 text-center leading-snug break-words" data-design-text-token="label-sm">${escapeHtml(name)}</span>
           </div>
         `;
-      })
-      .join('');
+        })
+        .join('');
+    }
+
+    paintRosterActive(activeSpeakerId);
 
     rosterSection.classList.remove('hidden');
     rosterSection.classList.add('flex');
@@ -1017,6 +1360,14 @@
     // 表示中のセリフを履歴へ（古い行ほど下へ積み、枠から溢れた行は下端で切る）
     pushHistory();
 
+    // デバッグモードのログ（どの行を・どの位置で出したか）
+    debugLog(
+      event.type === 'sfx' ? '効果音' : '字幕',
+      event.type === 'sfx'
+        ? `${event.sound || ''}｜${event.text || ''}`
+        : `${event.speaker || ''}｜${event.text || ''}`
+    );
+
     // 案件枠のPR表記（イベント単位 → 枠単位の順で解決）
     updatePrBanner(eventPrLabel(event));
 
@@ -1031,8 +1382,12 @@
     }
     const presentIds =
       event.presentIds && event.presentIds.length ? event.presentIds : state.presentIds;
+    // 字幕に出した名前を覚えておく（チップの表記を字幕に合わせる＝連動させる）
+    if (event.type === 'dialogue' && event.speakerId && event.speaker) {
+      state.speakerLabels[event.speakerId] = event.speaker;
+    }
     renderRoster(
-      currentPayload.cast,
+      rosterCast(currentPayload.cast),
       event.type === 'dialogue' ? event.speakerId : null,
       presentIds
     );
@@ -1186,6 +1541,7 @@
     // 音声が進んでいるなら、その位置を正とする（冒頭の待ち時間で生じたズレもここで吸収）
     const audioPosMs = now < state.holdUntil ? null : audioSchedulePosMs();
     if (audioPosMs !== null && Math.abs(audioPosMs - posMs) > AUDIO_DRIFT_TOLERANCE_MS) {
+      debugLog('同期', `音声に合わせ直し（${Math.round(audioPosMs / 1000)} 秒地点）`);
       posMs = audioPosMs;
       state.posMs = audioPosMs;
       state.posMarkAt = now;
@@ -1224,8 +1580,7 @@
     state.currentIndex = Math.min(state.currentIndex, events.length - 1);
 
     // meta の t は音声ファイル内の絶対秒。ここが字幕と音声をつなぐ基準になる
-    const offsetSec = Number(currentPayload && currentPayload.startOffsetSec);
-    state.audioBaseSec = Number.isFinite(offsetSec) && offsetSec > 0 ? offsetSec : 0;
+    state.audioBaseSec = dialogueOffsetSec(currentPayload);
 
     // sceneNote は「最初のセリフが来るまで」を上限に出す（音声より字幕を遅らせない）
     const firstDueMs = Math.max(0, state.baseMs[state.currentIndex] || 0);
@@ -1377,6 +1732,17 @@
     // の固定長なので、文字列比較がそのまま時刻順になる）。
     if (state.scheduleSlot && payload.slot && payload.slot < state.scheduleSlot) return;
 
+    debugLog(
+      '配信',
+      `slot=${payload.slot || '-'} offset=${dialogueOffsetSec(payload)}s lines=${payload.events ? payload.events.length : 0}` +
+        (debug && debug.subtitles === false ? ' 字幕=なし' : '')
+    );
+
+    // 枠が変わったら、覚えていた属性名を持ち越さない（別の枠の名前がチップに残り、
+    // 「シナリオと表記が連動していない」ように見える）。字幕と同じ名前は
+    // 次のセリフで覚え直すので、消しても点灯・表記は崩れない。
+    if (payload.slot !== state.scheduleSlot) state.speakerLabels = {};
+
     currentPayload = payload;
     renderEntranceNotice(payload);
 
@@ -1399,7 +1765,7 @@
     // 待機中の取り直しが重なった等）。字幕を先頭から出し直すと「終わり際に字幕が
     // ループする」ように見えるため、進行中の字幕はそのままにして音声だけ合わせ直す。
     if (state.scheduleSlot && payload.slot === state.scheduleSlot && state.events.length) {
-      audio.setDialogueSource(payload.audioUrl, payload.startOffsetSec || 0);
+      audio.setDialogueSource(payload.audioUrl, dialogueOffsetSec(payload));
       audio.resumeTracks(600);
       if (state.currentIndex < state.events.length) startTicker();
       confirmDialogueAudio(payload);
@@ -1416,9 +1782,9 @@
 
     // 疑似ライブ同期: 枠内の経過秒へシークして途中から再生する
     audio.setAmbienceSource(payload.ambienceUrl || null);
-    audio.setDialogueSource(payload.audioUrl, payload.startOffsetSec || 0);
+    audio.setDialogueSource(payload.audioUrl, dialogueOffsetSec(payload));
     updatePrBanner(payload.prLabel || null);
-    renderRoster(payload.cast, null, resetPresentIds(payload));
+    renderRoster(rosterCast(payload.cast), null, resetPresentIds(payload));
 
     if (!payload.events || !payload.events.length) {
       showPending();
@@ -1612,6 +1978,7 @@
 
     if (state.seated) {
       returnToEntrance();
+      debugLog('告知', `${payload && payload.status}｜席を立たされました（入店前画面へ）`);
       renderEntranceNotice(payload);
       showEntranceAlert(payload, 'interrupted');
       startEntranceWatch();
@@ -1635,7 +2002,7 @@
   function resumeAfterNotice(payload) {
     currentPayload = payload;
     stopStreamRefresh();
-    audio.setDialogueSource(payload.audioUrl, payload.startOffsetSec || 0);
+    audio.setDialogueSource(payload.audioUrl, dialogueOffsetSec(payload));
 
     const token = (state.dialogueProbe += 1);
     // 生成音声が無い（フォールバックのモック）ときは確かめるものが無い。
@@ -1684,6 +2051,8 @@
 
     hideEntranceAlert();
 
+    debugLog('入店', `status=${currentPayload && currentPayload.status} offset=${dialogueOffsetSec(currentPayload)}s`);
+
     // iOS 対策: タップと同時に全音源をアンロックする
     audio.unlock();
 
@@ -1717,7 +2086,7 @@
 
     updateMuteButton();
     renderRoster(
-      playable ? currentPayload.cast : [],
+      playable ? rosterCast(currentPayload.cast) : [],
       null,
       playable ? resetPresentIds(currentPayload) : resetPresentIds(null)
     );
@@ -1737,10 +2106,13 @@
       return;
     }
 
+    // 収録用の目標時間（`?debug=1&dur=15`）。着席から数え、達したら退店するか選べる
+    startDebugEndTimer();
+
     // 会話トラック（生成音声）を先に差し込むと 2.8 秒でそのままフェードインできる
     const primed = currentPayload;
     audio.setAmbienceSource(primed.ambienceUrl || null);
-    audio.setDialogueSource(primed.audioUrl, primed.startOffsetSec || 0);
+    audio.setDialogueSource(primed.audioUrl, dialogueOffsetSec(primed));
 
     // 途中入店では、開店待ち画面にいた時間のぶん枠が進んでいる。
     // 古い startOffsetSec のまま字幕を始めると、音声だけ前の位置のまま残るので、
@@ -1779,6 +2151,8 @@
     state.seated = false;
     state.suspended = false;
     stopSchedule();
+    // 収録用の目標時間は退席で止める（次の着席で張り直す）
+    stopDebugEndTimer();
     stopStreamRefresh();
     stopRecheck();
     stopNoticeCountdown();
@@ -1799,10 +2173,13 @@
     if (prBanner) prBanner.classList.add('hidden');
     if (elSeated) elSeated.classList.add('hidden');
     if (elEntrance) elEntrance.classList.remove('hidden');
+    // 収録モード（`space=1`）: 戻ったらまたスペースキーで入店できる
+    updateDebugSeatHint();
   }
 
   function leaveSeat() {
     returnToEntrance();
+    debugLog('退席', '入店前画面へ戻りました');
     // 自分で席を立ったときはアラートを消す（止められたわけではない）
     hideEntranceAlert();
     // 退席後に入店前画面へ戻ったとき、休止中なら告知を出したままにする
@@ -1928,20 +2305,50 @@
   updateMuteButton();
 
   // 入店と同時に音を出せるよう、現在枠の情報は先読みしておく
-  fetchCurrentStream()
+  const initialStream = fetchCurrentStream()
     .then((payload) => {
       currentPayload = payload;
       renderEntranceNotice(payload);
-      renderRoster(payload.cast, null, resetPresentIds(payload));
+      renderRoster(rosterCast(payload.cast), null, resetPresentIds(payload));
       audio.setAmbienceSource(payload.ambienceUrl || null);
-      audio.setDialogueSource(payload.audioUrl, payload.startOffsetSec || 0);
+      audio.setDialogueSource(payload.audioUrl, dialogueOffsetSec(payload));
+      return payload;
     })
     .catch(() => {
       currentPayload = MOCK_STREAM_PAYLOAD;
+      return currentPayload;
     });
+
+  // デバッグモードの `space=1`: 入店は自動では押さない。**スペースキー**で席に着く
+  // （録画の合図を自分で出したいとき用。枠の情報を読み終えてから受け付ける）。
+  // 押した瞬間はブラウザの「操作」なので、自動再生の制限にも引っかからない。
+  if (debug && debug.space) {
+    debugLog('入店', 'スペースキーで入店できます（自動では入りません）');
+    initialStream.then((payload) => {
+      const status = payload && payload.status ? payload.status : '';
+      if (NOTICE_STATUSES.includes(status)) {
+        debugLog('入店', `停止中・準備中です（status=${status}）。押すと理由を出します`);
+      }
+      debugSeatReady = true;
+      updateDebugSeatHint();
+    });
+    document.addEventListener('keydown', onDebugSeatKey);
+  }
 
   // 入店前画面でも「準備中／再開予定」が古くならないよう、5 分ごとに見直す
   startEntranceWatch();
+
+  // =========================================================
+  // 11. PWA（ホーム画面に置いてアプリのように開く）
+  // =========================================================
+  // Service Worker は `/js/` と `/img/` のキャッシュだけを担当する（public/sw.js）。
+  // 台本・音声・告知はキャッシュしないので、古い枠が流れることはない。
+  // 登録できなくても再生には影響しないため、失敗は握りつぶす。
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    });
+  }
 })();
 
 

@@ -233,6 +233,11 @@ function requestSafe(method, targetPath, options) {
   );
   check('トークンの値は返さない', !status.body.includes('server-token'), status.body);
   check('トークンの桁数も分からない（伏字は固定長）', !/eyJ|Bearer/.test(status.body), status.body);
+  check(
+    '起動先（プレイヤー）の URL も返す（デバッグタブの既定）',
+    typeof parsed.playerOrigin === 'string' && /^https?:\/\/[^/]+$/.test(parsed.playerOrigin),
+    parsed.playerOrigin
+  );
 }
 {
   // 設定ファイル由来（.dev.vars）と未設定のときの返し方
@@ -245,6 +250,7 @@ function requestSafe(method, targetPath, options) {
   });
   const devVarsStatus = await fetch(`http://127.0.0.1:${fromDevVars.port}/local/status`).then((res) => res.json());
   eq('.dev.vars から読んだことを返す', devVarsStatus.tokenSource, '.dev.vars');
+  eq('起動先は中継先（画面のデバッグタブの既定）', devVarsStatus.playerOrigin, 'http://127.0.0.1:9');
   check('.dev.vars の値も返さない', !JSON.stringify(devVarsStatus).includes('dev-token'));
   await fromDevVars.close();
 
@@ -390,6 +396,29 @@ function requestSafe(method, targetPath, options) {
   eq('中継先に届かなければ 502', response.status, 502);
   check('理由は upstream_unreachable', response.body.includes('upstream_unreachable'), response.body);
   await unreachable.close();
+}
+
+/* --- 4z. デバッグ（収録）のローカル実行は中継しない --- */
+{
+  upstreamSeen.length = 0;
+  const notAllowed = await request('GET', '/local/debug/scenario');
+  eq('デバッグの台本は GET を受けない', notAllowed.status, 405);
+  check('POST だけを受ける', String(notAllowed.headers.allow || '').includes('POST'), notAllowed.headers.allow);
+
+  const broken = await request('POST', '/local/debug/scenario', {
+    headers: { 'content-type': 'application/json' },
+    body: '{',
+  });
+  eq('壊れた JSON は 400', broken.status, 400);
+  check('理由は invalid_json', broken.body.includes('invalid_json'), broken.body);
+
+  const empty = await request('POST', '/local/debug/voice', {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text: '   ' }),
+  });
+  eq('空の台本は 400', empty.status, 400);
+  check('理由は missing_text', empty.body.includes('missing_text'), empty.body);
+  eq('デバッグの実行は中継先へ流さない', upstreamSeen.length, 0);
 }
 
 /* --- 5. 後片付け --- */

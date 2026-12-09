@@ -2388,17 +2388,178 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             )
 
 
+# base_prompt（新テンプレート）が持つプレースホルダ。埋めずに送ると、モデルには
+# `{cast_blocks}` という文字列だけが渡り、キャスト・直近の履歴・季節・尺が抜け落ちる。
+# 2026-12-08 のデバッグ出力（20 分枠）が前半の 4 人会話のあと **同じ話者の 103 行の
+# 独白**（帰り道・自宅・布団）になったのは、この未置換と「60 分前提の行数指示」が
+# 重なったため（`.tmp/debug/*/prompt.txt` に `{cast_blocks}` が残っていた）。
+TEMPLATE_PLACEHOLDERS: tuple[str, ...] = (
+    "cast_blocks",
+    "topic_seeds",
+    "evergreen_seeds",
+    "recent_slots",
+    "season_label",
+    "month",
+    "time_of_day_hint",
+    "duration_sec",
+)
+
+# テンプレート自身が書いている内容を、コード側で二重に足さないための目印。
+# 二重になると「店内のみ」と「退店後に場面を移す」のような矛盾した指示が並ぶ。
+TEMPLATE_DUPLICATE_MARKERS: dict[str, tuple[str, ...]] = {
+    "cast": ("speaker_id:",),
+    "plan": ("逆算",),
+    "topics": ("話題の種",),
+    "sfx": ("door_open",),
+    "timeline": ("タイムコード", "絶対秒"),
+    "contract": ('"sceneNote"',),
+}
+
+# {time_of_day_hint} に入れる一文（API の timeOfDay コード別）。
+TIME_OF_DAY_AIR: dict[str, str] = {
+    "morning": "一日の始まり、モーニング、通学・通勤前の静かな支度と眠気覚ましの空気",
+    "daytime": "ランチ後や午後のひと息、日差しや街の気配を感じる穏やかな昼下がり",
+    "evening": "帰り道の空の色、一日の区切り、夕食前のちょっとした寄り道",
+    "night": "静まり返った店内、一日の終わりの余韻、眠る前のぼんやりした思考",
+}
+TIME_OF_DAY_AIR_FALLBACK = "その時間帯らしい、落ち着いた店内の空気"
+
+
+def cast_prompt_lines(config: dict) -> list[str]:
+    """候補キャストを、base_prompt の `{cast_blocks}` に置く箇条書きにする。"""
+    lines = []
+    for member in config.get("cast") or []:
+        if not isinstance(member, dict) or not member.get("id"):
+            continue
+        lines.append(
+            "- speaker_id: {id} / 性別: {gender} / 年齢層: {age} / 属性の例: {attribute} / 人物像: {persona}".format(
+                id=member.get("id"),
+                gender=member.get("gender") or "",
+                age=member.get("ageGroup") or "",
+                attribute=member.get("attributeHint") or member.get("name") or "",
+                persona=member.get("persona") or "",
+            )
+        )
+    return lines
+
+
+def seed_list_text(value: object, fallback: str = "（指定なし）") -> str:
+    """D1 の話題の種（JSON 配列 or 箇条書き）を、プロンプトへ置ける形に整える。"""
+    raw = str(value or "").strip()
+    if not raw:
+        return fallback
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        parsed = None
+    if isinstance(parsed, list):
+        items = [str(item).strip() for item in parsed if str(item).strip()]
+        if items:
+            return "\n".join(f"- {item}" for item in items)
+    return raw
+
+
+def recent_slots_text(recent: object, limit: int = 12) -> str:
+    """直近の枠（API が返す sceneNote）を、`{recent_slots}` 用の箇条書きにする。"""
+    rows = [
+        (str(item.get("slot") or ""), str(item.get("sceneNote") or "").strip())
+        for item in (recent or [])
+        if isinstance(item, dict) and str(item.get("sceneNote") or "").strip()
+    ]
+    if not rows:
+        return "（履歴なし。定番の書き出しと話題を避ける）"
+    return "\n".join(f"- {slot}: {scene}" for slot, scene in rows[:limit])
+
+
+def template_mode_prompt(prompt: str) -> bool:
+    """新テンプレート（`{cast_blocks}` などを持つ base_prompt）かどうか。"""
+    return any(f"{{{key}}}" in prompt for key in TEMPLATE_PLACEHOLDERS)
+
+
+def fill_template_placeholders(
+    prompt: str,
+    config: dict,
+    cast_lines: list[str],
+    topics: str,
+    season: dict,
+    span_sec: float,
+) -> str:
+    """新テンプレートのプレースホルダを埋める（埋め残しは `[WARN]` で知らせる）。"""
+    season = season if isinstance(season, dict) else {}
+    of_day = str(config.get("timeOfDay") or "").strip().lower()
+    table = {
+        "{cast_blocks}": "\n".join(cast_lines) or "（候補キャストの指定なし）",
+        "{topic_seeds}": seed_list_text(topics),
+        "{evergreen_seeds}": ", ".join(EVERGREEN_TOPICS),
+        "{recent_slots}": recent_slots_text(config.get("recent")),
+        "{season_label}": str(season.get("label") or ""),
+        "{month}": str(season.get("month") or ""),
+        "{time_of_day_hint}": TIME_OF_DAY_AIR.get(of_day, TIME_OF_DAY_AIR_FALLBACK),
+        "{duration_sec}": str(int(round(float(span_sec)))),
+    }
+    out = prompt
+    for key, value in table.items():
+        out = out.replace(key, value)
+    return out
+
+
+def template_duplicates(prompt: str) -> set[str]:
+    """テンプレートが既に書いている項目（コード側の追記を省く）。"""
+    return {
+        name
+        for name, markers in TEMPLATE_DUPLICATE_MARKERS.items()
+        if any(marker in prompt for marker in markers)
+    }
+
+
+def align_span_numbers(prompt: str, span_sec: float) -> str:
+    """テンプレートに直書きされた 60 分前提の数字を、実際の尺に合わせる。
+
+    新テンプレートは「0〜3600 の絶対秒」「全体で 600 行前後」を本文に持つため、
+    15〜20 分のデバッグ枠でも 60 分ぶんの物量を要求してしまう。モデルは尺を
+    埋めようとして 1 人の独白へ流れるので、**行数の目標は尺から逆算**する。
+    """
+    span = float(span_sec or 0.0)
+    span_int = int(round(span))
+    if span_int <= 0 or span_int == 3600:
+        return prompt
+    low, high = density_target(span)
+    out = prompt.replace("0〜3600 の絶対秒", f"0〜{span_int} の絶対秒")
+    out = out.replace("（0〜3600）", f"（0〜{span_int}）")
+    out = out.replace("0〜3600 目安", f"0〜{span_int} 目安")
+    out = out.replace('"durationSec": 3600', f'"durationSec": {span_int}')
+    out = out.replace(
+        "全体で600行前後（600〜679行）を目標に",
+        f"全体で{low}行前後（{low}〜{high}行）を目標に",
+    )
+    return out
+
+
+def unresolved_placeholders(prompt: str) -> list[str]:
+    """置換されずに残ったプレースホルダ（送る前に気づくための検出）。"""
+    return sorted(set(re.findall(r"\{[a-z_]+\}", prompt or "")))
+
+
 def build_prompt(
-    config: dict, include_timeline: bool = True, duration: float | None = None
+    config: dict,
+    include_timeline: bool = True,
+    duration: float | None = None,
+    base: str | None = None,
 ) -> str:
     """basePrompt のプレースホルダを差し込み、キャストと出力契約を足す。
 
     `include_timeline=False` は分割生成（`episode_plan`）のとき。範囲ごとの
     `t` の指示は `generate_raw_meta` が範囲を渡して足すので、枠全体の指示は入れない。
     `duration` は `--max-seconds` で短く作るときに、枠の長さの指示を合わせるため。
+
+    `base` は D1 の base_prompt の代わりに使う本文（`--prompt` / `--prompt-file` の
+    直置きプロンプト）。プレースホルダの差し込みと尺に合わせた数字の書き換えは
+    D1 の文面と同じように行う（デバッグの台本生成から使う）。
     """
     prompt_config = config.get("config") or {}
-    base = (prompt_config.get("basePrompt") or "").strip()
+    # `base` を渡されたときは D1 を使わない（直置き）。空なら従来どおり D1 を読む。
+    custom_base = base is not None
+    base = (base if custom_base else prompt_config.get("basePrompt") or "").strip()
     if not base:
         raise GenerateError("missing_config", "base_prompt が D1 にありません")
 
@@ -2419,16 +2580,7 @@ def build_prompt(
     )
 
     cast = [m for m in (config.get("cast") or []) if isinstance(m, dict) and m.get("id")]
-    cast_lines = [
-        "- speaker_id: {id} / 性別: {gender} / 年齢層: {age} / 属性の例: {attribute} / 人物像: {persona}".format(
-            id=member.get("id"),
-            gender=member.get("gender") or "",
-            age=member.get("ageGroup") or "",
-            attribute=member.get("attributeHint") or member.get("name") or "",
-            persona=member.get("persona") or "",
-        )
-        for member in cast
-    ]
+    cast_lines = cast_prompt_lines(config)
     cast_ids = ", ".join(str(member.get("id")) for member in cast)
 
     style = (prompt_config.get("styleRules") or "").strip()
@@ -2447,7 +2599,19 @@ def build_prompt(
     span_sec = duration if duration else to_float(config.get("durationSec"), 3600.0)
     phone_slot = is_phone_slot(config)
 
-    if cast_lines:
+    # base_prompt が新テンプレート（`{cast_blocks}` などを持つ）なら、ここで埋める。
+    # 埋めないまま送るとモデルには `{cast_blocks}` の文字列だけが渡り、キャスト・
+    # 直近の履歴・季節・尺が抜け落ちる（2026-12-08 の 20 分デバッグが 1 人の独白に
+    # なった原因）。埋めたうえで、テンプレートが既に書いている項目は二重に足さない。
+    template_dup: set[str] = set()
+    if template_mode_prompt(prompt):
+        prompt = fill_template_placeholders(
+            prompt, config, cast_lines, topics, season, span_sec
+        )
+        sections[0] = prompt
+        template_dup = template_duplicates(prompt)
+
+    if cast_lines and "cast" not in template_dup:
         sections.append(
             "【登場人物】\n"
             f"cast は次の {len(cast)} 人の候補。全員を必ず登場させなくてよい。"
@@ -2463,29 +2627,32 @@ def build_prompt(
         )
     if style:
         sections.append(f"【文体ルール】\n{style}")
-    sections.append(plan_hint(span_sec, phone_slot))
+    if "plan" not in template_dup:
+        sections.append(plan_hint(span_sec, phone_slot))
     sections.append(relationship_hint(len(cast), phone_slot))
     sections.append(eavesdrop_hint())
     sections.append(rhythm_hint())
     sections.append(language_hint())
     # 地の文・店の外・作業開始・退店の動かし方（試聴レビュー 2026-12-07）。
     sections.append(staging_hint(phone_slot))
-    if topics:
+    if topics and "topics" not in template_dup:
         sections.append(f"【話題の種（この中から 4〜6 個まで・全部使わない）】\n{topics}")
     # 季節の種だけに寄らないよう、時期を問わない話題を同じ重みで置く。
-    sections.append(
-        evergreen_hint(
-            str(config.get("timeOfDay") or ""),
-            str(config.get("slot") or ""),
+    # テンプレート側に【季節感・過去枠との差別化・話題の種】があるときは重ねない。
+    if "topics" not in template_dup:
+        sections.append(
+            evergreen_hint(
+                str(config.get("timeOfDay") or ""),
+                str(config.get("slot") or ""),
+            )
         )
-    )
-    # 季節感（月・行事）。話題の種と並べて早い段階で効かせる。
-    season_block = season_hint(season)
-    if season_block:
-        sections.append(season_block)
-    # 直近の枠（API が返す sceneNote）と重ならないようにする（話題の使い回し対策）。
-    recent = config.get("recent")
-    sections.append(rotation_hint(recent if isinstance(recent, list) else []))
+        # 季節感（月・行事）。話題の種と並べて早い段階で効かせる。
+        season_block = season_hint(season)
+        if season_block:
+            sections.append(season_block)
+        # 直近の枠（API が返す sceneNote）と重ならないようにする（話題の使い回し対策）。
+        recent = config.get("recent")
+        sections.append(rotation_hint(recent if isinstance(recent, list) else []))
     # 枠プラン（slot_plans）による差し込み。台本指定があればお題より優先する。
     if script_text:
         sections.append(
@@ -2505,20 +2672,58 @@ def build_prompt(
     if ng_words:
         sections.append(f"【禁止（セリフ・sceneNote に含めない）】\n{ng_words}")
     # 効果音のルールはキー一覧の直前に置く（どの音を・どこに・鳴ったら何をする）。
-    sections.append(sfx_hint(phone_slot, span_sec))
-    if sound_keys:
-        sections.append(f"【効果音キー（se[].sound はこの中からのみ）】\n{', '.join(sound_keys)}")
-    if example:
+    # テンプレート側に【日本語と効果音】＋キー一覧があるときは重ねない。
+    if "sfx" not in template_dup:
+        sections.append(sfx_hint(phone_slot, span_sec))
+        if sound_keys:
+            sections.append(
+                f"【効果音キー（se[].sound はこの中からのみ）】\n{', '.join(sound_keys)}"
+            )
+    if example and "contract" not in template_dup:
         sections.append(
             "【出力する JSON の形（このキー構成を厳守）】\n"
             + json.dumps(example, ensure_ascii=False, indent=2)
         )
     if notes:
         sections.append("【注意】\n" + "\n".join(f"- {note}" for note in notes))
-    if include_timeline:
+    if include_timeline and "timeline" not in template_dup:
         sections.append(timeline_hint(span_sec))
-    sections.append(SYSTEM_HINTS)
-    return "\n\n".join(sections)
+    # 直置きの本文は出力契約まで持ち込む前提。既に書いてあるなら重ねない
+    # （D1 のテンプレートは従来どおり足す＝版ずれで契約が抜けていても生成を止めない）。
+    if not (custom_base and "コードフェンスを付けない" in prompt):
+        sections.append(SYSTEM_HINTS)
+    joined = align_span_numbers("\n\n".join(sections), span_sec)
+    leftover = unresolved_placeholders(joined)
+    if leftover:
+        print(
+            "[WARN] base_prompt のプレースホルダが未置換です: "
+            f"{', '.join(leftover)}"
+            "（D1 のテンプレートとコードの版ずれ。モデルには記号だけが渡ります）"
+        )
+    return joined
+
+
+def prompt_override_text(args: argparse.Namespace) -> str:
+    """`--prompt` / `--prompt-file` の直置きプロンプトを読む（無ければ ''）。
+
+    D1 の base_prompt を使わず、貼り付けた本文だけで台本を作るとき用
+    （デバッグの台本をコンソールから作るときも、この 2 つで渡す）。
+    プレースホルダ（`{cast_blocks}` など）の差し込みは `build_prompt()` が行うので、
+    ここでは読み取りだけを行う。
+    """
+    inline = str(getattr(args, "prompt", "") or "").strip()
+    if inline:
+        return inline
+    path = str(getattr(args, "prompt_file", "") or "").strip()
+    if not path:
+        return ""
+    try:
+        text = Path(path).read_text(encoding="utf-8").strip()
+    except OSError as err:
+        raise GenerateError("prompt_missing", f"プロンプトを読めません: {path}（{err}）") from None
+    if not text:
+        raise GenerateError("prompt_missing", f"プロンプトが空です: {path}")
+    return text
 
 
 def call_gemini(prompt: str, model: str, api_key: str, retries: int = 3) -> dict:
@@ -5218,6 +5423,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--voicevox-url", help="VOICEVOX ENGINE の URL（既定: VOICEVOX_ENGINE_URL）")
     parser.add_argument("--model", help="Gemini モデル（既定: GEMINI_MODEL）")
+    parser.add_argument(
+        "--prompt",
+        help="プロンプトを直置きする（D1 の base_prompt を使わない。`{…}` は差し込む）",
+    )
+    parser.add_argument(
+        "--prompt-file", help="直置きするプロンプトをこのファイルから読む（ローカル検証用）"
+    )
+    parser.add_argument(
+        "--prompt-timeline",
+        action="store_true",
+        help="直置きのプロンプトにも行数・タイムコードの指示を足す（既定は足さない）",
+    )
     parser.add_argument("--local-r2", action="store_true", help="wrangler r2 object put --local")
     parser.add_argument("--skip-upload", action="store_true", help="R2 への MP3 配置を行わない")
     parser.add_argument("--no-complete", action="store_true", help="/internal/complete-slot を呼ばない")
@@ -5285,11 +5502,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def resolve_meta(
-    args: argparse.Namespace, config: dict, work: Path, extra_hint: str = ""
-) -> tuple[dict, str]:
+    args: argparse.Namespace,
+    config: dict,
+    work: Path,
+    extra_hint: str = "",
+    api_key: str | None = None,
+) -> tuple[dict, str, tuple[float, float] | None]:
     """meta を用意して検証する（Gemini 生成 or --from-meta）。
 
     `extra_hint` は TTS 後の検査（--retake-on-audio）から渡す作り直しの指示。
+    `api_key` を渡すと `GEMINI_API_KEY` の代わりにそれを使う（デバッグの台本生成が
+    `.env` の開発用キーで走らせるため）。戻り値の 3 つ目は「お題を持つ範囲」
+    `(start, end)`（お題の無い枠・`--from-meta` は None）。
     """
     meta_path = work / "meta.json"
     prompt_config = config.get("config") or {}
@@ -5319,9 +5543,9 @@ def resolve_meta(
 
     if args.from_meta:
         meta = normalize_meta(load_meta_file(Path(args.from_meta)), config, args.max_seconds)
-        return write_and_validate(meta), "manual"
+        return write_and_validate(meta), "manual", None
 
-    api_key = require_env("GEMINI_API_KEY")
+    api_key = api_key or require_env("GEMINI_API_KEY")
     requested = args.model or env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
     # self-check（同じジョブの前ステップ）が 429 PerDay を検出したモデルは、
     # 生成でも同じ 429 を踏み直さないよう最初から候補から外す。
@@ -5360,7 +5584,31 @@ def resolve_meta(
             str(config.get("slot") or args.slot or ""),
             getattr(args, "short_episodes", None),
         )
-    prompt = build_prompt(config, include_timeline=len(episode_list) <= 1, duration=duration)
+    # お題（slot_plans.kind='theme'）を持つ枠は、その範囲を戻り値で返す（お題を
+    # 分割しないので枠全体。台本を直置きした枠・お題なしの枠は None）。
+    plan_config = prompt_config
+    theme = str(plan_config.get("theme") or "").strip()
+    script_text = str(plan_config.get("scriptText") or "").strip()
+    topic_window: tuple[float, float] | None = None
+    if theme and not script_text:
+        topic_window = (0.0, float(duration))
+    # 直置きプロンプト（`--prompt` / `--prompt-file`）があれば、D1 の base_prompt は使わない。
+    # 貼った本文が出力契約を持つ前提なので、行数・秒数の補足は既定で足さない
+    # （`--prompt-timeline` を付けたときだけ足す）。
+    base_override = prompt_override_text(args)
+    if base_override:
+        print(f"[INFO] prompt=直置き（{len(base_override)} 文字・D1 の base_prompt は使わない）")
+        include_timeline = len(episode_list) <= 1 and bool(
+            getattr(args, "prompt_timeline", False)
+        )
+    else:
+        include_timeline = len(episode_list) <= 1
+    prompt = build_prompt(
+        config,
+        include_timeline=include_timeline,
+        duration=duration,
+        base=base_override or None,
+    )
     if len(episode_list) > 1:
         short_total = sum(
             1 for segment in episode_list if len(segment) > 2 and segment[2] == "short"
@@ -5441,7 +5689,7 @@ def resolve_meta(
         if is_better_candidate(best_valid, count, est_coverage):
             best_valid = (meta, count, est_coverage)
         if is_meta_dense(count, est_coverage, min_lines):
-            return meta, generated_source
+            return meta, generated_source, topic_window
         print(
             f"[WARN] 会話量が不足しています lines={count}/{min_lines}"
             f" est_coverage={est_coverage * 100:.1f}% < {COVERAGE_MIN_RATIO * 100:.0f}%"
@@ -5457,8 +5705,10 @@ def resolve_meta(
             "- 増やすのは新しい行（小さな出来事を挟む・別の話題へ移る・相手に問いかける）。"
             "同じ台詞や別れの挨拶を言い直して行数を増やさない。\n"
             "- 会話の往復（相手の返事）を必ず入れ、t は最初から最後まで均等に置く。\n"
+            "- 増やすのは新しい行であって、1 人だけの独白へ切り替えない"
+            "（店内の会話のまま。帰り道・自宅・就寝の情景は書かない）。\n"
             "- 行数を増やすときも契約は変えない: cast の speaker_id と attributes は固定、"
-            "t は 0〜3600 秒、se はプロンプトにある有効なキーだけを使う。"
+            f"t は 0〜{int(round(duration))} 秒、se はプロンプトにある有効なキーだけを使う。"
         )
         if attempt < attempts:
             time.sleep(3 * attempt)
@@ -5471,7 +5721,7 @@ def resolve_meta(
             f"[WARN] 会話量が不足したまま採用します lines={count}"
             f" est_coverage={est_coverage * 100:.1f}%"
         )
-        return meta, generated_source
+        return meta, generated_source, topic_window
     raise last_error or GenerateError("gemini_failed")
 
 
@@ -5759,7 +6009,7 @@ def main(argv: list[str] | None = None) -> int:
                 f" budget={budget_left:.0f}s"
             )
 
-        meta, source = resolve_meta(args, config, work)
+        meta, source, _topic_window = resolve_meta(args, config, work)
         # 無料枠の使用量を 1 行残す（どのモデルに何回・何トークン使ったかを CI から確認できる）
         log_gemini_usage("script")
         # 行数が目安の半分未満（ほぼ無音）なら、通知だけでなく Actions のログにも残す
@@ -5836,7 +6086,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"[WARN] slot={slot} stage=retake reason=coverage"
                 f" coverage={audit['coverage'] * 100:.1f}% → 台本を作り直します"
             )
-            meta, source = resolve_meta(
+            meta, source, _topic_window = resolve_meta(
                 args, config, work, extra_hint=coverage_hint(audit, min_lines, duration_span)
             )
             write_meta_copies(meta)

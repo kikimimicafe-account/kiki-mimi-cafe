@@ -309,6 +309,24 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
 `scripts/generate.py` は D1 の `base_prompt` に加えて、毎回次のブロックを足します
 （D1 を触らずにリポジトリで版管理する＝差分が見える）。
 
+### `base_prompt` の新旧（プレースホルダ）と版ずれ
+
+D1 の `base_prompt` は 2 世代あり、コード側の扱いが変わります。
+
+| 世代 | 目印 | コード側の扱い |
+| --- | --- | --- |
+| 旧（現行 D1・1858 字） | `{slot_time}` `{time_of_day}` `{next_is_sponsor}` だけ | 置換＋下のブロックを全部足す |
+| 新（`seed/update_base_prompt.sql`） | `{cast_blocks}` `{topic_seeds}` `{evergreen_seeds}` `{recent_slots}` `{season_label}` `{month}` `{time_of_day_hint}` `{duration_sec}` | 置換したうえで、テンプレートが既に書いている項目（キャスト／逆算／話題の種／効果音／タイムコード／JSON 契約）は**二重に足さない** |
+
+- 置換されずに残った `{...}` があれば `[WARN] base_prompt のプレースホルダが未置換です` を出します。
+  2026-12-08 のデバッグ出力は、テンプレートの `{cast_blocks}` が**そのままモデルへ渡り**
+  （キャスト・直近の履歴・季節・尺が空欄）、前半の 4 人会話のあと**同じ話者の 103 行の独白**
+  （帰り道・自宅・布団）で 20 分を埋めていました。
+- テンプレートに直書きされた「0〜3600 の絶対秒」「全体で600行前後（600〜679行）」は
+  `align_span_numbers()` が**実際の尺**へ直します（15〜20 分のデバッグ枠に 60 分ぶんの物量を
+  要求すると、会話が尽きた後半を独白や情景の呟きで埋めてしまいます）。
+- 反映の順番は `seed/update_base_prompt.sql` の冒頭と同じ（D1 の更新とコードのデプロイを同じ時間帯に）。
+
 - **【この枠の設計】** 台詞より先に「関係・きっかけ・山場・退場」を決めさせる（逆算構成）。
   時間配分は 0〜8% 入店 / 8〜75% 本題 / 75〜92% 余韻 / 92〜100% 退場。
 - **【関係と「今日話す理由」】** 関係と呼び方を固定し、二人のあいだに温度差を 1 つ作る。
@@ -1444,6 +1462,98 @@ npm run check:deploy           # 配信後の確認（--token "$INTERNAL_TOKEN" 
 3. 余裕があれば Access のポリシーを外す（`*.pages.dev` は noindex のままなので直接アクセスは残る点に注意）
 
 > `INTERNAL_TOKEN` は Pages の Secret と GitHub Secrets に**同じ値**を入れます。未設定の場合 `/internal/*` はすべて拒否（fail-closed）され、生成バッチが台本を保存できません。
+
+## デバッグ（収録）— 条件を決めて開く・台本を差し替える
+
+本番の枠（D1 の台帳・`audio/{slot}.mp3`）に**触らずに**、条件を決めた画面で試すための入口です。
+画面は URL の `?debug=1` だけで切り替わるので、通常の来店者には何も配られません
+（環境変数もデプロイも要らない「デバッグモード」）。運用コンソール
+（`npm run admin:local` → `tools/admin/admin.html`）の「デバッグ」タブが URL を
+組み立てるので、手で書く必要はありません（同じ形を手で開いても動きます）。
+
+```
+/?debug=1&seek=120&voice=80&voiceOn=1&ambience=30&ambienceOn=1
+  &subtitles=1&space=1&mute=0&log=1
+  &members=2&dur=15&exit=1&footer=0&track=dbg_1a2b3c4d5e6f
+```
+
+- URL を読むのは `public/js/debug-options.js`。`debug` が無い（`0`）ときは今までどおりの画面。
+  読めない値は既定へ倒し、範囲も丸める（seek 0〜3600 秒 / 音量 0〜100 / dur 0〜60 分）。
+- デバッグ中は `app.js` が**端末の設定（localStorage）を読まない・書かない**ので、
+  お客さんの音量・字幕の設定を汚しません。
+- 収録向けの `space=1` は「入店を自動で押さない・スペースキーで席へ着く」（旧 `autoseat=1`）。
+  `members=all|1〜4|random` は隣のテーブルの人数、`dur` + `exit=1` は目標時間で退店、
+  `footer=0` はフッターを簡易表示にします。
+
+### デバッグの台本（シナリオ）に差し替える（本番とは別系統）
+
+`track=dbg_…` を付けると、本番の枠ではなく**デバッグの台本**（コンソールで作ったもの）を読みます。
+取得先は `/api/current` ではなく `/api/debug-track?id=dbg_…` で、置き場所も別です。
+
+| 何 | どこ | 消えるまで |
+| --- | --- | --- |
+| 台本 JSON | R2 `debug/{id}/track.json` | 1 日（ライフサイクル `debug/`） |
+| ボイスオーバー | R2 `debug/{id}/voice.mp3` | 1 日（同上） |
+
+- `functions/internal/debug-track.ts`（`/internal/debug-track`）が置き、`functions/api/debug-track.ts` が返します。
+  **どちらも D1 を読みません**（本番の `broadcast_logs` を汚さない＝何度でも試せる）。
+- 字幕イベントの組み立ては本番と同じ `functions/_lib/events.ts`（`buildPublicEvents`）を通します。
+- 台本の設定（尺・人数・お題）は `/internal/next-slot-config` に `dryRun: true` を付けて読みます
+  （`attempts` を書かないので枠を消費しない）。デバッグの尺は 1〜20 分・人数は 1〜4 人。
+- プレイヤーは `track` のとき本番へ**落としません**（`debugTrackFailurePayload`）。
+  台本が消えていれば「本番の枠」ではなく失敗として扱い、原因が分かる文言を出します。
+
+CLI でも同じことができます（`scripts/debug_track.py`）。
+
+```bash
+python scripts/debug_track.py scenario --minutes 15 --members 2   # 台本を作る
+#   → .tmp/debug/<日時>/scenario.txt（手で直してよい）
+python scripts/debug_track.py voice --text-file .tmp/debug/<日時>/scenario.txt
+#   → 声を作って公開し、開く URL（?debug=1&track=dbg_…）を返す
+```
+
+台本テキストの形（`scenario` の出力＝`voice` の入力）:
+
+```
+# kikimimi-debug-scenario v1
+label: 収録テスト A
+duration: 900
+scene: 夕方の窓際で、店員と常連が今日のことを話しています
+cast: young_man=店員, schoolgirl=女子高生
+---
+[12.5] young_man: ……ここ、静かでいいですね。
+[16.0] schoolgirl: そうですね。今日は人が少ないですし。
+[30.2] se: cup_put カップを置く音
+```
+
+### 直置きのプロンプト（D1 を触らずに台本を試す）
+
+`--prompt`（本文を直接）/ `--prompt-file`（ファイルから）を付けると、D1 の `base_prompt` を
+**使わずに**その本文だけで台本を作ります（コンソールの「直置き」欄も同じ経路で
+`--prompt-file` を渡します）。`{cast_blocks}` `{topic_seeds}` `{slot_time}` などの
+プレースホルダは D1 の文面と同じように差し込まれ、尺に合わせた数字の書き換えも効きます。
+
+- 貼った本文が出力契約（JSON の形）を持つ前提なので、行数・タイムコードの指示は
+  既定で足しません。足したいときは `--prompt-timeline`。
+- 台本の生成は必ず **`.env` の開発用キー**で走ります: `GEMINI_API_KEY_DEV`（無ければ
+  `GEMINI_API_KEY`）、モデルは `GEMINI_MODEL_DEV`（無ければ `GEMINI_MODEL`）。
+  本番の GitHub Secret とは別のキーにしておくと、試行錯誤で本番の日次枠を削りません。
+
+### 接続先の差し替え（`DEBUG_SITE_BASE_URL`）
+
+台本を置く先は既定で `SITE_BASE_URL`（本番）です。本番の配信が古くて `dryRun` に
+未対応のときは、`DEBUG_SITE_BASE_URL` で接続先を差し替えられます（`--site-base-url` が最優先）。
+
+```bash
+npx wrangler pages dev          # ローカルの Functions を起動
+DEBUG_SITE_BASE_URL=http://127.0.0.1:8788 python scripts/debug_track.py scenario --minutes 15
+```
+
+画面は失敗したときに「配信を最新にする」と「ローカル dev へ向ける」の両方を案内します
+（`dry_run_unsupported`）。Python の出力は UTF-8（`PYTHONIOENCODING=utf-8`）で受けます。
+
+セルフテストは `npm run check:debug`（画面・配信・README）、`npm run check:debug:api`
+（台本 API の返し方）、`npm run check:debug:track`（台本テキストの往復・直置き・キーの優先順位）。
 
 ## 設計方針（公開リポジトリの前提）
 

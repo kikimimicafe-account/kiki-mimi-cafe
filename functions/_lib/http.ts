@@ -54,5 +54,6 @@ export async function parseJsonBody<T>(request: Request): Promise<T | null> {
 export function isSafeStorageKey(key: string): boolean {
   if (!key || key.length > 256) return false;
   if (key.includes('..') || key.startsWith('/') || key.includes('//')) return false;
-  return /^(audio|meta|logs|sponsors)\/[A-Za-z0-9._\/:-]+$/.test(key);
+  // debug/ はデバッグ（収録）用の台本とボイスオーバー（本番の枠とは別系統）
+  return /^(audio|meta|logs|sponsors|debug)\/[A-Za-z0-9._\/:-]+$/.test(key);
 }
