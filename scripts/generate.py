@@ -1330,7 +1330,7 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
         "- 会話はずっと続いているように置く。数分の無言を作らない"
         "（長い無言は「放送が止まった」ように聞こえる）。",
         f"- 行数は必ず {low} 行以上・{high} 行まで（{low} 行を下回ると無音が増え、"
-        f"{high} 行を超えると{LINE_INTERVAL_MIN_SEC:.0f} 秒より密になる）。"
+        f"{high} 行を超えると {LINE_INTERVAL_MIN_SEC:.0f} 秒より密になる）。"
         f"{span / max(low, 1):.1f} 秒に 1 行が目安。",
         f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字（平均 {LINE_CHARS_TYPICAL} 文字・発話 3〜6 秒）。"
         f"セリフ同士の間隔は {LINE_INTERVAL_MIN_SEC:.0f}〜{LINE_INTERVAL_MAX_SEC:.0f} 秒前後"
