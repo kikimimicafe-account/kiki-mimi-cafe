@@ -50,7 +50,8 @@ jobs:
     runs-on: ubuntu-latest
     # 2026-12-07 に行数を 600〜679 行/時へ増やした（声と声の間を平均 3 秒にするため）。
     # TTS は約 1.2 倍になり、速さの自動調整で TTS をやり直すと 2 倍近くかかるため 60 分。
-    timeout-minutes: 60
+    # 2026-12-10 に 180〜300 行/時（行間 12〜20 秒）へ増やしたため 75 分へ広げた。
+    timeout-minutes: 75
 
     # VOICEVOX ENGINE（CPU）。ジョブ内 localhost:50021 で待ち受ける。
     services:
@@ -226,7 +227,7 @@ jobs:
           # チェックは AI を使わない（機械で直せる型だけ直す。Gemini は生成だけ）。
           # 廃止した値（suspect / full）が残っていても rules で続行し、警告を 1 回出す。
           PROOFREAD_MODE: ${{ vars.PROOFREAD_MODE }}
-          # 応答が返らないときの待ち時間と、生成フェーズ全体の予算（未設定なら既定 300 / 1200 秒）
+          # 応答が返らないときの待ち時間と、生成フェーズ全体の予算（未設定なら既定 300 / 1500 秒）
           GEMINI_TIMEOUT_SEC: ${{ vars.GEMINI_TIMEOUT_SEC }}
           GEMINI_BUDGET_SEC: ${{ vars.GEMINI_BUDGET_SEC }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

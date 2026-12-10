@@ -130,12 +130,12 @@ def main() -> int:
 
     # 15 分あたりの下限（60 分枠の 1/4 が「ほぼ無音」にならない）
     low, high = generate.density_target(900)
-    check("chunk floor", low, 36)
-    check("chunk ceiling", high, 60)
+    check("chunk floor", low, 45)
+    check("chunk ceiling", high, 75)
 
-    # 詰まりすぎ（出力トークンの浪費）の判定: 60 分枠の目安は 144〜240 行
-    check("dense ok at ceiling", generate.is_script_too_dense(240, 3600), False)
-    check("dense over ceiling", generate.is_script_too_dense(301, 3600), True)
+    # 詰まりすぎ（出力トークンの浪費）の判定: 60 分枠の目安は 180〜300 行
+    check("dense ok at ceiling", generate.is_script_too_dense(300, 3600), False)
+    check("dense over ceiling", generate.is_script_too_dense(376, 3600), True)
     check("dense 616 lines", generate.is_script_too_dense(616, 3600), True)
     check("dense unknown count", generate.is_script_too_dense(None, 3600), False)
     check("dense zero duration", generate.is_script_too_dense(616, 0), False)
@@ -605,10 +605,11 @@ def main() -> int:
     ):
         check(f"quota_kind → {expected}", generate.quota_kind(detail), expected)
 
-    # 「ほぼ無音の枠」の判定（60 分枠の目安は 144 行、しきい値は 72 行）
+    # 「ほぼ無音の枠」の判定（60 分枠の目安は 180 行、しきい値は 90 行）
     check("thin 28 lines", generate.is_thin_script(28, 3600), True)
     check("thin 60 lines", generate.is_thin_script(60, 3600), True)
-    check("thin 72 lines", generate.is_thin_script(72, 3600), False)
+    check("thin 89 lines", generate.is_thin_script(89, 3600), True)
+    check("thin 90 lines", generate.is_thin_script(90, 3600), False)
     check("thin 117 lines", generate.is_thin_script(117, 3600), False)
     check("thin 600 lines", generate.is_thin_script(600, 3600), False)
     check("thin unknown count", generate.is_thin_script(None, 3600), False)

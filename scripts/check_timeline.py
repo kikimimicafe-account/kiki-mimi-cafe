@@ -147,10 +147,10 @@ def main() -> int:
     check("効果音も件数に数える", moved, 1)
     check("セリフは動かさない", out_lines[0]["t"], 0.0)
 
-    # 6. 行数密度（「平均して何秒に 1 行か」から逆算。プロンプトの 15〜25 秒間隔）
-    #    1 行 18〜38 文字＝発話 3〜6 秒＋平均 16 秒の無言 ≒ 20 秒/行。
-    check("密度（60 分）は 144〜240 行", density_target(3600.0), (144, 240))
-    check("密度（10 分）", density_target(600.0), (24, 40))
+    # 6. 行数密度（「平均して何秒に 1 行か」から逆算。プロンプトの 12〜20 秒間隔）
+    #    1 行 18〜38 文字＝発話 3〜6 秒＋平均 12 秒の無言 ≒ 16 秒/行。
+    check("密度（60 分）は 180〜300 行", density_target(3600.0), (180, 300))
+    check("密度（10 分）", density_target(600.0), (30, 50))
     check("密度の下限 < 上限", density_target(3600.0)[0] < density_target(3600.0)[1], True)
     check("秒/行の範囲", LINE_INTERVAL_MAX_SEC > LINE_INTERVAL_MIN_SEC, True)
     # 短い行（18 文字）でも無言を 10 秒以上残す。長い行は間が詰まるが、行数側で調整する。
@@ -160,7 +160,7 @@ def main() -> int:
         10.0 <= LINE_INTERVAL_MAX_SEC - short_speech <= 22.0,
         True,
     )
-    check("行間の目標は 16 秒（間隔 20 秒前後）", LINE_GAP_TARGET_SEC, 16.0)
+    check("行間の目標は 12 秒（間隔 16 秒前後）", LINE_GAP_TARGET_SEC, 12.0)
 
     # 7. 発話量の数え方（句読点・記号・空白は数えない）
     check("effective_chars", effective_chars("……ここ、静かでいいですね。"), 10)
@@ -239,12 +239,12 @@ def main() -> int:
     check("会話を途切れさせない指示", "会話はずっと続いているように置く" in hint, True)
     check("行間の無音の上限を秒数で指定", f"長くても {LONG_GAP_WARN_SEC:.0f} 秒まで" in hint, True)
     check(
-        "行数の下限（60 分 -> 144 行）",
+        "行数の下限（60 分 -> 180 行）",
         f"行数は必ず {density_target(3600.0)[0]} 行以上" in hint,
         True,
     )
     check("1 行の長さを指定", f"1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字" in hint, True)
-    check("行間の目標（平均 16 秒）", f"平均 {LINE_GAP_TARGET_SEC:.0f} 秒" in hint, True)
+    check("行間の目標（平均 12 秒）", f"平均 {LINE_GAP_TARGET_SEC:.0f} 秒" in hint, True)
     check("最後まで喋らせる", f"最後の行は {3600 - max(10, round(3600 * 0.02)):.0f}〜3600 秒に置く" in hint, True)
     check("「……」で間を作る回数に上限", "その範囲に 3 回まで" in hint, True)
     check("同じ台詞の言い直しを禁じる", "同じ台詞を言い直して尺を埋めない" in hint, True)
@@ -253,7 +253,7 @@ def main() -> int:
     check("範囲を絶対秒で指定", "t は 900〜1800 秒に置く" in part, True)
     check("範囲外は作らせない", "この範囲の外は作らない" in part, True)
     check(
-        "範囲ぶんの行数（15 分 -> 36 行）",
+        "範囲ぶんの行数（15 分 -> 45 行）",
         f"行数は必ず {density_target(900.0)[0]} 行以上" in part,
         True,
     )
@@ -402,7 +402,7 @@ def main() -> int:
     check("発話長の推定（「……」は無音 1.9 秒）", estimate_line_sec({"text": "……"}, voices), 1.9)
     check("発話長の推定（「……。」は無音 2.2 秒）", estimate_line_sec({"text": "……。"}, voices), 2.2)
 
-    # 13b. 20 秒ペース: 144 行（下限）・短い行（15 文字）を 1 時間へ並べたときの平均の間
+    # 13b. 16 秒ペース: 180 行（下限）・短い行（15 文字）を 1 時間へ並べたときの平均の間
     #      （間は行数だけで決まる。lay_out_timeline は枠の予算を役割の重みで配り切る）
     dense_count = density_target(3600.0)[0]
     dense = [
@@ -416,11 +416,11 @@ def main() -> int:
         for index in range(len(dense_laid) - 1)
     ]
     check(
-        "144 行の平均の間（18〜23 秒）",
-        18.0 <= sum(dense_gaps) / len(dense_gaps) <= 23.0,
+        "180 行の平均の間（15〜20 秒）",
+        15.0 <= sum(dense_gaps) / len(dense_gaps) <= 20.0,
         True,
     )
-    check("144 行なら最後まで喋る", dense_laid[-1]["t"] > 3500.0, True)
+    check("180 行なら最後まで喋る", dense_laid[-1]["t"] > 3500.0, True)
 
     # 13c. 間は役割で配る（ゆっくりめの平均は保ち、全部同じ秒数にしない）
     #      実測 2026-12 の 4 枠は中央値 3.1〜4.1 秒・標準偏差 0.05〜0.21 秒で、
