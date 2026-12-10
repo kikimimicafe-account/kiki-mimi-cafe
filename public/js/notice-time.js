@@ -101,7 +101,7 @@
         label: payload.resumeLabel.trim(),
         atMs: slotStartMs(payload.resumeAt),
         confirmed: true,
-        note: 'このままお待ちください（自動で開店します）',
+        note: 'このままお待ちください（この画面は自動で更新されます）',
       };
     }
 
@@ -112,21 +112,26 @@
         label: `${jstDateTimeLabel(untilMs)}に再開を予定しています`,
         atMs: untilMs,
         confirmed: false,
-        note: '準備ができ次第、自動で開店します',
+        // 3 行目は出さない（「予定」で足りる。入店は本人が「席に着く」を押す）
+        note: '',
       };
     }
 
     // 3) 生成待ち（この枠の台本・音声がまだ無い）／枠休止（rest）→ 次の枠の頭
     const nextStartMs = slotStartMs(payload.nextSlot);
     if (nextStartMs > now) {
-      // 生成待ちは「準備ができ次第、自動で開店する」。生成がこの枠の途中で
-      // 終われば、次の枠の頭（＝告知する時刻）**より早く**開店する。
+      // 生成待ちは「準備ができ次第開店する」＝告知した時刻より**早く**開く。
       // 「次の配信予定」と書くと「その時刻ちょうどに開く」約束に見え、
       // 早く開いたときに告知と食い違う（2026-12 の継続観察）。
       // `live` でも音声がまだ無い枠（生成直後・R2 反映待ち）は同じ扱いにする。
       // 休止枠（rest）は予定どおり明けるので「次の配信予定」と書く。
       // 残り時間も同じ理由で出さない（「あと 1 時間」と出して 11 分で開いた、
       // 2026-12-08 07:00 の枠）。`atIsUpperBound` を見た画面側が伏せる。
+      //
+      // 補足（3 行目）は出さない。「までに」で足りるうえ、「自動で開店します」は
+      // **入店まで自動**だと読める（席に着くのは本人の操作で、音もタップ起点で
+      // しか鳴らせない）。開店したことは入店前画面のアラート
+      // 「開店しました → 下の「席に着く」からお入りください」で伝える。
       const opensEarly = payload.status === 'pending' || payload.status === 'live';
       const label = opensEarly
         ? `${jstSlotLabel(payload.nextSlot)}までに開店します`
@@ -135,7 +140,7 @@
         label,
         atMs: nextStartMs,
         confirmed: false,
-        note: '準備ができ次第、自動で開店します',
+        note: '',
         atIsUpperBound: opensEarly,
       };
     }

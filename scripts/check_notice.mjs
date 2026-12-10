@@ -91,10 +91,20 @@ eq(
   '2026年12月7日 19時00分までに開店します'
 );
 eq('生成待ちのカウントダウン基準', pending && pending.atMs, slotStart);
+// 3 行目（補足）は時刻が確定したとき（resumeLabel）だけ出す。生成待ちは 2 行目の
+// 「〜までに開店します」で足りる。以前の「準備ができ次第、自動で開店します」は
+// 「自動で入店する」と読めてしまう（席に着くのは本人の操作で、音もタップ起点）。
+eq('生成待ちは 3 行目を出さない（「までに」で足りる）', pending && pending.note, '');
+eq('解除予定（maintenanceUntil）も 3 行目を出さない', untilPlan && untilPlan.note, '');
+eq(
+  '確定（resumeLabel）だけ「このままお待ちください」と補足する',
+  confirmed && confirmed.note,
+  'このままお待ちください（この画面は自動で更新されます）'
+);
 check(
-  '生成待ちは「準備ができ次第、自動で開店」と補足する',
-  Boolean(pending && /準備ができ次第/.test(pending.note) && /自動で開店/.test(pending.note)),
-  pending && pending.note
+  '補足は「自動で入店／自動で開店」と読める書き方をしない（入店は本人の操作）',
+  [confirmed, untilPlan, pending].every((plan) => !/自動で(入店|開店)/.test((plan && plan.note) || '')),
+  [confirmed, untilPlan, pending].map((plan) => (plan && plan.note) || '(なし)').join(' / ')
 );
 // 生成待ちは準備ができ次第（告知した時刻より早く）開く。文言が「までに」なら、
 // 予定より早く開いても告知と食い違わない（2026-12 の継続観察）。
@@ -111,6 +121,7 @@ const paused = N.resumePlan({ status: 'paused', nextSlot: slot }, nowPending);
 eq('枠休止（paused）も次の枠を出す', paused && paused.label, '次の配信予定: 2026年12月7日 19時00分');
 eq('枠休止は「までに」にしない（休止枠は予定どおり明ける）', paused && paused.atMs, slotStart);
 eq('枠休止は残り時間を出す', Boolean(paused && !paused.atIsUpperBound), true);
+eq('枠休止も 3 行目を出さない', paused && paused.note, '');
 
 // 配信中でも音声がまだ無い枠（生成直後・R2 反映待ち）は、プレイヤーが「準備中」へ
 // 戻して 60 秒ごとに取り直す。同じ枠の音声が置かれれば告知より早く開くので「までに」。
