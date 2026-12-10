@@ -1989,22 +1989,24 @@ npm run icons:build   # = node scripts/build_icons.mjs（sharp を使用）
 - 登録は `public/js/app.js` の末尾（`load` 後・失敗は無視）。登録できなくても再生には影響しません。
 - セルフテストは `npm run check:pwa`（manifest の必須項目・アイコンの実在・SW の登録と構文・キャッシュ対象の限定・`_headers`。CI でも実行）。
 
-## アクセス解析（Google Analytics 4）
+## アクセス解析（Google タグマネージャ / Google Analytics 4）
 
-測定IDを入れるのは **`public/js/analytics.js` の 1 行だけ**です。全ページ（`index.html` と生成した 4 ページ）が同じファイルを `defer` で読み込みます。
+計測タグの設定は **`public/js/analytics.js` の定数だけ**です。全ページ（`index.html` と生成した 4 ページ）が同じファイルを `defer` で読み込みます。
 
 ```js
 // public/js/analytics.js
-const GA_MEASUREMENT_ID = 'G-XXXXXXXXXX';   // ← GA4 の測定IDに置き換える（例: 'G-ABC123XYZ9'）
+const GTM_CONTAINER_ID = 'GTM-WCH4XPDW';    // ← Google タグマネージャのコンテナID
+const GA_MEASUREMENT_ID = 'G-XXXXXXXXXX';   // ← GA4 を直貼りする場合だけ（GTM があれば使わない）
 ```
 
-- **測定IDの場所:** GA4 管理画面 → 管理 → データストリーム → ウェブ → 「測定ID」（`G-` で始まる ID。`UA-` のユニバーサル アナリティクスは不可）
-- **未設定でも安全:** プレースホルダ（`G-XXXXXXXXXX`）のまま／空文字なら、タグを読み込まないだけで 404 も警告も出ません
+- **GTM を優先:** 両方に値があるときは GTM だけを読み込み、`gtag.js` は読み込まない（GTM 側の GA4 タグと直貼りの gtag が二重に数えるのを防ぐ）。**GA4 の測定タグ・トリガーは GTM の管理画面で設定**する（コンテナ `GTM-WCH4XPDW` に GA4 設定タグが無いと計測は始まらない）
+- **プレースホルダで無効:** `GTM-XXXXXXX` / `G-XXXXXXXXXX` のまま／空文字なら、その経路は読み込まないだけで 404 も警告も出ません
 - **ローカルは計測しない:** `localhost` / `127.0.0.1` では自動的に無効（開発中のデータ混入を防ぐ）
 - **計測するホストの制御:** `GA_ALLOWED_HOSTS = []`（既定 = localhost 以外すべて）。本番ドメインだけで計測したい場合は `['kikimimi.lifewarelab.com']` を設定
+- **確認方法:** 本番を開いて DevTools の Network に `gtm.js?id=GTM-WCH4XPDW` が出るか、GTM のプレビュー／GA4 のリアルタイムで見る。`analytics.js` を変えたら `npm run assets:stamp`（`?v=` の更新。CI の `check:assets` が検査）と `npm run pages:build`（4 ページの再生成）を実行する
 - **ページを増やすとき:** `<head>` に `<script src="./js/analytics.js" defer></script>` を 1 行足す（`scripts/gen_pages.py` の `page_head()` は対応済み）
-- **表記:** `privacy.html` の「5. 外部サービスの利用」「6. Cookie・アクセス解析・広告について」に GA4・Cookie・オプトアウトを記載済み。解析ツールを変えたらこの記載も更新すること
-- 測定IDは計測タグとして HTML に載る公開情報です（秘匿扱い不要）。`G-` ID を知っていれば誰でもイベントを送れる点だけ留意
+- **表記:** `privacy.html` の「5. 外部サービスの利用」「6. Cookie・アクセス解析・広告について」に GTM・GA4・Cookie・オプトアウトを記載済み（生成元は `scripts/gen_pages.py`）。解析ツールを変えたらこの記載も更新すること
+- コンテナID・測定IDは計測タグとして HTML に載る公開情報です（秘匿扱い不要）。`G-` ID を知っていれば誰でもイベントを送れる点だけ留意
 
 ## ライセンス（著作権・利用条件）
 

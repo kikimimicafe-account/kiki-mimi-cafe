@@ -255,7 +255,7 @@ def page_head(title, eyebrow, heading, lead, active):
       vertical-align: middle;
     }}
   </style>
-  <!-- GA4（測定IDは public/js/analytics.js の GA_MEASUREMENT_ID） -->
+  <!-- アクセス解析（Google タグマネージャ / GA4。設定は public/js/analytics.js） -->
   <script src="./js/analytics.js" defer></script>
 </head>
 <body class="bg-surface text-on-surface font-body antialiased selection:bg-primary/20 selection:text-primary">
@@ -515,12 +515,13 @@ privacy_sections = [
             "Cloudflare（ホスティング・配信基盤）",
             "Google Fonts（フォント配信）",
             "Tailwind CSS CDN（スタイル配信）",
+            "Google タグマネージャ（タグの配信。Google Analytics 4 はこれ経由で読み込みます）",
             "Google Analytics 4（アクセス解析。Cookie を用いた計測。詳細は次項）",
         ]),
     ),
     section(
         "6. Cookie・アクセス解析・広告について",
-        p("本サービスでは、利用状況の把握のために Google Analytics 4（GA4）を利用しています。GA4 は Cookie（_ga など）を用いて、閲覧されたページ、参照元、端末・ブラウザの種類、おおよその地域などの統計情報を収集します。個人を特定する情報は含まれず、IPアドレスは Google により匿名化されます。"),
+        p("本サービスでは、利用状況の把握のために Google タグマネージャ（GTM）経由で Google Analytics 4（GA4）を利用しています。GA4 は Cookie（_ga など）を用いて、閲覧されたページ、参照元、端末・ブラウザの種類、おおよその地域などの統計情報を収集します。個人を特定する情報は含まれず、IPアドレスは Google により匿名化されます。"),
         p("収集された情報は Google のプライバシーポリシーに従って処理され、当サービスでは利用状況の把握（統計分析）のみに使用します。行動ターゲティング広告の配信や、情報の第三者への販売は行いません。"),
         p("計測を望まない場合は、ブラウザの設定で Cookie を拒否するか、" + a("https://tools.google.com/dlpage/gaoptout?hl=ja", "Google Analytics オプトアウト アドオン", external=True) + " を利用して無効化できます（計測を停止しても本サービスの利用に支障はありません）。"),
         p("店内のスポンサー提供枠（PR表記）は、会話劇の設定として表示されるものであり、利用者の情報を収集するものではありません。"),

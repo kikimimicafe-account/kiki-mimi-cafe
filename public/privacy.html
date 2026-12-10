@@ -114,8 +114,8 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
       vertical-align: middle;
     }
   </style>
-  <!-- GA4（測定IDは public/js/analytics.js の GA_MEASUREMENT_ID） -->
-  <script src="./js/analytics.js?v=3a86b702" defer></script>
+  <!-- アクセス解析（Google タグマネージャ / GA4。設定は public/js/analytics.js） -->
+  <script src="./js/analytics.js?v=2962be0e" defer></script>
 </head>
 <body class="bg-surface text-on-surface font-body antialiased selection:bg-primary/20 selection:text-primary">
 
@@ -203,13 +203,14 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
             <li class="font-body text-body-md text-pretty" data-design-text-token="body-md">Cloudflare（ホスティング・配信基盤）</li>
             <li class="font-body text-body-md text-pretty" data-design-text-token="body-md">Google Fonts（フォント配信）</li>
             <li class="font-body text-body-md text-pretty" data-design-text-token="body-md">Tailwind CSS CDN（スタイル配信）</li>
+            <li class="font-body text-body-md text-pretty" data-design-text-token="body-md">Google タグマネージャ（タグの配信。Google Analytics 4 はこれ経由で読み込みます）</li>
             <li class="font-body text-body-md text-pretty" data-design-text-token="body-md">Google Analytics 4（アクセス解析。Cookie を用いた計測。詳細は次項）</li>
           </ul>
         </section>
 
         <section class="flex flex-col gap-gutter-sm">
           <h2 class="font-headline text-headline-md text-on-surface" data-design-text-token="headline-md">6. Cookie・アクセス解析・広告について</h2>
-          <p class="font-body text-body-md text-on-surface-variant text-pretty max-w-prose" data-design-text-token="body-md">本サービスでは、利用状況の把握のために Google Analytics 4（GA4）を利用しています。GA4 は Cookie（_ga など）を用いて、閲覧されたページ、参照元、端末・ブラウザの種類、おおよその地域などの統計情報を収集します。個人を特定する情報は含まれず、IPアドレスは Google により匿名化されます。</p>
+          <p class="font-body text-body-md text-on-surface-variant text-pretty max-w-prose" data-design-text-token="body-md">本サービスでは、利用状況の把握のために Google タグマネージャ（GTM）経由で Google Analytics 4（GA4）を利用しています。GA4 は Cookie（_ga など）を用いて、閲覧されたページ、参照元、端末・ブラウザの種類、おおよその地域などの統計情報を収集します。個人を特定する情報は含まれず、IPアドレスは Google により匿名化されます。</p>
           <p class="font-body text-body-md text-on-surface-variant text-pretty max-w-prose" data-design-text-token="body-md">収集された情報は Google のプライバシーポリシーに従って処理され、当サービスでは利用状況の把握（統計分析）のみに使用します。行動ターゲティング広告の配信や、情報の第三者への販売は行いません。</p>
           <p class="font-body text-body-md text-on-surface-variant text-pretty max-w-prose" data-design-text-token="body-md">計測を望まない場合は、ブラウザの設定で Cookie を拒否するか、<a href="https://tools.google.com/dlpage/gaoptout?hl=ja" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change" target="_blank" rel="noopener noreferrer">Google Analytics オプトアウト アドオン</a> を利用して無効化できます（計測を停止しても本サービスの利用に支障はありません）。</p>
           <p class="font-body text-body-md text-on-surface-variant text-pretty max-w-prose" data-design-text-token="body-md">店内のスポンサー提供枠（PR表記）は、会話劇の設定として表示されるものであり、利用者の情報を収集するものではありません。</p>
