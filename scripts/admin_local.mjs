@@ -504,10 +504,13 @@ export function applyLlmBlock(text, choice = {}) {
   const source = String(text ?? '');
   const eol = source.includes('\r\n') ? '\r\n' : '\n';
   const kept = [];
+  // 元のブロックの位置（kept 上の位置）。無ければ null＝末尾に足す。
+  let insertAt = null;
   let inside = false;
   for (const line of source.length ? source.split(/\r?\n/) : []) {
     const trimmed = line.trim();
     if (trimmed === LLM_BLOCK_START) {
+      if (insertAt === null) insertAt = kept.length;
       inside = true;
       continue;
     }
@@ -519,7 +522,7 @@ export function applyLlmBlock(text, choice = {}) {
     if (/^(export\s+)?(LLM_BACKEND|OLLAMA_MODEL)\s*=/.test(trimmed)) continue;
     kept.push(line);
   }
-  // 末尾の空行は落としてから、空 1 行を挟んでブロックを足す（何度保存しても同じ形）
+  // 末尾の空行は落としてから足す（何度保存しても同じ形）
   while (kept.length && !kept[kept.length - 1].trim()) kept.pop();
   const block = [
     LLM_BLOCK_START,
@@ -527,6 +530,12 @@ export function applyLlmBlock(text, choice = {}) {
     `OLLAMA_MODEL=${String(choice.model || LLM_OLLAMA_DEFAULT_MODEL).trim()}`,
     LLM_BLOCK_END,
   ];
+  // ブロックがあった位置で置き換える（目印の外の行は 1 文字も動かさない）
+  if (insertAt !== null) {
+    const at = Math.min(insertAt, kept.length);
+    return kept.slice(0, at).concat(block, kept.slice(at)).join(eol) + eol;
+  }
+  // ブロックが無かったときだけ末尾へ（空 1 行を挟む）
   return kept.concat(kept.length ? [''] : [], block).join(eol) + eol;
 }
 
