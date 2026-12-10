@@ -1954,7 +1954,7 @@ DEBUG_SITE_BASE_URL=http://127.0.0.1:8788 python scripts/debug_track.py scenario
 ## クレジット
 
 - 音声合成: [VOICEVOX](https://voicevox.hiroshiba.jp/)（各キャラクターの規約に従います）
-  - 画面表記: `VOICEVOX:青山龍星 / 玄野武宏 / 白上虎太郎 / 九州そら / 春日部つむぎ / 雨晴はう`
+  - 画面表記: `VOICEVOX:青山龍星 / 雀松朱司 / 玄野武宏 / 白上虎太郎 / 九州そら / もち子さん / 春日部つむぎ / 雨晴はう`
 - 効果音: [Pixabay](https://pixabay.com/)（詳細は `public/sounds/CREDITS.md`）
 - ホスティング: Cloudflare Pages / D1 / R2, GitHub Actions, Google Gemini API
 - 運営: [LifeWareLab](https://lifewarelab.com/)（フッターはロゴ `public/img/lifewarelab-logo.svg` のみ。URL のテキスト表記は置かず、ロゴ自体をリンクにしている）

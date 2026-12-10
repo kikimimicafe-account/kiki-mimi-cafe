@@ -29,7 +29,18 @@ NAV_ITEMS = [
     ("disclaimer.html", "免責事項"),
 ]
 
-SPEAKERS = ["青山龍星", "玄野武宏", "白上虎太郎", "九州そら", "春日部つむぎ", "雨晴はう"]
+# 音域の低い順（おおよその F0 中央値）に並べる。追加時は characters の
+# voicevox_credit_name と同じ表記で足すこと。
+SPEAKERS = [
+    "青山龍星",
+    "雀松朱司",
+    "玄野武宏",
+    "白上虎太郎",
+    "九州そら",
+    "もち子さん",
+    "春日部つむぎ",
+    "雨晴はう",
+]
 # 話者名の途中で折り返さないよう、名前ごとに nowrap で囲む
 CREDIT_VOICEVOX = "VOICEVOX:" + " / ".join(
     f'<span class="whitespace-nowrap">{name}</span>' for name in SPEAKERS
