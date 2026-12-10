@@ -8,6 +8,13 @@
  * ここは DOM を触らない純粋関数だけを置き、app.js から使う
  * （scripts/check_notice.mjs が node から直接読み込んで検証する）。
  * JST は夏時間が無いので +9h 固定（functions/_lib/time.ts と同じ表記）。
+ *
+ * 本番の確認は **クエリ無しの `/js/notice-time.js`** で行うこと。デプロイ前に
+ * `?v=…` 付きの URL を手で叩くと、その URL の古い内容が edge に載り（`/js/*` は
+ * `Cache-Control: max-age=86400`）、新しい HTML が古い JS を読む状態が最大 1 日
+ * 続く（2026-12-10 に実際に起きた）。`?v=` は内容ハッシュなので、内容を変えれば
+ * URL ごと変わる。内容は LF 正規化した sha256 の先頭 8 桁で照合できる
+ * （scripts/asset_versions.py と同じ計算）。
  * ========================================================= */
 (function (global) {
   'use strict';

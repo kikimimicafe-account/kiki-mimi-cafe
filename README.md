@@ -2032,6 +2032,7 @@ const GA_MEASUREMENT_ID = 'G-XXXXXXXXXX';   // ← GA4 を直貼りする場合�
   - `curl -s "https://www.googletagmanager.com/gtm.js?id=GTM-WCH4XPDW"` … 200 でコンテナ JS が返る（GA4 の `G-` ID もここに含まれる）
   - `curl -s "https://kikimimi.lifewarelab.com/js/analytics.js?v=<ハッシュ>"` … GTM ローダ入りの新しい JS が返る。`?v=` は `scripts/asset_versions.py` が付ける内容ハッシュ（改行を LF に揃えた sha256 の先頭 8 文字）なので、`?v=` の値と配信ファイルのハッシュが一致すれば反映済み
   - 旧版が残って見えるときは、バージョン無しの `/js/analytics.js`（`Cache-Control: max-age=86400`）を掴んでいるだけ。ページが参照するのは `?v=` 付きなので実害はなく、1 日で消える
+  - **注意（2026-12-10 に踏んだ）:** `?v=<ハッシュ>` 付き URL を**デプロイ前**に手で叩くと、その URL に**古い本文**が edge に載る（`/js/*` は `max-age=86400`）。その後デプロイすると新しい HTML がその URL を参照するため、古い JS を読む状態が最大 1 日続く（`?v=` は内容ハッシュなので新 URL を作らない限り直らない）。デプロイ後の確認は **クエリ無しの `/js/xxx.js`** を取り、改行を LF に揃えた sha256 の先頭 8 桁が `scripts/asset_versions.py` の `?v=` と一致するかで行う（curl の `?v=` 叩きは避ける）。誤って載せてしまったら、内容を更新して新しいハッシュにする（`npm run assets:stamp` → 再デプロイ）か、Zone の Cache Purge 権限がある API トークンで当該 URL を消す
 
 ## ライセンス（著作権・利用条件）
 
