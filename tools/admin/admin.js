@@ -205,7 +205,7 @@
     if (generation && generation.paused === true) {
       return '停止中（新しい台本を作りません。配信と停止はそのまま）';
     }
-    return '稼働中（毎時 10 分に次の枠を用意します）';
+    return '稼働中（毎時 10 分に 2 枠先まで用意します）';
   }
 
   /** 停止の操作ペイロード（mode: 'on' | 'off' | 'schedule'） */
@@ -1601,7 +1601,7 @@
       notes.push('音声が用意済みなので、お題や台本を入れても反映されません。');
       if (slot.hasGenerated) notes.push('キューの「消去」で台本を消すと、次の生成で作り直せます。');
     } else {
-      notes.push('生成は毎時 10 分。枠の 1 時間前までに登録すると確実です。');
+      notes.push('生成は毎時 10 分（2 枠先まで作り置き）。枠の 2 時間前までに登録すると確実です。');
     }
     if (slot.plan) notes.push(`いまの予約: ${kindText(slot.plan.kind)} / ${planSummary(slot.plan)}`);
     ui.planHint.textContent = notes.join('');

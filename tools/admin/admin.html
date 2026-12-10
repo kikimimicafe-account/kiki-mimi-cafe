@@ -424,7 +424,7 @@
         <div class="subsection" id="generation-block">
           <h3>シナリオの自動生成</h3>
           <p class="lead">
-            Gemini が止まったとき（ポリシー違反・障害・クォータ）に、<strong>台本の自動生成だけ</strong>を止めます。配信と停止はそのままなので、いま流れている枠は続きます（止めている間に始まる枠は音声が無く「準備中」になります）。毎時 10 分のバッチは VOICEVOX を起動する前にスキップします。
+            Gemini が止まったとき（ポリシー違反・障害・クォータ）に、<strong>台本の自動生成だけ</strong>を止めます。配信と停止はそのままなので、いま流れている枠は続きます（作り置きは 2 枠先までなので、止めた直後の 1〜2 時間は用意済みの枠が流れ、それが尽きると「準備中」になります）。毎時 10 分のバッチは VOICEVOX を起動する前にスキップします。
           </p>
           <p class="hint" id="generation-view">—</p>
           <div class="actions">
@@ -441,7 +441,7 @@
       <!-- 5. 枠の予約（テーマ／一字一句の台本／休止） -->
       <section class="card" id="plan-card" aria-labelledby="plan-heading">
         <h2 id="plan-heading">枠の予約（テーマ・台本・休止）</h2>
-        <p class="lead">枠を選んで「お題」「一字一句の台本」「休止」のどれかを渡せます。生成は毎時 10 分なので、<strong>対象枠の 1 時間前まで</strong>に登録してください。同じ枠に登録し直すと上書きします。</p>
+        <p class="lead">枠を選んで「お題」「一字一句の台本」「休止」のどれかを渡せます。生成は毎時 10 分に<strong>2 枠先まで作り置き</strong>するので、<strong>対象枠の 2 時間前まで</strong>に登録してください（例: 20:00 枠なら 18:10 の生成まで）。同じ枠に登録し直すと上書きします。</p>
         <form id="plan-form" class="grid">
           <label class="field">
             <span>対象の枠（JST）</span>
