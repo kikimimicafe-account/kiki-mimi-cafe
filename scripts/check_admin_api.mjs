@@ -11,6 +11,8 @@
  *   - 自動生成の停止（generation）→ 再開（キーを消す・配信の停止は変えない）
  *   - 再開予定の検証（過去・解除予定なしは 400）
  *   - 枠のテーマ予約／休止／取消（過去の枠・31 日より先は 400）
+ *   - アーカイブ（過去の台本）: GET ?archive=<日数> の一覧と GET ?script=<枠> の本文
+ *     （枠の形が違えば 400、無ければ 404。読むだけで 1 件も書き込まない）
  *   - 書き込み先が system_configs と slot_plans だけ
  *
  * functions/internal/admin.ts は Pages Functions の型（PagesFunction）を
@@ -51,16 +53,47 @@ const slotOf = (ms) => `${new Date(ms + JST).toISOString().slice(0, 13)}:00`;
 const currentSlot = slotOf(nowMs);
 const soonSlot = slotOf(nowMs + 2 * 60 * 60 * 1000);
 
-const store = { configs: new Map(), plans: new Map(), logs: [], sponsors: [], writes: [] };
+const store = {
+  configs: new Map(),
+  plans: new Map(),
+  logs: [],
+  sponsors: [],
+  scripts: [],
+  audio: [],
+  writes: [],
+  deletedFiles: [],
+};
 
 function query(sql, params) {
-  if (sql.includes('FROM broadcast_logs')) return store.logs;
+  if (sql.includes('FROM broadcast_logs')) {
+    // 1 枠だけ見る（WHERE slot = ?）か、期間で絞る（slot >= ? AND slot <= ?）
+    if (/WHERE slot = \?/.test(sql)) return store.logs.filter((row) => row.slot === params[0]);
+    const [from, to] = params;
+    return store.logs.filter((row) => row.slot >= from && row.slot <= to);
+  }
+  if (sql.includes('FROM slot_audio')) {
+    return store.audio.filter((row) => row.slot === params[0]);
+  }
+  if (sql.includes('FROM slot_scripts')) {
+    if (/WHERE slot = \?/.test(sql)) return store.scripts.filter((row) => row.slot === params[0]);
+    const [from, to] = params;
+    return store.scripts.filter((row) => row.slot >= from && row.slot <= to);
+  }
   if (sql.includes('FROM slot_plans')) {
     return [...store.plans.values()]
       .filter((row) => row.is_active === 1)
       .sort((a, b) => (a.target_slot < b.target_slot ? -1 : 1));
   }
-  if (sql.includes('FROM sponsor_schedules')) return store.sponsors;
+  if (sql.includes('FROM sponsor_schedules')) {
+    // 1 枠だけ見る（WHERE target_slot = ?）か、期間で絞る（target_slot >= ? AND <= ?）
+    if (/WHERE target_slot = \?/.test(sql)) {
+      return store.sponsors.filter(
+        (row) => row.target_slot === params[0] && row.is_active !== 0
+      );
+    }
+    const [from, to] = params;
+    return store.sponsors.filter((row) => row.target_slot >= from && row.target_slot <= to);
+  }
   if (sql.includes('FROM system_configs')) {
     const keys = params.length ? params : [...store.configs.keys()];
     return keys
@@ -80,22 +113,28 @@ function applyWrite(sql, params) {
       kind: params[1],
       theme: params[2],
       brief: params[3],
-      script_text: null,
-      message: params[4],
-      pr_label: params[5],
+      script_text: params[4],
+      message: params[5],
+      pr_label: params[6],
       is_active: 1,
-      note: params[6],
+      note: params[7],
       updated_at: '2026-12-07 00:00:00',
     });
   } else if (sql.startsWith('UPDATE slot_plans')) {
     const row = store.plans.get(params[0]);
     if (row) row.is_active = 0;
+  } else if (sql.startsWith('DELETE FROM slot_scripts')) {
+    store.scripts = store.scripts.filter((row) => row.slot !== params[0]);
+  } else if (sql.startsWith('DELETE FROM slot_audio')) {
+    store.audio = store.audio.filter((row) => row.slot !== params[0]);
+  } else if (sql.startsWith('DELETE FROM broadcast_logs')) {
+    store.logs = store.logs.filter((row) => row.slot !== params[0]);
   } else {
     throw new Error(`想定外の書き込み: ${sql}`);
   }
 }
 
-/** D1Database の最小互換（prepare / bind / all / first / run / batch） */
+/** D1Database の最小互換（prepare / bind / all / first / run / batch）＋ R2 の削除だけ */
 function makeEnv() {
   const db = {
     prepare(sql) {
@@ -123,7 +162,13 @@ function makeEnv() {
       return [];
     },
   };
-  return { DB: db, INTERNAL_TOKEN: 'secret-token' };
+  const bucket = {
+    async delete(key) {
+      store.deletedFiles.push(key);
+      return undefined;
+    },
+  };
+  return { DB: db, INTERNAL_TOKEN: 'secret-token', BUCKET: bucket };
 }
 
 let failed = 0;
@@ -136,11 +181,11 @@ function check(label, ok, detail) {
   }
 }
 
-async function call(method, body, token = 'secret-token') {
+async function call(method, body, token = 'secret-token', search = '') {
   const headers = {};
   if (token) headers.authorization = `Bearer ${token}`;
   if (body) headers['content-type'] = 'application/json';
-  const request = new Request('https://example.com/internal/admin', {
+  const request = new Request(`https://example.com/internal/admin${search}`, {
     method,
     headers,
     body: body ? JSON.stringify(body) : undefined,
@@ -296,6 +341,286 @@ check(
   '書き込み先は 2 テーブルだけ',
   [...tables].every((table) => table === 'system_configs' || table === 'slot_plans'),
   [...tables].join(',')
+);
+
+/* --- 9. 過去の台本（アーカイブ）は読むだけ --- */
+// 1 時間前（台本あり・配信済み）/ 3 時間前（台本なし・生成失敗）/ 5 日前（3 日より古い）
+const scriptSlot = slotOf(nowMs - 60 * 60 * 1000);
+const failSlot = slotOf(nowMs - 3 * 60 * 60 * 1000);
+const restSlot = slotOf(nowMs - 2 * 60 * 60 * 1000);
+const oldSlot = slotOf(nowMs - 5 * 24 * 60 * 60 * 1000);
+
+const scriptLines = [0, 1, 2, 3].map((index) => ({
+  t: index * 12,
+  speaker_id: index % 2 ? 'mina' : 'koharu',
+  text: `${index + 1} 行目のセリフ`,
+}));
+const scriptSe = [{ t: 3, sound: 'cup', label: 'カップを置く音' }];
+
+store.scripts.push({
+  slot: scriptSlot,
+  cast_ids: JSON.stringify(['koharu', 'mina']),
+  attributes_json: JSON.stringify({ koharu: 'こはる', mina: 'みなみ' }),
+  scene_note: '窓際の席で雨の話',
+  line_count: scriptLines.length,
+  sfx_count: scriptSe.length,
+  duration_sec: null, // 長さが無ければ配信ログ（mp3 の実測）で補う
+  source: 'llm',
+  created_at: '2026-12-10 01:00:00',
+  updated_at: '2026-12-10 01:00:00',
+  lines_json: JSON.stringify(scriptLines),
+  se_json: JSON.stringify(scriptSe),
+});
+store.scripts.push({
+  slot: oldSlot,
+  cast_ids: JSON.stringify([]),
+  attributes_json: null,
+  scene_note: null,
+  line_count: 1,
+  sfx_count: 0,
+  duration_sec: 120,
+  source: 'llm',
+  created_at: '2026-12-05 01:00:00',
+  updated_at: '2026-12-05 01:00:00',
+  lines_json: JSON.stringify([{ t: 0, speaker_id: 'koharu', text: '古い枠' }]),
+  se_json: JSON.stringify([]),
+});
+store.logs.push({ slot: scriptSlot, status: 'done', is_sponsor: 0, duration_sec: 3512 });
+store.logs.push({ slot: failSlot, status: 'failed', is_sponsor: 0, duration_sec: null });
+store.plans.set(restSlot, {
+  target_slot: restSlot,
+  kind: 'rest',
+  theme: null,
+  brief: null,
+  script_text: null,
+  message: '静かにしています',
+  pr_label: null,
+  is_active: 1,
+  note: null,
+  updated_at: '2026-12-10 00:00:00',
+});
+
+const writesBefore = store.writes.length;
+const archive = await call('GET', null, 'secret-token', '?archive=3');
+check('アーカイブ一覧は 200', archive.status === 200, JSON.stringify(archive.json));
+const list = (archive.json && archive.json.archive) || {};
+const rows = list.slots || [];
+check('日数をそのまま返す', list.days === 3, String(list.days));
+check('一覧に読み込み時刻を付ける', typeof list.nowLabel === 'string' && list.nowLabel.length > 0, list.nowLabel);
+check(
+  '期間の端（from / to）を返す',
+  typeof list.fromSlot === 'string' && typeof list.toSlot === 'string',
+  `${list.fromSlot} - ${list.toSlot}`
+);
+check(
+  'no-store（一覧）',
+  archive.headers.get('cache-control') === 'no-store, max-age=0',
+  archive.headers.get('cache-control')
+);
+check(
+  '新しい順に返す',
+  rows.length > 1 && rows.every((row, index) => index === 0 || rows[index - 1].slot > row.slot),
+  rows.map((row) => row.slot).join(',')
+);
+const scriptRow = rows.find((row) => row.slot === scriptSlot) || {};
+check('台本のある枠は hasScript', scriptRow.hasScript === true);
+check('行数・効果音の数を返す', scriptRow.lineCount === 4 && scriptRow.sfxCount === 1);
+check('長さは配信ログで補う', scriptRow.durationSec === 3512, String(scriptRow.durationSec));
+check(
+  '出演（属性名）と場面を返す',
+  (scriptRow.cast || []).join('・') === 'こはる・みなみ' && scriptRow.sceneNote === '窓際の席で雨の話',
+  `${(scriptRow.cast || []).join('・')} / ${scriptRow.sceneNote}`
+);
+check('配信済みが分かる', scriptRow.logStatus === 'done');
+const failRow = rows.find((row) => row.slot === failSlot) || {};
+check('生成失敗も状態で分かる', failRow.logStatus === 'failed' && failRow.hasScript === false);
+const restRow = rows.find((row) => row.slot === restSlot) || {};
+check('休止は planKind = rest', restRow.planKind === 'rest');
+check(
+  '一覧に本文を載せない',
+  !('lines' in scriptRow) && !('attributes' in scriptRow) && !('se' in scriptRow)
+);
+check('日数より古い枠は出ない', !rows.some((row) => row.slot === oldSlot));
+check(
+  '日数は 30 日で頭打ち',
+  (await call('GET', null, 'secret-token', '?archive=999')).json.archive.days === 30
+);
+check(
+  '読めない日数は既定の 3 日',
+  (await call('GET', null, 'secret-token', '?archive=abc')).json.archive.days === 3
+);
+
+const one = await call('GET', null, 'secret-token', `?script=${encodeURIComponent(scriptSlot)}`);
+check('台本 1 本は 200', one.status === 200, JSON.stringify(one.json));
+const script = (one.json && one.json.script) || {};
+check('本文（lines）を返す', Array.isArray(script.lines) && script.lines.length === 4);
+check('効果音（se）を返す', Array.isArray(script.se) && script.se.length === 1);
+check('話者名の対応（attributes）を返す', script.attributes && script.attributes.koharu === 'こはる');
+check('出演を属性名で返す', JSON.stringify(script.cast) === JSON.stringify(['こはる', 'みなみ']));
+check('行数・長さを返す', script.lineCount === 4 && script.durationSec === 3600, String(script.durationSec));
+check('秘匿設定（プロンプト等）は返さない', !('prompt' in script) && !('base_prompt' in script));
+check(
+  'no-store（本文）',
+  one.headers.get('cache-control') === 'no-store, max-age=0',
+  one.headers.get('cache-control')
+);
+const noScript = await call('GET', null, 'secret-token', '?script=2020-01-01T09:00');
+check(
+  '無い枠は 404 not_found',
+  noScript.status === 404 && noScript.json && noScript.json.error === 'not_found',
+  `status=${noScript.status} / ${JSON.stringify(noScript.json)}`
+);
+const badSlot = await call('GET', null, 'secret-token', '?script=2026-12-10T9:00');
+check(
+  '枠の形が違えば 400 invalid_slot',
+  badSlot.status === 400 && badSlot.json && badSlot.json.error === 'invalid_slot',
+  `status=${badSlot.status} / ${JSON.stringify(badSlot.json)}`
+);
+check('アーカイブは 1 件も書き込まない', store.writes.length === writesBefore, String(store.writes.length - writesBefore));
+
+/* --- 10. 一字一句の台本（kind='script'）の予約 --- */
+const scriptPlanSlot = slotOf(nowMs + 3 * 60 * 60 * 1000);
+const scriptPlan = await call('POST', {
+  action: 'plan',
+  slot: scriptPlanSlot,
+  kind: 'script',
+  scriptText: '  こんばんは。\r\n\r\n\r\n  今日は雨ですね。  ',
+  theme: '無視される',
+  brief: '無視される',
+  message: '無視される',
+});
+check('台本の予約は 200', scriptPlan.status === 200, JSON.stringify(scriptPlan.json));
+const savedPlan = store.plans.get(scriptPlanSlot) || {};
+check(
+  '台本の本文を script_text に保存する（改行は残す）',
+  savedPlan.script_text === 'こんばんは。\n\n今日は雨ですね。',
+  String(savedPlan.script_text)
+);
+check(
+  '台本の予約はお題・ねらい・休止文を持たない',
+  savedPlan.theme === null && savedPlan.brief === null && savedPlan.message === null,
+  JSON.stringify(savedPlan)
+);
+check(
+  '枠に台本の予約が付いて返る（本文つき）',
+  (scriptPlan.json.slots || []).some(
+    (row) =>
+      row.slot === scriptPlanSlot &&
+      row.plan &&
+      row.plan.kind === 'script' &&
+      row.plan.scriptText === 'こんばんは。\n\n今日は雨ですね。'
+  )
+);
+check(
+  '台本なしは 400',
+  (await call('POST', { action: 'plan', slot: scriptPlanSlot, kind: 'script', scriptText: ' \n ' }))
+    .status === 400
+);
+// 台本 → テーマに切り替えると、古い本文は残さない（取り違え防止）
+await call('POST', { action: 'plan', slot: scriptPlanSlot, kind: 'theme', theme: '雨の日の珈琲豆' });
+check(
+  'テーマに切り替えると台本の本文は消える',
+  store.plans.get(scriptPlanSlot).script_text === null,
+  String(store.plans.get(scriptPlanSlot).script_text)
+);
+
+/* --- 11. 台本の消去（discard-script） --- */
+const discardSlot = slotOf(nowMs + 5 * 60 * 60 * 1000);
+store.scripts.push({ slot: discardSlot });
+store.audio.push({ slot: discardSlot });
+store.logs.push({
+  slot: discardSlot,
+  status: 'done',
+  is_sponsor: 0,
+  r2_mp3_key: `audio/${discardSlot}.mp3`,
+  r2_meta_key: `meta/${discardSlot}.json`,
+});
+
+// 消す前は「台本あり・用意済み」で見えている
+const beforeDiscard = await call('GET');
+const beforeRow = (beforeDiscard.json.slots || []).find((row) => row.slot === discardSlot) || {};
+check('消す前は hasGenerated = true', beforeRow.hasGenerated === true);
+check('消す前は音声あり（ready）', beforeRow.ready === true);
+
+check(
+  '枠の形が違えば 400（消去）',
+  (await call('POST', { action: 'discard-script', slot: '2026-12-10T9:00' })).json?.error ===
+    'invalid_slot'
+);
+check(
+  '始まった枠は 400（消去）',
+  (await call('POST', { action: 'discard-script', slot: scriptSlot })).json?.error === 'slot_started'
+);
+check(
+  '何も無い枠は 404（消去）',
+  (await call('POST', { action: 'discard-script', slot: slotOf(nowMs + 7 * 60 * 60 * 1000) }))
+    .json?.error === 'not_found'
+);
+const sponsorSlot = slotOf(nowMs + 6 * 60 * 60 * 1000);
+store.sponsors.push({ target_slot: sponsorSlot });
+store.scripts.push({ slot: sponsorSlot });
+check(
+  '案件枠は 400（消去）',
+  (await call('POST', { action: 'discard-script', slot: sponsorSlot })).json?.error === 'sponsor_slot'
+);
+check('案件枠の台本は残す', store.scripts.some((row) => row.slot === sponsorSlot));
+
+const discarded = await call('POST', { action: 'discard-script', slot: discardSlot });
+check('消去は 200', discarded.status === 200, JSON.stringify(discarded.json));
+const removed = (discarded.json.applied && discarded.json.applied.removed) || {};
+check(
+  '台本・音声・配信ログの行を消す',
+  removed.script === true && removed.audio === true && removed.log === true,
+  JSON.stringify(removed)
+);
+check(
+  'R2 の音声と配信契約も消す',
+  JSON.stringify(removed.files) ===
+    JSON.stringify([`audio/${discardSlot}.mp3`, `meta/${discardSlot}.json`]),
+  JSON.stringify(removed.files)
+);
+check(
+  'R2 の削除が呼ばれている',
+  store.deletedFiles.includes(`audio/${discardSlot}.mp3`) &&
+    store.deletedFiles.includes(`meta/${discardSlot}.json`)
+);
+check(
+  'D1 からも消えている',
+  !store.scripts.some((row) => row.slot === discardSlot) &&
+    !store.audio.some((row) => row.slot === discardSlot) &&
+    !store.logs.some((row) => row.slot === discardSlot)
+);
+const afterDiscard = (discarded.json.slots || []).find((row) => row.slot === discardSlot) || {};
+check(
+  '消した後は「準備中」に戻る（hasGenerated / ready）',
+  afterDiscard.hasGenerated === false && afterDiscard.ready === false,
+  JSON.stringify(afterDiscard)
+);
+check(
+  '消去の注意は枠プランの有無で変わる',
+  (discarded.json.warnings || []).some((line) => line.includes('予約はありません')),
+  JSON.stringify(discarded.json.warnings)
+);
+
+// 配信ログの行が無くても、slot_audio の mp3_key と meta/{slot}.json は消す
+const audioOnlySlot = slotOf(nowMs + 8 * 60 * 60 * 1000);
+store.audio.push({ slot: audioOnlySlot, mp3_key: `audio/${audioOnlySlot}.mp3` });
+const audioOnly = await call('POST', { action: 'discard-script', slot: audioOnlySlot });
+check('配信ログが無くても消せる（200）', audioOnly.status === 200, JSON.stringify(audioOnly.json));
+check(
+  'slot_audio の mp3_key から音声を消す',
+  store.deletedFiles.includes(`audio/${audioOnlySlot}.mp3`)
+);
+check(
+  '配信契約 meta/{slot}.json も消す',
+  store.deletedFiles.includes(`meta/${audioOnlySlot}.json`)
+);
+check(
+  '台本だけの枠でも removed が何を消したか返す',
+  audioOnly.json?.applied?.removed?.audio === true &&
+    audioOnly.json?.applied?.removed?.script === false &&
+    audioOnly.json?.applied?.removed?.log === false,
+  JSON.stringify(audioOnly.json?.applied)
 );
 
 if (failed) {

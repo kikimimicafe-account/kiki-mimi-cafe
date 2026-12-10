@@ -142,7 +142,12 @@
     /* 過去の台本（アーカイブ）: 一覧のチェックと、書き出した本文の表示 */
     #archive-rows input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--primary); }
     #archive-card td:last-child button { padding: 6px 12px; font-size: 12.5px; }
-    #archive-output {
+    /* 配信キューの操作（台本を読む・予約を直す・消して作り直す）: 行に収まる小さめのボタン */
+    #queue-rows td.queue-actions { white-space: nowrap; }
+    #queue-rows td.queue-actions button { padding: 5px 10px; font-size: 12.5px; }
+    #queue-rows td.queue-actions button + button { margin-left: 6px; }
+    #archive-output,
+    #queue-script-output {
       margin: 12px 0 0;
       max-height: 480px;
       overflow: auto;
@@ -157,7 +162,18 @@
       white-space: pre-wrap;
       word-break: break-word;
     }
-    #archive-output[hidden] { display: none; }
+    #archive-output[hidden], #queue-script-output[hidden] { display: none; }
+    #queue-script-block[hidden] { display: none; }
+    #queue-script-block .actions { margin-top: 12px; }
+    /* 台本の予約: 本文は等幅で、行の区切りが見えるように */
+    #plan-script-text {
+      min-height: 160px;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
+      font-size: 13px;
+      line-height: 1.7;
+      white-space: pre-wrap;
+    }
+    #plan-script-count[hidden] { display: none; }
     /* デバッグモード（起動画面を決めた条件で開く）: チェックは行頭に、URL は折り返して出す */
     #debug-card input[type="checkbox"] {
       width: 18px;
@@ -343,14 +359,26 @@
       <!-- 3. 配信キュー（時間ごとに消化していく並び） -->
       <section class="card" id="queue-card" aria-labelledby="queue-heading">
         <h2 id="queue-heading">配信キュー</h2>
-        <p class="lead">いまの枠から 24 時間ぶんを上から順に消化します（現在の枠は経過バー付き）。テーマ・休止の予約と、24 時間より先の予約も同じ並びに入ります。60 秒ごとに自動で読み直します。</p>
+        <p class="lead">いまの枠から 24 時間ぶんを上から順に消化します（現在の枠は経過バー付き）。テーマ・台本・休止の予約と、24 時間より先の予約も同じ並びに入ります。各行の「台本」で中身を読み、「編集」で予約を直し、「消去」で作り直せます。60 秒ごとに自動で読み直します。</p>
         <table>
           <thead>
-            <tr><th scope="col">枠</th><th scope="col">状態</th><th scope="col">内容</th><th scope="col">めやす</th></tr>
+            <tr><th scope="col">枠</th><th scope="col">状態</th><th scope="col">内容</th><th scope="col">めやす</th><th scope="col">操作</th></tr>
           </thead>
           <tbody id="queue-rows"></tbody>
         </table>
         <p class="hint" id="queue-empty">接続すると、ここに配信のキューが出ます。</p>
+        <!-- 選んだ枠の台本（読み返し・コピー・保存だけ。本文の書き換えはしない） -->
+        <div class="subsection" id="queue-script-block" hidden>
+          <h3 id="queue-script-heading">選んだ枠の台本</h3>
+          <p class="hint" id="queue-script-note"></p>
+          <pre id="queue-script-output" aria-labelledby="queue-script-heading"></pre>
+          <div class="actions">
+            <button type="button" id="queue-script-copy">コピー</button>
+            <button type="button" id="queue-script-save">.txt で保存</button>
+            <button type="button" id="queue-script-close">閉じる</button>
+          </div>
+          <p class="hint">本文を手で書き換えることはできません（音声と字幕がずれるため）。直すときは「消去」で台本を消し、次の生成で作り直すか、「編集」で一字一句の台本を登録し直してください。</p>
+        </div>
       </section>
 
       </div>
@@ -410,10 +438,10 @@
       </section>
 
 
-      <!-- 5. 会話テーマのリクエスト（時間指定） -->
+      <!-- 5. 枠の予約（テーマ／一字一句の台本／休止） -->
       <section class="card" id="plan-card" aria-labelledby="plan-heading">
-        <h2 id="plan-heading">会話テーマのリクエスト</h2>
-        <p class="lead">枠を選んでお題を渡すと、その枠はお題に沿って自由に喋ります（一字一句の台本は SQL で登録）。生成は毎時 10 分なので、<strong>対象枠の 1 時間前まで</strong>に登録してください。</p>
+        <h2 id="plan-heading">枠の予約（テーマ・台本・休止）</h2>
+        <p class="lead">枠を選んで「お題」「一字一句の台本」「休止」のどれかを渡せます。生成は毎時 10 分なので、<strong>対象枠の 1 時間前まで</strong>に登録してください。同じ枠に登録し直すと上書きします。</p>
         <form id="plan-form" class="grid">
           <label class="field">
             <span>対象の枠（JST）</span>
@@ -422,6 +450,7 @@
           <fieldset class="grid" style="border: 0; padding: 0; margin: 0;">
             <legend class="field"><span>種類</span></legend>
             <label class="field"><span><input type="radio" name="plan-kind" value="theme" checked> テーマをお願いする（お題に沿って喋る）</span></label>
+            <label class="field"><span><input type="radio" name="plan-kind" value="script"> 一字一句の台本を渡す（書いた順に喋る）</span></label>
             <label class="field"><span><input type="radio" name="plan-kind" value="rest"> この枠は休止する（配信しない）</span></label>
           </fieldset>
           <label class="field" id="plan-theme-field">
@@ -432,6 +461,11 @@
             <span>ねらい・触れてほしい話題・避けたい話題（任意）</span>
             <textarea id="plan-brief" rows="2" maxlength="500" placeholder="焙煎の話は軽く触れる程度。商品紹介にはしない"></textarea>
           </label>
+          <label class="field" id="plan-script-field" hidden>
+            <span>台本（必須・2000 文字まで。1 行に 1 つのセリフ）</span>
+            <textarea id="plan-script-text" rows="8" maxlength="2000" placeholder="こんばんは。今日は雨ですね。&#10;……雨の日の珈琲って、少し濃く感じませんか。"></textarea>
+          </label>
+          <p class="hint" id="plan-script-count" hidden></p>
           <label class="field" id="plan-rest-message-field" hidden>
             <span>休止中に出す一文（空にすると既定文）</span>
             <textarea id="plan-rest-message" rows="2" maxlength="200" placeholder="* この時間帯の席は少し静かにしております *"></textarea>

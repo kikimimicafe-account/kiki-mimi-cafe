@@ -37,6 +37,8 @@
   const MAX_BRIEF = 500;
   const MAX_PR_LABEL = 60;
   const MAX_NOTE = 200;
+  /** 一字一句の台本（kind='script'）の上限。API 側の MAX_SCRIPT_TEXT_LEN と揃える */
+  const MAX_SCRIPT_TEXT = 2000;
 
   /**
    * ローカル中継モードか（`scripts/admin_local.mjs` が HTML に差し込む）。
@@ -89,6 +91,24 @@
     const text = String(value ?? '')
       .replace(/[\u0000-\u001f\u007f]/g, ' ')
       .replace(/\s+/g, ' ')
+      .trim();
+    if (!text) return null;
+    return typeof max === 'number' ? text.slice(0, max) : text;
+  }
+
+  /**
+   * 一字一句の台本（`script_text`）用の整形。`cleanText` と違って **改行は残す**。
+   * API（functions/internal/admin.ts の scriptField）と同じ規則にそろえる:
+   * 改行コードを \n に、行内の連続空白は 1 つ、行頭行末は削る、空行 3 つ以上は 1 つ。
+   */
+  function cleanScriptText(value, max) {
+    const text = String(value ?? '')
+      .replace(/\r\n?/g, '\n')
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
+      .split('\n')
+      .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
       .trim();
     if (!text) return null;
     return typeof max === 'number' ? text.slice(0, max) : text;
@@ -227,18 +247,19 @@
     return { ok: true, payload: { action: 'generation', mode } };
   }
 
-  /** 枠プランの操作ペイロード（kind: 'theme' | 'rest'） */
+  /** 枠プランの操作ペイロード（kind: 'theme' | 'script' | 'rest'） */
   function buildPlanPayload(input) {
     const slot = String((input && input.slot) || '').trim();
     if (!SLOT_PATTERN.test(slot)) return { ok: false, error: 'invalid_slot' };
 
-    const kind = input.kind === 'rest' ? 'rest' : 'theme';
+    const kind = input.kind === 'rest' ? 'rest' : input.kind === 'script' ? 'script' : 'theme';
     const payload = {
       action: 'plan',
       slot,
       kind,
       theme: cleanText(input.theme, MAX_THEME),
       brief: cleanText(input.brief, MAX_BRIEF),
+      scriptText: cleanScriptText(input.scriptText, MAX_SCRIPT_TEXT),
       message: cleanText(input.message, MAX_MESSAGE),
       prLabel: cleanText(input.prLabel, MAX_PR_LABEL),
       note: cleanText(input.note, MAX_NOTE),
@@ -247,10 +268,18 @@
     if (kind === 'theme') {
       if (!payload.theme) return { ok: false, error: 'theme_required' };
       payload.message = null;
+      payload.scriptText = null;
+    } else if (kind === 'script') {
+      // 一字一句の台本は本文がすべて。お題・ねらい・休止文は使わない
+      if (!payload.scriptText) return { ok: false, error: 'script_text_required' };
+      payload.theme = null;
+      payload.brief = null;
+      payload.message = null;
     } else {
       // 休止は「お題」も「PR 表記」も使わない
       payload.theme = null;
       payload.brief = null;
+      payload.scriptText = null;
       payload.prLabel = null;
     }
     return { ok: true, payload };
@@ -267,6 +296,10 @@
     slot_too_far: '31 日より先の枠には登録できません',
     invalid_kind: '種類の指定が不正です',
     theme_required: 'お題を入れてください',
+    script_text_required: '台本を入れてください（一字一句の台本は本文が必須です）',
+    slot_started: 'その枠はもう始まっています。配信中の枠は消せません（配信済みはアーカイブに残ります）',
+    sponsor_slot: 'この枠は案件枠（固定音声）です。台本は消せません',
+    not_found: 'この枠にはまだ台本がありません（生成前か、すでに消しています）',
     invalid_value: '入力が長すぎるか、使えない文字が入っています',
     invalid_until: '再開予定の日時を読み取れません（過去の日時は指定できません）',
     until_required: '再開予定の日時を入れてください',
@@ -363,6 +396,16 @@
       note,
       progress,
       current: isCurrent,
+      /** 予約がある（「編集」で読み込む・「取消」で消す） */
+      hasPlan: Boolean(plan),
+      planKind: plan ? plan.kind : null,
+      /** 台本がある（「台本」で読む・「消去」で作り直す） */
+      hasGenerated: slot.hasGenerated === true,
+      /** もう始まっている枠か（消去・編集の可否を出すのに使う） */
+      started: Boolean(startMs) && nowMs >= startMs,
+      startMs,
+      ready: slot.ready === true,
+      isSponsor: slot.isSponsor === true,
     };
   }
 
@@ -385,10 +428,23 @@
         label: plan.label || plan.slot,
         tone: plan.kind === 'rest' ? 'stop' : 'plan',
         statusText: plan.kind === 'rest' ? '休止' : '予約',
-        planText: plan.kind === 'rest' ? plan.message || '配信しない' : plan.theme || '',
+        planText:
+          plan.kind === 'rest'
+            ? plan.message || '配信しない'
+            : plan.kind === 'script'
+              ? '台本指定'
+              : plan.theme || '',
         note: '24時間より先',
         progress: null,
         current: false,
+        hasPlan: true,
+        planKind: plan.kind || null,
+        // 24 時間より先の枠は API が台本の有無を返さない（生成前なので無い扱い）
+        hasGenerated: false,
+        started: false,
+        startMs: 0,
+        ready: false,
+        isSponsor: false,
       });
     }
     return rows;
@@ -759,6 +815,8 @@
     isoToJstInput,
     jstInputToIso,
     cleanText,
+    cleanScriptText,
+    MAX_SCRIPT_TEXT,
     describeSlot,
     describeStatus,
     durationText,
@@ -826,6 +884,12 @@
     warnings: byId('admin-warnings'),
     queueBody: byId('queue-rows'),
     queueEmpty: byId('queue-empty'),
+    queueScriptBlock: byId('queue-script-block'),
+    queueScriptNote: byId('queue-script-note'),
+    queueScriptOutput: byId('queue-script-output'),
+    queueScriptCopy: byId('queue-script-copy'),
+    queueScriptSave: byId('queue-script-save'),
+    queueScriptClose: byId('queue-script-close'),
     maintenanceForm: byId('maintenance-form'),
     maintenanceMessage: byId('maintenance-message'),
     untilMode: byId('maintenance-until-mode'),
@@ -845,6 +909,9 @@
     planBrief: byId('plan-brief'),
     planRestMessageField: byId('plan-rest-message-field'),
     planRestMessage: byId('plan-rest-message'),
+    planScriptField: byId('plan-script-field'),
+    planScriptText: byId('plan-script-text'),
+    planScriptCount: byId('plan-script-count'),
     planPrLabel: byId('plan-pr-label'),
     planNote: byId('plan-note'),
     planSubmit: byId('plan-submit'),
@@ -942,6 +1009,10 @@
     llm: null,
     /** 取得済みの台本（枠 → AdminScript） */
     scripts: new Map(),
+    /** キューで「台本」を押して表示中の 1 本（{ slot, label, text, script } / null） */
+    queueScript: null,
+    /** キューの「編集」で選んだ 24 時間より先の枠（{ slot, label } / null） */
+    planSlotExtra: null,
     /** 画面に出している書き出し本文（コピー用） */
     exportText: '',
   };
@@ -1014,6 +1085,11 @@
     for (const button of ui.maintenanceForm.querySelectorAll('button')) button.disabled = busy;
     ui.planSubmit.disabled = busy;
     ui.refresh.disabled = busy;
+    // キューの行の操作と、台本の読み出し（押した直後の二度押しを防ぐ）
+    for (const button of ui.queueBody.querySelectorAll('button')) button.disabled = busy;
+    for (const button of [ui.queueScriptCopy, ui.queueScriptSave, ui.queueScriptClose]) {
+      if (button) button.disabled = busy;
+    }
     for (const button of [
       ui.archiveLoad,
       ui.archiveSelectAll,
@@ -1131,21 +1207,36 @@
     if (!plan) return '';
     if (plan.kind === 'theme') return plan.theme || '（お題なし）';
     if (plan.kind === 'rest') return plan.message || '（休止・既定文）';
-    return '（台本）';
+    // 台本は 1 行目だけ見せる（全文はキュー行の「台本」か編集欄で読む）
+    const first = String(plan.scriptText || '')
+      .split('\n')
+      .map((line) => line.trim())
+      .find(Boolean);
+    if (!first) return '（台本）';
+    return `（台本）${first.length > 40 ? `${first.slice(0, 40)}…` : first}`;
   }
 
   /** 枠のプルダウンを描く（選択中の値は可能な限り残す） */
   function fillSlotSelect(select, slots, nowMs) {
     const previous = select.value;
-    select.replaceChildren(
-      ...slots.map((slot) => {
-        const option = document.createElement('option');
-        option.value = slot.slot;
-        option.textContent = `${slot.label}｜${describeSlot(slot, nowMs)}`;
-        return option;
-      })
-    );
-    if (previous && slots.some((slot) => slot.slot === previous)) {
+    const options = slots.map((slot) => {
+      const option = document.createElement('option');
+      option.value = slot.slot;
+      option.textContent = `${slot.label}｜${describeSlot(slot, nowMs)}`;
+      return option;
+    });
+    // キューの「編集」で選んだ 24 時間より先の枠は、選択肢に無いので足しておく
+    // （60 秒ごとの自動更新で選択が飛ばないように、毎回足し直す）
+    const extra = select === ui.planSlot ? state.planSlotExtra : null;
+    if (extra && extra.slot && !slots.some((slot) => slot.slot === extra.slot)) {
+      const option = document.createElement('option');
+      option.value = extra.slot;
+      option.textContent = `${extra.label || extra.slot}｜予約`;
+      options.push(option);
+    }
+    select.replaceChildren(...options);
+    const values = options.map((option) => option.value);
+    if (previous && values.includes(previous)) {
       select.value = previous;
     } else if (slots.length > 1) {
       // 既定は「次の枠」（今の枠は生成済みのことが多い）
@@ -1199,10 +1290,50 @@
         noteCell.textContent = item.note || '';
         row.appendChild(noteCell);
 
+        row.appendChild(queueActionCell(item));
+
         return row;
       })
     );
     ui.queueEmpty.hidden = rows.length > 0;
+  }
+
+  /**
+   * キュー 1 行の操作（台本を読む・予約を直す・取消・消して作り直す）。
+   * 押せないものは出さない（「無いのに消す」を選ばせない）。
+   */
+  function queueActionCell(item) {
+    const cell = document.createElement('td');
+    cell.className = 'queue-actions';
+
+    const add = (text, title, handler) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = text;
+      if (title) button.title = title;
+      // 書き込み中（自動更新中も含む）は押せないようにする
+      button.disabled = state.busy === true;
+      button.addEventListener('click', handler);
+      cell.appendChild(button);
+      return button;
+    };
+
+    // 台本を読む: 台本がある枠だけ。未来の枠でも読める
+    if (item.hasGenerated) {
+      add('台本', `${item.label} の台本を読む`, () => viewQueueScript(item));
+    }
+    // 予約を直す: 予約が無い枠にも新しく登録できる（フォームへ内容を写す）
+    if (!item.started && !item.isSponsor) {
+      add('編集', `${item.label} の予約をこの下のフォームで直す`, () => editQueueSlot(item));
+    }
+    if (item.hasPlan) {
+      add('取消', `${item.label} の予約を取り消す`, () => cancelQueuePlan(item));
+    }
+    // 消して作り直す: 台本があり、まだ始まっていない枠だけ
+    if (item.hasGenerated && !item.started && !item.isSponsor) {
+      add('消去', `${item.label} の台本と音声を消して作り直す`, () => discardQueueScript(item));
+    }
+    return cell;
   }
 
   function renderPlans(data) {
@@ -1429,16 +1560,32 @@
   }
 
   function syncPlanFields() {
-    const isRest = currentKind() === 'rest';
-    ui.planThemeField.hidden = isRest;
-    ui.planBriefField.hidden = isRest;
+    const kind = currentKind();
+    const isRest = kind === 'rest';
+    const isScript = kind === 'script';
+    // お題・ねらいはテーマのときだけ。台本のときは本文だけ、休止のときは一文だけ
+    ui.planThemeField.hidden = isRest || isScript;
+    ui.planBriefField.hidden = isRest || isScript;
+    ui.planScriptField.hidden = !isScript;
+    if (ui.planScriptCount) ui.planScriptCount.hidden = !isScript;
     ui.planRestMessageField.hidden = !isRest;
+    updatePlanScriptCount();
+  }
+
+  /** 台本の文字数（上限 2000 文字。貼り付けたときにここで気づけるように） */
+  function updatePlanScriptCount() {
+    if (!ui.planScriptCount) return;
+    if (currentKind() !== 'script') {
+      ui.planScriptCount.textContent = '';
+      return;
+    }
+    const text = cleanScriptText(ui.planScriptText.value, MAX_SCRIPT_TEXT);
+    const length = text ? text.length : 0;
+    ui.planScriptCount.textContent = `${length} / ${MAX_SCRIPT_TEXT} 文字（1 行に 1 つのセリフ。空行は 1 つまで）`;
   }
 
   function selectedSlot() {
-    const data = state.data;
-    if (!data || !Array.isArray(data.slots)) return null;
-    return data.slots.find((slot) => slot.slot === ui.planSlot.value) || null;
+    return findQueueSlot(ui.planSlot.value);
   }
 
   function updatePlanHint() {
@@ -1451,7 +1598,8 @@
     if (slot.isSponsor) {
       notes.push('案件枠なので、ここに登録しても枠プランは使われません。');
     } else if (slot.ready) {
-      notes.push('音声が用意済みなので、お題を入れても反映されません。');
+      notes.push('音声が用意済みなので、お題や台本を入れても反映されません。');
+      if (slot.hasGenerated) notes.push('キューの「消去」で台本を消すと、次の生成で作り直せます。');
     } else {
       notes.push('生成は毎時 10 分。枠の 1 時間前までに登録すると確実です。');
     }
@@ -1827,6 +1975,179 @@
     await apply({ action: 'cancel-plan', slot: plan.slot }, '予約を取り消しました');
   }
 
+  /* ---------------------------------------------------------
+   * 配信キューの操作（台本を読む・予約を直す・消して作り直す）
+   * ---------------------------------------------------------
+   * 台本の本文は書き換えない（音声と字幕がずれるため）。
+   *   「台本」… GET ?script=<枠> で読み、コピー・保存だけできる
+   *   「編集」… 枠プランをフォームへ写して、上書き登録できるようにする
+   *   「取消」… 枠プランを is_active=0 にする
+   *   「消去」… 未来の枠の台本と音声を消し、次の生成で作り直させる
+   * ------------------------------------------------------- */
+
+  /** その枠の情報を state.data から引く（24 時間より先は plans 側から作る） */
+  function findQueueSlot(slot) {
+    const data = state.data;
+    if (!data) return null;
+    const inRange = (data.slots || []).find((row) => row.slot === slot);
+    if (inRange) return inRange;
+    const plan = (data.plans || []).find((row) => row.slot === slot);
+    if (!plan) return null;
+    const iso = jstInputToIso(plan.slot);
+    const startMs = iso ? Date.parse(iso) : 0;
+    return {
+      slot: plan.slot,
+      label: plan.label || plan.slot,
+      startMs: Number.isFinite(startMs) ? startMs : 0,
+      isSponsor: false,
+      ready: false,
+      hasGenerated: false,
+      plan,
+    };
+  }
+
+  /** 予約フォームの枠に、無ければその枠を足して選ぶ（24 時間より先の予約を編集するとき） */
+  function ensureSlotOption(select, slot, label) {
+    if (!slot) return false;
+    const exists = Array.prototype.some.call(select.options, (option) => option.value === slot);
+    if (!exists) {
+      const option = document.createElement('option');
+      option.value = slot;
+      option.textContent = label ? `${label}｜予約` : slot;
+      select.appendChild(option);
+      // 自動更新で消えないように覚えておく（fillSlotSelect が足し直す）
+      state.planSlotExtra = { slot, label: label || slot };
+    }
+    select.value = slot;
+    return select.value === slot;
+  }
+
+  /** 行の「編集」: その枠の予約をフォームへ写して、操作タブを開く */
+  function editQueueSlot(item) {
+    clearError();
+    const found = findQueueSlot(item.slot);
+    const plan = (found && found.plan) || null;
+    if (!ensureSlotOption(ui.planSlot, item.slot, item.label)) {
+      showError('枠を選べませんでした。操作タブのプルダウンから選んでください');
+      return;
+    }
+    const kind =
+      plan && plan.kind === 'script' ? 'script' : plan && plan.kind === 'rest' ? 'rest' : 'theme';
+    const radio = ui.planForm.querySelector(`input[name="plan-kind"][value="${kind}"]`);
+    if (radio) radio.checked = true;
+    ui.planTheme.value = (plan && plan.theme) || '';
+    ui.planBrief.value = (plan && plan.brief) || '';
+    ui.planRestMessage.value = (plan && plan.message) || '';
+    ui.planScriptText.value = (plan && plan.scriptText) || '';
+    ui.planPrLabel.value = (plan && plan.prLabel) || '';
+    ui.planNote.value = (plan && plan.note) || '';
+    syncPlanFields();
+    updatePlanHint();
+    activateTab('ops');
+    setResult(
+      plan
+        ? `${item.label} の予約を読み込みました。直して「この枠に登録する」で上書きします。`
+        : `${item.label} に新しい予約を入れられます。内容を入れて「この枠に登録する」を押してください。`
+    );
+    if (kind === 'script') ui.planScriptText.focus();
+    else if (kind === 'rest') ui.planRestMessage.focus();
+    else ui.planTheme.focus();
+  }
+
+  /** 行の「取消」: 予約を取り消す（表示中の台本はそのまま） */
+  async function cancelQueuePlan(item) {
+    if (state.busy) return;
+    if (
+      !confirm(
+        `${item.label} の予約（${kindText(item.planKind)}）を取り消します。台本はそのまま残るので、次の生成では通常の内容になります。よろしいですか？`
+      )
+    ) {
+      return;
+    }
+    await apply({ action: 'cancel-plan', slot: item.slot }, '予約を取り消しました');
+  }
+
+  /** 台本の見出し（枠・行数・長さ・生成元） */
+  function queueScriptNote(script, label) {
+    const lines =
+      Number(script.lineCount) || (Array.isArray(script.lines) ? script.lines.length : 0);
+    const se = Number(script.sfxCount) || (Array.isArray(script.se) ? script.se.length : 0);
+    const name = script.label || label || script.slot;
+    return `${name} の台本 / ${lines} 行・SE ${se} 個・長さ ${timecode(script.durationSec)}（${script.source || 'llm'}）`;
+  }
+
+  /** 行の「台本」: その枠の台本を読む（未来の枠も読める） */
+  async function viewQueueScript(item) {
+    if (state.busy) return;
+    clearError();
+    setBusy(true);
+    try {
+      const data = await api('GET', null, scriptQuery(item.slot));
+      const script = data && data.script ? data.script : null;
+      if (!script) throw new AdminError('not_found', 404);
+      const text = formatScriptText(script);
+      state.scripts.set(item.slot, script);
+      state.queueScript = { slot: item.slot, label: item.label, text, script };
+      ui.queueScriptNote.textContent = queueScriptNote(script, item.label);
+      ui.queueScriptOutput.textContent = text;
+      ui.queueScriptOutput.hidden = !text;
+      ui.queueScriptBlock.hidden = false;
+      setResult(`${item.label} の台本を表示しました（${text.length} 文字）`);
+    } catch (error) {
+      closeQueueScript();
+      showError(errorText(error.code, error.status));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** 台本の表示を閉じる（読み出した本文も忘れる） */
+  function closeQueueScript() {
+    state.queueScript = null;
+    ui.queueScriptNote.textContent = '';
+    ui.queueScriptOutput.textContent = '';
+    ui.queueScriptOutput.hidden = true;
+    ui.queueScriptBlock.hidden = true;
+  }
+
+  /** 表示中の台本をコピー */
+  async function copyQueueScript() {
+    const current = state.queueScript;
+    if (!current || !current.text) {
+      showError('先にキューの「台本」で中身を出してください');
+      return;
+    }
+    await copyText(current.text);
+  }
+
+  /** 表示中の台本を .txt で保存 */
+  function saveQueueScript() {
+    const current = state.queueScript;
+    if (!current || !current.text) {
+      showError('先にキューの「台本」で中身を出してください');
+      return;
+    }
+    const name = scriptFileName([current.script]);
+    if (downloadText(name, current.text)) setResult(`台本を保存しました（${name}）`);
+  }
+
+  /** 行の「消去」: 台本と音声を消して、次の生成で作り直させる（未来の枠だけ） */
+  async function discardQueueScript(item) {
+    if (state.busy) return;
+    const message =
+      `${item.label} の台本と音声（mp3）を消して、作り直しに戻します。\n` +
+      '次の毎時 10 分の生成が、同じ予約内容からもう一度作ります（消した台本は戻せません）。\n' +
+      'よろしいですか？';
+    if (!confirm(message)) return;
+    const done = await apply(
+      { action: 'discard-script', slot: item.slot },
+      '台本を消しました（次の生成で作り直します）'
+    );
+    if (!done) return;
+    state.scripts.delete(item.slot);
+    if (state.queueScript && state.queueScript.slot === item.slot) closeQueueScript();
+  }
+
   async function submitPlan() {
     const kind = currentKind();
     const built = buildPlanPayload({
@@ -1834,6 +2155,7 @@
       kind,
       theme: ui.planTheme.value,
       brief: ui.planBrief.value,
+      scriptText: ui.planScriptText.value,
       message: ui.planRestMessage.value,
       prLabel: ui.planPrLabel.value,
       note: ui.planNote.value,
@@ -1844,13 +2166,19 @@
     }
     const done = await apply(
       built.payload,
-      kind === 'rest' ? 'この枠を休止にしました' : 'テーマを登録しました'
+      kind === 'rest'
+        ? 'この枠を休止にしました'
+        : kind === 'script'
+          ? '台本を登録しました'
+          : 'テーマを登録しました'
     );
     if (done) {
       // 二重登録を防ぐため、内容は消す（枠はそのまま）
       ui.planTheme.value = '';
       ui.planBrief.value = '';
+      ui.planScriptText.value = '';
       ui.planNote.value = '';
+      updatePlanScriptCount();
     }
   }
 
@@ -1875,6 +2203,7 @@
     ui.updated.textContent = '—';
     ui.queueBody.replaceChildren();
     ui.queueEmpty.hidden = false;
+    closeQueueScript();
     ui.planRows.replaceChildren();
     ui.plansEmpty.hidden = false;
     ui.planHint.textContent = '';
@@ -2578,6 +2907,12 @@
   for (const radio of ui.planForm.querySelectorAll('input[name="plan-kind"]')) {
     radio.addEventListener('change', syncPlanFields);
   }
+  ui.planScriptText.addEventListener('input', updatePlanScriptCount);
+
+  // キューの「台本」: 表示した本文のコピー・保存・閉じる
+  ui.queueScriptCopy.addEventListener('click', () => copyQueueScript());
+  ui.queueScriptSave.addEventListener('click', () => saveQueueScript());
+  ui.queueScriptClose.addEventListener('click', () => closeQueueScript());
 
   // 画面を開いている間だけ、60 秒ごとに状態を取り直す（別の人の操作も見える）
   global.setInterval(() => {

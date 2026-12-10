@@ -126,6 +126,42 @@ check(
 eq('休止のメッセージは残す', rest.payload.message, '休止の一文');
 const themed = A.buildPlanPayload({ slot: '2026-12-08T09:00', kind: 'theme', theme: '雨の日の珈琲豆' });
 check('テーマ予約に休止メッセージは入れない', themed.ok && themed.payload.message === null);
+check('テーマ予約に台本は入れない', themed.ok && themed.payload.scriptText === null);
+
+// 一字一句の台本（kind='script'）: 本文だけを渡す
+const scriptMissing = A.buildPlanPayload({ slot: '2026-12-08T09:00', kind: 'script', scriptText: '  \n \n' });
+check(
+  '台本の予約は本文が必須',
+  !scriptMissing.ok && scriptMissing.error === 'script_text_required'
+);
+const scripted = A.buildPlanPayload({
+  slot: '2026-12-08T09:00',
+  kind: 'script',
+  theme: '無視される',
+  brief: '無視される',
+  message: '無視される',
+  scriptText: '  こんばんは。\r\n\r\n\r\n  今日は雨ですね。  ',
+  prLabel: 'PR：琥珀堂珈琲店 提供',
+  note: '企画回',
+});
+check(
+  '台本の予約は本文だけ（お題・ねらい・休止文は持たない）',
+  scripted.ok &&
+    scripted.payload.theme === null &&
+    scripted.payload.brief === null &&
+    scripted.payload.message === null,
+  JSON.stringify(scripted.payload)
+);
+eq(
+  '台本は改行を残し、余白と空行を詰める',
+  scripted.payload.scriptText,
+  'こんばんは。\n\n今日は雨ですね。'
+);
+eq('台本でも PR 表記とメモは残す', `${scripted.payload.prLabel}/${scripted.payload.note}`, 'PR：琥珀堂珈琲店 提供/企画回');
+eq('台本をそろえる（改行は残す）', A.cleanScriptText('a\r\nb\n\n\n\nc  ', 100), 'a\nb\n\nc');
+eq('台本が空なら null', A.cleanScriptText(' \n\t\n ', 100), null);
+eq('台本の上限は 2000 文字', A.MAX_SCRIPT_TEXT, 2000);
+eq('台本は上限で切る', A.cleanScriptText('あ'.repeat(3000), A.MAX_SCRIPT_TEXT).length, 2000);
 
 /* --- 3. 状態の見出し --- */
 const slotBase = { slot: '2026-12-08T09:00', startMs: Date.UTC(2026, 11, 8, 0, 0) };
@@ -182,6 +218,7 @@ const queueData = {
       ready: true,
       logStatus: 'done',
       isSponsor: false,
+      hasGenerated: true,
       plan: null,
     },
     {
@@ -191,6 +228,7 @@ const queueData = {
       ready: false,
       logStatus: 'pending',
       isSponsor: false,
+      hasGenerated: true,
       plan: { kind: 'theme', theme: '雨の日の珈琲豆' },
     },
     {
@@ -238,6 +276,24 @@ eq(
   queue.filter((row) => row.slot === '2026-12-08T10:00').length,
   1
 );
+// 行の操作（台本を読む・編集・取消・消去）を出してよいかの材料
+eq(
+  '台本がある枠だけ「台本」「消去」を出す',
+  queue.map((row) => row.hasGenerated).join(','),
+  'true,true,false,false,false'
+);
+eq(
+  '始まった枠は「消去」を出さない（started）',
+  queue.map((row) => row.started).join(','),
+  'true,false,false,false,false'
+);
+eq('予約が無い枠は hasPlan=false', queue[0].hasPlan, false);
+eq('予約の種類を持ち回る（取消の確認に使う）', queue[3].planKind, 'rest');
+eq(
+  '24 時間より先の予約は台本の有無を持たない',
+  `${queue[4].hasPlan}/${queue[4].hasGenerated}`,
+  'true/false'
+);
 
 /* --- 4. エラー表示 --- */
 check('401 はトークンの案内', A.errorText('', 401).includes('INTERNAL_TOKEN'));
@@ -258,19 +314,59 @@ check(
   '応答は no-store（状態をブラウザに残さない）',
   (apiSource.match(/'cache-control': NO_STORE/g) || []).length >= 3
 );
-const writtenTables = [
-  ...apiSource.matchAll(/(?:INSERT INTO|UPDATE|DELETE FROM)\s+([a-z_]+)/g),
-].map((matched) => matched[1]);
+const insertTables = [...apiSource.matchAll(/(?:INSERT INTO|UPDATE)\s+([a-z_]+)/g)].map(
+  (matched) => matched[1]
+);
 check(
-  '書き込むのは system_configs と slot_plans だけ',
-  writtenTables.length > 0 &&
-    writtenTables.every((table) => table === 'system_configs' || table === 'slot_plans'),
-  writtenTables.join(', ')
+  '書き込む（INSERT / UPDATE）のは system_configs と slot_plans だけ',
+  insertTables.length > 0 &&
+    insertTables.every((table) => table === 'system_configs' || table === 'slot_plans'),
+  insertTables.join(', ')
+);
+// 「消去」は台本・音声・配信ログの行を消す（本文の書き換えはしない）。
+// system_configs の DELETE は「値を消して既定へ戻す」ためのもの（停止の解除など）
+const deletedTables = [...apiSource.matchAll(/DELETE FROM\s+([a-z_]+)/g)].map(
+  (matched) => matched[1]
+);
+check(
+  '消すのは設定・台本・音声・配信ログの行だけ（DELETE）',
+  deletedTables.length > 0 &&
+    deletedTables.every((table) =>
+      ['system_configs', 'slot_scripts', 'slot_audio', 'broadcast_logs'].includes(table)
+    ),
+  deletedTables.join(', ')
 );
 check('秘匿プロンプト（base_prompt 等）を読み書きしない', !/['"]base_prompt['"]|['"]prompt_/.test(apiSource));
 check(
   '3 つの操作（停止／枠プラン／取消）を持つ',
   /'maintenance'/.test(apiSource) && /'cancel-plan'/.test(apiSource)
+);
+check(
+  '台本の消去（action=discard-script）を持つ',
+  /'discard-script'/.test(apiSource) && /async function discardScript/.test(apiSource)
+);
+check(
+  '台本の予約（kind=script）を受け付ける',
+  /const PLAN_KINDS = \['theme', 'script', 'rest'\]/.test(apiSource) &&
+    /script_text = excluded\.script_text/.test(apiSource)
+);
+check('台本の長さを制限する', /const MAX_SCRIPT_TEXT_LEN = 2000;/.test(apiSource));
+check(
+  '消去は始まった枠・案件枠を受け付けない',
+  /'slot_started'/.test(apiSource) && /'sponsor_slot'/.test(apiSource)
+);
+check(
+  '消去は台本・音声・配信ログの行と R2 のファイルを消す',
+  /DELETE FROM slot_scripts/.test(apiSource) &&
+    /DELETE FROM slot_audio/.test(apiSource) &&
+    /DELETE FROM broadcast_logs/.test(apiSource) &&
+    /env\.BUCKET\.delete\(key\)/.test(apiSource) &&
+    /r2_mp3_key/.test(apiSource) &&
+    /r2_meta_key/.test(apiSource)
+);
+check(
+  'キューは台本の有無（hasGenerated）を返す',
+  /hasGenerated: generatedSlots\.has\(slot\)/.test(apiSource)
 );
 check(
   '自動生成の停止（action=generation）は配信を止めない別操作',
@@ -311,6 +407,17 @@ check(
 check(
   '自動生成の停止／再開のボタンがある（配信は止めない）',
   /id="generation-pause"/.test(html) && /id="generation-resume"/.test(html)
+);
+check(
+  '予約フォームに「一字一句の台本」がある（本文は 2000 文字まで）',
+  /name="plan-kind" value="script"/.test(html) && /id="plan-script-text"[^>]*maxlength="2000"/.test(html)
+);
+check(
+  '配信キューに操作の列と台本の表示枠がある',
+  /<th scope="col">操作<\/th>/.test(html) &&
+    /id="queue-script-block"/.test(html) &&
+    /id="queue-script-copy"/.test(html) &&
+    /id="queue-script-save"/.test(html)
 );
 check(
   'JS を相対パスで読み込む（ローカル配信が /js/* を差し替える）',

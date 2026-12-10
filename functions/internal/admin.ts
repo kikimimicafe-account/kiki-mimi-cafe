@@ -6,16 +6,25 @@
  * ブラウザから（＝SQL を手で書かずに）行うための API。
  *
  *   GET  … いまの状態（停止中か／解除予定／自動生成の停止／次の 24 枠の生成状況と予約）
+ *          `?archive=<日数>` … 過去の枠の一覧（台本の有無・生成の成否・休止。本文は含めない）
+ *          `?script=<枠>`    … その枠の台本 1 本（本文つき）※ 未来の枠も読める
+ *          ※ アーカイブと台本は **読むだけ**（slot_scripts / broadcast_logs へは書き込まない）
  *   POST … action で 1 つだけ操作する
  *     maintenance  … 中断オン（mode='on'）／解除（mode='off'）／
  *                    再開予定だけ更新（mode='schedule'）
  *     generation   … 台本の自動生成を止める（mode='on'）／再開する（mode='off'）
  *                    配信（停止・休止）とは独立。Gemini のポリシー違反・障害で
  *                    「新しい台本を作らない」ときに使う（system_configs.generation_paused）
- *     plan         … 枠にテーマ（kind='theme'）／休止（kind='rest'）を予約
+ *     plan         … 枠にテーマ（kind='theme'）／一字一句の台本（kind='script'）／
+ *                    休止（kind='rest'）を予約（同じ枠へ登録し直すと上書き）
  *     cancel-plan  … 予約を取り消す（slot_plans.is_active = 0）
+ *     discard-script … **まだ始まっていない枠**の台本と音声を消して作り直しに戻す
+ *                    （D1 の slot_scripts / slot_audio / broadcast_logs と R2 の
+ *                     audio・meta を消す。次の毎時 10 分の生成が同じ予約から作り直す）
  *
- * 書き込み先は `system_configs`（停止の 3 キー＋自動生成の 1 キー）と `slot_plans` だけ。
+ * 書き込み先は `system_configs`（停止の 3 キー＋自動生成の 1 キー）と `slot_plans`、
+ * それに **discard-script の削除だけ**（slot_scripts / slot_audio / broadcast_logs）。
+ * 台本の本文を書き換える操作は無い（音声と字幕がずれるため。直すときは消して作り直す）。
  * 秘匿プロンプト（base_prompt 等）には触れない（キーは固定で外から選べない）。
  * 応答は必ず no-store。書き込み後は GET と同じ形の状態を返すので、
  * コンソールは 1 往復で表示を更新できる。
@@ -30,6 +39,7 @@ import {
 } from '../_lib/config';
 import {
   errorResponse,
+  isSafeStorageKey,
   jsonResponse,
   methodNotAllowed,
   NO_STORE,
@@ -51,6 +61,13 @@ const HORIZON_SLOTS = 24;
 /** 予約一覧の最大件数 */
 const PLANS_LIMIT = 50;
 
+/** アーカイブ（過去の台本）の既定の日数（画面の初期値と揃える） */
+const ARCHIVE_DEFAULT_DAYS = 3;
+/** さかのぼれる上限（誤操作で全件を読まないため） */
+const ARCHIVE_MAX_DAYS = 30;
+/** 一覧で返す最大枠数（30 日 = 720 枠をそのまま返さない） */
+const ARCHIVE_MAX_SLOTS = 240;
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** 誤操作で数年先に予約しないための上限（internal/system-config と同じ 31 日） */
 const MAX_PLAN_DAYS = 31;
@@ -61,13 +78,15 @@ const MAX_THEME_LEN = 200;
 const MAX_BRIEF_LEN = 500;
 const MAX_PR_LABEL_LEN = 60;
 const MAX_NOTE_LEN = 200;
+/** 一字一句の台本（kind='script' の script_text）の上限 */
+const MAX_SCRIPT_TEXT_LEN = 2000;
 
-/** コンソールが扱う枠プラン（台本 kind='script' は SQL で入れる） */
-const PLAN_KINDS = ['theme', 'rest'] as const;
+/** コンソールが扱う枠プラン（テーマ／一字一句の台本／休止） */
+const PLAN_KINDS = ['theme', 'script', 'rest'] as const;
 const MAINTENANCE_MODES = ['on', 'off', 'schedule'] as const;
 /** 自動生成の停止は「止める／再開する」の 2 つだけ（期限なし） */
 const GENERATION_MODES = ['on', 'off'] as const;
-const ACTIONS = ['maintenance', 'generation', 'plan', 'cancel-plan'] as const;
+const ACTIONS = ['maintenance', 'generation', 'plan', 'cancel-plan', 'discard-script'] as const;
 
 type PlanKind = (typeof PLAN_KINDS)[number];
 type MaintenanceMode = (typeof MAINTENANCE_MODES)[number];
@@ -82,12 +101,14 @@ interface AdminRequest {
   message?: unknown;
   /** maintenance: 解除予定（ISO8601）。null/空で「解除予定なし」 */
   until?: unknown;
-  /** plan: 対象枠（YYYY-MM-DDTHH:00 / JST） */
+  /** plan / cancel-plan / discard-script: 対象枠（YYYY-MM-DDTHH:00 / JST） */
   slot?: unknown;
-  /** plan: 'theme' | 'rest' */
+  /** plan: 'theme' | 'script' | 'rest' */
   kind?: unknown;
   theme?: unknown;
   brief?: unknown;
+  /** plan: kind='script' の一字一句の台本 */
+  scriptText?: unknown;
   prLabel?: unknown;
   note?: unknown;
 }
@@ -97,6 +118,105 @@ interface LogRow {
   status: string;
   is_sponsor: number;
   r2_mp3_key: string | null;
+}
+
+/** 台本・音声があるかだけを見る行（存在確認用） */
+interface ScriptSlotRow {
+  slot: string;
+}
+
+/* ---------------------------------------------------------
+ * アーカイブ（過去の台本）が D1 から読む行
+ *   一覧 … slot_scripts / broadcast_logs / slot_plans を突き合わせる
+ *   本文 … slot_scripts の 1 行（lines_json / se_json を開く）
+ * ------------------------------------------------------- */
+
+/** 一覧で読む台本の行（本文は読まない＝一覧を軽くする） */
+interface ArchiveScriptRow {
+  slot: string;
+  cast_ids: string | null;
+  attributes_json: string | null;
+  scene_note: string | null;
+  line_count: number | null;
+  sfx_count: number | null;
+  duration_sec: number | null;
+  source: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+/** 一覧で読む配信ログの行（成否と長さだけ） */
+interface ArchiveLogRow {
+  slot: string;
+  status: string | null;
+  is_sponsor: number | null;
+  duration_sec: number | null;
+}
+
+/** 一覧で読む枠プランの行（休止かどうかだけ） */
+interface ArchivePlanRow {
+  target_slot: string;
+  kind: string;
+}
+
+/** 本文で読む台本の行（一覧の列＋本文） */
+interface ScriptDbRow extends ArchiveScriptRow {
+  lines_json: string | null;
+  se_json: string | null;
+}
+
+/** 台本の状態（画面のバッジの元） */
+type LogStatus = 'pending' | 'done' | 'failed';
+
+/** 一覧の 1 行（画面はこの形だけを見る） */
+export interface AdminArchiveSlot {
+  slot: string;
+  label: string;
+  startMs: number;
+  hasScript: boolean;
+  lineCount: number;
+  sfxCount: number;
+  durationSec: number | null;
+  source: string | null;
+  logStatus: LogStatus | null;
+  isSponsor: boolean;
+  planKind: string | null;
+  cast: string[];
+  sceneNote: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+/** GET ?archive=<日数> の応答 */
+export interface AdminArchive {
+  days: number;
+  fromSlot: string;
+  toSlot: string;
+  /** 一覧を読んだ時刻（画面の「〜 に読み込み」） */
+  nowLabel: string;
+  /** 期間内の枠数（`slots` は上限で切ることがある） */
+  total: number;
+  slots: AdminArchiveSlot[];
+}
+
+/** GET ?script=<枠> の応答（台本 1 本） */
+export interface AdminScript {
+  slot: string;
+  label: string;
+  startMs: number;
+  source: string;
+  durationSec: number;
+  lineCount: number;
+  sfxCount: number;
+  sceneNote: string | null;
+  /** 出演（属性名） */
+  cast: string[];
+  /** speaker_id → 属性名（画面が行に名前を付けるのに使う） */
+  attributes: Record<string, string>;
+  lines: unknown[];
+  se: unknown[];
+  createdAt: string | null;
+  updatedAt: string | null;
 }
 
 interface PlanDbRow {
@@ -145,12 +265,18 @@ export interface AdminState {
     isSponsor: boolean;
     /** 音声（mp3）が用意できている＝停止・休止が明けたらすぐ配信できる */
     ready: boolean;
+    /** 台本（slot_scripts）がある＝「台本」で中身を読め、「消去」で作り直せる */
+    hasGenerated: boolean;
     plan: {
       kind: string;
       theme: string | null;
       brief: string | null;
       message: string | null;
       prLabel: string | null;
+      note: string | null;
+      /** kind='script' の一字一句の台本（それ以外は null） */
+      scriptText: string | null;
+      /** script_text の有無（アーカイブの行と同じ名前） */
       hasScript: boolean;
     } | null;
   }>;
@@ -163,6 +289,8 @@ export interface AdminState {
     message: string | null;
     prLabel: string | null;
     note: string | null;
+    /** kind='script' の一字一句の台本（それ以外は null） */
+    scriptText: string | null;
     updatedAt: string | null;
   }>;
 }
@@ -174,7 +302,19 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
   if (!env || !env.DB) return errorResponse(503, 'database_not_configured');
 
   if (method === 'GET') {
+    const url = new URL(request.url);
     try {
+      // 台本 1 本（本文つき）: `?script=2026-12-10T15:00`
+      const scriptSlot = url.searchParams.get('script');
+      if (scriptSlot !== null) return await scriptResponse(env, scriptSlot);
+
+      // 過去の枠の一覧: `?archive=3`
+      const days = archiveDays(url.searchParams.get('archive'));
+      if (days !== null) {
+        const archive = await buildArchive(env, days);
+        return jsonResponse({ ok: true, archive }, 200, { 'cache-control': NO_STORE });
+      }
+
       return jsonResponse(await buildState(env), 200, { 'cache-control': NO_STORE });
     } catch {
       return errorResponse(500, 'internal_error');
@@ -206,6 +346,11 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       if (!result.ok) return errorResponse(400, result.code);
       await upsertPlan(env, result.row);
       applied = { action, slot: result.row.slot, kind: result.row.kind };
+    } else if (action === 'discard-script') {
+      const result = await discardScript(env, body.slot, nowMs);
+      if (!result.ok) return errorResponse(result.status, result.code);
+      warnings.push(...result.warnings);
+      applied = { action, slot: result.slot, removed: result.removed };
     } else {
       const slot = body.slot;
       if (!isValidSlot(slot)) return errorResponse(400, 'invalid_slot');
@@ -248,7 +393,7 @@ async function buildState(env: Env): Promise<AdminState> {
   const maintenance = await readMaintenance(env);
   const generation = await readGeneration(env);
 
-  const [logs, plansInRange, sponsors, plans] = await Promise.all([
+  const [logs, plansInRange, sponsors, plans, generated] = await Promise.all([
     env.DB.prepare(
       'SELECT slot, status, is_sponsor, r2_mp3_key FROM broadcast_logs WHERE slot >= ? AND slot <= ?'
     )
@@ -271,6 +416,10 @@ async function buildState(env: Env): Promise<AdminState> {
     )
       .bind(currentSlot, PLANS_LIMIT)
       .all<PlanDbRow>(),
+    // 台本そのものがある枠（「台本」で読める・「消去」で作り直せる）
+    env.DB.prepare('SELECT slot FROM slot_scripts WHERE slot >= ? AND slot <= ?')
+      .bind(currentSlot, lastSlot)
+      .all<ScriptSlotRow>(),
   ]);
 
   const logBySlot = new Map<string, LogRow>();
@@ -278,6 +427,7 @@ async function buildState(env: Env): Promise<AdminState> {
   const planBySlot = new Map<string, PlanDbRow>();
   for (const row of plansInRange.results ?? []) planBySlot.set(row.target_slot, row);
   const sponsorSlots = new Set<string>((sponsors.results ?? []).map((row) => row.target_slot));
+  const generatedSlots = new Set<string>((generated.results ?? []).map((row) => row.slot));
 
   return {
     ok: true,
@@ -315,6 +465,7 @@ async function buildState(env: Env): Promise<AdminState> {
         isSponsor,
         // done = 生成とアップロードが終わっている（案件枠は固定 MP3 なので常に用意済み）
         ready: isSponsor || logStatus === 'done',
+        hasGenerated: generatedSlots.has(slot),
         plan: plan
           ? {
               kind: plan.kind,
@@ -322,6 +473,8 @@ async function buildState(env: Env): Promise<AdminState> {
               brief: plan.brief,
               message: plan.message,
               prLabel: plan.pr_label,
+              note: plan.note,
+              scriptText: plan.kind === 'script' ? plan.script_text : null,
               hasScript: Boolean(plan.script_text),
             }
           : null,
@@ -336,6 +489,7 @@ async function buildState(env: Env): Promise<AdminState> {
       message: row.message,
       prLabel: row.pr_label,
       note: row.note,
+      scriptText: row.kind === 'script' ? row.script_text : null,
       updatedAt: row.updated_at ?? null,
     })),
   };
@@ -466,7 +620,7 @@ function untilField(value: unknown, nowMs: number): string | null | undefined | 
 
 
 /* ---------------------------------------------------------
- * 枠プラン（テーマ／休止の予約）
+ * 枠プラン（テーマ／一字一句の台本／休止の予約）
  * ------------------------------------------------------- */
 
 interface PlanRecord {
@@ -474,6 +628,8 @@ interface PlanRecord {
   kind: PlanKind;
   theme: string | null;
   brief: string | null;
+  /** kind='script' の一字一句の台本（生成バッチがそのまま読む） */
+  scriptText: string | null;
   message: string | null;
   prLabel: string | null;
   note: string | null;
@@ -506,18 +662,24 @@ function normalizePlan(
   if (prLabel === false) return { ok: false, code: 'invalid_value' };
   const note = textField(body.note, MAX_NOTE_LEN);
   if (note === false) return { ok: false, code: 'invalid_value' };
+  const scriptText = scriptField(body.scriptText, MAX_SCRIPT_TEXT_LEN);
+  if (scriptText === false) return { ok: false, code: 'invalid_value' };
 
   const themeText = theme ?? null;
   if (kind === 'theme' && !themeText) return { ok: false, code: 'theme_required' };
+  const scriptBody = scriptText ?? null;
+  if (kind === 'script' && !scriptBody) return { ok: false, code: 'script_text_required' };
 
   return {
     ok: true,
     row: {
       slot,
       kind,
+      // 使わない列は null にして、前の予約の値との取り違えを防ぐ
       theme: kind === 'theme' ? themeText : null,
-      brief: brief ?? null,
-      message: message ?? null,
+      brief: kind === 'theme' ? brief ?? null : null,
+      scriptText: kind === 'script' ? scriptBody : null,
+      message: kind === 'rest' ? message ?? null : null,
       prLabel: prLabel ?? null,
       note: note ?? null,
     },
@@ -528,15 +690,134 @@ async function upsertPlan(env: Env, row: PlanRecord): Promise<void> {
   await env.DB.prepare(
     'INSERT INTO slot_plans ' +
       '(target_slot, kind, theme, brief, script_text, message, pr_label, is_active, note, created_at, updated_at) ' +
-      "VALUES (?, ?, ?, ?, NULL, ?, ?, 1, ?, datetime('now'), datetime('now')) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, datetime('now'), datetime('now')) " +
       'ON CONFLICT(target_slot) DO UPDATE SET ' +
       'kind = excluded.kind, theme = excluded.theme, brief = excluded.brief, ' +
-      // コンソールはテーマ／休止だけを扱う。古い台本が残ると取り違えるので消す
-      'script_text = NULL, message = excluded.message, pr_label = excluded.pr_label, ' +
+      // コンソールが扱う 3 種類（テーマ／台本／休止）だけを残す。
+      // 使わない列は null で上書きする（古い本文が残ると取り違える）
+      'script_text = excluded.script_text, message = excluded.message, pr_label = excluded.pr_label, ' +
       "is_active = 1, note = excluded.note, updated_at = datetime('now')"
   )
-    .bind(row.slot, row.kind, row.theme, row.brief, row.message, row.prLabel, row.note)
+    .bind(row.slot, row.kind, row.theme, row.brief, row.scriptText, row.message, row.prLabel, row.note)
     .run();
+}
+
+/* ---------------------------------------------------------
+ * 台本の消去（作り直しに戻す）
+ * ---------------------------------------------------------
+ * 生成済みの台本と音声を消すと、次の毎時 10 分の生成が同じ枠プランから
+ * もう一度作る。本文を手で書き換えると音声と字幕がずれるので、
+ * 「直したい」ときはこの消去 → 作り直し（または台本の予約で入れ直す）を使う。
+ *
+ * 消すのは **まだ始まっていない枠**だけ。配信済み・配信中の記録は残す
+ * （アーカイブと、直前一枠のキャスト参照が壊れるため）。
+ * 案件枠（固定音声）も消さない。R2 の `logs/` は人が読む永久保存なので残す。
+ * ------------------------------------------------------- */
+
+interface DiscardLogRow {
+  slot: string;
+  status: string;
+  is_sponsor: number;
+  r2_mp3_key: string | null;
+  r2_meta_key: string | null;
+}
+
+interface DiscardAudioRow {
+  slot: string;
+  mp3_key: string | null;
+}
+
+interface DiscardOutcome {
+  ok: true;
+  slot: string;
+  removed: {
+    /** slot_scripts の行を消した */
+    script: boolean;
+    /** slot_audio の行を消した */
+    audio: boolean;
+    /** broadcast_logs の行を消した */
+    log: boolean;
+    /** R2 から消したキー */
+    files: string[];
+  };
+  warnings: string[];
+}
+
+async function discardScript(
+  env: Env,
+  rawSlot: unknown,
+  nowMs: number
+): Promise<DiscardOutcome | { ok: false; status: number; code: string }> {
+  if (!isValidSlot(rawSlot)) return { ok: false, status: 400, code: 'invalid_slot' };
+  const slot = rawSlot;
+  // 始まっている枠（配信中・配信済み）は消さない
+  if (slotStartMs(slot) <= nowMs) return { ok: false, status: 400, code: 'slot_started' };
+
+  const [log, sponsor, script, audio] = await Promise.all([
+    env.DB.prepare(
+      'SELECT slot, status, is_sponsor, r2_mp3_key, r2_meta_key FROM broadcast_logs WHERE slot = ?'
+    )
+      .bind(slot)
+      .first<DiscardLogRow>(),
+    env.DB.prepare('SELECT target_slot FROM sponsor_schedules WHERE target_slot = ? AND is_active = 1')
+      .bind(slot)
+      .first<SponsorResultRow>(),
+    env.DB.prepare('SELECT slot FROM slot_scripts WHERE slot = ?').bind(slot).first<ScriptSlotRow>(),
+    env.DB.prepare('SELECT slot, mp3_key FROM slot_audio WHERE slot = ?')
+      .bind(slot)
+      .first<DiscardAudioRow>(),
+  ]);
+
+  // 案件枠は固定音声。消すと配信できないので受け付けない
+  if (sponsor || (log && Number(log.is_sponsor) === 1)) {
+    return { ok: false, status: 400, code: 'sponsor_slot' };
+  }
+  // 何も無い枠（まだ生成していない）は消すものが無い
+  if (!log && !script && !audio) return { ok: false, status: 404, code: 'not_found' };
+
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM slot_scripts WHERE slot = ?').bind(slot),
+    env.DB.prepare('DELETE FROM slot_audio WHERE slot = ?').bind(slot),
+    env.DB.prepare('DELETE FROM broadcast_logs WHERE slot = ?').bind(slot),
+  ]);
+
+  // R2（音声と配信契約）。消せなくても D1 は消えているので、操作は失敗にしない
+  const keys: string[] = [];
+  const addKey = (value: unknown) => {
+    if (typeof value !== 'string' || !value) return;
+    if (!isSafeStorageKey(value) || keys.includes(value)) return;
+    keys.push(value);
+  };
+  addKey(log?.r2_mp3_key);
+  addKey(audio?.mp3_key);
+  addKey(log?.r2_meta_key);
+  // 配信契約は `meta/{slot}.json` 固定（ログの行が無い枠でも残さない）
+  addKey(`meta/${slot}.json`);
+  const warnings: string[] = [];
+  const files: string[] = [];
+  if (keys.length > 0) {
+    if (!env.BUCKET) {
+      warnings.push('ストレージ（R2）が未設定です。音声と配信契約のファイルは消えていません');
+    } else {
+      for (const key of keys) {
+        try {
+          await env.BUCKET.delete(key);
+          files.push(key);
+        } catch {
+          warnings.push(
+            `ファイルを消せませんでした（${key}）。台本は消えているので、次の生成で作り直します`
+          );
+        }
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    slot,
+    removed: { script: Boolean(script), audio: Boolean(audio), log: Boolean(log), files },
+    warnings,
+  };
 }
 
 
@@ -556,13 +837,42 @@ function stateWarnings(state: AdminState, applied: Record<string, unknown>): str
       warnings.push('この枠は案件枠（固定音声）です。枠プランより案件が優先されます');
     }
     if (entry.ready) {
-      warnings.push('この枠は音声が用意済みです。テーマは反映されません（取消して別の枠へ）');
+      warnings.push(
+        'この枠は音声が用意済みです。予約しても反映されません（「消去」で台本を消してから登録し直してください）'
+      );
     }
     if (entry.startMs - state.nowMs < 60 * 60 * 1000 && !entry.ready) {
       warnings.push('1 時間以内に始まる枠です。生成は毎時 10 分なので、間に合わないことがあります');
     }
     if (state.maintenance.active) {
       warnings.push('停止中です。解除後、再開に使う枠として生成されます');
+    }
+    return warnings;
+  }
+
+  if (action === 'discard-script') {
+    const slot = typeof applied.slot === 'string' ? applied.slot : '';
+    const entry = state.slots.find((item) => item.slot === slot);
+    if (!entry) return warnings;
+    // 予約が残っていれば、次の生成で同じ内容から作り直す
+    if (entry.plan && entry.plan.kind === 'rest') {
+      warnings.push(
+        'この枠は休止の予約です。次の生成でも休止のままなので、配信するなら「編集」で種類を変えてください'
+      );
+    } else if (entry.plan) {
+      warnings.push(
+        '予約は残しています。次の生成で同じ内容から作り直します（内容を変えるなら「編集」で直してください）'
+      );
+    } else {
+      warnings.push('この枠の予約はありません。次の生成では、いつもの自動生成の内容になります');
+    }
+    if (entry.startMs - state.nowMs < 60 * 60 * 1000) {
+      warnings.push('1 時間以内に始まる枠です。生成は毎時 10 分なので、間に合わないことがあります');
+    }
+    if (state.generation.paused) {
+      warnings.push('自動生成を止めています。再開するまで、この枠は音声がありません（客には「準備中」が出ます）');
+    } else if (state.maintenance.active) {
+      warnings.push('停止中です。解除後に生成されるので、解除のタイミングによっては間に合わないことがあります');
     }
     return warnings;
   }
@@ -600,6 +910,190 @@ function stateWarnings(state: AdminState, applied: Record<string, unknown>): str
 }
 
 /* ---------------------------------------------------------
+ * アーカイブ（過去の台本）＝ 読むだけ
+ * ---------------------------------------------------------
+ * 音声 `audio/{slot}.mp3` は容量対策で 1 日ほどで R2 から消えるが、
+ * 台本は D1 `slot_scripts` に残る。コンソールはここから読み返す。
+ * 一覧（?archive=）は本文を載せず、本文（?script=）は選んだ枠だけ 1 本ずつ。
+ * ------------------------------------------------------- */
+
+/**
+ * `?archive=` の値を日数に（未指定なら null ＝ アーカイブではない）。
+ * 読めない値は既定の 3 日、範囲は 1〜30 日に丸める。
+ */
+function archiveDays(raw: string | null): number | null {
+  if (raw === null) return null;
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isFinite(value)) return ARCHIVE_DEFAULT_DAYS;
+  return Math.min(ARCHIVE_MAX_DAYS, Math.max(1, value));
+}
+
+/** 過去 days 日ぶんの枠を新しい順に返す（本文は含めない） */
+async function buildArchive(env: Env, days: number): Promise<AdminArchive> {
+  const nowMs = Date.now();
+  const toSlot = slotFromMs(nowMs);
+  const fromSlot = slotFromMs(nowMs - days * DAY_MS);
+
+  const [scripts, logs, plans] = await Promise.all([
+    env.DB.prepare(
+      'SELECT slot, cast_ids, attributes_json, scene_note, line_count, sfx_count, duration_sec, source, ' +
+        'created_at, updated_at FROM slot_scripts WHERE slot >= ? AND slot <= ?'
+    )
+      .bind(fromSlot, toSlot)
+      .all<ArchiveScriptRow>(),
+    env.DB.prepare(
+      'SELECT slot, status, is_sponsor, duration_sec FROM broadcast_logs WHERE slot >= ? AND slot <= ?'
+    )
+      .bind(fromSlot, toSlot)
+      .all<ArchiveLogRow>(),
+    env.DB.prepare(
+      'SELECT target_slot, kind FROM slot_plans WHERE is_active = 1 AND target_slot >= ? AND target_slot <= ?'
+    )
+      .bind(fromSlot, toSlot)
+      .all<ArchivePlanRow>(),
+  ]);
+
+  const scriptBySlot = new Map<string, ArchiveScriptRow>();
+  for (const row of scripts.results ?? []) scriptBySlot.set(row.slot, row);
+  const logBySlot = new Map<string, ArchiveLogRow>();
+  for (const row of logs.results ?? []) logBySlot.set(row.slot, row);
+  const planBySlot = new Map<string, ArchivePlanRow>();
+  for (const row of plans.results ?? []) planBySlot.set(row.target_slot, row);
+
+  // 台本・配信ログ・予約のどれかがある枠だけを並べる（新しい順）
+  const slots = [...new Set([...scriptBySlot.keys(), ...logBySlot.keys(), ...planBySlot.keys()])]
+    .filter((slot) => isValidSlot(slot))
+    .sort()
+    .reverse();
+
+  return {
+    days,
+    fromSlot,
+    toSlot,
+    nowLabel: jstDateTimeLabel(nowMs),
+    total: slots.length,
+    slots: slots.slice(0, ARCHIVE_MAX_SLOTS).map((slot) => {
+      const script = scriptBySlot.get(slot) ?? null;
+      const log = logBySlot.get(slot) ?? null;
+      const plan = planBySlot.get(slot) ?? null;
+      return {
+        slot,
+        label: jstSlotLabel(slot),
+        startMs: slotStartMs(slot),
+        hasScript: Boolean(script),
+        lineCount: script ? Number(script.line_count) || 0 : 0,
+        sfxCount: script ? Number(script.sfx_count) || 0 : 0,
+        // 台本の長さが無ければ配信ログの長さ（mp3 の実測）で補う
+        durationSec: numberOrNull(script?.duration_sec) ?? numberOrNull(log?.duration_sec),
+        source: script && script.source ? script.source : null,
+        logStatus: normalizeLogStatus(log?.status),
+        isSponsor: Boolean(log && log.is_sponsor),
+        planKind: plan ? plan.kind : null,
+        cast: script ? castLabels(script) : [],
+        sceneNote: script ? script.scene_note ?? null : null,
+        createdAt: script ? script.created_at ?? null : null,
+        updatedAt: script ? script.updated_at ?? null : null,
+      };
+    }),
+  };
+}
+
+/** 台本 1 本を D1 から読む（無ければ null） */
+async function readScript(env: Env, slot: string): Promise<AdminScript | null> {
+  const row = await env.DB.prepare(
+    'SELECT slot, cast_ids, attributes_json, scene_note, lines_json, se_json, line_count, sfx_count, ' +
+      'duration_sec, source, created_at, updated_at FROM slot_scripts WHERE slot = ?'
+  )
+    .bind(slot)
+    .first<ScriptDbRow>();
+
+  if (!row) return null;
+
+  const lines = parseArray(row.lines_json);
+  const se = parseArray(row.se_json);
+  return {
+    slot: row.slot,
+    label: jstSlotLabel(row.slot),
+    startMs: slotStartMs(row.slot),
+    source: row.source || 'llm',
+    // 長さが無い古い行は 1 枠ぶん（60 分）として返す（画面の時刻表示を壊さない）
+    durationSec: numberOrNull(row.duration_sec) ?? 3600,
+    lineCount: Number(row.line_count) || lines.length,
+    sfxCount: Number(row.sfx_count) || se.length,
+    sceneNote: row.scene_note ?? null,
+    cast: castLabels(row),
+    attributes: parseJson<Record<string, string>>(row.attributes_json) ?? {},
+    lines,
+    se,
+    createdAt: row.created_at ?? null,
+    updatedAt: row.updated_at ?? null,
+  };
+}
+
+/** `?script=<枠>` の応答（枠の形が違えば 400、無ければ 404） */
+async function scriptResponse(env: Env, rawSlot: string): Promise<Response> {
+  if (!isValidSlot(rawSlot)) return errorResponse(400, 'invalid_slot');
+  const script = await readScript(env, rawSlot);
+  if (!script) {
+    return jsonResponse({ ok: false, error: 'not_found', slot: rawSlot }, 404, {
+      'cache-control': NO_STORE,
+    });
+  }
+  return jsonResponse({ ok: true, script }, 200, { 'cache-control': NO_STORE });
+}
+
+/** 出演者の属性名（cast_ids の順。ID が引けなければ attributes の値で補う） */
+function castLabels(row: ArchiveScriptRow): string[] {
+  const attributes = parseJson<Record<string, string>>(row.attributes_json) ?? {};
+  const names: string[] = [];
+  for (const id of parseIdList(row.cast_ids)) {
+    const name = attributes[id];
+    if (typeof name === 'string' && name && !names.includes(name)) names.push(name);
+  }
+  if (!names.length) {
+    for (const name of Object.values(attributes)) {
+      if (typeof name === 'string' && name && !names.includes(name)) names.push(name);
+    }
+  }
+  return names;
+}
+
+/** broadcast_logs.status → 画面が知っている 3 つだけ（それ以外は null） */
+function normalizeLogStatus(status: string | null | undefined): LogStatus | null {
+  return status === 'done' || status === 'pending' || status === 'failed' ? status : null;
+}
+
+/** 正の数だけ通す（0・null・NaN は null） */
+function numberOrNull(value: unknown): number | null {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+/** JSON 列を読む（壊れていても例外にしない＝画面は「無い」として扱う） */
+function parseJson<T>(raw: string | null | undefined): T | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+/** `cast_ids`（JSON の配列）→ string[] */
+function parseIdList(raw: string | null | undefined): string[] {
+  const parsed = parseJson<unknown>(raw);
+  return Array.isArray(parsed)
+    ? parsed.filter((id): id is string => typeof id === 'string' && id.length > 0)
+    : [];
+}
+
+/** `lines_json` / `se_json`（JSON の配列）→ 配列（読めなければ空） */
+function parseArray(raw: string | null | undefined): unknown[] {
+  const parsed = parseJson<unknown>(raw);
+  return Array.isArray(parsed) ? parsed : [];
+}
+
+/* ---------------------------------------------------------
  * 小物
  * ------------------------------------------------------- */
 
@@ -616,6 +1110,29 @@ function textField(value: unknown, max: number): string | null | undefined | fal
   const text = value
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
     .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return null;
+  return text.slice(0, max);
+}
+
+/**
+ * 一字一句の台本（script_text）の正規化。
+ * 台本は改行で「行」を分けるので、`textField` と違って **改行は残す**。
+ *   ・改行コードは \n に揃える
+ *   ・制御文字は空白、行内の連続空白は 1 つ、行頭行末は削る
+ *   ・空行 3 つ以上は 1 つに詰める（貼り付けの余白を落とす）
+ */
+function scriptField(value: unknown, max: number): string | null | undefined | false {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== 'string') return false;
+  const text = value
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
     .trim();
   if (!text) return null;
   return text.slice(0, max);

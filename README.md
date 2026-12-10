@@ -1073,7 +1073,7 @@ npm run check:mute           # ミュート／解除（音量だけ 0・再生�
 npm run check:notice         # 準備中・停止中の告知（次に開く時刻・カウントダウン）
 npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote の重複
 npm run check:security       # 本番 /admin が 404・no-store・レート制限（ハンドラごと）
-npm run check:admin          # 運用コンソールの画面・JS の結線（過去の台本の一覧・書き出しを含む）・ローカル配信の配線
+npm run check:admin          # 運用コンソールの画面・JS の結線（過去の台本の一覧・書き出し、キューの操作を含む）・ローカル配信の配線
 npm run check:admin:local    # admin.bat のローカル配信と中継（127.0.0.1・トークン注入）
 npm run check:admin:api      # /internal/admin の通し試験
 npm run check:brand          # 権利表記（LICENSE/NOTICE・公式サイト表記・偽物対策）
@@ -1604,21 +1604,24 @@ mp3 の実体（サイズ・sha256・実測長）と行ごとの TTS 文字を�
   （`←`/`→` キーでも切り替わり、選んだタブは URL の `#` に残るが履歴は増やさない）。
 - **いまの状態**: 現在枠・停止中か・解除予定・次の開店時刻・24 枠の見込み（配信済み／案件／台本と音声が揃ったか／予約）。
 - **配信キュー**: いまの枠から 24 時間ぶんを上から順に並べる（いまの枠は経過バーと「残り◯分」、次以降は「あと◯時間◯分」）。
-  テーマ・休止の予約と 24 時間より先の予約も同じ並びに入り、時間が来た枠から消えて自然に消化されていく。
+  テーマ・台本・休止の予約と 24 時間より先の予約も同じ並びに入り、時間が来た枠から消えて自然に消化されていく。
+  各行の右端から **台本**（生成済みの本文を読む・コピー・`.txt` 保存）／**編集**（予約内容をフォームへ写す）／
+  **取消**（予約を消す）／**消去**（未来の枠の台本と音声を消して「準備中」に戻し、次の生成で作り直す）ができる。
 - **全枠の停止**: 停止（解除予定は JST で入力）／解除／解除予定だけ更新。メッセージは空なら既定文。
 - **シナリオの自動生成の停止**: 同じカードの「自動生成を止める／再開する」で、**配信は止めずに台本の生成だけ**を止める
   （`system_configs.generation_paused`。Gemini のポリシー違反・障害・クォータで使えないとき）。毎時 10 分のバッチは
   VOICEVOX を起動する前にスキップし、`next-slot-config` も `status: "generation_paused"` を早期返却する。
   止めている間に始まる枠は音声が無くなるので、長く止めるなら**停止（メンテナンス）も併用**する（期限は無く、解除は手動）。
-- **枠の予約**: `theme`（お題＋ひとことメモ）か `rest`（休止の一文）を登録・取消。有効な予約 50 件を一覧。
+- **枠の予約**: `theme`（お題＋ひとことメモ）／`script`（一字一句の台本・2000 文字）／`rest`（休止の一文）を登録・取消。
+  同じ枠に登録し直すと上書きし、種類ごとに使わない列（`theme` / `brief` / `script_text` / `message`）は消す。有効な予約 50 件を一覧。
 - **過去の台本（アーカイブ）**: さかのぼる日数（1〜30 日）を選ぶと、過去の枠を**状態つきで一覧**する
   （配信済み／台本あり／生成失敗／休止／記録なし。行数・長さ・場面・出演つき）。台本のある枠にチェックを入れ、
   **表示・コピー・`.txt` で保存**（選んだ枠は 1 本のファイルにまとまる）と、**枠 ID のコピー**（`generate.py --rebuild <枠>` にそのまま貼れる）ができる。
-  台本は D1 `slot_scripts` から**読むだけ**（書き換えない）。音声 `mp3` は容量対策で 7 日ほどで消えるが、台本は残るので聞き直せない枠もここで読める。
+  台本は D1 `slot_scripts` から**読むだけ**（本文は書き換えない。音声と字幕がずれるため）。音声 `mp3` は容量対策で 7 日ほどで消えるが、台本は残るので聞き直せない枠もここで読める。
+  未来の枠の台本はキューの行の「台本」から読め、直したいときは「消去」で消して次の生成に作り直させる（`slot_scripts` / `slot_audio` / `broadcast_logs` の行と R2 の `audio/` `meta/` を消す。未来の枠だけ・`logs/` は残す）。
 - **トークンは画面に置きません**（`admin.bat` の中継がサーバー側で付けます）。手元で貼った場合だけ `sessionStorage`（タブを閉じれば消える。URL・localStorage・Cookie には残さない）。**欄は `type="password"` の伏字で、保存した値は入力欄に書き戻しません**（`••••••••` と読み込み元だけを表示。ブラウザの「表示」ボタン・パスワード保存の誘いも出しません）。ローカル配信も `noindex, nofollow` ＋ `no-store` ＋ `Referrer-Policy: no-referrer` ＋ CSP `default-src 'none'`（外部スクリプトを 1 本も読まない）。
-- 触れるのは `system_configs`（停止の 3 キー＋自動生成の `generation_paused`）と `slot_plans` だけ。`base_prompt` 等の秘匿キーと
-  `script_text`（一字一句固定の告知）はコンソールからは変更できない＝SQL のみ（下の 3) の注記）。
-  読み取りだけ `slot_scripts`（台本）と `broadcast_logs`（生成の成否）を参照する（アーカイブ。書き込みはしない）。
+- 触れるのは `system_configs`（停止の 3 キー＋自動生成の `generation_paused`）と `slot_plans`（`theme` / `brief` / `script_text` / `message` / `pr_label` / `note` / `is_active`）だけ。`base_prompt` 等の秘匿キーは変更できない＝SQL のみ。
+  読み取りは `slot_scripts`（台本）と `broadcast_logs`（生成の成否）を参照し（アーカイブ）、**「消去」のときだけ** `slot_scripts` / `slot_audio` / `broadcast_logs` の行を消す（未来の枠だけ・R2 の `audio/` `meta/` も消す。`logs/` は残す）。
 - 期限は 31 日先まで、過去の枠・過去の解除予定は 400。レート制限は `/internal/admin` だけ 60 回 / 分
   （画面は 60 秒ごとに自動更新する。`/internal/*` の 30 回 / 5 分とは別枠）。
 - アクセス手順の詳細（URL・トークンの用意／ローテーション・うまくいかないとき）は **`docs/ADMIN.md`**（Git 管理外・push しない）。
@@ -1636,7 +1639,7 @@ mp3 の実体（サイズ・sha256・実測長）と行ごとの TTS 文字を�
 | トークン | `.env` / `.dev.vars` から**中継サーバーだけ**が読み、上流へ付ける（画面の JS・HTML には出さない）。画面は**伏字（`••••••••`）と読み込み元だけ**（`/local/status` は真偽と出どころを返すだけで、値も桁数も返さない）。手元で貼った場合のみ `sessionStorage` |
 | 連打 | IP ごとに `/internal/admin` 60 回/分、その他 `/internal/*` 30 回/5 分で 429（`Retry-After` 付き）。256bit のトークンに総当たりは意味を持たない |
 | CSRF / CORS | Cookie を使わず Bearer だけなので **CSRF は成立しない**。`Access-Control-Allow-Origin` を返さないので他サイトの JS からは読めない・操作できない（ローカル配信も CORS ヘッダを付けない） |
-| 権限 | 触れるのは `system_configs` の 3 キーと `slot_plans` だけ（秘匿プロンプト・`script_text` は変更不可） |
+| 権限 | 触れるのは `system_configs` の 3 キーと `slot_plans` だけ（秘匿プロンプトは変更不可）。「消去」だけは未来の枠の台本・音声・配信ログの行と R2 の `audio/` `meta/` を消す |
 
 - 本番 `/admin` が **404** であること・無認証の `GET /internal/admin` が **401** であることは `npm run check:deploy` が毎回確かめます。
   ハンドラを直接呼ぶ自己テスト（`npm run check:security`）と、ローカル配信の中継（`npm run check:admin:local`）も CI で回ります。
