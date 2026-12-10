@@ -35,7 +35,7 @@
 
 使い方（ローカル）:
   python scripts/generate.py --slot 2026-12-05T16:00 --from-meta .tmp/sample.json
-  python scripts/generate.py                      # 次の正時枠を Gemini で生成
+  python scripts/generate.py                      # 未生成の一番早い枠（既定で 2 枠先）を Gemini で生成
   python scripts/generate.py --local-r2           # ローカル R2（wrangler --local）へ
   python scripts/generate.py --dry-run            # 台本生成＋保存まで（音声なし）
   python scripts/generate.py --rebuild 2026-12-06T18:00
@@ -5814,7 +5814,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="KIKI-MIMI の1枠を生成する（台本 → 音声 → R2 / D1）"
     )
-    parser.add_argument("--slot", help="対象枠 YYYY-MM-DDTHH:00（JST）。省略時は次の正時枠")
+    parser.add_argument(
+        "--slot",
+        help="対象枠 YYYY-MM-DDTHH:00（JST）。省略時はサーバが未生成の一番早い枠（既定で 2 枠先）を返す",
+    )
     parser.add_argument(
         "--from-meta", help="Gemini を使わず、この meta JSON から音声を作る（ローカル検証用）"
     )

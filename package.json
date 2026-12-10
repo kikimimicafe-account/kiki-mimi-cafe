@@ -14,6 +14,7 @@
     "assets:stamp": "python scripts/asset_versions.py",
     "icons:build": "node scripts/build_icons.mjs",
     "check:clock": "node scripts/check_clock.mjs",
+    "check:stock": "node scripts/check_stock.mjs",
     "check:audio": "node scripts/check_audio_recovery.mjs",
     "check:sfx": "node scripts/check_sfx_playback.mjs",
     "check:sfxmap": "node scripts/check_sfx_map.mjs",

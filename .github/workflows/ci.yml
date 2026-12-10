@@ -122,6 +122,9 @@ jobs:
           JS
           node .tmp/check_time.mjs
 
+      - name: 先読み（ストック）枠の選び方のセルフテスト
+        run: node scripts/check_stock.mjs
+
       - name: キャスト人数（1人枠の on/off）のセルフテスト
         run: |
           npx tsc functions/_lib/casting.ts --outDir .tmp/tscast --target es2022 \

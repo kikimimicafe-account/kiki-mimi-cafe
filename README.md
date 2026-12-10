@@ -8,7 +8,7 @@ Cloudflare（Pages / D1 / R2）＋ GitHub Actions ＋ Gemini API ＋ VOICEVOX �
 
 ## 仕組み
 
-1. GitHub Actions が毎時、次の正時枠の会話脚本を生成（Gemini）
+1. GitHub Actions が毎時、**2 枠先まで**の会話脚本を生成（Gemini。ストックを持たせて、生成が正時をまたいでも放送が止まらないようにする）
 2. VOICEVOX（Docker / CPU）で音声合成し、MP3 を R2 へ、台本（セリフ・SE・sceneNote）を D1 `slot_scripts` と R2 `meta/` `logs/` へ保存
 3. Cloudflare Pages Functions が「現在の枠」を配信（音声・字幕・PR 表記）
 4. ブラウザは「席に着く」を押すと入店演出（ドア・ベル・環境音）のあと、枠内の途中から疑似ライブ再生
@@ -49,6 +49,7 @@ kikimimi/
 │   ├── check_sfx_map.mjs         # 効果音のキー・音源・生成契約・プロンプトの一致＝npm run check:sfxmap
 │   ├── check_sfx_playback.mjs    # 合成キー（coffee_brew）・旧キー・アンロック競合・途中入店のシーク＝npm run check:sfx
 │   ├── check_schedule.mjs        # 字幕・効果音の進行（背面タブでの取りこぼし）＝npm run check:schedule
+│   ├── check_stock.mjs           # 先読み（ストック）枠の選び方＝npm run check:stock
 │   ├── check_timeline.py         # 実測長での t 引き直し・速さ/会話量の判定を検証＝npm run check:timeline
 │   ├── scenario_quality.py       # 読み辞書・季節語・sceneNote の重複判定（generate/validate で共有）
 │   ├── r2_lifecycle.py         # R2 の自動削除ルール（容量対策）の確認・適用
@@ -1072,6 +1073,7 @@ npm run check:layout         # 字幕と「隣のテーブル」の位置・点�
 npm run check:mute           # ミュート／解除（音量だけ 0・再生は止めない）
 npm run check:notice         # 準備中・停止中の告知（次に開く時刻・カウントダウン）
 npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote の重複
+npm run check:stock          # 先読み（ストック）枠の選び方（既定 2 枠・休止枠は飛ばす・枠の明示時は動かさない）
 npm run check:security       # 本番 /admin が 404・no-store・レート制限（ハンドラごと）
 npm run check:admin          # 運用コンソールの画面・JS の結線（過去の台本の一覧・書き出し、キューの操作を含む）・ローカル配信の配線
 npm run check:admin:local    # admin.bat のローカル配信と中継（127.0.0.1・トークン注入）
@@ -1215,6 +1217,12 @@ npm run dev     # http://localhost:8788
 - 台本のレビュー用に `.github/workflows/daily-scenario.yml`（毎日 00:10 JST / `workflow_dispatch` で任意期間）があります。下記「シナリオの日次レポート」を参照してください。
 - 実行ログには `slot` と `status` のみを出し、プロンプト・人格・案件内容は出力しません。Discord 通知も同じ方針（枠・状態・件数・`sceneNote` まで）。
 - `wrangler.toml` は `.env` から生成します（`npm run config:sync`）。R2 のバケット名を変えるときは `wrangler.toml.example` を編集してください（`database_name` / `database_id` は生成時に `.env` で上書きされます）。
+- **先読み（ストック）**: 1 枠の生成に TTS を含めて 30〜40 分かかるため、「次の正時枠」だけを作ると、生成が正時をまたいだ時点でその枠が**準備中のまま 1 時間止まります**（本番の `broadcast_logs` 実測では 76 枠中 10 枠＝13% が放送開始後に完成、最大 38 分遅れ）。そこで `/internal/next-slot-config` は、枠を指定されていないとき**窓（次の正時から `system_configs.generation_stock_slots` 枠）のうち、まだ用意できていない一番早い枠**を選びます（既定 2 枠＝常に 2 時間ぶんの余裕。`slot_plans.kind='rest'` と `done` の枠は飛ばす）。1 時間あたりに作る枠数は増えず（毎時 1 枠のまま）、位相が 1 時間ぶん前へずれるだけです。枠を明示した要求（`--slot`・管理画面）とデバッグ（`dryRun`）は先読みしません。深さは D1 の 1 行で変えられます（1 で従来の「次の正時枠」だけに戻る）。
+
+  ```bash
+  npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('generation_stock_slots','3',datetime('now'))"
+  npx wrangler d1 execute kiki-mimi --remote --command "DELETE FROM system_configs WHERE config_key='generation_stock_slots'"  # 既定（2）へ戻す
+  ```
 
 ### Gemini 無料枠の配分（`GEMINI_MODEL_POOL`）
 
@@ -1751,7 +1759,7 @@ npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO slo
 
 - お題だけ渡して、キャストに自由に喋らせる（既存のプロンプト・NGワード検証に乗る）。
 - 一字一句固定したい告知だけ `kind='script'` ＋ `script_text`。
-- **前枠の生成（毎時10分）までに登録**する。done 済みの枠は再生成されない。
+- **登録は対象枠の 2 時間前まで**（生成は 2 枠先まで作り置きするため、20:00 枠なら 18:10 の生成に間に合わせる）。done 済みの枠は再生成されない。
 - 取り消しは `UPDATE slot_plans SET is_active=0, updated_at=datetime('now') WHERE target_slot='...'`。
 
 ### 4) 1人枠（電話）を出す・出さない

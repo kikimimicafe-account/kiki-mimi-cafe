@@ -36,6 +36,13 @@ import {
 } from '../_lib/http';
 import { SFX_KEYS } from '../_lib/sfx';
 import {
+  parseStockDepth,
+  pickStockSlot,
+  stockWindow,
+  STOCK_DEPTH_DEFAULT,
+  type StockCandidate,
+} from '../_lib/stock';
+import {
   isValidSlot,
   jstDateKey,
   nextSlot,
@@ -99,12 +106,16 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
   if (!env || !env.DB) return errorResponse(503, 'database_not_configured');
 
   const body = (await parseJsonBody<NextSlotRequest>(request)) ?? {};
-  const slot = resolveSlot(body.slot);
+  const requested = resolveSlot(body.slot);
+  // body.slot を明示されたか（先読みで枠を進めてよいのは「おまかせ」のときだけ）
+  const askedSlot = typeof body.slot === 'string' && body.slot.trim() !== '';
   // デバッグ（収録用）の読み出し。本番の生成バッチはこのフラグを付けない
   const dryRun = body.dryRun === true;
-  if (!slot) return errorResponse(400, 'invalid_slot');
+  if (!requested) return errorResponse(400, 'invalid_slot');
 
-  const slotStart = slotStartMs(slot);
+  // 先読み（ストック）で枠を進めることがあるため再代入できるようにする
+  let slot = requested;
+  let slotStart = slotStartMs(slot);
 
   try {
     // 0) メンテナンス中は原則「記録も生成もしない」で即返す（attempts を汚さない）。
@@ -144,6 +155,23 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
         maintenance: false,
         generationPaused: true,
       });
+    }
+
+    // 0.7) 先読み（ストック）: 枠を明示されていないときだけ、対象を「窓のうち、
+    //      まだ用意できていない一番早い枠」へ進める。1 枠先だけを作ると、生成が
+    //      正時をまたいだ時点でその枠が「準備中」のまま 1 時間止まる（本番の
+    //      台帳では 76 枠中 10 枠＝13%、最大 38 分遅れ）。既定 2 枠先まで
+    //      作っておけば、生成が 1 時間遅れても放送は止まらない。
+    //      深さは system_configs.generation_stock_slots（1〜6。1 で従来どおり）。
+    //      休止枠と生成済みの枠は飛ばすだけで、attempts も汚さない（読み取りのみ）。
+    //      デバッグ（dryRun）は「次の正時枠」のまま（収録の対象を勝手に動かさない）。
+    const stockDepth = await readStockDepth(env);
+    if (!askedSlot && !dryRun) {
+      const picked = await pickStockSlotForRequest(env, requested, stockDepth);
+      if (picked && picked !== slot) {
+        slot = picked;
+        slotStart = slotStartMs(slot);
+      }
     }
 
     const existing = await env.DB.prepare(
@@ -288,6 +316,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       nextIsSponsor: Boolean(nextSponsor),
       alreadyGenerated: false,
       attempts,
+      // 先読みの深さ（何枠先まで作るか）。枠を明示したときも現在値を返す。
+      stockDepth,
       skipGeneration: isSponsor,
       isSponsor,
       maintenance: false,
@@ -391,6 +421,61 @@ function resolveSlot(value: unknown): string | null {
     return nextSlot(slotFromMs(Date.now()));
   }
   return isValidSlot(value) ? value : null;
+}
+
+/**
+ * 先読みする枠数（`system_configs.generation_stock_slots`。未設定は既定 2）。
+ * 読めないときも既定値で続行する（設定の不備で生成を止めない）。
+ */
+async function readStockDepth(env: Env): Promise<number> {
+  try {
+    const row = await env.DB.prepare(
+      "SELECT config_value FROM system_configs WHERE config_key = 'generation_stock_slots'"
+    ).first<{ config_value: string }>();
+    return parseStockDepth(row?.config_value);
+  } catch {
+    return STOCK_DEPTH_DEFAULT;
+  }
+}
+
+/**
+ * 窓（`fromSlot` の次の枠から depth 枠）のうち、生成が要る一番早い枠を返す。
+ *
+ * すべて用意済みなら null。そのとき呼び出し側は「次の正時枠」のまま進むので、
+ * 生成バッチは alreadyGenerated で数秒で終わる（＝余計な生成をしない）。
+ * 読み取りに失敗したときも null（従来どおり 1 枠先で進める）。
+ */
+async function pickStockSlotForRequest(
+  env: Env,
+  fromSlot: string,
+  depth: number
+): Promise<string | null> {
+  const window = stockWindow(fromSlot, depth);
+  if (!window.length) return null;
+  const placeholders = window.map(() => '?').join(',');
+  try {
+    const logs = await env.DB.prepare(
+      `SELECT slot, status FROM broadcast_logs WHERE slot IN (${placeholders})`
+    )
+      .bind(...window)
+      .all<{ slot: string; status: string | null }>();
+    const plans = await env.DB.prepare(
+      'SELECT target_slot, kind FROM slot_plans WHERE is_active = 1 ' +
+        `AND target_slot IN (${placeholders})`
+    )
+      .bind(...window)
+      .all<{ target_slot: string; kind: string | null }>();
+    const statusBySlot = new Map((logs.results ?? []).map((row) => [row.slot, row.status]));
+    const kindBySlot = new Map((plans.results ?? []).map((row) => [row.target_slot, row.kind]));
+    const candidates: StockCandidate[] = window.map((candidate) => ({
+      slot: candidate,
+      status: statusBySlot.get(candidate) ?? null,
+      planKind: kindBySlot.get(candidate) ?? null,
+    }));
+    return pickStockSlot(candidates, depth);
+  } catch {
+    return null;
+  }
 }
 
 function parseIdList(raw: string | null | undefined): string[] {
