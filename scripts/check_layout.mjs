@@ -257,6 +257,44 @@ else ng('PR バッジの位置', '#pr-banner は roster と main の間に置く
 if (roster >= 0 && controls > roster) ok('roster は音声コントロールより上');
 else ng('roster とフッターの順序', 'roster < #seated-controls の順にする');
 
+/*
+ * 発話中の点灯（2026-12-10 の点検で発見）。
+ * app.js はチップの `data-speaking` を付け替えるだけでクラス名を変えないため、
+ * 点灯の色と明滅が index.html の <style> に無いと **誰が話しているかが出ない**
+ * （実際、CSS が 1 行も無く、チップは灰色のまま・点（1.5px）は色が無くて
+ * 見えていなかった）。
+ */
+const styleBlock = html.slice(html.indexOf('<style>'), html.indexOf('</style>'));
+const cssRule = (selector) => {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return styleBlock.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`))?.[1] || '';
+};
+const speakingChip = cssRule('.roster-chip[data-speaking="true"]');
+if (/border-color:\s*#FFB778/i.test(speakingChip) && /background-color:\s*#3B332D/i.test(speakingChip) && /color:\s*#FFB778/i.test(speakingChip)) {
+  ok('発話中のチップは枠・地・文字を primary 系へ変える');
+} else {
+  ng('発話中のチップの色', '.roster-chip[data-speaking="true"] に border-color / background-color / color を書く');
+}
+if (/background-color:\s*#/i.test(cssRule('.roster-dot'))) ok('点は色を持つ（色が無いと 1.5px は見えない）');
+else ng('点の色', '.roster-dot に background-color を書く');
+
+const speakingDot = cssRule('.roster-chip[data-speaking="true"] .roster-dot');
+if (/background-color:\s*#FFB778/i.test(speakingDot) && /animation:\s*softPulse/.test(speakingDot)) {
+  ok('発話中の点は primary で明滅する（ON AIR と同じ softPulse）');
+} else {
+  ng('発話中の点', '.roster-chip[data-speaking="true"] .roster-dot に primary と animation: softPulse を書く');
+}
+if (/@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*?\.roster-chip\[data-speaking="true"\]\s+\.roster-dot\s*\{[^}]*animation:\s*none/.test(styleBlock)) {
+  ok('動きを減らす設定では点を明滅させない');
+} else {
+  ng('点の明滅の配慮', 'prefers-reduced-motion: reduce で .roster-chip[data-speaking="true"] .roster-dot の animation を none にする');
+}
+if (/const next = speaking \? 'true' : 'false'/.test(appSource) && /dataset\.speaking = next/.test(appSource)) {
+  ok('app.js は点灯を data-speaking の付け替えだけで行う（構造は作り直さない）');
+} else {
+  ng('点灯の付け替え', 'app.js の paintRosterActive は data-speaking を true/false で付け替える');
+}
+
 if (!/<!--\s*Subtle Divider\s*-->/.test(html)) ok('重複した区切り線は無い');
 else ng('区切り線', '会話ログを分断する Subtle Divider を残さない');
 

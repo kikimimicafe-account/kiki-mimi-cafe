@@ -275,6 +275,41 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
         transition: none;
       }
     }
+
+    /* ---- 隣のテーブルの点灯（いま話している人） ------------------------------
+     * app.js はチップの `data-speaking` を付け替えるだけで、クラス名は変えない
+     * （2026-12-09 に innerHTML の作り直しをやめ、明滅が毎回 0 秒へ巻き戻るのを
+     * 直した）。色と明滅はここで固定する。`.roster-chip[data-speaking="true"]` は
+     * クラス 1 つ（`.bg-surface-container` など）より強いので、Tailwind CDN が
+     * 生成する順番に左右されない（ミュートボタンと同じ方針）。
+     * ここを消すとチップは灰色のまま、点（1.5px）は色が無くて見えない。
+     * ---------------------------------------------------------------------- */
+    .roster-chip {
+      transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
+    }
+    .roster-dot {
+      background-color: #524439; /* outline-variant（いまは話していない人） */
+      transition: background-color 180ms ease;
+    }
+    .roster-chip[data-speaking="true"] {
+      border-color: #FFB778; /* primary */
+      background-color: #3B332D; /* surface-container-highest */
+      color: #FFB778; /* primary */
+    }
+    .roster-chip[data-speaking="true"] .roster-dot {
+      background-color: #FFB778;
+      /* 点灯の明滅はヘッダーの ON AIR（.animate-live-dot）と同じ速さに揃える */
+      animation: softPulse 2.4s ease-in-out infinite;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .roster-chip,
+      .roster-dot {
+        transition: none;
+      }
+      .roster-chip[data-speaking="true"] .roster-dot {
+        animation: none;
+      }
+    }
   </style>
   <!-- アクセス解析（Google タグマネージャ / GA4。設定は public/js/analytics.js） -->
   <script src="./js/analytics.js?v=2962be0e" defer></script>

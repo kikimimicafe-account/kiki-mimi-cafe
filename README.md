@@ -39,7 +39,7 @@ kikimimi/
 │   ├── asset_versions.py       # HTML が読む JS に内容ハッシュ ?v= を付け、効果音の SOUND_VERSION も更新＝npm run assets:stamp
 │   ├── check_audio_recovery.mjs  # メディアエラーからの復旧（位置復元・リトライ上限）＝npm run check:audio
 │   ├── check_clock.mjs           # 画面の時計が JST 固定か（端末 TZ 非依存か）を検証＝npm run check:clock
-│   ├── check_layout.mjs          # 字幕と「隣のテーブル」の位置（点灯と現在行を近づける）＝npm run check:layout
+│   ├── check_layout.mjs          # 字幕と「隣のテーブル」の位置・点灯の CSS＝npm run check:layout
 │   ├── check_media_headers.mjs   # /api/media のヘッダ契約（音声に 304 を返さない）＝npm run check:media
 │   ├── check_mute.mjs            # ミュート／解除（音量だけ 0・再生は止めない・消音中の見せ方）＝npm run check:mute
 │   ├── check_notice.mjs          # 準備中・停止中の告知（次に開く時刻・カウントダウン）＝npm run check:notice
@@ -216,6 +216,25 @@ PC のキーボードにある再生／一時停止キーは、ブラウザが `
 - 以前は履歴 10 件を `flex-col-reverse` + `justify-between` で可変に並べていたため、
   行が増えるたびに間隔が変わり、画面が伸び縮みして見えました。
 - レイアウトは `npm run check:layout` で固定しています。
+
+### 隣のテーブルの点灯（いま話している人）
+
+ヘッダー直下の「隣のテーブル」は、`/api/current` の `cast`（属性名のみ・最大 4 名）を
+2 行 2 列のチップで出し、**発話中の 1 人だけ**を点灯させます。
+
+- `app.js` はチップの `data-speaking` を `true` / `false` へ付け替えるだけで、構造
+  （`innerHTML`）は顔ぶれが変わったときしか作り直しません。作り直すと明滅が毎回 0 秒へ
+  巻き戻り、「点いたまま動かない」ように見えたためです（2026-12-09）。
+- 色と明滅は `public/index.html` の `<style>` が持ちます
+  （`.roster-chip[data-speaking="true"]` と `.roster-chip[data-speaking="true"] .roster-dot`）。
+  クラス 1 つ（`bg-surface-container` など）より強いセレクタなので、Tailwind CDN が
+  生成する順番に左右されません。点（1.5px）は地色が無いと見えないため、非発話時にも
+  `#524439`（outline-variant）を置き、発話中は `#FFB778`（primary）で `softPulse`
+  （2.4 秒・ヘッダーの ON AIR と同じ）を明滅させます。`prefers-reduced-motion` では
+  明滅だけ止めます（色は変わるので、誰が話しているかは分かります）。
+- 2026-12-10 の点検で、**この CSS が 1 行も無く**、チップは灰色のまま・点は色が無くて
+  見えていない（＝アクティブサインが動いていない）ことが分かったので追加しました。
+  `npm run check:layout` が「色・明滅・`data-speaking` の付け替え」を検査します。
 
 ### 字幕と音声のどちらを基準にするか
 
@@ -1049,7 +1068,7 @@ Chrome は `net::ERR_HTTP2_PROTOCOL_ERROR` で再生を止めます（2026-12 �
 ```bash
 npm run check:media          # 配信ヘッダの契約（音声に 304 を返さない）＝CI でも実行
 npm run check:audio          # メディアエラーからの復旧（位置復元・リトライ上限）
-npm run check:layout         # 字幕と「隣のテーブル」の位置（点灯と現在行を近づける）
+npm run check:layout         # 字幕と「隣のテーブル」の位置・点灯の CSS（発話中だけ明滅）
 npm run check:mute           # ミュート／解除（音量だけ 0・再生は止めない）
 npm run check:notice         # 準備中・停止中の告知（次に開く時刻・カウントダウン）
 npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote の重複
