@@ -2007,6 +2007,11 @@ const GA_MEASUREMENT_ID = 'G-XXXXXXXXXX';   // ← GA4 を直貼りする場合�
 - **ページを増やすとき:** `<head>` に `<script src="./js/analytics.js" defer></script>` を 1 行足す（`scripts/gen_pages.py` の `page_head()` は対応済み）
 - **表記:** `privacy.html` の「5. 外部サービスの利用」「6. Cookie・アクセス解析・広告について」に GTM・GA4・Cookie・オプトアウトを記載済み（生成元は `scripts/gen_pages.py`）。解析ツールを変えたらこの記載も更新すること
 - コンテナID・測定IDは計測タグとして HTML に載る公開情報です（秘匿扱い不要）。`G-` ID を知っていれば誰でもイベントを送れる点だけ留意
+- **現在の設定（確認済み）:** コンテナ `GTM-WCH4XPDW` には GA4 測定ID `G-PXDTPLG932` のタグが公開済み。したがってコード側の `GA_MEASUREMENT_ID` は**プレースホルダのまま**にする（設定すると GTM のタグと二重計測になる）
+- **本番の確認方法（外から見る）:**
+  - `curl -s "https://www.googletagmanager.com/gtm.js?id=GTM-WCH4XPDW"` … 200 でコンテナ JS が返る（GA4 の `G-` ID もここに含まれる）
+  - `curl -s "https://kikimimi.lifewarelab.com/js/analytics.js?v=<ハッシュ>"` … GTM ローダ入りの新しい JS が返る。`?v=` は `scripts/asset_versions.py` が付ける内容ハッシュ（改行を LF に揃えた sha256 の先頭 8 文字）なので、`?v=` の値と配信ファイルのハッシュが一致すれば反映済み
+  - 旧版が残って見えるときは、バージョン無しの `/js/analytics.js`（`Cache-Control: max-age=86400`）を掴んでいるだけ。ページが参照するのは `?v=` 付きなので実害はなく、1 日で消える
 
 ## ライセンス（著作権・利用条件）
 
