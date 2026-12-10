@@ -191,6 +191,10 @@
       overflow: auto;
     }
     #debug-prompt-count { font-variant-numeric: tabular-nums; }
+    /* 生成の宛先（Gemini / Ollama）: Gemini のときはモデル欄を触れなくする（値は残す） */
+    #llm-model:disabled { opacity: .5; cursor: not-allowed; }
+    #llm-status[data-kind="error"] { color: var(--error); }
+    #llm-status[data-kind="warn"] { color: var(--primary); }
     #debug-scenario-status {
       white-space: pre-wrap;
       word-break: break-word;
@@ -612,8 +616,47 @@
           <code>debug/{id}/track.json</code>、声は <code>debug/{id}/voice.mp3</code> に置かれ、
           1 日で消えます。台本は<strong>手で直して作り直せます</strong>（読み込み・コピー・保存もできます）。
           台本の生成は <code>.env</code> の<strong>開発用キー</strong>（<code>GEMINI_API_KEY_DEV</code> →
-          無ければ <code>GEMINI_API_KEY</code>）で走ります。
+          無ければ <code>GEMINI_API_KEY</code>）で走ります。下の「生成の宛先」を Ollama にすると、
+          キーは使わずにこの端末の Ollama で作ります。
         </p>
+        <!-- 生成の宛先（Gemini / ローカルの Ollama）。.env に保存するので generate.py にも効く -->
+        <div class="subsection">
+          <h3>生成の宛先（Gemini / Ollama）</h3>
+          <p class="lead">
+            台本を書かせる AI を選びます。<strong>Gemini</strong> はいつもの経路、
+            <strong>Ollama</strong> はこの端末のローカル（キー不要・無料）。
+            選んだ宛先は <code>.env</code> の <code>LLM_BACKEND</code> に保存され、この画面の台本づくりにも
+            <code>python scripts/generate.py</code> の作り溜めにも同じように効きます
+            （毎時 10 分のバッチは GitHub Actions の Gemini のままで、影響しません）。
+          </p>
+          <div class="grid two">
+            <label class="field">
+              <span>宛先</span>
+              <select id="llm-backend">
+                <option value="gemini">Gemini（既定）</option>
+                <option value="ollama">Ollama（この端末・キー不要）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Ollama のモデル（<code>ollama list</code> の名前）</span>
+              <input
+                type="text"
+                id="llm-model"
+                list="llm-model-list"
+                maxlength="80"
+                spellcheck="false"
+                autocapitalize="off"
+                placeholder="qwen2.5:7b"
+              >
+              <datalist id="llm-model-list"></datalist>
+            </label>
+          </div>
+          <div class="actions">
+            <button type="button" id="llm-reload">いまの設定を読む</button>
+            <button type="button" class="primary" id="llm-save">宛先を保存</button>
+          </div>
+          <p class="hint" id="llm-status">admin.bat から開くと、いまの宛先と Ollama のモデル一覧を読みます。</p>
+        </div>
         <div class="grid two">
           <label class="field">
             <span>尺（分・1〜20）</span>

@@ -19,7 +19,6 @@ import json
 import re
 import unicodedata
 from collections.abc import Callable
-from difflib import SequenceMatcher
 
 # ---------------------------------------------------------------
 # VOICEVOX の読み（TTS 入力だけを置き換える）
@@ -1178,79 +1177,6 @@ def proofread_slot(
 
 
 # ---------------------------------------------------------------
-# AI 全文校正の採用ルール（2026-12-08 追加）
-# ---------------------------------------------------------------
-# `proofread_issues()` は決まった型（二重・句読点・助詞・文法崩れ）しか拾えないので、
-# 「コース」（＝コースターの書きかけ）のような**語の選び方の誤り**は残る。これは
-# 全文を AI に読ませないと見つからない。ただし AI は「ついでに書き直す」ため、
-# 1 行の中の小さな直し（字数 ±6・類似度 55% 以上）だけを採用する。
-PROOFREAD_MAX_LEN_DELTA = 6
-PROOFREAD_MIN_SIMILARITY = 0.55
-PROOFREAD_MAX_CHANGED_CHARS = 3
-
-
-def _changed_chars(before: str, after: str) -> int:
-    """2 つの文で置き換わった文字数（挿入・削除・置換の大きいほうを足す）。"""
-    changed = 0
-    for tag, i1, i2, j1, j2 in SequenceMatcher(None, before, after).get_opcodes():
-        if tag == "equal":
-            continue
-        changed += max(i2 - i1, j2 - j1)
-    return changed
-
-
-def apply_proofread_fixes(
-    lines: list[dict],
-    fixes: object,
-    max_len: int = 400,
-    max_len_delta: int = PROOFREAD_MAX_LEN_DELTA,
-    min_similarity: float = PROOFREAD_MIN_SIMILARITY,
-    max_changed: int = PROOFREAD_MAX_CHANGED_CHARS,
-) -> tuple[list[dict], int]:
-    """AI の校正結果（`fixes`）を台本へ当てる（戻り値は (lines, 当てた行数)）。
-
-    `fixes` は `[{"i": 行番号, "text": "直した文"}]`。**1 行の中の小さな直しだけ**を
-    採用する（内容の書き直し・別の文への差し替えは採らない）。
-      - 行番号が範囲外／本文が空／行が辞書でない → 採らない
-      - 字数の差が `max_len_delta` を超える → 採らない（＝書き直し）
-      - 置き換わった文字数が `max_changed` を超える → 採らない（＝別の文）
-        「今日は寒いね。」→「明日は晴れるといいね。」は字数が近くても別の文。
-      - 元の文との類似度が `min_similarity` 未満 → 採らない
-      - 空白の連続は 1 つに寄せ、`max_len` で切る（台本の上限に合わせる）
-    本文以外（`t` / `speaker_id` / `present` / `se`）は触らない。
-    """
-    rows = [line for line in (lines or []) if isinstance(line, dict)]
-    if not rows or not isinstance(fixes, list):
-        return rows, 0
-    applied = 0
-    for fix in fixes:
-        if not isinstance(fix, dict):
-            continue
-        raw_index = fix.get("i")
-        if isinstance(raw_index, bool) or not isinstance(raw_index, (int, float)):
-            continue
-        index = int(raw_index)
-        if index < 0 or index >= len(rows):
-            continue
-        text = fix.get("text")
-        if not isinstance(text, str):
-            continue
-        before = str(rows[index].get("text") or "")
-        cleaned = re.sub(r"\s+", " ", text).strip()[: max(1, int(max_len))]
-        if not cleaned or cleaned == before:
-            continue
-        if abs(len(cleaned) - len(before)) > max(0, int(max_len_delta)):
-            continue
-        if _changed_chars(before, cleaned) > max(0, int(max_changed)):
-            continue
-        if SequenceMatcher(None, before, cleaned).ratio() < float(min_similarity):
-            continue
-        rows[index]["text"] = cleaned
-        applied += 1
-    return rows, applied
-
-
-# ---------------------------------------------------------------
 # AI を使わない自動修正（2026-12 追加）
 # ---------------------------------------------------------------
 # `proofread_issues()` が拾う型のうち、**直し方が 1 つに決まるもの**は、AI を
@@ -1268,7 +1194,8 @@ def apply_proofread_fixes(
 # 空白の連続・前後の空白もついでに寄せる（種類としては数えない）。
 #
 # 決定的（同じ入力なら毎回同じ結果）なので、リテイクの原因にならず再現もできる。
-# 直せない型（意味の取り違え・書きかけの語）だけを AI 校正へ回す。
+# 直せない型（意味の取り違え・書きかけの語）は残し、件数だけログに出す
+# （`validate_meta.py` の警告と、外部の誤読の指摘で扱う）。
 AUTOFIX_WORDING: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"楽みたい"), "楽しいみたい"),
 )

@@ -14,7 +14,6 @@ from scenario_quality import (
     DEFAULT_READINGS,
     LINE_GAP_WARN_SEC,
     MEAL_MIN_GAP_SEC,
-    apply_proofread_fixes,
     apply_readings,
     autofix_lines,
     autofix_text,
@@ -1073,60 +1072,39 @@ try:
 except ImportError as err:  # pragma: no cover - 依存関係の欠如はスキップ
     print(f"[SKIP] TTS 経路の確認（{err}）")
 
-# 10. 校正パスは text だけを直し、構造が変わった応答は採用しない
+# 10. 校正は AI を使わない（機械で直せる型だけを決定的に直す）
 try:
     import argparse
 
     import generate
 
+    def never_call(*_args, **_kwargs):
+        raise AssertionError("AI 校正の経路は持たない（Gemini は生成だけ）")
+
     original_call = generate.call_gemini
-    seen = {"prompt": ""}
-
-    def fake_call(prompt: str, model: str, api_key: str, retries: int = 3) -> dict:
-        seen["prompt"] = prompt
-        return {"lines": [{"i": 0, "text": "今日は寒いですね。"}]}
-
-    generate.call_gemini = fake_call
+    generate.call_gemini = never_call
     proof_meta = {"lines": [{"t": 1.0, "speaker_id": "a", "text": "今日は今日は寒いですね。"}]}
-    # AI 校正は `PROOFREAD_MODE=suspect`（既定の rules では AI を呼ばない）
-    proof_out, proof_fixed = generate.proofread_meta(
-        proof_meta,
-        "m",
-        "k",
-        argparse.Namespace(no_proofread=False, proofread_mode="suspect"),
+    proof_out, proof_fixed = generate.autofix_proofread(
+        proof_meta, argparse.Namespace(no_proofread=False)
     )
     check("proofread は text を直す", proof_out["lines"][0]["text"], "今日は寒いですね。")
     check("proofread の件数", proof_fixed, 1)
     check("proofread は t を変えない", proof_out["lines"][0]["t"], 1.0)
-    check("proofread は疑いの種類を渡す", "dup_phrase" in seen["prompt"], True)
-
-    def broken_call(prompt: str, model: str, api_key: str, retries: int = 3) -> dict:
-        return {"lines": []}
-
-    generate.call_gemini = broken_call
-    broken_meta = {"lines": [{"t": 1.0, "speaker_id": "a", "text": "今日は今日は寒いですね。"}]}
-    broken_out, broken_fixed = generate.proofread_meta(
-        broken_meta,
-        "m",
-        "k",
-        argparse.Namespace(no_proofread=False, proofread_mode="suspect"),
+    # 同じ入力なら同じ結果（決定的）で、2 回目は直すものが無い
+    again_meta = {"lines": [{"t": 1.0, "speaker_id": "a", "text": "今日は今日は寒いですね。"}]}
+    again_out, again_fixed = generate.autofix_proofread(
+        again_meta, argparse.Namespace(no_proofread=False)
     )
-    check(
-        "proofread は行数不一致を採用しない",
-        (broken_out["lines"][0]["text"], broken_fixed),
-        ("今日は今日は寒いですね。", 0),
+    check("proofread は冪等（文）", again_out["lines"][0]["text"], "今日は寒いですね。")
+    check("proofread は冪等（件数）", again_fixed, 1)
+    # `--no-proofread` は機械修正もしない
+    off_meta = {"lines": [{"t": 1.0, "speaker_id": "a", "text": "今日は今日は寒いですね。"}]}
+    off_out, off_fixed = generate.autofix_proofread(
+        off_meta, argparse.Namespace(no_proofread=True)
     )
-
-    def never_call(prompt: str, model: str, api_key: str, retries: int = 3) -> dict:
-        raise AssertionError("--no-proofread で呼ばれてはいけない")
-
-    generate.call_gemini = never_call
-    skip_meta = {"lines": [{"t": 1.0, "speaker_id": "a", "text": "今日は今日は寒いですね。"}]}
-    _, skip_fixed = generate.proofread_meta(
-        skip_meta, "m", "k", argparse.Namespace(no_proofread=True)
-    )
-    check("--no-proofread は Gemini を呼ばない", skip_fixed, 0)
+    check("--no-proofread は直さない", (off_out["lines"][0]["text"], off_fixed), ("今日は今日は寒いですね。", 0))
     generate.call_gemini = original_call
+    check("AI 校正の関数は無い", hasattr(generate, "proofread_meta"), False)
 except ImportError as err:  # pragma: no cover - 依存関係の欠如はスキップ
     print(f"[SKIP] 校正パスの確認（{err}）")
 
@@ -1621,65 +1599,6 @@ check(
     "readings ひらがなだけの笑い声は残す（は→わ の誤読対策）",
     [word for word in ("あはは", "はは、") if word in DEFAULT_READINGS],
     ["あはは", "はは、"],
-)
-
-# --- AI 全文校正の採用ルール（PROOFREAD_MODE=full） -------------------------
-fix_lines = [
-    {"t": 10.0, "speaker_id": "a", "text": "コース、こっちの席に置いていい？"},
-    {"t": 20.0, "speaker_id": "b", "text": "うん、だっだら先に座ってて。"},
-    {"t": 30.0, "speaker_id": "a", "text": "ありがとう。"},
-]
-fixed_rows, fixed_count = apply_proofread_fixes(
-    [dict(row) for row in fix_lines],
-    [
-        {"i": 0, "text": "コースター、こっちの席に置いていい？"},
-        {"i": 1, "text": "うん、だったら先に座ってて。"},
-    ],
-)
-check("proofread_fixes 小さな直しは当てる", fixed_count, 2)
-check(
-    "proofread_fixes 直した本文が入る",
-    [row["text"] for row in fixed_rows[:2]],
-    ["コースター、こっちの席に置いていい？", "うん、だったら先に座ってて。"],
-)
-check(
-    "proofread_fixes 本文以外は触らない",
-    [(row["t"], row["speaker_id"]) for row in fixed_rows],
-    [(10.0, "a"), (20.0, "b"), (30.0, "a")],
-)
-check(
-    "proofread_fixes 書き直し（字数が大きく変わる）は採らない",
-    apply_proofread_fixes(
-        [{"t": 0.0, "text": "今日は寒いね。"}],
-        [{"i": 0, "text": "今日はとても寒いので温かいコーヒーが飲みたい気分だね。"}],
-    )[1],
-    0,
-)
-check(
-    "proofread_fixes 別の文への差し替えは採らない",
-    apply_proofread_fixes(
-        [{"t": 0.0, "text": "今日は寒いね。"}],
-        [{"i": 0, "text": "明日は晴れるといいね。"}],
-    )[1],
-    0,
-)
-check(
-    "proofread_fixes 行番号が範囲外なら無視",
-    apply_proofread_fixes([{"t": 0.0, "text": "寒いね。"}], [{"i": 9, "text": "寒いね。"}])[1],
-    0,
-)
-check(
-    "proofread_fixes 同じ文・空文字・不明な形は採らない",
-    apply_proofread_fixes(
-        [{"t": 0.0, "text": "寒いね。"}],
-        [{"i": 0, "text": "寒いね。"}, {"i": 0, "text": ""}, "x", {"i": "0", "text": "寒い。"}],
-    )[1],
-    0,
-)
-check(
-    "proofread_fixes fixes が配列でなくても落ちない",
-    apply_proofread_fixes([{"t": 0.0, "text": "寒いね。"}], None),
-    ([{"t": 0.0, "text": "寒いね。"}], 0),
 )
 
 # 24. 2026-12-09 の誤読レビューの語（何にも・回し車・大型犬・小型犬）

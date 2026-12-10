@@ -678,6 +678,81 @@
     return `${settings.origin}/?${params.toString()}`;
   }
 
+  /* ---------------------------------------------------------
+   * 生成の宛先（Gemini / ローカルの Ollama）
+   * ---------------------------------------------------------
+   * 切り替えは `.env` の `LLM_BACKEND` / `OLLAMA_MODEL`（画面は `/local/llm` で
+   * 読む・保存するだけ）。判断はサーバー側（`scripts/admin_local.mjs`）に寄せる。
+   * ------------------------------------------------------- */
+
+  /**
+   * `LLM_BACKEND` の値を `gemini` / `ollama` に寄せる
+   * （未知は gemini。`scripts/generate.py` の `llm_backend()` と同じ）。
+   */
+  function normalizeLlmBackend(value) {
+    const text = String(value ?? '').trim().toLowerCase();
+    return text === 'ollama' || text === 'local' || text === 'localhost' ? 'ollama' : 'gemini';
+  }
+
+  /** 宛先の見出し（画面に出す名前） */
+  function describeLlmBackend(backend) {
+    return normalizeLlmBackend(backend) === 'ollama' ? 'Ollama（ローカル）' : 'Gemini';
+  }
+
+  /**
+   * `/local/llm` の応答を 1 つの文にする（`{ text, kind }` を返す）。
+   *
+   * 宛先・モデル・Ollama の稼働・環境変数に負けていないかを 1 行にまとめる
+   * （判断はサーバー側。画面は言われたことをそのまま出す）。
+   */
+  function describeLlmStatus(data) {
+    if (!data || typeof data !== 'object' || data.ok !== true) {
+      return {
+        text: '宛先の設定を読めませんでした（admin.bat から開いてください）',
+        kind: 'error',
+      };
+    }
+    const backend = normalizeLlmBackend(data.backend);
+    const model =
+      backend === 'ollama'
+        ? String(data.ollamaModel || '')
+        : String(data.geminiModel || '') || '（.env の GEMINI_MODEL）';
+    const parts = [`宛先: ${describeLlmBackend(backend)}${model ? ` / ${model}` : ''}`];
+    let kind = 'info';
+    if (backend === 'ollama') {
+      const ollama = data.ollama && typeof data.ollama === 'object' ? data.ollama : {};
+      const models = Array.isArray(ollama.models)
+        ? ollama.models.map((item) => String((item && item.name) || '')).filter(Boolean)
+        : [];
+      if (ollama.reachable !== true) {
+        parts.push(
+          `Ollama に繋がりません（${String(ollama.detail || 'unreachable')}）。` +
+            '`ollama serve` を起動するか、.env の OLLAMA_URL を確認してください'
+        );
+        kind = 'warn';
+      } else {
+        parts.push(models.length ? `モデル ${models.length} 個` : 'モデルが 1 つもありません（`ollama pull`）');
+        if (ollama.modelPresent !== true) {
+          parts.push(`${String(data.ollamaModel || '')} は未取得です（\`ollama pull ${String(data.ollamaModel || '')}\`）`);
+          kind = 'warn';
+        }
+      }
+    }
+    if (data.backendLocked === true) {
+      parts.push('環境変数 LLM_BACKEND が優先されています（.env の保存は効きません）');
+      kind = 'warn';
+    } else if (data.ollamaModelLocked === true && backend === 'ollama') {
+      parts.push('環境変数 OLLAMA_MODEL が優先されています（.env の保存は効きません）');
+      kind = 'warn';
+    }
+    return { text: parts.join('。'), kind };
+  }
+
+  /** `POST /local/llm` の本文（宛先とモデルだけ。他の環境変数は送らない） */
+  function buildLlmPayload(backend, model) {
+    return { backend: normalizeLlmBackend(backend), model: String(model ?? '').trim() };
+  }
+
   // ブラウザ無し（node からのテスト）ではここで終わる
   global.cafeAdmin = {
     TOKEN_KEY,
@@ -717,6 +792,10 @@
     tokenStatusLabel,
     TOKEN_MASK,
     LOCAL_PROXY,
+    normalizeLlmBackend,
+    describeLlmBackend,
+    describeLlmStatus,
+    buildLlmPayload,
   };
   if (typeof document === 'undefined') return;
 
@@ -822,6 +901,12 @@
     debugConfigSite: byId('debug-config-site'),
     debugVoiceover: byId('debug-voiceover'),
     debugTrackClear: byId('debug-track-clear'),
+    llmBackend: byId('llm-backend'),
+    llmModel: byId('llm-model'),
+    llmModelList: byId('llm-model-list'),
+    llmReload: byId('llm-reload'),
+    llmSave: byId('llm-save'),
+    llmStatus: byId('llm-status'),
     archiveNote: byId('archive-note'),
     archiveOutput: byId('archive-output'),
   };
@@ -853,6 +938,8 @@
     debug: null,
     /** アーカイブ（過去の台本）: { days, slots, selected, loadedAt } */
     archive: null,
+    /** 生成の宛先（`/local/llm` の応答。Gemini / Ollama） */
+    llm: null,
     /** 取得済みの台本（枠 → AdminScript） */
     scripts: new Map(),
     /** 画面に出している書き出し本文（コピー用） */
@@ -1986,6 +2073,128 @@
     ui.debugScenarioStatus.dataset.kind = options.kind === 'error' ? 'error' : 'info';
   }
 
+  /**
+   * 生成の宛先（`.env` の `LLM_BACKEND` / `OLLAMA_MODEL`）。
+   * ---------------------------------------------------------
+   * 台本を書かせる AI を Gemini と Ollama（この端末）で切り替える。
+   * 画面は `/local/llm` を読む・保存するだけで、書く先はサーバー側が決める
+   * （`scripts/admin_local.mjs` が `.env` の目印の間だけを書き換える）。
+   * 同じ `.env` を `scripts/generate.py` も読むので、ここで切り替えると
+   * 手元の作り溜めにもそのまま効く。
+   */
+
+  /** 宛先の 1 行を出す（読めなかった理由もここに出す） */
+  function renderLlmStatus(result) {
+    if (!ui.llmStatus) return;
+    const text = String((result && result.text) || '').trim();
+    ui.llmStatus.textContent = text;
+    ui.llmStatus.dataset.kind = result && result.kind ? String(result.kind) : 'info';
+  }
+
+  /** フォーム（宛先・モデル・候補）へ反映する */
+  function renderLlmForm(data) {
+    if (ui.llmBackend) ui.llmBackend.value = normalizeLlmBackend(data && data.backend);
+    if (ui.llmModel) ui.llmModel.value = String((data && data.ollamaModel) || '');
+    const models = data && data.ollama && Array.isArray(data.ollama.models) ? data.ollama.models : [];
+    if (ui.llmModelList) {
+      ui.llmModelList.textContent = '';
+      for (const item of models) {
+        const name = String((item && item.name) || '');
+        if (!name) continue;
+        const option = document.createElement('option');
+        option.value = name;
+        if (item && item.parameterSize) option.label = `${name}（${item.parameterSize}）`;
+        ui.llmModelList.appendChild(option);
+      }
+    }
+    syncLlmFields();
+  }
+
+  /** Gemini のときはモデル欄を触れなくする（Ollama に戻したときの値は残す） */
+  function syncLlmFields() {
+    if (!ui.llmBackend || !ui.llmModel) return;
+    ui.llmModel.disabled = normalizeLlmBackend(ui.llmBackend.value) !== 'ollama';
+  }
+
+  /** `/local/llm` を読む（admin.bat のローカル中継でだけ使える） */
+  async function loadLlmSettings() {
+    if (LOCAL_PROXY !== true) {
+      renderLlmStatus({
+        text: 'admin.bat（ローカル中継）から開くと、ここで宛先を切り替えられます（.env はサーバー側にあります）',
+        kind: 'warn',
+      });
+      return null;
+    }
+    try {
+      const response = await global.fetch('/local/llm', {
+        cache: 'no-store',
+        headers: { accept: 'application/json' },
+      });
+      const data = await response.json().catch(() => null);
+      if (!data || data.ok !== true) {
+        renderLlmStatus({ text: `宛先の設定を読めませんでした（http_${response.status}）`, kind: 'error' });
+        return null;
+      }
+      state.llm = data;
+      renderLlmForm(data);
+      renderLlmStatus(describeLlmStatus(data));
+      return data;
+    } catch (error) {
+      renderLlmStatus({
+        text: '宛先の設定を読めませんでした（admin.bat が動いているか確認してください）',
+        kind: 'error',
+      });
+      return null;
+    }
+  }
+
+  /** 宛先を `.env` に保存する（変わるのは目印の間の 2 行だけ） */
+  async function saveLlmSettings() {
+    if (LOCAL_PROXY !== true) {
+      showError('宛先の保存は admin.bat（ローカル中継）から行ってください（.env はサーバー側にあります）');
+      return;
+    }
+    const payload = buildLlmPayload(
+      ui.llmBackend ? ui.llmBackend.value : 'gemini',
+      ui.llmModel ? ui.llmModel.value : ''
+    );
+    if (ui.llmSave) ui.llmSave.disabled = true;
+    if (ui.llmReload) ui.llmReload.disabled = true;
+    renderLlmStatus({ text: '保存しています…', kind: 'info' });
+    try {
+      const response = await global.fetch('/local/llm', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await response.json().catch(() => null);
+      if (!data || data.ok !== true) {
+        const code = data && data.error ? String(data.error) : `http_${response.status}`;
+        const hint =
+          code === 'invalid_model'
+            ? '。モデル名は `ollama list` に出る名前（例: qwen2.5:7b）を入れてください'
+            : code === 'write_failed'
+              ? '。.env を書けませんでした（ファイルの権限を確認してください）'
+              : '';
+        renderLlmStatus({ text: `保存できませんでした（${code}）${hint}`, kind: 'error' });
+        return;
+      }
+      state.llm = data;
+      renderLlmForm(data);
+      const described = describeLlmStatus(data);
+      renderLlmStatus({ text: `保存しました。${described.text}`, kind: described.kind });
+      setResult(`生成の宛先を保存しました（${describeLlmBackend(data.backend)}）`);
+    } catch (error) {
+      renderLlmStatus({
+        text: '保存できませんでした（admin.bat が動いているか確認してください）',
+        kind: 'error',
+      });
+    } finally {
+      if (ui.llmSave) ui.llmSave.disabled = false;
+      if (ui.llmReload) ui.llmReload.disabled = false;
+    }
+  }
+
   /** 台本の入力欄の中身 */
   function scenarioText() {
     return ui.debugScenario ? String(ui.debugScenario.value || '') : '';
@@ -2007,7 +2216,6 @@
 
   /**
    * 「再生するシナリオ」の切り替えを状態に合わせる。
-   *
    * 台本 id（`dbg_…`）があればデバッグの台本、無ければ本番の流用。
    * 選び直したときは `setDebugTrack()` / `debug-track-clear` が状態を変える。
    */
@@ -2144,15 +2352,20 @@
     }
     if (ui.debugScenario) ui.debugScenario.value = String(data.text || '');
     const minutesDone = Math.round(Number(data.durationSec || 0) / 60);
-    // どのプロンプト・どのキーで作ったかを 1 行に残す（キーの値は出さない）
+    // どのプロンプト・どの宛先で作ったかを 1 行に残す（キーの値は出さない）
     const promptLabel =
       data.promptSource === 'custom'
         ? `直置きのプロンプト ${Number(data.promptChars || 0)} 文字`
         : 'D1 の base_prompt';
-    const keyLabel = data.geminiKey ? `開発用キー ${data.geminiKey}` : '開発用キー';
+    const llmLabel =
+      data.llm === 'ollama'
+        ? 'Ollama（キー不要）'
+        : data.geminiKey
+          ? `開発用キー ${data.geminiKey}`
+          : '開発用キー';
     setScenarioStatus(
       `台本を生成しました（${data.lineCount} 行 / ${minutesDone} 分 / 効果音 ${data.sfxCount} 個・` +
-        `${promptLabel} / ${keyLabel}${data.model ? ` / ${data.model}` : ''}）。` +
+        `${promptLabel} / ${llmLabel}${data.model ? ` / ${data.model}` : ''}）。` +
         '直してから「ボイスオーバー出力」を押してください。'
     );
   }
@@ -2215,6 +2428,14 @@
   setScenarioBusy(false);
   updatePromptCount();
   syncDebugSource();
+  syncLlmFields();
+  // 宛先（.env の LLM_BACKEND）を読む。ローカル中継でなければ案内だけ出す
+  void loadLlmSettings();
+
+  if (ui.llmReload) ui.llmReload.addEventListener('click', () => void loadLlmSettings());
+  if (ui.llmSave) ui.llmSave.addEventListener('click', () => void saveLlmSettings());
+  if (ui.llmBackend) ui.llmBackend.addEventListener('change', syncLlmFields);
+
 
   if (ui.debugScenarioGenerate) {
     ui.debugScenarioGenerate.addEventListener('click', () => void generateDebugScenario());

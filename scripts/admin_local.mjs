@@ -28,6 +28,11 @@
  *      （画面は伏字＝•••••••• と読み込み元を出す。値・桁数は渡さない）
  *      ＋ 画面の「デバッグ」タブが別ウィンドウで開く**起動先**（中継先のオリジン）
  *      ＋ デバッグの台本生成に使う**開発用キーの名前**（値は渡さない）
+ *   9) 台本を書かせる AI の切り替え（`GET /local/llm` / `POST /local/llm`）。
+ *      `.env` の**目印の間の 2 行だけ**を書き換える（鍵・URL・コメントには触らない）。
+ *      書けるのは `gemini` / `ollama` とモデル名だけで、任意の環境変数は書かせない。
+ *      `scripts/generate.py` と `scripts/debug_track.py` が同じ `.env` を読むので、
+ *      画面で切り替えると**手元の作り溜め（generate.py）にもそのまま効く**。
  *
  *   npm run admin:local          # admin.bat からも起動できる
  *   node scripts/admin_local.mjs --port 8790
@@ -405,6 +410,212 @@ export function buildDebugArgs(options = {}) {
 }
 
 /* ---------------------------------------------------------
+ * 生成の宛先（Gemini / ローカルの Ollama）
+ * -------------------------------------------------------
+ * 台本を書かせる AI の切り替えは `.env` に置く。`scripts/generate.py` も
+ * `scripts/debug_track.py` も同じ `.env` を読むので、画面で切り替えると
+ * **手元の作り溜めにも同じように効く**（宛先が増えるだけで後工程は変わらない）。
+ *
+ *   LLM_BACKEND=gemini|ollama
+ *   OLLAMA_MODEL=qwen2.5:7b
+ *
+ * 画面からは `GET /local/llm`（いまの設定＋Ollama のモデル一覧）と
+ * `POST /local/llm`（保存）だけを使う。書くのは目印の間の 2 行だけで、
+ * 鍵・URL・コメントには触らない。
+ * ------------------------------------------------------- */
+
+/** 既定（`scripts/generate.py` の `OLLAMA_DEFAULT_URL` / `OLLAMA_DEFAULT_MODEL` と同じ） */
+export const LLM_OLLAMA_DEFAULT_URL = 'http://127.0.0.1:11434';
+export const LLM_OLLAMA_DEFAULT_MODEL = 'qwen2.5:7b';
+/** 書き換えてよい範囲の目印（この 2 行の間だけを画面が上書きする） */
+export const LLM_BLOCK_START = '# >>> 運用コンソール: 生成の宛先（この行と下の END の間は画面が書き換えます）';
+export const LLM_BLOCK_END = '# <<< 運用コンソール: 生成の宛先';
+/** `LLM_BACKEND` に書ける値（エイリアスも受ける。`scripts/generate.py` と同じ） */
+const LLM_BACKENDS = new Set(['gemini', 'google', 'cloud', 'ollama', 'local', 'localhost']);
+/** モデル名に使える文字（`qwen2.5:7b` / `hf.co/user/repo:Q4_K_M` など） */
+const LLM_MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:\/-]{0,79}$/;
+
+/** `LLM_BACKEND` の値を `gemini` / `ollama` に寄せる（未知は gemini） */
+export function normalizeLlmBackend(value) {
+  const text = String(value ?? '').trim().toLowerCase();
+  return text === 'ollama' || text === 'local' || text === 'localhost' ? 'ollama' : 'gemini';
+}
+
+/** Ollama の URL を `<base>/api/tags` を組み立てられる形へ（末尾の `/` と `/api` を落とす） */
+export function ollamaBaseUrl(value) {
+  const raw = String(value ?? '').trim() || LLM_OLLAMA_DEFAULT_URL;
+  const trimmed = raw.replace(/\/+$/, '');
+  const base = trimmed.endsWith('/api') ? trimmed.slice(0, -'/api'.length) : trimmed;
+  return base || LLM_OLLAMA_DEFAULT_URL;
+}
+
+/**
+ * いまの宛先を読む（環境変数 > .env > 既定。`scripts/generate.py` と同じ順）。
+ *
+ * 戻り値の `*Locked` は「環境変数が勝っているので画面の保存が効かない」の印
+ * （プロセス環境変数は `.env` より強いため、書いても反映されないことを画面に出す）。
+ */
+export function readLlmSettings({ root = ROOT, env = process.env } = {}) {
+  const dotEnv = parseEnvFile(path.join(root, '.env'));
+  const pick = (key, fallback = '') => {
+    const fromEnv = String(env[key] ?? '').trim();
+    if (fromEnv) return { value: fromEnv, source: '環境変数' };
+    const fromDotEnv = (dotEnv.get(key) || '').trim();
+    if (fromDotEnv) return { value: fromDotEnv, source: '.env' };
+    return { value: fallback, source: '既定' };
+  };
+  const backend = pick('LLM_BACKEND', 'gemini');
+  const ollamaModel = pick('OLLAMA_MODEL', LLM_OLLAMA_DEFAULT_MODEL);
+  const geminiModel = pick('GEMINI_MODEL');
+  return {
+    backend: normalizeLlmBackend(backend.value),
+    backendSource: backend.source,
+    backendLocked: backend.source === '環境変数',
+    ollamaModel: ollamaModel.value,
+    ollamaModelSource: ollamaModel.source,
+    ollamaModelLocked: ollamaModel.source === '環境変数',
+    geminiModel: geminiModel.value,
+    url: ollamaBaseUrl(pick('OLLAMA_URL').value),
+  };
+}
+
+/** `POST /local/llm` の本文を検証する（書く前に必ず通す） */
+export function validateLlmChoice(input = {}) {
+  const rawBackend = String((input && input.backend) ?? '').trim().toLowerCase();
+  if (rawBackend && !LLM_BACKENDS.has(rawBackend)) {
+    return { ok: false, error: 'unknown_backend' };
+  }
+  const model = String((input && input.model) ?? '').trim() || LLM_OLLAMA_DEFAULT_MODEL;
+  if (!LLM_MODEL_PATTERN.test(model)) {
+    return { ok: false, error: 'invalid_model' };
+  }
+  return { ok: true, backend: normalizeLlmBackend(rawBackend), model };
+}
+
+/**
+ * `.env` の本文に「宛先ブロック」を書き込んだ文字列を返す（書き込みはしない）。
+ *
+ * ・目印（START/END）の間だけを差し替える（無ければ末尾に足す）
+ * ・目印の外にある `LLM_BACKEND=` / `OLLAMA_MODEL=` の**活きた行**は取り除く
+ *   （同じキーが 2 つあると、どちらが効くか分からなくなる）
+ * ・改行コードは元のファイルに合わせる（空なら LF）
+ */
+export function applyLlmBlock(text, choice = {}) {
+  const source = String(text ?? '');
+  const eol = source.includes('\r\n') ? '\r\n' : '\n';
+  const kept = [];
+  let inside = false;
+  for (const line of source.length ? source.split(/\r?\n/) : []) {
+    const trimmed = line.trim();
+    if (trimmed === LLM_BLOCK_START) {
+      inside = true;
+      continue;
+    }
+    if (trimmed === LLM_BLOCK_END) {
+      inside = false;
+      continue;
+    }
+    if (inside) continue;
+    if (/^(export\s+)?(LLM_BACKEND|OLLAMA_MODEL)\s*=/.test(trimmed)) continue;
+    kept.push(line);
+  }
+  // 末尾の空行は落としてから、空 1 行を挟んでブロックを足す（何度保存しても同じ形）
+  while (kept.length && !kept[kept.length - 1].trim()) kept.pop();
+  const block = [
+    LLM_BLOCK_START,
+    `LLM_BACKEND=${normalizeLlmBackend(choice.backend)}`,
+    `OLLAMA_MODEL=${String(choice.model || LLM_OLLAMA_DEFAULT_MODEL).trim()}`,
+    LLM_BLOCK_END,
+  ];
+  return kept.concat(kept.length ? [''] : [], block).join(eol) + eol;
+}
+
+/**
+ * いまの宛先＋Ollama のモデル一覧（`GET /local/llm`）。
+ * Ollama に繋がらなくても 200 で返す（画面は「起動してください」と案内する）。
+ */
+export async function readLlmStatus({
+  root = ROOT,
+  env = process.env,
+  fetchImpl,
+  timeoutMs = 1500,
+} = {}) {
+  const settings = readLlmSettings({ root, env });
+  const status = {
+    ok: true,
+    envFile: '.env',
+    backend: settings.backend,
+    backendSource: settings.backendSource,
+    backendLocked: settings.backendLocked,
+    ollamaUrl: settings.url,
+    ollamaModel: settings.ollamaModel,
+    ollamaModelSource: settings.ollamaModelSource,
+    ollamaModelLocked: settings.ollamaModelLocked,
+    geminiModel: settings.geminiModel,
+    // 画面の選択肢（インストール済みのモデル）。届かなければ空のまま
+    ollama: { reachable: false, models: [], modelPresent: false, detail: '' },
+  };
+  const doFetch = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch;
+  if (typeof doFetch !== 'function') {
+    status.ollama.detail = 'fetch_unavailable';
+    return status;
+  }
+  try {
+    const response = await doFetch(`${settings.url}/api/tags`, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(Math.max(200, Number(timeoutMs) || 1500)),
+    });
+    if (!response || !response.ok) {
+      status.ollama.detail = `http_${response ? response.status : 0}`;
+      return status;
+    }
+    const data = await response.json().catch(() => null);
+    const models = Array.isArray(data && data.models) ? data.models : [];
+    status.ollama.reachable = true;
+    status.ollama.models = models
+      .map((item) => ({
+        name: String((item && item.name) || '').trim(),
+        size: Number((item && item.size) || 0),
+        parameterSize: String((item && item.details && item.details.parameter_size) || '').trim(),
+      }))
+      .filter((item) => item.name)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    status.ollama.modelPresent = status.ollama.models.some((item) => item.name === settings.ollamaModel);
+  } catch (error) {
+    status.ollama.detail = error && error.name === 'TimeoutError' ? 'timeout' : 'unreachable';
+  }
+  return status;
+}
+
+/**
+ * `.env` の宛先ブロックを書き換える（`POST /local/llm`）。
+ * 失敗しても投げずに `{ ok: false, error }` を返す（画面が理由を出せるように）。
+ */
+export function saveLlmSettings({ root = ROOT, env = process.env, backend, model } = {}) {
+  const choice = validateLlmChoice({ backend, model });
+  if (!choice.ok) return { ok: false, error: choice.error };
+  const file = path.join(root, '.env');
+  let current = '';
+  try {
+    current = fs.readFileSync(file, 'utf8');
+  } catch {
+    current = ''; // まだ無ければ作る（.env.example をコピーしていない環境でも切り替えられる）
+  }
+  try {
+    fs.writeFileSync(file, applyLlmBlock(current, choice), 'utf8');
+  } catch (error) {
+    return { ok: false, error: 'write_failed', detail: String((error && error.message) || error) };
+  }
+  const settings = readLlmSettings({ root, env });
+  return {
+    ok: true,
+    saved: true,
+    // 環境変数が勝っていると、保存しても効かない（画面で気づけるようにする）
+    note: settings.backendLocked ? 'env_backend' : settings.ollamaModelLocked ? 'env_model' : '',
+  };
+}
+
+/* ---------------------------------------------------------
  * サーバー
  * ------------------------------------------------------- */
 
@@ -422,6 +633,9 @@ export async function startAdminServer(options = {}) {
   /** 画面に出す「読み込み元」（値そのものは出さない。`/local/status` 専用） */
   const tokenSource = token ? (hasOptionToken ? '起動オプション' : String(config.tokenSource || 'サーバー側')) : '';
   const log = typeof options.log === 'function' ? options.log : () => {};
+  /** `/local/llm` が読む環境変数と Ollama の疎通（テストから差し替えられる） */
+  const llmEnv = options.llmEnv && typeof options.llmEnv === 'object' ? options.llmEnv : process.env;
+  const llmFetch = typeof options.llmFetch === 'function' ? options.llmFetch : undefined;
   const requestedPort = Number.isInteger(options.port)
     ? options.port
     : Number(config.port || DEFAULT_PORT);
@@ -465,6 +679,12 @@ export async function startAdminServer(options = {}) {
         return sendJson(res, 405, { ok: false, error: 'method_not_allowed' }, { allow: 'POST' });
       }
       return runDebugScript(req, res, url);
+    }
+
+    // 5a-2) 生成の宛先（Gemini / ローカルの Ollama）。`.env` の目印の間だけを書き換える
+    if (url.pathname === '/local/llm') {
+      if (req.method === 'POST') return saveLlmChoice(req, res);
+      return sendJson(res, 200, await readLlmStatus({ root, env: llmEnv, fetchImpl: llmFetch }));
     }
 
     if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -594,6 +814,42 @@ export async function startAdminServer(options = {}) {
       });
     }
     return sendJson(res, 200, { ...result, log: logTail });
+  }
+
+  /**
+   * 生成の宛先を `.env` に保存する（`POST /local/llm`）。
+   *
+   * 書くのは `LLM_BACKEND` / `OLLAMA_MODEL` の 2 行だけ（目印の間）。
+   * 保存後は、読んだ値と Ollama の状態をそのまま返す（画面が結果を出せるように）。
+   */
+  async function saveLlmChoice(req, res) {
+    let body;
+    try {
+      body = await readBody(req, MAX_PROXY_BYTES);
+    } catch {
+      return sendJson(res, 413, { ok: false, error: 'payload_too_large' });
+    }
+    let payload;
+    try {
+      payload = JSON.parse(body.toString('utf8') || '{}');
+    } catch {
+      payload = null;
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return sendJson(res, 400, { ok: false, error: 'invalid_json' });
+    }
+    const saved = saveLlmSettings({ root, env: llmEnv, backend: payload.backend, model: payload.model });
+    if (!saved.ok) {
+      const badInput = saved.error === 'unknown_backend' || saved.error === 'invalid_model';
+      return sendJson(res, badInput ? 400 : 500, {
+        ok: false,
+        error: saved.error,
+        detail: saved.detail || '',
+      });
+    }
+    const status = await readLlmStatus({ root, env: llmEnv, fetchImpl: llmFetch });
+    log(`[admin-local] 生成の宛先を .env に保存: ${status.backend} / ${status.ollamaModel}`);
+    return sendJson(res, 200, { ...status, saved: true, note: saved.note });
   }
 
   function serveFile(req, res, file, contentType) {
@@ -802,6 +1058,15 @@ async function main() {
       ? `  デバッグの接続先: ${config.debugSiteBaseUrl}${config.debugSiteLocal ? '（手元の dev）' : '（本番。dryRun 対応の配信が要ります）'}`
       : '  デバッグの接続先: 未設定（.env の SITE_BASE_URL / DEBUG_SITE_BASE_URL）'
   );
+  {
+    // 台本を書かせる AI（`.env` の LLM_BACKEND）。画面の「デバッグ」タブで切り替えられる
+    const llm = readLlmSettings();
+    console.log(
+      llm.backend === 'ollama'
+        ? `  生成の宛先: Ollama（${llm.url} / ${llm.ollamaModel}）※ 画面で切り替え`
+        : '  生成の宛先: Gemini（画面の「デバッグ」タブで Ollama に切り替えられます）'
+    );
+  }
   console.log('  終了     : Ctrl+C');
   console.log('');
 

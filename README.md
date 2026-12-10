@@ -382,8 +382,9 @@ D1 の `base_prompt` は 2 世代あり、コード側の扱いが変わりま�
 - **【日本語（話し言葉でも崩さない）】** 接続は「だけど」か「けど」の片方だけ
   （「かもしれないだけど」を書かせない）／無生物を「が」で受けない
   （「ペースが忘れた」→「ペースを忘れちゃって」）／助詞を落としたまま文を続けない。
-  守られなかった行は生成後の校正パス（`proofread_meta()`）が `grammar` 種別として直し、
+  守られなかった行は生成後の機械修正（`autofix_lines()`）が `grammar` 種別として直し、
   `validate_meta.py` も同じ判定を警告する（2026-12-08 の聞き取りで実際に出た崩れ）。
+  AI に読ませて直す段は無い（残る型は「意味の取り違え」として人間の確認対象）。
 - **【場面の動かし方（説明台詞と地の文を書かない）】** セリフは**その場の誰かが実際に
   口に出す言葉**だけにする（「冷たい空気が入ってくる。」「風が通り過ぎる。」「遠くで電車の
   音が聞こえる。」のような情景の描写は `sceneNote` にだけ書く）。店内の枠では店の外
@@ -543,7 +544,7 @@ npx wrangler d1 execute kiki-mimi --remote --command \
   「空（そら）に浮かぶ」と衝突するため、器が空く形（`カップも空`/`カップが空`/`グラスも空`/
   `お皿も空`/`空っぽ`）と `空にな` だけを固定します。`楽みたい` は「楽しい」の語幹ではなく
   「楽（らく）＋みたい」なので読みを ラクミタイ に固定し、**台本側でも書かせません**
-  （意味が「楽しい」なら「楽しいみたい」と書き、校正パスが `wording` として直す）。
+  （意味が「楽しい」なら「楽しいみたい」と書き、機械修正が `wording` として直す）。
 - **2026-12-08 の一括補正（カナが 1 音ずれる型）**: 聞き取りで目立ったのは
   漢字の読み違いではなく、**TTS がカナを 1 音ずらす**型でした。傾向ごとに対策を分けています。
 
@@ -633,9 +634,9 @@ npx wrangler d1 execute kiki-mimi --remote --command \
   `npm run check:quality` が検査。`コース`／`コースター` も意図的に未登録＝読み辞書に手を
   入れて「直したつもり」になるのを防ぐ）。ひらがなだけの笑い声 `あはは`→`アハハ` は
   「は」を助詞と誤認させないための指定なので対象外。
-  ③`PROOFREAD_MODE=full` の全文校正（`proofread_full_pass()`。AI が全行を読み、
-  **小さな直しだけ**を採用）で誤字そのものを拾う（既定の `rules` は AI を使わない＝0 RPD
-  なので、この段は**任意**）。それでも残る「意味の取り違え」は人間の確認対象です。
+  ③誤字そのものは `autofix_lines()` の機械修正と `validate_meta.py` の警告で拾う
+  （AI 校正の段は 2026-12 に廃止した）。それでも残る「意味の取り違え」は
+  外部の誤読の指摘（`reading_issues`）と人間の確認対象です。
 - `--rebuild`（音声の復元）でも同じ辞書を使います（`/internal/slot-script` が
   `tts_readings` を返す）。
 - 辞書を変えると TTS のキャッシュキーも変わるため、古い音声は再利用されません。
@@ -885,15 +886,95 @@ python scripts/generate.py --retake-on-audio        # 実測でも足りなけ�
   （TTS の時間は行数ではなく発話量に比例して増えます）。
 - ロジックのセルフテストは `python scripts/check_timeline.py`（CI でも実行）。
 
+## 生成とチェックの分担（Gemini は台本を書くだけ）
+
+**Gemini を呼ぶのは「台本を書く」ときだけ**です。書けた台本のチェックは **AI を使わない
+決定的な処理**で行います（同じ入力なら同じ結果・失敗したら規則を直せば再現できる）。
+誤読（音声と字幕の食い違い）だけは mp3 を聞く必要があるため**外部の比較プロジェクト**が
+担い、指摘は D1 の `reading_issues` に入ります（→「[誤読フィードバックの受け渡し](#誤読フィードバックの受け渡し外部の比較ツール向け)」）。
+
+```text
+Gemini / Ollama（台本を書く。宛先は LLM_BACKEND で切り替える）
+  └─ 正規化 normalize_meta()
+      └─ 決定的な修復（sfx_fit / exit_flow / exit_linger / farewell_loop / tail_pause）
+          └─ 機械修正 autofix_proofread()（誤字・表記。LLM 0 回）
+              └─ 契約チェック validate_meta.py（エラーで生成を止める・警告はログ）
+                  └─ TTS（VOICEVOX）→ mp3（R2）＋字幕（D1）
+                      └─ 外部の比較（ASR × 字幕）→ POST /internal/reading-issues
+                          └─ 人間の承認（readings:fix --approve）→ 辞書へ反映（--apply）
+                              └─ 次枠の生成から効く（辞書は TTS の読みだけを変える）
+```
+
+| チェック | 担当 | 入口 | 失敗したとき |
+|---|---|---|---|
+| 誤字・表記・同じ話題 | 決定的な規則（LLM 0 回） | `autofix_proofread()` / `autofix_lines()`（`npm run check:quality`） | 直せる型だけ直し、残りは件数ログと警告 |
+| 契約（cast・行数・`t`・`present`・SE キー・NG ワード） | `validate_meta.py` | 生成時に自動（`--strict` で CI も可） | **エラーなら生成を止める**（枠は failed） |
+| 読み（辞書が効いているか） | 外部の比較プロジェクト | `GET /internal/audit-manifest` → `POST /internal/reading-issues` | 指摘が溜まる。辞書は人間の承認後にだけ変わる |
+| 辞書の健康診断 | 決定的なスクリプト | `npm run check:readings` / `npm run readings:fix -- --list` | 表示のみ（自動では直さない） |
+
+- AI によるチェック（`PROOFREAD_MODE=suspect` / `full`・`PROOFREAD_API_*`）は **2026-12 に
+  廃止**しました。`PROOFREAD_MODE` は `rules`（既定）と `off` だけです。廃止した値が環境に
+  残っていても `rules` で続行し、`[WARN] PROOFREAD_MODE=… は廃止` を 1 回出します。
+- チェックを増やすときは「規則を足す」（`scripts/scenario_quality.py`）か「プロンプトで書かせ
+  ない」（`language_hint()`・`base_prompt`）のどちらかです。AI に読ませて直す段はありません
+  （結果が再現せず、失敗の原因も特定できないため）。
+
+## ローカルの Ollama で作り溜めする（`LLM_BACKEND=ollama`）
+
+台本を書く AI だけを**手元の Ollama** へ回せます（Gemini の経路はそのまま残る後付けの
+バイパス）。プロンプト・JSON の契約・正規化・決定的な修復・`validate_meta.py`・TTS は
+共通なので、宛先を変えても後工程は何も変わりません（作った台本をそのまま溜められます）。
+
+```bash
+ollama serve                  # 1) 起動（既定 http://127.0.0.1:11434）
+ollama pull qwen2.5:7b        # 2) モデルを取得（日本語なら qwen2.5 / gemma3 系）
+# 3) .env に LLM_BACKEND=ollama を書く（プロセス環境変数でもよい）
+
+python scripts/generate.py --self-check              # 起動・モデルの有無・読み込みを確認
+python scripts/generate.py --dry-run --keep-work     # 台本だけ作る（TTS なし・中身を残す）
+python scripts/generate.py --no-complete --no-notify # とにかく溜める（枠を確定しない）
+```
+
+| 変数 | 既定 | 用途 |
+| --- | --- | --- |
+| `LLM_BACKEND` | `gemini` | `ollama`（`local` / `localhost` も同じ）で宛先を切り替える。不明な値は Gemini で続行し、`[WARN]` を 1 回だけ出す |
+| `OLLAMA_URL` | `http://127.0.0.1:11434` | 末尾の `/api` は付けてもよい |
+| `OLLAMA_MODEL` | `qwen2.5:7b` | `--model` でも上書きできる |
+| `OLLAMA_TIMEOUT_SEC` | `600` | 1 リクエストの待ち時間（秒・下限 30） |
+| `OLLAMA_NUM_CTX` | `16384` | 文脈長。`base_prompt` が長いので 8192 では足りない（メモリが厳しければ下げる） |
+| `OLLAMA_NUM_PREDICT` | `8192` | 1 回の出力トークン上限（`0` で無制限） |
+| `OLLAMA_KEEP_ALIVE` | `30m` | 生成後もモデルをメモリに残す時間（作り溜めで再ロードを避ける） |
+| `OLLAMA_TEMPERATURE` | `0.8` | 温度（Gemini 側は `1.0`） |
+
+- **キーは要りません。** `GEMINI_API_KEY` が未設定でも生成できます（Gemini のときだけ必須）。
+- **合図はログの 1 行**: `[INFO] llm backend=ollama model=qwen2.5:7b（…）url=…`。以後の
+  呼び出しは `POST /api/chat` へ行き、`format: "json"` で JSON を強制します（Gemini の
+  `responseMimeType` に相当）。
+- **無料枠の概念はありません。** モデルの巡回・日次上限（429 `PerDay`）・`GEMINI_MODEL_POOL`
+  は使わず、`ollama:<model>` を 1 つのモデルとして扱います。それでも呼び出し回数は Gemini と
+  同じ `GEMINI_SLOT_MAX_CALLS`（1 枠の天井・ログの `calls=6/10`）で数えるので暴走しません。
+- **失敗したとき**: 404 は `ollama_model_not_found`（`ollama pull` の案内付き）、接続できない
+  ときは `ollama_unreachable` で**枠を failed** にします（残りの範囲を無駄に呼ばない）。
+  タイムアウト・5xx・JSON の閉じ損ねは同じモデルで `--llm-attempts` の回数だけやり直します。
+- **`--self-check` も宛先を見ます**（Ollama のときは `/api/tags` → 1 トークンの ping で
+  「モデルがあるか・読み込みに何秒かかるか」を確認）。Gemini の自己診断はそのまま残っています。
+- **デバッグの台本**（`scripts/debug_track.py scenario`・運用コンソールの「デバッグ」タブ）も
+  同じ `.env` を読むので、`LLM_BACKEND=ollama` にするとキーなしで走ります。
+
+> 品質はモデル次第です。本番（毎時生成）は Gemini のままにしておき、Ollama は「候補を
+> たくさん作って手で選ぶ」用途に向いています。作った台本は `--meta-out` / `--keep-work` で
+> 残すと、あとから `--from-meta` で音声化できます。
+
 ## 台本の仕上げ（校正・末尾の間・退店のあと）
 
-試聴レビューで出た 4 つの指摘は、プロンプトの指示だけでなく**生成後の修復**でも直します。
+試聴レビューで出た指摘は、プロンプトの指示だけでなく**生成後の決定的な修復**でも直します
+（LLM は呼びません）。
 
 | 指摘 | 対策 | 実装 |
 |---|---|---|
 | ノートに書く音がタイプ音 | 音源の無い動作は**無音**（当てはまる音があれば差し替え） | `SFX_FIT_RULES` / `repair_sfx_fit()`（`sfx_fit=… sfx_silent=…`） |
 | 誤字脱字・同じ話題 | **AI 抜き**の決定的な修正（`autofix_lines()`）＋ `validate_meta.py` の警告。直した行だけ数える | `autofix_proofread()` / `autofix_text()`（`stage=proofread autofix=…`） |
-| 誤字脱字（規則で拾えない語の誤り。例:「コース」＝コースターの書きかけ） | **任意**。全行を AI に読ませ、**小さな直しだけ**を採用（字数 ±6・置換 3 文字以内・類似度 55% 以上）。書き直し・別の文への差し替えは捨てる（既定では呼ばない＝RPD 0） | `PROOFREAD_MODE=full` → `proofread_full_pass()` / `apply_proofread_fixes()`（`proofread_full=…`） |
+| 誤字脱字（規則で拾えない語の選び方の誤り。例:「コース」＝コースターの書きかけ） | **自動では直さない**。件数だけログに残し、`validate_meta.py` の同じ警告・外部の誤読の指摘・人間の確認で扱う（AI に読ませる段は 2026-12 に廃止） | `proofread_slot()` / `validate_meta.py`（`stage=proofread remaining=…`） |
 | 枠の最後を「……。」で埋める | 終盤 90 秒と末尾の記号だけの行を落とす | `trim_tail_pauses()`（`tail_pause=…`） |
 | 退店した組がまた話し出す | 途中の退店（ドア音＋別れの挨拶／顔ぶれが同じ）を落とす | `repair_exit_flow()`（`exit_flow=…`） |
 | 帰りそうな雰囲気になったのに会話に戻る | 退店の予告（「そろそろ帰ろう」「お会計」）のあとドアの音もなく会話が続く箇所は、**予告と返事（2 行まで）を落とす** | `exit_linger_findings()` / `repair_exit_linger()`（`exit_linger=…`） |
@@ -902,38 +983,32 @@ python scripts/generate.py --retake-on-audio        # 実測でも足りなけ�
 | 字幕に「* コーヒーを淹れる背景音 *」 | `se[].label` の「背景音」「環境音」をキーの既定文（「コーヒーを淹れる音」）へ。**配信時にも直す**ので、直した前の枠も表示が揃う | `normalize_meta()`（`sfx_label=…`） / `functions/_lib/sfx.ts` の `sfxCaption()` |
 
 ```bash
-python scripts/generate.py                    # 既定: 日本語チェックは AI 抜き（Gemini 0 回）
-python scripts/generate.py --no-proofread     # 誤字脱字の修正を一切しない（機械修正もしない）
-python scripts/generate.py --proofread-mode rules    # 既定。AI を使わず機械で直す（Gemini 0 回）
-python scripts/generate.py --proofread-mode suspect  # 機械で直したあとに残った疑いだけ AI（+0〜1 回）
-python scripts/generate.py --proofread-mode full     # 全行を AI に読ませて誤字脱字を拾う（+1〜2 回）
+python scripts/generate.py                    # 既定: チェックは AI 抜き（Gemini は生成だけ）
+python scripts/generate.py --proofread-mode rules   # 既定。機械で直せる型だけ直す（AI 不使用）
+python scripts/generate.py --no-proofread     # 誤字脱字の機械修正もしない（PROOFREAD_MODE=off）
 python scripts/generate.py --no-short-fill    # 隙間のショートエピソード（最大 3 回）を差し込まない
-python scripts/validate_meta.py --meta .tmp/meta.json   # 同じ判定を警告として確認
+python scripts/validate_meta.py --meta .tmp/meta.json   # 生成時と同じ契約チェック
+npm run check:quality                         # 規則そのものの回帰テスト（AI 0 回）
 ```
 
-- **既定（`PROOFREAD_MODE=rules`）は AI を 1 回も呼びません。** `autofix_text()` /
-  `autofix_lines()` が、直し方が 1 つに決まる型だけを**決定的に**直します
-  （句読点の連続「、、」「。。」「、。」・文末の読点・語の二重「今日は今日は」・
-  助詞の重複「をを」・括弧の閉じ忘れ／余分な閉じ括弧・「楽みたい」→「楽しいみたい」・
-  「ないだけど」→「ないけど」・「ペースが忘れ」→「ペースを忘れ」）。
+- **校正は AI を 1 回も呼びません。** `autofix_text()` / `autofix_lines()` が、直し方が
+  1 つに決まる型だけを**決定的に**直します（句読点の連続「、、」「。。」「、。」・
+  文末の読点・語の二重「今日は今日は」・助詞の重複「をを」・括弧の閉じ忘れ／余分な
+  閉じ括弧・「楽みたい」→「楽しいみたい」・「ないだけど」→「ないけど」・
+  「ペースが忘れ」→「ペースを忘れ」）。
   同じ入力なら毎回同じ結果で、`t` / `speaker_id` / `present` は触りません。
   `npm run check:quality` が「直したあとに疑いが残らないこと」「冪等であること」を検査します。
 - **直せない型**（「コース」＝コースターの書きかけのような語の選び方の誤り）は
-  `[WARN] stage=proofread remaining=…` として件数だけログに残し、既定では**呼びません**
-  （品質より無料枠を優先）。直したいときは次のどれか:
-  - `PROOFREAD_MODE=suspect` … 疑いがある行だけを AI に渡す（枠あたり 0〜1 回）
-  - `PROOFREAD_MODE=full` … 全行を AI に読ませる（枠あたり 1〜2 回）。採用は
-    `apply_proofread_fixes()` の規則だけ（字数 ±6・置換 3 文字以内・類似度 55% 以上・
-    行番号と話者は不変）。**書き直しと判定した行は捨てる**ので内容は変わりません。
-  - `PROOFREAD_API_URL` / `PROOFREAD_API_KEY` / `PROOFREAD_MODEL` … 校正**だけ**を
-    OpenAI 互換 API（Groq・Cerebras・OpenRouter・自前の推論サーバー）へ逃がす。
-    設定すると **Gemini は 1 回も呼ばれません**（追加の依存は無し・urllib だけ）。
-- 校正（`suspect` / `full`）は AI 呼び出しの前に `gemini_quota_tight()` と
-  `GEMINI_SLOT_MAX_CALLS`（1 枠の呼び出し上限・既定 10）を見て、枠が苦しいときは飛ばします
-  （本編の生成を優先。止めると枠そのものが無音になるため）。
-- 全文チェック（`full`）の**追加コスト**は 1 枠あたり **+1〜2 回**（400 行で 1 回に分割。
-  実測の枠は 568〜660 行なので 2 回）。24 枠/日で **+24〜48 回/日**。
-  既定（`rules`）では **0 回**です。
+  `[WARN] stage=proofread remaining=…` として件数だけログに残します（本文はそのまま配信）。
+  AI には渡しません。減らしたいときは次の順で:
+  1. **規則を足す** … `scripts/scenario_quality.py` の `proofread_issues()` /
+     `autofix_text()` に型を足し、`npm run check:quality` に例を足す（再現できる形にする）
+  2. **書かせない** … `language_hint()` / `base_prompt` に対策を書く
+     （例:「外来語は最後まで書く」＝コースターを『コース』と切らない）
+  3. **聞いて直す** … 読み・語の誤りは外部の比較（`reading_issues`）→ 人間の承認 → 辞書
+- チェックで Gemini を呼ばないため、無料枠（RPD）は**生成だけ**に使われます（1 枠 +0 回）。
+  `GEMINI_SLOT_MAX_CALLS`（1 枠の呼び出し上限・既定 10）に達したときに飛ばすのは
+  小話の穴埋め・行数不足の作り直しだけです（本編の生成は止めない）。
 - 効果音の「適否」は `scripts/scenario_quality.py` の `SFX_FIT_RULES` が唯一の定義です
   （`generate.py` の修復と `validate_meta.py` の警告が同じ表を読みます）。
 - **「帰りそうで帰らない」を直す**: 途中で「そろそろ帰ろう」「お会計」と言ったのに、
@@ -1088,7 +1163,7 @@ npm run dev     # http://localhost:8788
 | 名前 | 用途 |
 | --- | --- |
 | `INTERNAL_TOKEN` | Pages の同名 Secret と同じ値（`openssl rand -hex 32`）。`/internal/next-slot-config` の認証に使う |
-| `GEMINI_API_KEY` | 脚本生成（Google AI Studio の無料枠キー） |
+| `GEMINI_API_KEY` | 脚本生成（Google AI Studio の無料枠キー）。`LLM_BACKEND=ollama` でローカル生成するときは不要 |
 | `CLOUDFLARE_ACCOUNT_ID` | R2 へのアップロード（`wrangler r2 object put`）用 |
 | `CLOUDFLARE_API_TOKEN` | 同上。権限は **Account → Workers R2 Storage:Edit** のみで足りる（**Pages へデプロイするなら `Cloudflare Pages:Edit` も必須**。無いと `wrangler pages deploy` が `Authentication error [code: 10000]` で止まる） |
 | `DISCORD_WEBHOOK_ALERT` | 任意。停止・失敗の通知先（`https://discord.com/api/webhooks/...`）。未設定なら通知しない |
@@ -1105,19 +1180,15 @@ npm run dev     # http://localhost:8788
 | `GEMINI_QUOTA_RATIO` | `0.75` | 1 回の実行で、そのモデルの **日次上限の何割まで**使うか。残りは安全マージン（上限を超えると自然回復しないため）。日次上限（429 `PerDay`）に当たったモデルはその実行では使わない |
 | `GEMINI_PACE_FACTOR` | `1.0` | `GEMINI_MODEL_POOL` 使用時、同じモデルへの連続呼び出しの間隔（RPM から逆算）に掛ける倍率。`0` で無効 |
 | `GEMINI_SHORT_FILL_MAX` | `3` | 無音の穴を埋める小話（入店→会話→退店）の上限。枠が苦しいときは `1`〜`2` に下げる |
-| `GEMINI_SLOT_MAX_CALLS` | `10` | **1 枠**で使ってよい Gemini 呼び出しの上限（`0` で無制限）。上限に達したら「任意の処理」（校正・小話の穴埋め・行数不足の作り直し）だけを飛ばし、本編の生成は止めない。ログに `calls=6/10` と出る |
+| `GEMINI_SLOT_MAX_CALLS` | `10` | **1 枠**で使ってよい Gemini 呼び出しの上限（`0` で無制限）。上限に達したら「任意の処理」（小話の穴埋め・行数不足の作り直し）だけを飛ばし、本編の生成は止めない。ログに `calls=6/10` と出る |
 | `GENERATION_SEGMENT_MINUTES` | `15` | 本編 1 回の生成で受け持つ長さ（分・10〜45）。60 分枠は 15 分＝**本編 4 回＋ショート 2 回**、30 分＝**本編 2 回＋ショート**。30 にすると Gemini の呼び出しが 3 回減り、入力トークンもほぼ半減する（無料枠の RPD 対策）。範囲外の値は 15 に戻す |
 | `GENERATION_SHORTS` | 自動（60 分で 2 本） | ショートエピソードの本数。`1` で 1 回減、`0` で無し（1 本＝Gemini 1 回）。`--short-episodes` が優先 |
-| `PROOFREAD_MODE` | `rules` | 日本語チェックの強さ。`rules`＝**AI を使わない**（機械で直せる型だけ直す＝Gemini 0 回・推奨）／`suspect`＝機械で直したあとに残った疑いだけ AI（0〜1 回）／`full`＝**全行**を AI に読ませる（1 枠 +1〜2 回）／`off`＝何もしない。`--proofread-mode` でも指定可 |
-| `PROOFREAD_API_URL` | （未設定） | 校正を Gemini 以外へ逃がす（任意・推奨）。OpenAI 互換の `POST .../chat/completions` を指定（例 `https://api.groq.com/openai/v1/chat/completions`）。設定すると **Gemini の RPD を校正に使わない** |
-| `PROOFREAD_API_KEY` | （未設定） | 上の API キー（`Authorization: Bearer`）。URL だけ設定してキーが無い場合は警告を出して Gemini へ戻す |
-| `PROOFREAD_MODEL` | `llama-3.1-8b-instant` | 上の API で使うモデル名（Groq / Cerebras / OpenRouter の `:free` など） |
-| `PROOFREAD_CHUNK_LINES` | `400` | `PROOFREAD_MODE=full` で 1 回のプロンプトに載せる行数（下限 50）。実測の枠は 568〜660 行なので既定で 2 回 |
-| `PROOFREAD_FULL_MAX_CALLS` | `2` | 1 枠で全文校正に使う呼び出しの上限。超過分は `[WARN] proofread_full=unscanned …` として未検査のまま進む |
+| `PROOFREAD_MODE` | `rules` | 日本語チェックの強さ。`rules`＝機械で直せる型だけを決定的に直す（**AI は使わない**）／`off`＝何もしない（機械修正もしない）。`--proofread-mode` でも指定可。AI 校正（`suspect` / `full`）と `PROOFREAD_API_*` は 2026-12 に廃止（値を残していても `rules` で続行し、警告を 1 回出す） |
 | `GEMINI_TIMEOUT_SEC` | `300` | 1 リクエストの待ち時間（秒・下限 30）。応答が返らないときは同じモデルで粘らず、すぐ代替モデルへ回す |
 | `GEMINI_BUDGET_SEC` | `1200` | 生成フェーズ全体の予算（秒・0 以下で無制限）。超えたら `gemini_timeout` で failed にし、:25 の再試行に回す（TTS 30 分と合わせて 60 分のジョブに収める） |
 | `R2_BUCKET` | `kikimimi-media` | アップロード先バケット名 |
 
+- ローカルで台本を溜めるときは `LLM_BACKEND=ollama` で宛先を手元の Ollama へ回せます（Actions では設定しません。→「[ローカルの Ollama で作り溜めする](#ローカルの-ollama-で作り溜めするllm_backendollama)」）。
 - 生成バッチは `.github/workflows/hourly-generate.yml`（毎時10分 UTC・25分は取りこぼし再試行 / `workflow_dispatch` で任意枠も可）。`ffmpeg` はジョブ内で自動インストールし、`--self-check` が VOICEVOX 起動前に ffmpeg・認証・UA・Gemini をまとめて検証します。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` / `--force-retry` あり）。
 - Gemini の応答が返らない（読み取りタイムアウト・接続断）ときは、待ち続けずに `gemini_timeout` / `gemini_network` として代替モデルへ回し、それでも駄目なら **`complete-slot(failed)` と Discord 通知を必ず出して** 次の実行（:25）に渡します（2026-12-08 の `#67` は生の `TimeoutError` が `main()` をすり抜け、15 分 49 秒待ったうえで failed 記録も通知も残しませんでした）。待ち時間は `GEMINI_TIMEOUT_SEC`、生成フェーズ全体は `GEMINI_BUDGET_SEC` で調整できます。
 - 台本のレビュー用に `.github/workflows/daily-scenario.yml`（毎日 00:10 JST / `workflow_dispatch` で任意期間）があります。下記「シナリオの日次レポート」を参照してください。
@@ -1128,7 +1199,7 @@ npm run dev     # http://localhost:8788
 
 無料枠の上限は **「プロジェクト × モデル」単位**です。同じプロジェクトでキーを増やしても枠は増えない（同じ枠を共有する）ので、**負担はキーではなくモデルとプロジェクトで分けます**。
 
-1 枠（1 時間）で Gemini を呼ぶ回数は、分割生成（60 分枠 = 本編 4 回＋ショート 2 回）・行数不足の作り直し・無音の穴埋め（最大 3 回）・疎通で **6〜10 回**。24 枠/日だと **144〜240 回/日** です（2026-12 に日本語チェックの AI 呼び出しを既定で止めたため、以前の「10〜14 回」から下がりました）。`PROOFREAD_MODE=suspect` / `full` に上げると **+0〜2 回/枠**が戻ります。
+1 枠（1 時間）で Gemini を呼ぶ回数は、分割生成（60 分枠 = 本編 4 回＋ショート 2 回）・行数不足の作り直し・無音の穴埋め（最大 3 回）・疎通で **6〜10 回**。24 枠/日だと **144〜240 回/日** です（2026-12 にチェックを AI 抜きへ移したため、以前の「10〜14 回」から下がりました）。**チェック（校正）では Gemini を呼びません。**
 
 `GEMINI_MODEL_POOL` を設定すると、並べたモデルへ **枠ごとに開始位置をずらして巡回**します（同じ枠を作り直すと同じ順＝再現可能）。1 本あたりの負担は 1/N になり、`GEMINI_QUOTA_RATIO`（既定 0.75）に届きそうなモデルはその実行では使わず、別モデルへ回します。
 
@@ -1147,10 +1218,12 @@ GEMINI_QUOTA_RATIO=0.75
 - 使用量は実行ごとに 1 行でログに出ます（`[INFO] gemini usage stage=script gemini-3.5-flash-lite:calls=5/375,tokens=52000 ...`）。ここを見れば、どのモデルにどれだけ使ったか＝残りの目安が分かります。
 - 枠が苦しいとき（日次上限に当たったモデルがある、または実行内の上限の 8 割に達した）は、**会話量が足りない台本の作り直しを止めて** 1 回目の台本で進めます（`--force-retry` で強制できます）。
 
-### AI 使用量の見直し（2026-12）
+### Gemini の使い方（生成だけ）と使用量の見直し
 
-**Gemini は「会話を書く」ためだけに使う。** 2026-12-09 から、日本語チェック（誤字脱字・表記の乱れ）は
-**AI を使わない決定的な修正**を既定にしました（`PROOFREAD_MODE=rules`）。
+**Gemini は「会話を書く」ためだけに使う。** 日本語チェック（誤字脱字・表記の乱れ）は
+**AI を使わない決定的な修正**だけにしました（`PROOFREAD_MODE=rules`）。2026-12-12 に
+AI 校正（`suspect` / `full`・`PROOFREAD_API_*`）を撤去し、`PROOFREAD_MODE` は
+`rules` / `off` だけになっています。
 
 | 処理 | 以前（既定） | いま（既定） | 差 |
 |---|---|---|---|
@@ -1164,13 +1237,11 @@ GEMINI_QUOTA_RATIO=0.75
   タイムコード・話者・同時に居る人物はそのままです。同じ入力なら毎回同じ結果になります。
 - 直せない型（「コース」＝コースターの書きかけ等）は `[WARN] stage=proofread remaining=…` に
   件数だけ残します（本文はそのまま配信）。
-- 品質を上げたいときは 3 つから選べます（無料枠とのトレードオフ）:
-  1. `PROOFREAD_MODE=suspect` … 残った疑いだけ AI（+0〜1 回/枠）
-  2. `PROOFREAD_MODE=full` … 全行を AI（+1〜2 回/枠）
-  3. **`PROOFREAD_API_URL`**（推奨）… 1・2 の**宛先を Gemini 以外**へ逃がす
-     （OpenAI 互換。Groq / Cerebras / OpenRouter / 自前の推論）。**Gemini の RPD は増えません**
+- 残った疑いを減らすのは **AI ではなく規則とプロンプト**です（`scripts/scenario_quality.py` に
+  型を足す → `npm run check:quality` に例を足す → 必要なら `language_hint()` で書かせない）。
+  読み・語の誤りは外部の比較（`reading_issues`）→ 人間の承認 → 辞書の順で直します。
 - `GEMINI_SLOT_MAX_CALLS`（既定 10）で 1 枠の呼び出しに天井を付けました。達したら
-  **任意の処理だけ**（校正・小話の穴埋め・行数不足の作り直し）を飛ばし、**本編の生成は止めません**
+  **任意の処理だけ**（小話の穴埋め・行数不足の作り直し）を飛ばし、**本編の生成は止めません**
   （止めると枠そのものが無音になる）。ログは `[INFO] gemini slot calls=6/10 stage=script`。
 
 Gemini の費用（と無料枠の消費）は **出力トークン = 台本の行数** でほぼ決まります（lite の料金は入力 $0.30 / 出力 $2.50 per 1M なので、出力 1 トークンは入力の 8 倍）。60 分枠の目安は **144〜240 行（15〜25 秒に 1 行）** です。
@@ -1189,9 +1260,9 @@ npx wrangler d1 execute kiki-mimi --remote --json --command \
 - 戻すときは `.tmp/d1_configs.json`（更新前の `system_configs`）と `.tmp/backup_characters_*.json` を使う。
 
 - 効かないまま生成すると、実行ログに **`[WARN] base_prompt が旧テンプレートです`** が出ます（`build_prompt` の検出）。行数が目安を超えた枠は **`[WARN] stage=density lines=…`**（全体）と **`[WARN] gemini chunk=… lines=… は目安の上限 … を超過`**（範囲ごと）で分かります。
-- 呼び出し回数を減らす設定（品質とのトレードオフ。どれも任意）: `GENERATION_SEGMENT_MINUTES=30`（本編 4→2 回）・`GENERATION_SHORTS=1`（-1 回）・`PROOFREAD_MODE=rules`（**既定**。校正の AI 呼び出し 0 回）・`GEMINI_SHORT_FILL_MAX=0`（穴埋めをやめる）。全部入れると 1 枠 **3〜5 回**（24 枠/日で 72〜120 回）まで下がります。`PROOFREAD_API_URL` を設定すれば、校正を `suspect` / `full` にしても Gemini の RPD は増えません。
+- 呼び出し回数を減らす設定（品質とのトレードオフ。どれも任意）: `GENERATION_SEGMENT_MINUTES=30`（本編 4→2 回）・`GENERATION_SHORTS=1`（-1 回）・`GEMINI_SHORT_FILL_MAX=0`（穴埋めをやめる）。全部入れると 1 枠 **3〜5 回**（24 枠/日で 72〜120 回）まで下がります。チェック（`PROOFREAD_MODE`）は既定で Gemini を呼ばないので、ここには効きません。
 - 集計は `npm run report:ai-usage`（`■ 行数（＝出力トークンの量）` に平均行数と「詰まりすぎ／薄い」の枠数が出ます。`--limit 72` で期間を広げる）。
-- 枠が枯れかけているとき（`gemini_quota_tight()`）と、1 枠の呼び出しが `GEMINI_SLOT_MAX_CALLS`（既定 10）に達したときは、**校正（`suspect` / `full`）も飛ばして**本編の生成を優先します。
+- 枠が枯れかけているとき（`gemini_quota_tight()`）と、1 枠の呼び出しが `GEMINI_SLOT_MAX_CALLS`（既定 10）に達したときは、**小話の穴埋めと行数不足の作り直しを飛ばして**本編の生成を優先します。
 
 ### VOICEVOX ENGINE の置き場所（ローカル依存にするか / サーバー側に置くか）
 

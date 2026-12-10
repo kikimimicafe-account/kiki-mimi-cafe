@@ -385,18 +385,23 @@ def run_scenario(args: argparse.Namespace) -> dict:
 
     # 直置きのプロンプト（貼り付けた本文）。空なら D1 の base_prompt で作る。
     prompt_text = read_prompt(args)
+    llm = gen.llm_backend()
     api_key, key_source = debug_gemini_key()
-    if not api_key:
+    if not api_key and llm == "gemini":
         raise DebugTrackError(
             "missing_env",
             f"{DEV_KEY_ENV}（開発用）も GEMINI_API_KEY も .env にありません。"
             "デバッグの台本生成は手元の開発用キーで走ります",
         )
-    model = debug_gemini_model(args)
+    # 宛先がローカルの Ollama のときはモデル名も Ollama 側（`OLLAMA_MODEL`）。
+    model = debug_gemini_model(args) if llm == "gemini" else gen.ollama_model(args.model)
 
     api, _site, _token = open_api(args)
     print(f"[INFO] mode=scenario minutes={minutes} members={args.members or 'all'}")
-    print(f"[INFO] gemini key={key_source} model={model}")
+    if llm == "ollama":
+        print(f"[INFO] llm=ollama url={gen.ollama_url()} model={model}（キーは不要）")
+    else:
+        print(f"[INFO] gemini key={key_source} model={model}")
     if prompt_text:
         print(f"[INFO] prompt=直置き（{len(prompt_text)} 文字・D1 の base_prompt は使わない）")
     config = fetch_debug_config(
@@ -465,6 +470,8 @@ def run_scenario(args: argparse.Namespace) -> dict:
         # どう作ったか（画面に出す。キーの値そのものは返さない）
         "promptSource": "custom" if prompt_text else "d1",
         "promptChars": len(prompt_text),
+        # 宛先（gemini / ollama）。画面はこれでキー欄を出し分ける
+        "llm": llm,
         "geminiKey": key_source,
         "model": model,
     }

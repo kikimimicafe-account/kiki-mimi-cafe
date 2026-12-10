@@ -261,16 +261,17 @@ function printGuide() {
       → 音声検査から作り直した（--retake-on-audio。本番の workflow では未使用）
     [INFO] stage=proofread autofix fixed=4 dup_punct=2,wording=1,trailing_comma=1
       → AI を使わない機械修正（既定の PROOFREAD_MODE=rules・Gemini 0 回）
-    [WARN] stage=proofread remaining=3（機械で直せない疑い）
-      → 残った疑いの件数。既定では AI を呼ばない（suspect/full で直す）
-    [INFO] stage=proofread fixed=12 remaining=3
-      → AI 校正パス（PROOFREAD_MODE=suspect / full のときだけ。+0〜2 回）
+    [WARN] stage=proofread remaining=3（規則では直せない疑い）
+      → 残った疑いの件数。AI 校正は行わない（validate の警告と読みの指摘で扱う）
     [WARN] stage=density lines=616 は目安 144〜240 行を超過
       → 詰まりすぎ（出力トークンの浪費・速舌）。base_prompt の間隔指定を確認
     [WARN] base_prompt が旧テンプレートです
       → D1 に seed/update_base_prompt.sql が未適用（行数・話題・属性が旧仕様のまま）
     [WARN] gemini model=A → B に切り替えました
       → 503 / 429 などでモデルを切り替えた（失敗の痕跡）
+  ローカルで LLM_BACKEND=ollama にしたときは、宛先が変わるだけでログの形は同じです
+  （モデル名が ollama:qwen2.5:7b:calls=... になり、行頭は [INFO] ollama usage になる。
+  無料枠の cap は付かない）。
   保持期間は GitHub のログ保存設定（既定 90 日）まで。恒久的に残すなら
   「枠ごとの呼び出し数を D1 に書く」変更が要ります（docs/OVERVIEW.md の
   §「Gemini の呼び出し回数（クォータ設計）」）。
@@ -278,9 +279,8 @@ function printGuide() {
 ■ 呼び出し回数（＝無料枠の RPD）を減らす設定
   GENERATION_SEGMENT_MINUTES=30  … 本編 4 回 → 2 回（60 分枠。入力トークンも半減）
   GENERATION_SHORTS=1            … ショート 2 本 → 1 本（-1 回）。0 で無し
-  PROOFREAD_MODE=rules           … 既定。AI を使わず機械で直す（0 回）
-  GEMINI_SLOT_MAX_CALLS=8        … 1 枠の上限。超えたら校正・小話を飛ばす（既定 10）
-  PROOFREAD_API_URL=...          … 校正だけを OpenAI 互換 API へ逃がす（Gemini 0 回）
+  PROOFREAD_MODE=rules           … 既定。AI を使わず機械で直す（0 回）。off で機械修正もしない
+  GEMINI_SLOT_MAX_CALLS=8        … 1 枠の上限。超えたら小話の穴埋めを飛ばす（既定 10）
   GEMINI_SHORT_FILL_MAX=0        … 2 分以上の隙間の埋め直しを止める（-0〜3 回）
   既定は「生成だけに Gemini を使う」（本編 + ショート + 小話）。
   GitHub の Variables で上書きできる。

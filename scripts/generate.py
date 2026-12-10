@@ -110,7 +110,6 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     SHORT_EPISODE_GAP_SEC,
     TIME_OF_DAY_TOPICS,
     apply_readings,
-    apply_proofread_fixes,
     autofix_lines,
     autofix_summary,
     brand_name_findings,
@@ -134,7 +133,6 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     normalize_line,
     pause_silence_sec,
     premises_findings,
-    proofread_issues,
     proofread_slot,
     repeated_line_findings,
     repeated_scene_phrases,
@@ -883,11 +881,11 @@ def self_check(args: argparse.Namespace) -> int:
         # 認証は通っている（ボディ検証で 4xx）＝疎通 OK
         if err.code.startswith("api_save-script_4"):
             print(f"[OK] self-check 認証成功（アプリが 4xx を返しました: {err.code}）")
-            return self_check_gemini(args)
+            return self_check_llm(args)
         print(f"[ERROR] self-check status=failed code={err.code} detail={err.detail}")
         return 1
     print("[OK] self-check 認証成功（アプリが 2xx を返しました）")
-    return self_check_gemini(args)
+    return self_check_llm(args)
 
 
 def self_check_gemini(args: argparse.Namespace) -> int:
@@ -960,7 +958,7 @@ GEMINI_MODEL_FALLBACKS = (
 # Gemini の無料枠の上限は **プロジェクト × モデル** ごとに決まる。同じプロジェクトで
 # キーを増やしても枠は増えない（`GEMINI_API_KEY` をカンマ区切りにすると、別プロジェクト
 # のキーを混ぜたときだけ効く）。1 枠では Gemini を 8〜12 回呼ぶため（分割生成 6 +
-# 行数不足の作り直し + 小話の差し込み + 校正 + 疎通 1〜2）、1 モデルに寄せると
+# 行数不足の作り直し + 小話の差し込み + 疎通 1〜2）、1 モデルに寄せると
 # 24 枠/日で 200〜290 回になり、500 RPD のモデルでも余裕が消える。
 #
 # そこで `GEMINI_MODEL_POOL` に並べたモデルへ **枠ごとに開始位置をずらして** 巡回させ、
@@ -1180,11 +1178,14 @@ def gemini_usage_summary() -> str:
 
 
 def log_gemini_usage(stage: str = "") -> None:
-    """使用量をログに残す（無料枠の残りを CI のログから逆算できるようにする）。"""
+    """使用量をログに残す（無料枠の残りを CI のログから逆算できるようにする）。
+
+    宛先が Ollama のときは行頭が `ollama usage` になる（数え方は同じ）。
+    """
     summary = gemini_usage_summary()
     if summary:
         suffix = f" stage={stage}" if stage else ""
-        print(f"[INFO] gemini usage{suffix} {summary}（{log_gemini_slot_budget()}）")
+        print(f"[INFO] {llm_backend()} usage{suffix} {summary}（{log_gemini_slot_budget()}）")
 
 
 def gemini_quota_tight() -> bool:
@@ -1207,7 +1208,7 @@ def gemini_quota_tight() -> bool:
 
 # 1 枠で使う Gemini 呼び出しの上限（`GEMINI_SLOT_MAX_CALLS`・0 で無制限）。
 # 「気づいたら 20 回呼んでいた」を防ぐための天井。上限に達したら**任意の処理だけ**を
-# 飛ばす（校正・小話の穴埋め・不足ぶんの作り直し）。本編の生成は止めない
+# 飛ばす（小話の穴埋め・不足ぶんの作り直し）。本編の生成は止めない
 # （止めると枠そのものが無音になる）。
 DEFAULT_GEMINI_SLOT_MAX_CALLS = 10
 
@@ -1716,7 +1717,7 @@ def generate_raw_meta(
         try:
             raw, model = call_gemini_any(part_prompt, model, api_key)
         except GenerateError as err:
-            if err.code in ("gemini_unauthorized", "gemini_model_not_found"):
+            if err.code in LLM_ABORT_CODES:
                 raise
             # 1 範囲の失敗で、成功した他の範囲まで捨てない（1 回の生成は行数が
             # 28 行まで落ちることがあり、かえって無音の枠になる）。
@@ -1806,7 +1807,7 @@ def generate_raw_meta(
                 parts[offset], model = call_gemini_any(retry_prompt, model, api_key)
                 print(f"[INFO] gemini chunk={index}/{total_segments} 再生成 OK")
             except GenerateError as err:
-                if err.code in ("gemini_unauthorized", "gemini_model_not_found"):
+                if err.code in LLM_ABORT_CODES:
                     raise
                 print(
                     f"[WARN] gemini chunk={index}/{total_segments} の再生成に失敗（{err.code}）。"
@@ -2093,8 +2094,8 @@ def language_hint() -> str:
     """日本語の崩れ（接続の重なり・助詞の誤り）を書かせないための指示。
 
     実測（2026-12-08 の聞き取り）は「気のせいかもしれないだけど」「ペースが忘れたって」
-    のように、接続と助詞が崩れた行が混ざった。生成後の校正パス（`proofread_meta`）でも
-    直すが、直す行が増えるほどクォータを使うので、書く前に禁じておく。
+    のように、接続と助詞が崩れた行が混ざった。生成後の機械修正（`autofix_lines`）でも
+    直せるが規則で拾えない型は残るため、書く前に禁じておく。
     """
     return "\n".join(
         [
@@ -2318,8 +2319,8 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
         where = ", ".join(f"t={to_float(item.get('t'), 0.0):.0f}" for item in proof[:5])
         print(
             f"[WARN] proofread={len(proof)}（誤字脱字の疑い: {where}）。"
-            "機械で直せる型は autofix（AI なし）で直します"
-            "（AI 校正は PROOFREAD_MODE=suspect / full・全文は full）"
+            "機械で直せる型は autofix（AI なし）で直し、"
+            "残りは validate の警告と読みの指摘で扱います"
         )
 
     # 枠の終わりを「……」で埋めていないか（残り時間の水増しに見える）
@@ -2871,12 +2872,373 @@ def prompt_override_text(args: argparse.Namespace) -> str:
     return text
 
 
+# =========================================================
+# 台本生成の宛先（後付けのバイパス: ローカルの Ollama）
+# =========================================================
+# Gemini の経路（下の `call_gemini` / `gemini_request` / `call_gemini_any`）はそのまま
+# 残し、`LLM_BACKEND=ollama` のときだけ**入口で**ローカルの Ollama（`POST /api/chat`）へ
+# 回す。プロンプト・JSON の契約・正規化・修復・validate・TTS は共通なので、宛先を
+# 変えても後工程は何も変わらない（作った台本をそのまま溜められる）。
+#
+#   LLM_BACKEND=ollama   宛先（既定 gemini。`local` / `localhost` も同じ）
+#   OLLAMA_URL           既定 http://127.0.0.1:11434（末尾の `/api` は付けてもよい）
+#   OLLAMA_MODEL         既定 qwen2.5:7b（`--model` でも上書きできる）
+#   OLLAMA_TIMEOUT_SEC   1 リクエストの待ち時間（既定 600 秒・下限 30）
+#   OLLAMA_NUM_CTX       文脈長（既定 16384。プロンプトが長いので 8k では足りない）
+#   OLLAMA_NUM_PREDICT   1 回の出力トークン上限（既定 8192・0 で無制限）
+#   OLLAMA_KEEP_ALIVE    モデルを載せたままにする時間（既定 30m・作り溜めで再ロードを避ける）
+#   OLLAMA_TEMPERATURE   温度（既定 0.8。Gemini 側の 1.0 より JSON を壊しにくい側）
+#
+# 呼び出し回数は Gemini と同じ `_MODEL_USAGE` に `ollama:<model>` として数えるので、
+# `GEMINI_SLOT_MAX_CALLS`（1 枠の天井）と `calls=6/10` のログはそのまま効く。
+
+OLLAMA_DEFAULT_URL = "http://127.0.0.1:11434"
+OLLAMA_DEFAULT_MODEL = "qwen2.5:7b"
+
+# 生成を打ち切って枠を failed にするコード（範囲を変えても直らない失敗）。
+# Gemini の 401 / 404 と同じ扱いで、分割生成の残りを無駄に呼ばない。
+LLM_ABORT_CODES = (
+    "gemini_unauthorized",
+    "gemini_model_not_found",
+    "ollama_model_not_found",
+    "ollama_unreachable",
+)
+
+_LLM_BACKEND_WARNED = False
+
+
+def llm_backend() -> str:
+    """台本を書かせる宛先（`gemini` / `ollama`）。未設定・不明な値は Gemini。"""
+    global _LLM_BACKEND_WARNED
+    value = env("LLM_BACKEND", "gemini").strip().lower()
+    if value in ("ollama", "local", "localhost"):
+        return "ollama"
+    if value in ("gemini", "google", "cloud", ""):
+        return "gemini"
+    if not _LLM_BACKEND_WARNED:
+        _LLM_BACKEND_WARNED = True
+        print(f"[WARN] LLM_BACKEND={value} は不明です（gemini / ollama）。Gemini で続行します")
+    return "gemini"
+
+
+def llm_backend_is_ollama() -> bool:
+    return llm_backend() == "ollama"
+
+
+def llm_api_key(explicit: str | None = None) -> str:
+    """生成に使うキー。宛先が Ollama のときはキー不要（未設定でも止めない）。"""
+    if explicit:
+        return explicit
+    if llm_backend_is_ollama():
+        return env("GEMINI_API_KEY")
+    return require_env("GEMINI_API_KEY")
+
+
+def ollama_url() -> str:
+    """`OLLAMA_URL` を `<base>/api/chat` を組み立てられる形へ整える。"""
+    raw = env("OLLAMA_URL", OLLAMA_DEFAULT_URL).rstrip("/")
+    if raw.endswith("/api"):
+        raw = raw[: -len("/api")]
+    return raw or OLLAMA_DEFAULT_URL
+
+
+def ollama_model(requested: str = "") -> str:
+    """Ollama のモデル名（`--model` → `OLLAMA_MODEL` → 既定）。"""
+    return (
+        str(requested or "").strip()
+        or env("OLLAMA_MODEL", OLLAMA_DEFAULT_MODEL)
+        or OLLAMA_DEFAULT_MODEL
+    )
+
+
+def ollama_timeout_sec() -> float:
+    """1 リクエストの待ち時間（`OLLAMA_TIMEOUT_SEC`。下限 30 秒）。"""
+    return max(30.0, to_float(env("OLLAMA_TIMEOUT_SEC"), 600.0))
+
+
+def ollama_num_ctx() -> int:
+    return int(max(0.0, to_float(env("OLLAMA_NUM_CTX"), 16384.0)))
+
+
+def ollama_num_predict() -> int:
+    return int(max(0.0, to_float(env("OLLAMA_NUM_PREDICT"), 8192.0)))
+
+
+def ollama_keep_alive() -> str:
+    return env("OLLAMA_KEEP_ALIVE", "30m")
+
+
+def ollama_temperature() -> float:
+    return to_float(env("OLLAMA_TEMPERATURE"), 0.8)
+
+
+def ollama_model_key(model: str) -> str:
+    """使用量ログのキー（Gemini のモデル名と混ざらないようにする）。"""
+    return f"ollama:{model}"
+
+
+def ollama_options() -> dict:
+    """`/api/chat` の `options`（未設定・0 の項目は送らない）。"""
+    options: dict[str, object] = {"temperature": ollama_temperature(), "top_p": 0.95}
+    if ollama_num_ctx():
+        options["num_ctx"] = ollama_num_ctx()
+    if ollama_num_predict():
+        options["num_predict"] = ollama_num_predict()
+    return options
+
+
+def error_from_ollama_status(status: int, detail: str) -> GenerateError:
+    """Ollama の HTTP エラーを、Gemini 側と同じ「再試行・打ち切り」の物差しへ載せる。"""
+    lowered = (detail or "").lower()
+    if status == 404:
+        return GenerateError(
+            "ollama_model_not_found",
+            f"OLLAMA_MODEL が見つかりません（{detail[:200]}）。`ollama list` で名前を確かめ、"
+            "無ければ `ollama pull <model>` で取得してください",
+        )
+    if status in (HTTP_STATUS_TIMEOUT, 408):
+        return GenerateError("ollama_timeout", f"{detail[:200]}（{ollama_url()}）")
+    if status == HTTP_STATUS_NETWORK:
+        return GenerateError("ollama_network", f"{detail[:200]}（{ollama_url()}）")
+    if status >= 500 and ("memory" in lowered or "out of memory" in lowered):
+        # メモリ不足。num_ctx を下げる・小さいモデルにする、で直る（待っても直らない）。
+        return GenerateError("ollama_oom", f"モデルがメモリに載りません（{detail[:200]}）")
+    return GenerateError(f"ollama_http_{status}", detail[:200])
+
+
+def ollama_unreachable(err: GenerateError) -> GenerateError:
+    """接続できない（`ollama serve` 未起動・URL 違い）を 1 つのコードにまとめる。"""
+    detail = err.detail or err.code
+    return GenerateError(
+        "ollama_unreachable",
+        f"{ollama_url()} へ接続できません（`ollama serve` の起動と OLLAMA_URL を確認: {detail}）",
+    )
+
+
+def ollama_transport_error(err: GenerateError) -> GenerateError:
+    """`http_request` 由来の例外を Ollama 用のコードへ寄せる。
+
+    接続断（`network_error`）は宛先そのものが落ちているので打ち切る。それ以外
+    （応答が JSON でない等）は 1 回やり直す価値があるので別コードにする。
+    """
+    if err.code == "network_error":
+        return ollama_unreachable(err)
+    return GenerateError(
+        "ollama_invalid_response", f"{err.code}: {err.detail}（{ollama_url()}）"
+    )
+
+
+def ollama_models() -> list[str]:
+    """`GET /api/tags` で入っているモデル名（疎通確認用。失敗は例外）。"""
+    try:
+        data = http_json(f"{ollama_url()}/api/tags", method="GET", timeout=30.0)
+    except ApiError as err:
+        raise error_from_ollama_status(err.status, err.detail) from None
+    except GenerateError as err:
+        raise ollama_transport_error(err) from None
+    names: list[str] = []
+    for item in data.get("models") or []:
+        if isinstance(item, dict):
+            name = str(item.get("name") or "").strip()
+            if name:
+                names.append(name)
+    return names
+
+
+def extract_ollama_text(data: dict) -> str:
+    """`/api/chat` の応答本文（`/api/generate` の `response` も見る）。"""
+    message = data.get("message")
+    if isinstance(message, dict):
+        content = message.get("content")
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+    response = data.get("response")
+    return response.strip() if isinstance(response, str) else ""
+
+
+def record_ollama_tokens(model_key: str, data: object) -> None:
+    """`prompt_eval_count` / `eval_count` を足す（Gemini の `usageMetadata` 相当）。"""
+    if not isinstance(data, dict):
+        return
+    usage = model_usage(model_key)
+    usage["prompt"] = usage.get("prompt", 0) + to_float(data.get("prompt_eval_count"), 0)
+    usage["output"] = usage.get("output", 0) + to_float(data.get("eval_count"), 0)
+
+
+def _ollama_chat(prompt: str, model: str, retries: int, count: bool) -> dict:
+    """`POST /api/chat` を最大 `retries` 回試し、JSON として読めた応答を返す。"""
+    url = f"{ollama_url()}/api/chat"
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        # Gemini の `responseMimeType: application/json` に相当（構文で JSON を強制する）
+        "format": "json",
+        "keep_alive": ollama_keep_alive(),
+        "options": ollama_options(),
+    }
+    request_timeout = ollama_timeout_sec()
+    last_error: GenerateError | None = None
+    for attempt in range(1, retries + 1):
+        left = gemini_budget_left()
+        if left is not None and left <= 0:
+            # 予算切れ。ここで諦めれば「failed」として記録・通知され、:25 の再試行に回る。
+            raise GenerateError(
+                "ollama_timeout",
+                f"生成の時間予算（{gemini_budget_sec():.0f} 秒）を使い切りました（{model}）",
+            )
+        wait = request_timeout if left is None else min(request_timeout, max(1.0, left))
+        if count:
+            touch_gemini_model(ollama_model_key(model))
+        try:
+            data = http_json(url, method="POST", payload=payload, timeout=wait)
+        except ApiError as err:
+            last_error = error_from_ollama_status(err.status, err.detail)
+            retryable = err.status in RETRYABLE_HTTP_STATUSES or err.status in (
+                HTTP_STATUS_TIMEOUT,
+                HTTP_STATUS_NETWORK,
+                408,
+            )
+            if not retryable or attempt == retries:
+                raise last_error from None
+            print(
+                f"[WARN] ollama model={model} 失敗（{last_error.code}）。"
+                f"{5 * attempt} 秒後に再試行します（{attempt}/{retries}）"
+            )
+            time.sleep(5 * attempt)
+            continue
+        except GenerateError as err:
+            last_error = ollama_transport_error(err)
+            if attempt == retries:
+                raise last_error from None
+            print(
+                f"[WARN] ollama model={model} 失敗（{last_error.code}）。"
+                f"{5 * attempt} 秒後に再試行します（{attempt}/{retries}）"
+            )
+            time.sleep(5 * attempt)
+            continue
+
+        record_ollama_tokens(ollama_model_key(model), data)
+        text = extract_ollama_text(data)
+        if not text:
+            last_error = GenerateError("ollama_empty", f"応答が空でした（{model}）")
+            if attempt == retries:
+                raise last_error
+            time.sleep(3 * attempt)
+            continue
+        try:
+            return parse_json_object(text)
+        except GenerateError as err:
+            # ローカルの小さいモデルは JSON を閉じ損ねることがある。同じプロンプトで
+            # やり直すと通ることが多い（Gemini 側の途中切れと同じ扱い）。
+            last_error = GenerateError("ollama_invalid_json", f"{err.detail}（{model}）")
+            if attempt == retries:
+                raise last_error
+            print(
+                f"[WARN] ollama model={model} の JSON が壊れていました。"
+                f"同じプロンプトで作り直します（{attempt}/{retries}）"
+            )
+            time.sleep(3 * attempt)
+
+    raise last_error or GenerateError("ollama_failed")
+
+
+def ollama_request(prompt: str, model: str, retries: int = 3, count: bool = True) -> dict:
+    """ローカルの Ollama で 1 回生成する（Gemini の代替経路。戻り値は Gemini と同じ dict）。
+
+    `count=False` は疎通 ping 用（`GEMINI_SLOT_MAX_CALLS` の天井を消費しない）。
+    """
+    try:
+        return _ollama_chat(prompt, model, retries, count)
+    except GenerateError:
+        usage = model_usage(ollama_model_key(model))
+        usage["failed"] = usage.get("failed", 0) + 1
+        raise
+
+
+def ollama_ping(model: str, retries: int = 2) -> str:
+    """最小リクエスト（1 トークン）でモデルの有無を確かめ、読み込み時間も測る。
+
+    ここで一度モデルを載せておくと、以後の生成で再ロードが起きない（作り溜めが速い）。
+    呼び出し回数には数えない（`GEMINI_SLOT_MAX_CALLS` の天井を無駄に使わない）。
+    """
+    url = f"{ollama_url()}/api/chat"
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "stream": False,
+        "keep_alive": ollama_keep_alive(),
+        "options": {"num_predict": 1, "temperature": 0.0},
+    }
+    last_error: GenerateError | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            data = http_json(url, method="POST", payload=payload, timeout=ollama_timeout_sec())
+        except ApiError as err:
+            last_error = error_from_ollama_status(err.status, err.detail)
+            if last_error.code == "ollama_model_not_found" or attempt == retries:
+                raise last_error from None
+            print(
+                f"[WARN] ollama ping 失敗（{last_error.code}）。"
+                f"{5 * attempt} 秒後に再試行します（{attempt}/{retries}）"
+            )
+            time.sleep(5 * attempt)
+            continue
+        except GenerateError as err:
+            last_error = ollama_transport_error(err)
+            if attempt == retries:
+                raise last_error from None
+            time.sleep(5 * attempt)
+            continue
+        load_sec = to_float(data.get("load_duration"), 0.0) / 1e9
+        if load_sec:
+            print(f"[INFO] ollama model={model} load={load_sec:.1f}s（以後はメモリに残ります）")
+        return str(data.get("model") or model)
+    raise last_error or GenerateError("ollama_failed")
+
+
+def self_check_ollama(args: argparse.Namespace) -> int:
+    """ローカルの Ollama の疎通（起動・モデルの有無・読み込み）を確認する。"""
+    model = ollama_model(getattr(args, "model", "") or "")
+    print(f"[INFO] self-check llm=ollama url={ollama_url()} model={model}")
+    try:
+        names = ollama_models()
+    except GenerateError as err:
+        print(f"[ERROR] self-check status=failed code={err.code} detail={err.detail[:300]}")
+        print("[INFO] self-check `ollama serve` の起動と OLLAMA_URL を確認してください")
+        return 1
+    print(f"[INFO] self-check ollama models={','.join(names[:10]) or '(なし)'}")
+    base = model.split(":")[0]
+    if names and not any(name == model or name.split(":")[0] == base for name in names):
+        print(f"[WARN] self-check model={model} が ollama list にありません（`ollama pull {model}`）")
+    started = time.monotonic()
+    try:
+        resolved = ollama_ping(model)
+    except GenerateError as err:
+        print(f"[ERROR] self-check status=failed code={err.code} detail={err.detail[:300]}")
+        return 1
+    elapsed = time.monotonic() - started
+    print(f"[OK] self-check Ollama 疎通成功（model={resolved} {elapsed:.1f} 秒）")
+    return 0
+
+
+def self_check_llm(args: argparse.Namespace) -> int:
+    """宛先（Gemini / Ollama）に応じた疎通確認へ振り分ける。"""
+    if llm_backend_is_ollama():
+        return self_check_ollama(args)
+    return self_check_gemini(args)
+
+
 def call_gemini(prompt: str, model: str, api_key: str, retries: int = 3) -> dict:
     """`GEMINI_API_KEY` に複数キー（カンマ区切り）があれば、枠切れ・拒否で次のキーへ回す。
 
     無料枠は **プロジェクト単位** なので、別プロジェクトのキーを混ぜたときだけ効く
     （同じプロジェクトの 2 本目のキーは同じ枠を共有するだけで、枠は増えない）。
     """
+    if llm_backend_is_ollama():
+        # 後付けのバイパス（`LLM_BACKEND=ollama`）。キー・キーの切り替えは無い。
+        # 下の Gemini 経路はそのまま残る。
+        return ollama_request(prompt, ollama_model(), retries)
     keys = split_api_keys(api_key)
     last_error: GenerateError | None = None
     for index, key in enumerate(keys):
@@ -2982,13 +3344,19 @@ def call_gemini_any(
     モデル単位の 429 は**待っても直らないことがある**。2026-12-07T22:00 の枠は
     `gemini-3.5-flash-lite` の 503 が続いて丸ごと落ちた（同時刻に 3.1 系なら通った）。
     切り替えた結果は `_MODEL_SWITCHES` に覚え、同じプロセスの以後の呼び出し
-    （分割生成の残り・校正パス）でも同じモデルを使う。
+    （分割生成の残り）でも同じモデルを使う。
     401/403（キー不正）・JSON 不正などモデル起因でない失敗は切り替えずに投げる。
 
     `GEMINI_MODEL_POOL` を設定すると、その並びを巡回して呼ぶ（負担分散）。巡回は
     1 回成功するごとに次へ進み、枠ごとの開始位置は `reset_gemini_pool_cursor()` が決める。
     日次上限（`gemini_quota_day`）に当たったモデルは、その実行ではもう使わない。
     """
+    if llm_backend_is_ollama():
+        # 後付けのバイパス（`LLM_BACKEND=ollama`）。モデルの巡回・無料枠の配分・
+        # 日次上限は Gemini の概念なので使わず、`OLLAMA_MODEL` へそのまま回す。
+        # 「実際に使ったモデル」は 1 つしか無いので、その名前を返す。
+        ollama_name = ollama_model()
+        return ollama_request(prompt, ollama_name, retries), ollama_name
     origin = model
     preferred = _MODEL_SWITCHES.get(model, model)
     chain = gemini_call_chain(preferred)
@@ -4046,7 +4414,7 @@ def fill_short_episodes(
         try:
             raw, _model = call_gemini_any(prompt, model, api_key, retries=2)
         except GenerateError as err:
-            if err.code in ("gemini_unauthorized", "gemini_model_not_found"):
+            if err.code in LLM_ABORT_CODES:
                 raise
             print(
                 f"[WARN] short t={start:.0f}-{end:.0f} の生成に失敗（{err.code}）。"
@@ -4640,153 +5008,24 @@ def apply_present_timeline(lines: list[dict], cast_ids: list[str]) -> list[dict]
 
 
 # =========================================================
-# 日本語チェック（校正）を Gemini 以外でも回せるようにする
+# 日本語チェック（校正）— AI は使わない
 # =========================================================
-# 無料枠（RPD）は「会話の生成」にだけ使いたいので、チェックは次の順にする:
-#   1) まず機械で直す（`autofix_lines()`・呼び出し 0 回・決定的）
-#   2) 直したあとに残った疑いだけを AI へ（任意。`PROOFREAD_API_URL` があれば
-#      **Gemini を呼ばず**、OpenAI 互換の API へ回す）
-# OpenAI 互換（chat/completions）なら Groq / Cerebras / OpenRouter / 自前の推論
-# サーバーなどが同じ形で使える（追加の依存は無し。urllib だけで呼ぶ）。
-CHECK_PROVIDER_GEMINI = "gemini"
-CHECK_PROVIDER_OPENAI = "openai"
-# OpenAI 互換 API の既定モデル（Groq の無料枠にある小さめのモデル）。
-# `PROOFREAD_MODEL` で変える（Cerebras なら llama3.1-8b、OpenRouter なら任意の :free）。
-DEFAULT_CHECK_MODEL = "llama-3.1-8b-instant"
-
-
-def check_api_settings() -> dict[str, str]:
-    """校正に使う API の設定。
-
-    `PROOFREAD_API_URL` が未設定なら **Gemini**（従来どおり）。設定されていれば
-    **OpenAI 互換の API だけ**を使い、Gemini は 1 回も呼ばない（RPD を使わない）。
-    キーが無い設定は事故のもとなので Gemini に戻す（警告を出す）。
-    """
-    url = env("PROOFREAD_API_URL")
-    gemini = {"provider": CHECK_PROVIDER_GEMINI, "url": "", "key": "", "model": ""}
-    if not url:
-        return gemini
-    key = env("PROOFREAD_API_KEY")
-    if not key:
-        print(
-            "[WARN] PROOFREAD_API_URL はありますが PROOFREAD_API_KEY が未設定です。"
-            "Gemini で校正します（PROOFREAD_MODE=rules なら Gemini は呼びません）"
-        )
-        return gemini
-    return {
-        "provider": CHECK_PROVIDER_OPENAI,
-        "url": url,
-        "key": key,
-        "model": env("PROOFREAD_MODEL") or DEFAULT_CHECK_MODEL,
-    }
-
-
-def check_provider_name() -> str:
-    """いま校正に使う API（`gemini` / `openai`）。ログ用。"""
-    return check_api_settings()["provider"]
-
-
-def parse_chat_json(content: object) -> dict:
-    """OpenAI 互換の応答（`choices[0].message.content`）から JSON を取り出す。
-
-    モデルは指示に反してコードフェンスや前置きを付けることがあるため、
-    最初の `{` から最後の `}` までを切り出して読む（Gemini 側の `parse_json_object`
-    と同じ考え方）。
-    """
-    text = str(content or "").strip()
-    if not text:
-        raise GenerateError("check_empty", "校正の応答が空でした")
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", text)
-        text = re.sub(r"\s*```$", "", text).strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end <= start:
-        raise GenerateError("check_invalid_json", "校正の応答に JSON がありません")
-    try:
-        parsed = json.loads(text[start : end + 1])
-    except json.JSONDecodeError as err:
-        raise GenerateError("check_invalid_json", str(err)) from None
-    if not isinstance(parsed, dict):
-        raise GenerateError("check_invalid_json", "校正の応答がオブジェクトではありません")
-    return parsed
-
-
-def call_chat_api(
-    prompt: str, url: str, api_key: str, model: str, retries: int = 2
-) -> dict:
-    """OpenAI 互換（chat/completions）で 1 回呼ぶ（Gemini は使わない）。"""
-    payload = {
-        "model": model,
-        "temperature": 0,
-        "messages": [
-            {
-                "role": "system",
-                "content": "JSON だけを返す。説明文とコードフェンスは付けない。",
-            },
-            {"role": "user", "content": prompt},
-        ],
-    }
-    headers = {"authorization": f"Bearer {api_key}"}
-    tries = max(1, int(retries))
-    last_error: GenerateError | None = None
-    for attempt in range(1, tries + 1):
-        try:
-            data = http_json(
-                url,
-                method="POST",
-                payload=payload,
-                headers=headers,
-                timeout=gemini_timeout_sec(),
-            )
-            choices = data.get("choices")
-            message = choices[0].get("message") if isinstance(choices, list) and choices else None
-            content = message.get("content") if isinstance(message, dict) else None
-            return parse_chat_json(content)
-        except GenerateError as err:
-            if err.code in ("check_invalid_json", "check_empty"):
-                raise
-            last_error = err
-            if attempt >= tries:
-                raise
-            time.sleep(2 * attempt)
-    raise last_error or GenerateError("check_failed")
-
-
-def call_check_llm(
-    prompt: str, model: str, api_key: str, retries: int = 2
-) -> tuple[dict, str]:
-    """校正用の呼び出し（`PROOFREAD_API_URL` があれば Gemini を 1 回も使わない）。"""
-    settings = check_api_settings()
-    if settings["provider"] == CHECK_PROVIDER_OPENAI:
-        data = call_chat_api(
-            prompt, settings["url"], settings["key"], settings["model"], retries
-        )
-        return data, settings["model"]
-    return call_gemini_any(prompt, model, api_key, retries=retries)
-
-
-PROOFREAD_INSTRUCTION = """以下の JSON はカフェの会話台本です。**誤字脱字と表記の乱れだけ**を直してください。
-- 直す対象: 同じ語の重複（「今日は今日は」）、句読点の連続（「、、」「。。」「、。」）、
-  文末の読点、括弧の開閉不一致、助詞の重複（「をを」「がが」「にに」）、明らかな変換ミス、
-  接続の重なり（「かもしれないだけど」→「かもしれないけど」）、
-  無生物を「が」で受けた助詞の誤り（「ペースが忘れた」→「ペースを忘れた」）、
-  形容詞の語幹だけの形（「一番楽みたい」→「一番楽しいみたい」。意味が「らく」なら
-  「一番楽ちんそう」）。
-- 直さない対象: 話の内容・順番・話者・t・present・se。語尾や口調、方言も変えない。
-- 出力は {"lines": [{"i": 0, "text": "..."}]} だけ。要素数・i は入力と同じにする。
-- 直す箇所が無い行は text をそのまま返す。説明文・コードフェンスは付けない。"""
+# Gemini は「会話を書く」ためだけに呼ぶ。生成後のチェックは、直し方が 1 つに
+# 決まる型を `autofix_lines()` で決定的に直し、残りは `validate_meta.py` の警告と
+# 外部の比較プロジェクト（誤読の指摘）へ渡す。AI 校正の経路は持たない
+# （`PROOFREAD_MODE=suspect` / `full` と `PROOFREAD_API_*` は 2026-12 に廃止）。
+_PROOFREAD_LEGACY_WARNED = False
 
 
 def autofix_proofread(
     meta: dict, args: argparse.Namespace | None = None
 ) -> tuple[dict, int]:
-    """AI を使わず、直し方が決まっている誤字・表記の乱れを直す（既定の処理）。
+    """AI を使わず、直し方が決まっている誤字・表記の乱れを直す（唯一の校正パス）。
 
     `autofix_lines()` は `text` だけを書き換える（`t` / `speaker_id` / `present` は
-    動かさない＝タイムコード・話者・同時に居る人物は保つ）。直したあとに残った疑い
-    （意味の取り違え・書きかけの語）は、`PROOFREAD_MODE=suspect` / `full` のときだけ
-    AI へ回す（既定の `rules` では AI を 1 回も呼ばない）。
+    動かさない＝タイムコード・話者・同時に居る人物は保つ）。同じ入力なら同じ結果に
+    なる決定的な処理で、LLM は 1 回も呼ばない。直したあとに残った疑い（意味の
+    取り違え・書きかけの語）は件数だけログに出し、本文は変えない。
     """
     mode = proofread_mode(args)
     if mode == "off":
@@ -4802,132 +5041,26 @@ def autofix_proofread(
             f"[INFO] stage=proofread autofix {autofix_summary(stats)}"
             f" remaining={remaining} mode={mode}"
         )
-    if remaining and mode == "rules":
-        # 直せない型（「コース」＝コースターの書きかけ等）は AI 全文校正の領分。
-        # 既定では品質より無料枠（RPD）を優先し、ここで止める。
+    if remaining:
+        # 直せない型（「コース」＝コースターの書きかけ等）は規則では直せない。
+        # 本文はそのまま配信し、`validate_meta.py` の警告（同じ proofread_issues）と、
+        # 外部の比較プロジェクトが出す誤読の指摘（reading_issues）で扱う。
         print(
-            f"[WARN] stage=proofread remaining={remaining}（機械で直せない疑い）。"
-            "AI は呼びません（直すなら PROOFREAD_MODE=suspect、または"
-            "PROOFREAD_API_URL で Gemini 以外の API へ）"
+            f"[WARN] stage=proofread remaining={remaining}（規則では直せない疑い）。"
+            "AI 校正は行いません（validate の警告と読みの指摘で扱います）"
         )
     return meta, fixed
-
-
-def proofread_meta(
-    meta: dict, model: str, api_key: str, args: argparse.Namespace
-) -> tuple[dict, int]:
-    """誤字脱字だけを直す校正パス（AI 1 回。台本の構造は変えない）。
-
-    実測の台本には「同じ語の二重」「読点の連続」のような打ち間違いが混ざる。
-    内容を作り直すと `t` と発話がずれるため、**text 以外を変えない**よう指示し、
-    返ってきた JSON が元と同じ行数のときだけ、長さの変わらない行だけを採用する。
-
-    呼ぶのは `PROOFREAD_MODE=suspect` / `full` のときだけ。既定の `rules` は
-    `autofix_proofread()` の機械修正だけで、ここへは来ない（Gemini 0 回）。
-    `PROOFREAD_API_URL` を設定していれば、ここも Gemini ではなくその API を使う。
-    """
-    if proofread_mode(args) not in ("suspect", "full"):
-        return meta, 0
-    lines = [line for line in (meta.get("lines") or []) if isinstance(line, dict)]
-    if not lines:
-        return meta, 0
-    suspects: list[str] = []
-    for index, line in enumerate(lines):
-        kinds = sorted({issue["kind"] for issue in proofread_issues(line.get("text"))})
-        if kinds:
-            suspects.append(f"- i={index}: " + ", ".join(kinds))
-    if not suspects:
-        return meta, 0
-    settings = check_api_settings()
-    if settings["provider"] == CHECK_PROVIDER_GEMINI and gemini_quota_tight():
-        # 枠が枯れかけているときは、誤字の校正より「本編の生成」を優先する
-        # （校正は 1 回で済むが、枯れると次の枠そのものが作れなくなる）。
-        print(
-            f"[WARN] proofread=skip（Gemini の枠が残り少ない。対象 {len(suspects)} 行は"
-            "そのまま配信し、PROOFREAD_MODE は次回以降に回します）"
-        )
-        return meta, 0
-
-    payload = {"lines": [{"i": index, "text": line.get("text")} for index, line in enumerate(lines)]}
-    prompt = (
-        PROOFREAD_INSTRUCTION
-        + "\n\n【台本】\n"
-        + json.dumps(payload, ensure_ascii=False)
-        + "\n\n【校正の疑いがある行（行番号と種類）】\n"
-        + "\n".join(suspects)
-    )
-    if settings["provider"] == CHECK_PROVIDER_GEMINI and gemini_slot_budget_exhausted():
-        print(
-            f"[WARN] proofread=skip（この枠の Gemini 呼び出しが上限 {gemini_slot_max_calls()} 回に"
-            f"達しました。対象 {len(suspects)} 行はそのまま配信します）"
-        )
-        return meta, 0
-    try:
-        raw, _model = call_check_llm(prompt, model, api_key, retries=2)
-    except GenerateError as err:
-        if err.code in ("gemini_unauthorized", "gemini_model_not_found"):
-            raise
-        print(f"[WARN] proofread 失敗（{err.code}）。校正せずに続けます")
-        return meta, 0
-
-    rows = raw.get("lines")
-    if not isinstance(rows, list) or len(rows) != len(lines):
-        print("[WARN] proofread の行数が一致しないため採用しません")
-        return meta, 0
-
-    fixed = 0
-    for line, row in zip(lines, rows):
-        if not isinstance(row, dict):
-            continue
-        text = row.get("text")
-        if not isinstance(text, str):
-            continue
-        before = str(line.get("text") or "")
-        cleaned = re.sub(r"\s+", " ", strip_scene_annotations(text)).strip()[:MAX_TEXT_LEN]
-        if not cleaned or cleaned == before:
-            continue
-        # 長さが大きく変わる行は「書き直し」なので採らない（校正だけを通す）
-        if abs(len(cleaned) - len(before)) > 6:
-            continue
-        line["text"] = cleaned
-        fixed += 1
-    if fixed:
-        remaining = len(proofread_slot(lines))
-        print(
-            f"[INFO] stage=proofread fixed={fixed} remaining={remaining}"
-            f" api={settings['provider']}"
-        )
-    return meta, fixed
-
-
-PROOFREAD_FULL_INSTRUCTION = """以下の JSON はカフェの会話台本です。**日本語の誤字・脱字・書きかけ・変換ミスだけ**を直してください。
-- 直す対象: 語の途中で切れた語（「コース」＝コースター の書きかけ）、送り仮名の抜け、
-  助詞の重複・抜け、句読点の誤り、変換ミス（同じ読みの別の漢字）、同じ語の重複、
-  明らかに意味の通らない語。
-- 直さない対象: 話の内容・言い回し・語尾・口調・方言・話題の順番・行の増減。
-  1 行あたりの文字数は ±6 文字までに収める。話者・行番号は変えない。
-- 出力は {"fixes": [{"i": 行番号, "text": "直した文"}]} だけ。直す行が無ければ {"fixes": []}。
-- **直した行だけ**を返す（直っていない行は返さない）。説明文・コードフェンスは付けない。"""
-
-# 全文校正の分割（1 回のプロンプトに載せる行数）と、1 枠で使う最大呼び出し回数。
-# 3600 秒の枠は 600 行前後（2026-12-07 の実測で 568〜660 行）なので、既定では 2 回。
-PROOFREAD_CHUNK_LINES = 400
-PROOFREAD_FULL_MAX_CALLS = 2
 
 
 def proofread_mode(args: argparse.Namespace | None = None) -> str:
-    """日本語チェック（校正）の強さ（`rules` / `off` / `suspect` / `full`）。
+    """日本語チェックの強さ（`rules` / `off`）。AI 校正は行わない。
 
-    - `rules`（既定）: **AI を呼ばない**。`autofix_lines()` で直し方が決まっている型
-      （句読点の連続・語の二重・助詞の重複・括弧・言い間違い）だけを直す。0 RPD。
-    - `suspect`: 機械で直したあとに残った疑い（`proofread_issues`）だけを AI に渡す。
-      校正の呼び出しは「直せない疑いが残った枠だけ」で 1 回。
-    - `full`: **全行**を AI に読ませる（枠あたり 1〜2 回）。「コース」のような
-      規則で拾えない語の誤りはこちらでしか見つからない。
+    - `rules`（既定）: `autofix_lines()` で直し方が 1 つに決まる型だけを決定的に直す。
     - `off`: 何もしない（`--no-proofread` と同じ。機械修正も行わない）。
 
     `PROOFREAD_MODE` 環境変数か `--proofread-mode` で切り替える（CLI が優先）。
-    無料枠（RPD）を会話の生成だけに使いたいので、既定は AI を使わない `rules`。
+    2026-12 に AI 校正（`suspect` / `full`）を廃止したため、その値が残っている
+    環境では `rules` として続行し、黙って挙動が変わらないよう警告を 1 回出す。
     """
     if getattr(args, "no_proofread", False):
         return "off"
@@ -4936,89 +5069,16 @@ def proofread_mode(args: argparse.Namespace | None = None) -> str:
     ).strip().lower()
     if value in {"off", "none", "no", "-", "0", "false"}:
         return "off"
-    if value in {"full", "all", "always"}:
-        return "full"
-    if value in {"suspect", "ai", "llm"}:
-        return "suspect"
+    if value in {"suspect", "ai", "llm", "full", "all", "always"}:
+        global _PROOFREAD_LEGACY_WARNED
+        if not _PROOFREAD_LEGACY_WARNED:
+            _PROOFREAD_LEGACY_WARNED = True
+            print(
+                f"[WARN] PROOFREAD_MODE={value} は廃止（AI 校正は行いません）。"
+                "rules（機械で直せる型だけ直す）で続行します"
+            )
+        return "rules"
     return "rules"
-
-
-def proofread_full_pass(
-    meta: dict, model: str, api_key: str, args: argparse.Namespace
-) -> tuple[dict, int]:
-    """全行を AI に読ませて誤字脱字を拾う（`PROOFREAD_MODE=full` のとき）。
-
-    機械の規則では拾えない「語の選び方の誤り」（書きかけ・変換ミス）を対象にする。
-    1 回のプロンプトは `PROOFREAD_CHUNK_LINES` 行まで（既定 400 行＝2 回で 1 枠）。
-    応答は**直した行だけ**を受け取る（全行を返させると出力トークンが無駄に増える）。
-    採用は `apply_proofread_fixes()` の規則（字数 ±6・類似度 55% 以上）に従い、
-    書き直しと判定した行は捨てる。枠が残り少ないときは呼ばない。
-    """
-    if proofread_mode(args) != "full":
-        return meta, 0
-    lines = [line for line in (meta.get("lines") or []) if isinstance(line, dict)]
-    if not lines:
-        return meta, 0
-    settings = check_api_settings()
-    if settings["provider"] == CHECK_PROVIDER_GEMINI and (
-        gemini_quota_tight() or gemini_slot_budget_exhausted()
-    ):
-        print(
-            "[WARN] proofread_full=skip（Gemini の枠が残り少ない／この枠の呼び出し上限に"
-            "達したため全文校正をしません）"
-        )
-        return meta, 0
-
-    chunk = max(50, int(to_float(env("PROOFREAD_CHUNK_LINES"), PROOFREAD_CHUNK_LINES)))
-    max_calls = max(
-        1, int(to_float(env("PROOFREAD_FULL_MAX_CALLS"), PROOFREAD_FULL_MAX_CALLS))
-    )
-    calls = 0
-    fixed = 0
-    for start in range(0, len(lines), chunk):
-        if calls >= max_calls:
-            print(
-                f"[WARN] proofread_full=unscanned {len(lines) - start}"
-                f"（呼び出し上限 {max_calls} 回）"
-            )
-            break
-        if settings["provider"] == CHECK_PROVIDER_GEMINI and gemini_slot_budget_exhausted():
-            print(
-                f"[WARN] proofread_full=unscanned {len(lines) - start}"
-                f"（この枠の Gemini 呼び出しが上限 {gemini_slot_max_calls()} 回に達しました）"
-            )
-            break
-        payload = {
-            "lines": [
-                {"i": start + offset, "text": line.get("text")}
-                for offset, line in enumerate(lines[start : start + chunk])
-            ]
-        }
-        prompt = (
-            PROOFREAD_FULL_INSTRUCTION
-            + "\n\n【台本】\n"
-            + json.dumps(payload, ensure_ascii=False)
-        )
-        try:
-            raw, _used = call_check_llm(prompt, model, api_key, retries=2)
-        except GenerateError as err:
-            if err.code in ("gemini_unauthorized", "gemini_model_not_found"):
-                raise
-            print(f"[WARN] proofread_full 失敗（{err.code}）。校正せずに続けます")
-            break
-        calls += 1
-        rows = raw.get("fixes") if isinstance(raw, dict) else None
-        _lines, applied = apply_proofread_fixes(
-            lines, rows, max_len=MAX_TEXT_LEN
-        )
-        fixed += applied
-    if fixed:
-        # 本文は出さない（行数だけ）。直した行は `lines` の中の dict を書き換え済み。
-        print(
-            f"[WARN] proofread_full={fixed} 行を直しました"
-            f"（calls={calls} api={settings['provider']}・本文はログに出しません）"
-        )
-    return meta, fixed
 
 
 def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -> dict:
@@ -5764,7 +5824,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="本番 API との疎通（INTERNAL_TOKEN・UA 遮断）だけを確認する。生成しない",
     )
     parser.add_argument("--voicevox-url", help="VOICEVOX ENGINE の URL（既定: VOICEVOX_ENGINE_URL）")
-    parser.add_argument("--model", help="Gemini モデル（既定: GEMINI_MODEL）")
+    parser.add_argument(
+        "--model",
+        help=(
+            "生成モデル（Gemini の既定: GEMINI_MODEL）。"
+            "LLM_BACKEND=ollama のときは Ollama のモデル名（既定: OLLAMA_MODEL）"
+        ),
+    )
     parser.add_argument(
         "--prompt",
         help="プロンプトを直置きする（D1 の base_prompt を使わない。`{…}` は差し込む）",
@@ -5809,15 +5875,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--no-proofread",
         action="store_true",
-        help="誤字脱字の修正を一切しない（機械修正もしない。PROOFREAD_MODE=off と同じ）",
+        help="誤字脱字の機械修正もしない（PROOFREAD_MODE=off と同じ）",
     )
     parser.add_argument(
         "--proofread-mode",
-        choices=("rules", "suspect", "full", "off"),
+        choices=("rules", "off"),
         default="",
         help=(
-            "日本語チェックの強さ。rules=AI を使わず機械で直す（既定・Gemini 0 回）／"
-            "suspect=機械で直したあとに残った疑いだけ AI／full=全行を AI に読ませる／"
+            "日本語チェックの強さ。rules=機械で直せる型だけ直す（既定・AI は使わない）／"
             "off=何もしない（--no-proofread と同じ・PROOFREAD_MODE でも指定できる）"
         ),
     )
@@ -5847,6 +5912,53 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="日次クォータ枯渇時の自動停止（maintenance_mode の切替）を行わない",
     )
     return parser.parse_args(argv)
+
+
+def resolve_gemini_model(args: argparse.Namespace, api_key: str, slot: str) -> str:
+    """Gemini のモデルを確定する（宛先が Gemini のときだけ通る）。
+
+    self-check（同じジョブの前ステップ）が確定したモデルがあれば疎通 ping を 1 回節約し、
+    日次上限（429 PerDay）に当たったモデルは候補から外す。無料枠の巡回位置も枠ごとに
+    ずらす（同じ枠を作り直すと同じ順になる）。
+    """
+    requested = args.model or env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+    for name in env("GEMINI_MODEL_SKIP").split(","):
+        name = name.strip()
+        if name:
+            mark_model_exhausted(name, "self-check で日次上限（429 PerDay）を検出")
+    resolved = env("GEMINI_MODEL_RESOLVED")
+    if resolved and resolved in gemini_model_chain(requested) and not model_exhausted(resolved):
+        # self-check（同じキー・同じジョブ）が確定したモデル。疎通 ping を 1 回節約する。
+        model = resolved
+        print(f"[INFO] gemini model={model}（self-check の疎通結果を再利用）")
+    else:
+        model, _version = probe_gemini_model(requested, api_key)
+        print(f"[INFO] gemini model={model}")
+    # 無料枠の配分: 巡回の開始位置を枠ごとにずらす
+    reset_gemini_pool_cursor(slot)
+    if gemini_pool_enabled():
+        pool = gemini_model_pool()
+        print(
+            f"[INFO] gemini pool={','.join(pool)} start={gemini_pool_start()}"
+            f" ratio={gemini_quota_ratio():.2f}"
+            f" cap={','.join(str(model_run_cap(name)) for name in pool)}"
+        )
+    return model
+
+
+def resolve_ollama_model(args: argparse.Namespace, api_key: str) -> str:
+    """Ollama のモデルを決め、1 回だけ読み込んで疎通を確かめる。
+
+    ここでモデルをメモリに載せておくと、分割生成の 2 回目以降で再ロードが起きない
+    （作り溜めの速度に効く）。キーは使わない（`GEMINI_API_KEY` が無くても動く）。
+    """
+    model = ollama_model(getattr(args, "model", "") or "")
+    resolved = ollama_ping(model)
+    print(
+        f"[INFO] llm backend=ollama model={model}（{resolved}）url={ollama_url()}"
+        f" key={'あり' if api_key else '不要'}"
+    )
+    return model
 
 
 def resolve_meta(
@@ -5893,31 +6005,13 @@ def resolve_meta(
         meta = normalize_meta(load_meta_file(Path(args.from_meta)), config, args.max_seconds)
         return write_and_validate(meta), "manual", None
 
-    api_key = api_key or require_env("GEMINI_API_KEY")
-    requested = args.model or env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
-    # self-check（同じジョブの前ステップ）が 429 PerDay を検出したモデルは、
-    # 生成でも同じ 429 を踏み直さないよう最初から候補から外す。
-    for name in env("GEMINI_MODEL_SKIP").split(","):
-        name = name.strip()
-        if name:
-            mark_model_exhausted(name, "self-check で日次上限（429 PerDay）を検出")
-    resolved = env("GEMINI_MODEL_RESOLVED")
-    if resolved and resolved in gemini_model_chain(requested) and not model_exhausted(resolved):
-        # self-check（同じキー・同じジョブ）が確定したモデル。疎通 ping を 1 回節約する。
-        model = resolved
-        print(f"[INFO] gemini model={model}（self-check の疎通結果を再利用）")
+    api_key = llm_api_key(api_key)
+    if llm_backend_is_ollama():
+        # 後付けのバイパス: 宛先がローカルの Ollama のときは、モデル一覧・無料枠の配分・
+        # `GEMINI_MODEL_RESOLVED` を使わない（Gemini 側の手順は resolve_gemini_model に残す）。
+        model = resolve_ollama_model(args, api_key)
     else:
-        model, _version = probe_gemini_model(requested, api_key)
-        print(f"[INFO] gemini model={model}")
-    # 無料枠の配分: 巡回の開始位置を枠ごとにずらす（同じ枠を作り直すと同じ順になる）
-    reset_gemini_pool_cursor(str(config.get("slot") or args.slot or ""))
-    if gemini_pool_enabled():
-        pool = gemini_model_pool()
-        print(
-            f"[INFO] gemini pool={','.join(pool)} start={gemini_pool_start()}"
-            f" ratio={gemini_quota_ratio():.2f}"
-            f" cap={','.join(str(model_run_cap(name)) for name in pool)}"
-        )
+        model = resolve_gemini_model(args, api_key, str(config.get("slot") or args.slot or ""))
     # 枠を「本編 + ショートエピソード」の並びへ分ける（同じ枠なら毎回同じ並び）。
     # --no-episodes のときは従来の 15 分等分割へ戻せるようにしておく。
     if getattr(args, "no_episodes", False):
@@ -6008,17 +6102,9 @@ def resolve_meta(
                 )
                 if short_filled:
                     meta = write_and_validate(meta)
-            # 誤字脱字・表記の乱れを**AI を使わずに**直す（既定。0 回の呼び出し）
+            # 誤字脱字・表記の乱れを**AI を使わずに**直す（唯一の校正パス。呼び出し 0 回）
             meta, autofix_fixed = autofix_proofread(meta, args)
             if autofix_fixed:
-                meta = write_and_validate(meta)
-            # 残った疑いだけを AI へ（`PROOFREAD_MODE=suspect` / `full` のときだけ）
-            meta, proofread_fixed = proofread_meta(meta, model, api_key, args)
-            if proofread_fixed:
-                meta = write_and_validate(meta)
-            # 全行の日本語チェック（`PROOFREAD_MODE=full` のときだけ。枠あたり 1〜2 回）
-            meta, proofread_full_fixed = proofread_full_pass(meta, model, api_key, args)
-            if proofread_full_fixed:
                 meta = write_and_validate(meta)
             # この枠の Gemini 呼び出し回数（ログから無料枠の消費を逆算できるようにする）
             print(f"[INFO] gemini slot {log_gemini_slot_budget('script')}")

@@ -13,12 +13,22 @@
   - 生成フェーズ全体の予算（`GEMINI_BUDGET_SEC`）を超えたら待たずに失敗させる
   - 想定外の例外でも枠を failed にし、通知に理由を出す（`handle_failure`）
 
-2026-12-09: Gemini の無料枠（RPD）を「会話の生成」だけに使うため、日本語チェックを
-AI 抜きへ切り替えた。ここでは次の契約を固定する:
+2026-12-09 / 2026-12-12: Gemini は「会話を書く」ためだけに使い、チェック（校正）は
+AI を使わない決定的な処理だけにした。ここでは次の契約を固定する:
   - 既定は `PROOFREAD_MODE=rules`（`autofix_proofread()` が機械で直し、Gemini 0 回）
-  - `--no-proofread` は機械修正もしない／`suspect` / `full` は opt-in
-  - `PROOFREAD_API_URL` があれば Gemini を呼ばず OpenAI 互換 API へ回す
+  - `--no-proofread` は機械修正もしない／`off` だけが選べる
+  - AI 校正（`suspect` / `full`・`PROOFREAD_API_*`）の関数と環境変数は持たない
+  - 廃止した値が環境に残っていても `rules` で続行し、警告を 1 回だけ出す
   - 1 枠の呼び出し上限（`GEMINI_SLOT_MAX_CALLS`）で任意の処理だけを飛ばす
+
+2026-12-09: 台本を書く AI の宛先を `LLM_BACKEND` で切り替えられるようにした（後付けの
+バイパス）。ここでは次の契約を固定する:
+  - 既定は `gemini`（`LLM_BACKEND` 未設定・不明な値でも Gemini で続行する）
+  - `LLM_BACKEND=ollama` のときだけ `call_gemini()` / `call_gemini_any()` が
+    `POST /api/chat`（`format: "json"`）へ行き、Gemini の API は叩かない
+  - Ollama のときは `GEMINI_API_KEY` を要求しない（Gemini のときは従来どおり必須）
+  - 呼び出し回数は `ollama:<model>` として `GEMINI_SLOT_MAX_CALLS` の天井で数える
+  - Gemini の経路（プール巡回・日次上限・`call_gemini`）はそのまま残る
 """
 
 from __future__ import annotations
@@ -893,37 +903,58 @@ def main() -> int:
     generate.reset_gemini_pool_cursor()
 
     # ---------------------------------------------------------------------
-    # 日本語チェックは AI 抜きが既定（2026-12）
-    # RPD は「会話の生成」にだけ使う。誤字・表記の乱れは `autofix_lines` で
-    # 決定的に直し、AI 校正は opt-in（suspect / full）にした。
+    # 日本語チェックは AI を使わない（2026-12）
+    # Gemini は「会話を書く」ためだけに呼ぶ。誤字・表記の乱れは `autofix_lines` で
+    # 決定的に直し、残りは `validate_meta.py` の警告と外部の誤読の指摘で扱う。
+    # AI 校正の経路（`suspect` / `full` / `PROOFREAD_API_*`）は持たない。
     # ---------------------------------------------------------------------
-    for name in ("PROOFREAD_MODE", "PROOFREAD_API_URL", "PROOFREAD_API_KEY", "PROOFREAD_MODEL"):
-        os.environ.pop(name, None)
+    os.environ.pop("PROOFREAD_MODE", None)
     check("proofread mode default", generate.proofread_mode(), "rules")
     check(
-        "proofread mode rules alias",
+        "proofread mode rules",
         generate.proofread_mode(argparse.Namespace(proofread_mode="rules")),
         "rules",
     )
-    os.environ["PROOFREAD_MODE"] = "suspect"
-    check("proofread mode suspect from env", generate.proofread_mode(), "suspect")
-    os.environ["PROOFREAD_MODE"] = "full"
-    check("proofread mode full", generate.proofread_mode(), "full")
-    check(
-        "proofread mode cli wins",
-        generate.proofread_mode(argparse.Namespace(proofread_mode="off")),
-        "off",
-    )
-    os.environ.pop("PROOFREAD_MODE", None)
     check(
         "no-proofread is off",
         generate.proofread_mode(argparse.Namespace(no_proofread=True)),
         "off",
     )
+    check(
+        "proofread mode cli wins",
+        generate.proofread_mode(argparse.Namespace(proofread_mode="off")),
+        "off",
+    )
+    # 廃止した値（suspect / full）は rules で続行する（警告を 1 回出して黙って変えない）
+    for legacy in ("suspect", "full"):
+        os.environ["PROOFREAD_MODE"] = legacy
+        check(f"legacy proofread mode {legacy}", generate.proofread_mode(), "rules")
+    os.environ["PROOFREAD_MODE"] = "off"
+    check("proofread mode off from env", generate.proofread_mode(), "off")
+    os.environ.pop("PROOFREAD_MODE", None)
+
+    # AI 校正の関数は残っていない（Gemini は生成だけ）
+    for name in (
+        "call_check_llm",
+        "call_chat_api",
+        "check_api_settings",
+        "check_provider_name",
+        "parse_chat_json",
+        "proofread_meta",
+        "proofread_full_pass",
+    ):
+        check(f"no ai check helper {name}", hasattr(generate, name), False)
+    generate_source = Path(generate.__file__).read_text(encoding="utf-8")
+    for name in ("PROOFREAD_API_URL", "PROOFREAD_API_KEY", "PROOFREAD_MODEL"):
+        check(
+            f"no {name} in generate.py",
+            name in generate_source,
+            False,
+        )
 
     # 既定（rules）は Gemini を 1 回も呼ばずに直す
     def never_call_gemini(*_args, **_kwargs):
-        raise AssertionError("PROOFREAD_MODE=rules で Gemini を呼んではいけない")
+        raise AssertionError("autofix_proofread で Gemini を呼んではいけない")
 
     original_call_gemini = generate.call_gemini
     generate.call_gemini = never_call_gemini
@@ -945,12 +976,17 @@ def main() -> int:
     )
     check("autofix_proofread keeps t", [line["t"] for line in rules_out["lines"]], [1.0, 4.0])
     check("autofix_proofread no gemini", generate.gemini_calls_used(), 0)
-    # rules では AI 校正パスへ進まない（= Gemini 0 回）
-    _, rules_ai_fixed = generate.proofread_meta(
-        rules_meta, "m", "k", argparse.Namespace(no_proofread=False)
+    # 決定的（同じ入力なら同じ結果・2 回目は直すものが無い）
+    again_out, again_fixed = generate.autofix_proofread(
+        rules_meta, argparse.Namespace(no_proofread=False)
     )
-    check("rules skips ai proofread", rules_ai_fixed, 0)
-    # `--no-proofread` は機械修正もしない／`rules` では全文校正も呼ばない
+    check("autofix_proofread idempotent fixed", again_fixed, 0)
+    check(
+        "autofix_proofread idempotent text",
+        [line["text"] for line in again_out["lines"]],
+        ["そうですね、そう。", "今日は寒い。"],
+    )
+    # `--no-proofread` は機械修正もしない
     off_meta = {
         "lines": [{"t": 1.0, "speaker_id": "a", "text": "そうですね、、そう。"}]
     }
@@ -959,64 +995,7 @@ def main() -> int:
     )
     check("no-proofread skips autofix", off_fixed, 0)
     check("no-proofread keeps text", off_out["lines"][0]["text"], "そうですね、、そう。")
-    _, full_fixed = generate.proofread_full_pass(
-        off_meta, "m", "k", argparse.Namespace(no_proofread=False)
-    )
-    check("rules skips full proofread", full_fixed, 0)
     generate.call_gemini = original_call_gemini
-
-    # 校正の宛先: 未設定なら Gemini、`PROOFREAD_API_URL` があれば OpenAI 互換
-    check("check api default gemini", generate.check_api_settings()["provider"], "gemini")
-    os.environ["PROOFREAD_API_URL"] = "https://api.groq.com/openai/v1/chat/completions"
-    check(
-        "check api without key falls back",
-        generate.check_api_settings()["provider"],
-        "gemini",
-    )
-    os.environ["PROOFREAD_API_KEY"] = "gsk-test"
-    settings = generate.check_api_settings()
-    check("check api openai", settings["provider"], "openai")
-    check("check api default model", settings["model"], generate.DEFAULT_CHECK_MODEL)
-    os.environ["PROOFREAD_MODEL"] = "llama3.1-8b"
-    check("check api model from env", generate.check_api_settings()["model"], "llama3.1-8b")
-
-    # `PROOFREAD_API_URL` があれば Gemini は呼ばない（呼ぶと RPD を使う）
-    def gemini_must_not_run(*_args, **_kwargs):
-        raise AssertionError("PROOFREAD_API_URL があるのに Gemini を呼んだ")
-
-    def fake_chat_api(prompt, url, api_key, model, retries=2):
-        return {"fixes": [{"i": 0, "text": "今日は寒いですね。"}]}
-
-    original_call_chat = generate.call_chat_api
-    original_call_gemini_any = generate.call_gemini_any
-    generate.call_gemini_any = gemini_must_not_run
-    generate.call_chat_api = fake_chat_api
-    chat_data, chat_model = generate.call_check_llm("prompt", "m", "k")
-    check("call_check_llm uses chat api", chat_data["fixes"][0]["i"], 0)
-    check("call_check_llm model", chat_model, "llama3.1-8b")
-    generate.call_chat_api = original_call_chat
-    generate.call_gemini_any = original_call_gemini_any
-    for name in ("PROOFREAD_API_URL", "PROOFREAD_API_KEY", "PROOFREAD_MODEL"):
-        os.environ.pop(name, None)
-
-    # OpenAI 互換の応答はコードフェンス・前置きが付いても読む
-    check(
-        "parse_chat_json plain",
-        generate.parse_chat_json('{"lines": [{"i": 0, "text": "あ"}]}'),
-        {"lines": [{"i": 0, "text": "あ"}]},
-    )
-    check(
-        "parse_chat_json fenced",
-        generate.parse_chat_json('```json\n{"fixes": []}\n```'),
-        {"fixes": []},
-    )
-    for bad in ("", "説明だけ", "[1, 2]"):
-        try:
-            generate.parse_chat_json(bad)
-        except generate.GenerateError as err:
-            check(f"parse_chat_json rejects {bad!r}", err.code.startswith("check_"), True)
-        else:  # pragma: no cover - 例外が出ないのは異常
-            check(f"parse_chat_json rejects {bad!r}", "no error", "error")
 
     # 1 枠の呼び出し上限（気づかないうちに呼びすぎるのを止める）
     os.environ.pop("GEMINI_SLOT_MAX_CALLS", None)
@@ -1034,6 +1013,175 @@ def main() -> int:
     os.environ.pop("GEMINI_SLOT_MAX_CALLS", None)
     generate.reset_gemini_usage()
     generate.reset_gemini_pool_cursor()
+
+    # ---------------------------------------------------------------------
+    # 宛先の切り替え（後付けのバイパス: `LLM_BACKEND=ollama`）
+    # Gemini の経路は残したまま、`call_gemini` / `call_gemini_any` の入口だけで
+    # ローカルの Ollama（`POST /api/chat`）へ回す。ここではその契約を固定する。
+    # ---------------------------------------------------------------------
+    os.environ.pop("LLM_BACKEND", None)
+    check("llm backend default", generate.llm_backend(), "gemini")
+    for value in ("ollama", "OLLAMA", "local"):
+        os.environ["LLM_BACKEND"] = value
+        check(f"llm backend {value}", generate.llm_backend(), "ollama")
+    os.environ["LLM_BACKEND"] = "gemini"
+    check("llm backend gemini", generate.llm_backend(), "gemini")
+    # 不明な値は Gemini で続行する（黙って宛先を変えない）
+    os.environ["LLM_BACKEND"] = "openai"
+    check("llm backend unknown", generate.llm_backend(), "gemini")
+    os.environ.pop("LLM_BACKEND", None)
+
+    os.environ.pop("OLLAMA_URL", None)
+    os.environ.pop("OLLAMA_MODEL", None)
+    check("ollama url default", generate.ollama_url(), generate.OLLAMA_DEFAULT_URL)
+    os.environ["OLLAMA_URL"] = "http://127.0.0.1:11434/api/"
+    check("ollama url strips /api", generate.ollama_url(), "http://127.0.0.1:11434")
+    os.environ.pop("OLLAMA_URL", None)
+    check("ollama model default", generate.ollama_model(), generate.OLLAMA_DEFAULT_MODEL)
+    os.environ["OLLAMA_MODEL"] = "qwen2.5:14b"
+    check("ollama model from env", generate.ollama_model(), "qwen2.5:14b")
+    check("ollama model explicit", generate.ollama_model("llama3.1:8b"), "llama3.1:8b")
+    os.environ.pop("OLLAMA_MODEL", None)
+
+    # キーは Ollama のとき不要（未設定でも止めない）。Gemini のときは従来どおり必須。
+    os.environ.pop("GEMINI_API_KEY", None)
+    os.environ["LLM_BACKEND"] = "ollama"
+    check("ollama needs no key", generate.llm_api_key(), "")
+    os.environ["LLM_BACKEND"] = "gemini"
+    try:
+        generate.llm_api_key()
+    except generate.GenerateError as err:
+        check("gemini key required", err.code, "missing_env")
+    else:
+        check("gemini key required", "no error", "missing_env")
+    os.environ.pop("LLM_BACKEND", None)
+
+    # 打ち切りコード（Gemini 401/404 と同じ扱い）。範囲を変えても直らない失敗だけ。
+    check("abort codes gemini", "gemini_model_not_found" in generate.LLM_ABORT_CODES, True)
+    check("abort codes ollama", "ollama_model_not_found" in generate.LLM_ABORT_CODES, True)
+
+    # エラーコードの対応（HTTP → 短いコード）
+    check(
+        "ollama 404 code",
+        generate.error_from_ollama_status(404, "model 'x' not found").code,
+        "ollama_model_not_found",
+    )
+    check(
+        "ollama timeout code",
+        generate.error_from_ollama_status(generate.HTTP_STATUS_TIMEOUT, "x").code,
+        "ollama_timeout",
+    )
+    check(
+        "ollama oom code",
+        generate.error_from_ollama_status(500, "model requires more system memory").code,
+        "ollama_oom",
+    )
+    check(
+        "ollama network is unreachable",
+        generate.ollama_transport_error(generate.GenerateError("network_error", "x")).code,
+        "ollama_unreachable",
+    )
+    check(
+        "ollama bad body is retryable",
+        generate.ollama_transport_error(generate.GenerateError("invalid_json", "x")).code,
+        "ollama_invalid_response",
+    )
+    check(
+        "ollama text from chat",
+        generate.extract_ollama_text({"message": {"content": ' {"a": 1} '}}),
+        '{"a": 1}',
+    )
+    check("ollama text from generate", generate.extract_ollama_text({"response": "x"}), "x")
+
+    # 送り先の切り替え: Ollama のときは /api/chat を叩き、Gemini の API は叩かない
+    seen: list[dict] = []
+
+    def fake_ollama(url, **kwargs):
+        seen.append({"url": url, **kwargs})
+        if url.endswith("/api/tags"):
+            return {"models": [{"name": "qwen2.5:7b"}]}
+        content = '{"sceneNote": "店内", "cast": ["a"], "attributes": {}, "lines": [], "se": []}'
+        return {
+            "model": "qwen2.5:7b",
+            "message": {"role": "assistant", "content": content},
+            "prompt_eval_count": 100,
+            "eval_count": 50,
+        }
+
+    original_http_json = generate.http_json
+    generate.http_json = fake_ollama  # type: ignore[assignment]
+    generate.reset_gemini_usage()
+    os.environ["LLM_BACKEND"] = "ollama"
+    os.environ["OLLAMA_MODEL"] = "qwen2.5:7b"
+    try:
+        data = generate.call_gemini("prompt", "gemini-3.5-flash-lite", "")
+        check("ollama call parses json", data.get("sceneNote"), "店内")
+        check("ollama call url", seen[-1]["url"], "http://127.0.0.1:11434/api/chat")
+        payload = seen[-1]["payload"]
+        check("ollama payload model", payload["model"], "qwen2.5:7b")
+        check("ollama payload format json", payload["format"], "json")
+        check("ollama payload no stream", payload["stream"], False)
+        check("ollama payload num_ctx", payload["options"].get("num_ctx"), 16384)
+        check("ollama payload num_predict", payload["options"].get("num_predict"), 8192)
+        check(
+            "ollama never calls gemini",
+            any("generativelanguage" in item["url"] for item in seen),
+            False,
+        )
+        again, used = generate.call_gemini_any("prompt", "gemini-3.5-flash-lite", "")
+        check("ollama any model", used, "qwen2.5:7b")
+        check("ollama any parses json", again.get("sceneNote"), "店内")
+        # 呼び出し回数は Gemini と同じ枠（GEMINI_SLOT_MAX_CALLS）で数える
+        check("ollama counts slot calls", generate.gemini_calls_used(), 2)
+        summary = generate.gemini_usage_summary()
+        check("ollama usage summary", "ollama:qwen2.5:7b:calls=2" in summary, True)
+        check("ollama usage tokens", "tokens=300" in summary, True)
+        check("ollama not quota tight", generate.gemini_quota_tight(), False)
+        check("self-check routes to ollama", generate.self_check_llm(argparse.Namespace(model="")), 0)
+
+        # 枠の入口: モデル決めで 1 回だけ読み込む（ping は呼び出し回数に入れない）
+        generate.reset_gemini_usage()
+        check(
+            "ollama models listed",
+            generate.ollama_models(),
+            ["qwen2.5:7b"],
+        )
+        check(
+            "ollama resolve model",
+            generate.resolve_ollama_model(argparse.Namespace(model=""), ""),
+            "qwen2.5:7b",
+        )
+        check("ollama ping not counted", generate.gemini_calls_used(), 0)
+
+        # Gemini の経路はそのまま（LLM_BACKEND を外すと Gemini のエンドポイントを叩く）
+        gemini_urls: list[str] = []
+
+        def fake_gemini(url, **_kwargs):
+            gemini_urls.append(url)
+            return {
+                "candidates": [{"content": {"parts": [{"text": '{"sceneNote": "カフェ"}'}]}}],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+            }
+
+        os.environ.pop("LLM_BACKEND", None)
+        os.environ.pop("OLLAMA_MODEL", None)
+        generate.http_json = fake_gemini  # type: ignore[assignment]
+        generate.reset_gemini_usage()
+        out = generate.call_gemini("prompt", "gemini-3.5-flash-lite", "key")
+        check("gemini path keeps working", out.get("sceneNote"), "カフェ")
+        check(
+            "gemini endpoint used",
+            "generativelanguage.googleapis.com" in gemini_urls[-1],
+            True,
+        )
+        check("gemini usage summary", "gemini-3.5-flash-lite:calls=1" in generate.gemini_usage_summary(), True)
+        # Ollama のモデル名は Gemini の候補に混ざらない（枯渇扱いもしない）
+        check("gemini pool unaffected", generate.gemini_quota_tight(), False)
+    finally:
+        generate.http_json = original_http_json  # type: ignore[assignment]
+        os.environ.pop("LLM_BACKEND", None)
+        os.environ.pop("OLLAMA_MODEL", None)
+        generate.reset_gemini_usage()
 
     if failed:
         print(f"結果: NG（{failed} 件）")

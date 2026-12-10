@@ -411,6 +411,67 @@ check(
     (adminJs.match(/canConnect\(state\.token, LOCAL_PROXY\)/g) || []).length >= 3
 );
 
+/* --- 7d. 生成の宛先（Gemini / ローカルの Ollama）を画面から切り替える --- */
+check(
+  '画面に「生成の宛先」の切り替えがある',
+  /id="llm-backend"/.test(html) && /id="llm-model"/.test(html) && /id="llm-save"/.test(html)
+);
+check(
+  '宛先は Gemini と Ollama の 2 択（Ollama はキー不要と書く）',
+  /<option value="gemini"[^>]*>/.test(html) && /<option value="ollama"[^>]*>/.test(html)
+);
+eq('未知の宛先は Gemini（既定）', A.normalizeLlmBackend('openai'), 'gemini');
+eq('空・未設定も Gemini', A.normalizeLlmBackend(''), 'gemini');
+eq('ollama はそのまま', A.normalizeLlmBackend(' Ollama '), 'ollama');
+eq('local / localhost も Ollama（generate.py と同じ）', A.normalizeLlmBackend('localhost'), 'ollama');
+eq('見出しは宛先で変わる', A.describeLlmBackend('ollama'), 'Ollama（ローカル）');
+eq('見出しは宛先で変わる（gemini）', A.describeLlmBackend('gemini'), 'Gemini');
+{
+  const ok = A.describeLlmStatus({
+    ok: true,
+    backend: 'ollama',
+    ollamaModel: 'qwen2.5:7b',
+    ollama: { reachable: true, models: [{ name: 'qwen2.5:7b' }], modelPresent: true },
+  });
+  check('宛先とモデルを 1 行で出す', ok.text.includes('Ollama') && ok.text.includes('qwen2.5:7b'), ok.text);
+  eq('揃っていれば注意は出さない', ok.kind, 'info');
+  const unreachable = A.describeLlmStatus({
+    ok: true,
+    backend: 'ollama',
+    ollamaModel: 'qwen2.5:7b',
+    ollama: { reachable: false, models: [], modelPresent: false, detail: 'unreachable' },
+  });
+  eq('Ollama に届かなければ注意', unreachable.kind, 'warn');
+  check('起動の仕方（ollama serve）を案内する', unreachable.text.includes('ollama serve'), unreachable.text);
+  const notPulled = A.describeLlmStatus({
+    ok: true,
+    backend: 'ollama',
+    ollamaModel: 'gemma3:12b',
+    ollama: { reachable: true, models: [{ name: 'qwen2.5:7b' }], modelPresent: false },
+  });
+  eq('未取得のモデルは注意', notPulled.kind, 'warn');
+  check('pull の仕方を案内する', notPulled.text.includes('ollama pull gemma3:12b'), notPulled.text);
+  const locked = A.describeLlmStatus({ ok: true, backend: 'ollama', backendLocked: true, ollamaModel: 'x' });
+  check(
+    '環境変数が勝っていることを黙って隠さない',
+    locked.kind === 'warn' && locked.text.includes('LLM_BACKEND'),
+    locked.text
+  );
+  eq('読めなければエラー', A.describeLlmStatus(null).kind, 'error');
+  const gemini = A.describeLlmStatus({ ok: true, backend: 'gemini', geminiModel: 'gemini-3.5-flash-lite' });
+  check('Gemini のときはモデル名を出す', gemini.text.includes('gemini-3.5-flash-lite'), gemini.text);
+}
+{
+  const payload = A.buildLlmPayload('Ollama', '  qwen2.5:7b  ');
+  eq('送る本文は宛先とモデルだけ', JSON.stringify(payload), JSON.stringify({ backend: 'ollama', model: 'qwen2.5:7b' }));
+  eq('空のモデルは空のまま送る（サーバーが既定を決める）', A.buildLlmPayload('gemini', '').model, '');
+}
+check('切り替えは /local/llm にだけ聞く（/internal へは流さない）', /'\/local\/llm'/.test(adminJs));
+check(
+  '中継でないときは「admin.bat から」と案内する（黙って失敗しない）',
+  /admin\.bat（ローカル中継）から開くと/.test(adminJs)
+);
+
 /* --- 8. /admin を「配らない」（_headers に守りの記述を残さない） --- */
 // 作業ツリーは CRLF になりうるので、ブロックの区切りは LF に揃えてから見る
 const headers = read('public/_headers').replace(/\r\n/g, '\n');

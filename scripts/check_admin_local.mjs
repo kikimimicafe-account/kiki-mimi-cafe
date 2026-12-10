@@ -26,12 +26,23 @@ import { fileURLToPath } from 'node:url';
 
 import {
   DEFAULT_PORT,
+  LLM_BLOCK_END,
+  LLM_BLOCK_START,
+  LLM_OLLAMA_DEFAULT_MODEL,
+  LLM_OLLAMA_DEFAULT_URL,
+  applyLlmBlock,
   hostnameOf,
   injectProxyFlag,
   isLoopbackAddress,
   isLoopbackHostname,
+  normalizeLlmBackend,
+  ollamaBaseUrl,
+  readLlmSettings,
+  readLlmStatus,
   readLocalConfig,
+  saveLlmSettings,
   startAdminServer,
+  validateLlmChoice,
 } from './admin_local.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -502,6 +513,243 @@ function requestSafe(method, targetPath, options) {
     /別のアプリが使っています/.test(String(run.stdout || '')),
     String(run.stderr || '')
   );
+}
+
+/* --- 4j. 生成の宛先（Gemini / Ollama）は .env の目印の間だけを書き換える --- */
+{
+  eq('宛先は ollama だけ別扱い', normalizeLlmBackend(' Ollama '), 'ollama');
+  eq('local も ollama（generate.py と同じ）', normalizeLlmBackend('local'), 'ollama');
+  eq('未知の宛先は gemini', normalizeLlmBackend('openai'), 'gemini');
+  eq('未設定は gemini', normalizeLlmBackend(''), 'gemini');
+
+  eq('Ollama の既定 URL', ollamaBaseUrl(''), LLM_OLLAMA_DEFAULT_URL);
+  eq('末尾のスラッシュを落とす', ollamaBaseUrl('http://127.0.0.1:11434/'), 'http://127.0.0.1:11434');
+  eq('/api まで入っていても落とす', ollamaBaseUrl('http://127.0.0.1:11434/api/'), 'http://127.0.0.1:11434');
+  eq('別ホストの Ollama も使える', ollamaBaseUrl('http://192.168.1.5:11434'), 'http://192.168.1.5:11434');
+
+  check('宛先の検証（未知は拒否）', !validateLlmChoice({ backend: 'openai' }).ok);
+  eq('その理由は unknown_backend', validateLlmChoice({ backend: 'openai' }).error, 'unknown_backend');
+  check('モデル名に空白・記号は入れない', !validateLlmChoice({ backend: 'ollama', model: 'qwen 2.5;rm' }).ok);
+  eq('その理由は invalid_model', validateLlmChoice({ backend: 'ollama', model: 'a b' }).error, 'invalid_model');
+  check('長すぎるモデル名は拒否', !validateLlmChoice({ backend: 'ollama', model: 'a'.repeat(81) }).ok);
+  eq('空のモデルは既定で埋める', validateLlmChoice({ backend: 'ollama' }).model, LLM_OLLAMA_DEFAULT_MODEL);
+  check(
+    'モデル名の記号（: . / -）は通す',
+    validateLlmChoice({ backend: 'ollama', model: 'hf.co/user/repo:Q4_K_M' }).ok
+  );
+}
+{
+  // .env の読み方（環境変数 > .env > 既定）と、ブロックの書き換え
+  const llmRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kikimimi-admin-llm-'));
+  const envFile = path.join(llmRoot, '.env');
+  fs.writeFileSync(
+    envFile,
+    ['# 手で書いたメモ（消さない）', 'INTERNAL_TOKEN=t', 'LLM_BACKEND=ollama', 'OLLAMA_MODEL=gemma3:12b', ''].join('\n'),
+    'utf8'
+  );
+  {
+    const settings = readLlmSettings({ root: llmRoot, env: {} });
+    eq('.env の宛先を読む', settings.backend, 'ollama');
+    eq('.env のモデルを読む', settings.ollamaModel, 'gemma3:12b');
+    eq('出どころは .env', settings.backendSource, '.env');
+    eq('Ollama の URL は既定', settings.url, LLM_OLLAMA_DEFAULT_URL);
+    check('環境変数が勝っていなければ locked ではない', settings.backendLocked === false);
+  }
+  {
+    const settings = readLlmSettings({ root: llmRoot, env: { LLM_BACKEND: 'gemini' } });
+    eq('環境変数が .env より優先', settings.backend, 'gemini');
+    eq('その印を返す（画面が「保存しても効かない」と出せる）', settings.backendLocked, true);
+  }
+  fs.rmSync(llmRoot, { recursive: true, force: true });
+}
+
+{
+  // 目印の外は触らない（保存の冪等性・重複の整理）
+  const llmRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kikimimi-admin-llm-write-'));
+  const envFile = path.join(llmRoot, '.env');
+  fs.writeFileSync(
+    envFile,
+    ['# 手で書いたメモ（消さない）', 'INTERNAL_TOKEN=t', 'LLM_BACKEND=ollama', 'OLLAMA_MODEL=gemma3:12b', ''].join('\n'),
+    'utf8'
+  );
+  const saved = saveLlmSettings({ root: llmRoot, env: {}, backend: 'gemini', model: 'qwen2.5:7b' });
+  eq('保存は成功する', saved.ok, true);
+  eq('保存したことを返す', saved.saved, true);
+  eq('環境変数に負けていなければ注意は空', saved.note, '');
+  const text = fs.readFileSync(envFile, 'utf8');
+  check('目印のブロックを書く', text.includes(LLM_BLOCK_START) && text.includes(LLM_BLOCK_END), text);
+  check('宛先を書く', /^LLM_BACKEND=gemini$/m.test(text), text);
+  check('モデルは残す（Ollama に戻したとき用）', /^OLLAMA_MODEL=qwen2\.5:7b$/m.test(text), text);
+  check(
+    '手で書いた行・コメントは消さない',
+    text.includes('INTERNAL_TOKEN=t') && text.includes('# 手で書いたメモ'),
+    text
+  );
+  eq('目印の外の重複した宛先は残さない', (text.match(/^LLM_BACKEND=/gm) || []).length, 1);
+  eq('保存した値を読み直せる', readLlmSettings({ root: llmRoot, env: {} }).backend, 'gemini');
+
+  saveLlmSettings({ root: llmRoot, env: {}, backend: 'gemini', model: 'qwen2.5:7b' });
+  eq('保存は冪等（ブロックは 1 つ）', (fs.readFileSync(envFile, 'utf8').match(/>>> 運用コンソール/g) || []).length, 1);
+
+  const lockedSave = saveLlmSettings({
+    root: llmRoot,
+    env: { LLM_BACKEND: 'gemini' },
+    backend: 'ollama',
+    model: 'qwen2.5:7b',
+  });
+  eq('環境変数が勝っているときは note で知らせる', lockedSave.note, 'env_backend');
+  check('ファイルには書けている', /^LLM_BACKEND=ollama$/m.test(fs.readFileSync(envFile, 'utf8')));
+
+  const bad = saveLlmSettings({ root: llmRoot, env: {}, backend: 'openai' });
+  check('知らない宛先は書かない', !bad.ok && bad.error === 'unknown_backend', JSON.stringify(bad));
+
+  const before = ['A=1', LLM_BLOCK_START, 'LLM_BACKEND=gemini', 'OLLAMA_MODEL=a', LLM_BLOCK_END, 'B=2', ''].join('\n');
+  const after = applyLlmBlock(before, { backend: 'ollama', model: 'qwen2.5:7b' });
+  check(
+    '目印の外は 1 文字も変えない',
+    after.startsWith(`A=1\n${LLM_BLOCK_START}`) && after.endsWith(`${LLM_BLOCK_END}\nB=2\n`),
+    after
+  );
+  eq('もう一度かけても同じ', applyLlmBlock(after, { backend: 'ollama', model: 'qwen2.5:7b' }), after);
+  fs.rmSync(llmRoot, { recursive: true, force: true });
+}
+{
+  // 改行コードは元のファイルに合わせる（Windows の .env を LF に変えない）・無ければ作る
+  const crlfRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kikimimi-admin-llm-crlf-'));
+  fs.writeFileSync(path.join(crlfRoot, '.env'), 'INTERNAL_TOKEN=t\r\n', 'utf8');
+  saveLlmSettings({ root: crlfRoot, env: {}, backend: 'ollama', model: 'qwen2.5:7b' });
+  const text = fs.readFileSync(path.join(crlfRoot, '.env'), 'utf8');
+  check('CRLF の .env は CRLF のまま', text.includes('\r\n') && !/[^\r]\n/.test(text), JSON.stringify(text));
+  check('既存の行も残る', text.includes('INTERNAL_TOKEN=t'), JSON.stringify(text));
+  fs.rmSync(crlfRoot, { recursive: true, force: true });
+
+  const noneRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kikimimi-admin-llm-new-'));
+  const created = saveLlmSettings({ root: noneRoot, env: {}, backend: 'ollama', model: 'qwen2.5:7b' });
+  eq('.env が無くても保存できる', created.ok, true);
+  check('.env を作る', fs.existsSync(path.join(noneRoot, '.env')));
+  eq('作った .env を読み直せる', readLlmSettings({ root: noneRoot, env: {} }).backend, 'ollama');
+  fs.rmSync(noneRoot, { recursive: true, force: true });
+}
+
+{
+  // Ollama の疎通（fetch を差し替えて、届く／届かないを固定する）
+  const llmRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kikimimi-admin-llm-tags-'));
+  const tags = await readLlmStatus({
+    root: llmRoot,
+    env: {},
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        models: [
+          { name: 'qwen2.5-coder:7b', size: 4000, details: { parameter_size: '7B' } },
+          { name: 'qwen2.5:7b', size: 4700, details: { parameter_size: '7B' } },
+          { name: '' },
+        ],
+      }),
+    }),
+  });
+  eq('Ollama に届いたことを返す', tags.ollama.reachable, true);
+  eq('モデルは名前順・空は落とす', tags.ollama.models.map((m) => m.name).join(','), 'qwen2.5-coder:7b,qwen2.5:7b');
+  eq('取れているかどうかも返す', tags.ollama.modelPresent, true);
+  eq('パラメータ数は画面の候補に使う', tags.ollama.models[0].parameterSize, '7B');
+
+  const missing = await readLlmStatus({
+    root: llmRoot,
+    env: { OLLAMA_MODEL: 'gemma3:12b' },
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ models: [{ name: 'qwen2.5:7b' }] }) }),
+  });
+  eq('未取得のモデルは modelPresent=false', missing.ollama.modelPresent, false);
+  eq('環境変数のモデルが優先（locked）', missing.ollamaModelLocked, true);
+
+  const unreachable = await readLlmStatus({
+    root: llmRoot,
+    env: {},
+    fetchImpl: async () => {
+      throw Object.assign(new Error('connect ECONNREFUSED'), { name: 'TypeError' });
+    },
+  });
+  eq('届かなければ reachable=false（500 にしない）', unreachable.ollama.reachable, false);
+  eq('理由は unreachable', unreachable.ollama.detail, 'unreachable');
+
+  const http500 = await readLlmStatus({
+    root: llmRoot,
+    env: {},
+    fetchImpl: async () => ({ ok: false, status: 500, json: async () => ({}) }),
+  });
+  eq('Ollama が 500 を返したら理由に残す', http500.ollama.detail, 'http_500');
+  fs.rmSync(llmRoot, { recursive: true, force: true });
+}
+
+{
+  // 画面（/local/llm）からの読み書き。.env はテスト用の一時ディレクトリだけ
+  const routeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kikimimi-admin-llm-route-'));
+  fs.writeFileSync(path.join(routeRoot, '.env'), 'INTERNAL_TOKEN=t\n', 'utf8');
+  const llmServer = await startAdminServer({
+    root: routeRoot,
+    port: 0,
+    token: 'server-token',
+    upstream: 'http://127.0.0.1:9',
+    llmEnv: {},
+    llmFetch: async () => ({ ok: true, status: 200, json: async () => ({ models: [{ name: 'qwen2.5:7b' }] }) }),
+    log: () => {},
+  });
+  const callLlm = (method, body) =>
+    new Promise((resolve, reject) => {
+      const payload = body === undefined ? null : typeof body === 'string' ? body : JSON.stringify(body);
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: llmServer.port,
+          method,
+          path: '/local/llm',
+          headers: payload === null ? {} : { 'content-type': 'application/json' },
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (chunk) => chunks.push(chunk));
+          res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+        }
+      );
+      req.on('error', reject);
+      if (payload !== null) req.write(payload);
+      req.end();
+    });
+
+  const initial = await callLlm('GET');
+  eq('GET /local/llm は 200', initial.status, 200);
+  {
+    const parsed = JSON.parse(initial.body);
+    eq('既定は Gemini', parsed.backend, 'gemini');
+    eq('既定のモデルを返す', parsed.ollamaModel, LLM_OLLAMA_DEFAULT_MODEL);
+    eq('モデル一覧も返す（画面の候補）', parsed.ollama.models[0].name, 'qwen2.5:7b');
+    check('保存先を画面に出す', parsed.envFile === '.env', initial.body);
+  }
+
+  const saved = await callLlm('POST', { backend: 'ollama', model: 'qwen2.5:7b' });
+  eq('POST /local/llm は 200', saved.status, 200);
+  {
+    const parsed = JSON.parse(saved.body);
+    eq('保存した宛先を返す', parsed.backend, 'ollama');
+    eq('保存したことを返す', parsed.saved, true);
+  }
+  const written = fs.readFileSync(path.join(routeRoot, '.env'), 'utf8');
+  check('.env に宛先を書く', /^LLM_BACKEND=ollama$/m.test(written), written);
+  check('.env の他の行は残す', written.includes('INTERNAL_TOKEN=t'), written);
+  eq('読み直しても Ollama', JSON.parse((await callLlm('GET')).body).backend, 'ollama');
+
+  eq('知らない宛先は 400', (await callLlm('POST', { backend: 'openai' })).status, 400);
+  check('理由は unknown_backend', (await callLlm('POST', { backend: 'openai' })).body.includes('unknown_backend'));
+  eq('モデル名が変なら 400', (await callLlm('POST', { backend: 'ollama', model: 'a b' })).status, 400);
+  eq('壊れた JSON は 400', (await callLlm('POST', '{')).status, 400);
+  check('壊れた JSON の理由', (await callLlm('POST', '{')).body.includes('invalid_json'));
+  eq('PUT は受けない', (await callLlm('PUT')).status, 405);
+  check(
+    '宛先は書き換わっていない',
+    /^LLM_BACKEND=ollama$/m.test(fs.readFileSync(path.join(routeRoot, '.env'), 'utf8'))
+  );
+  await llmServer.close();
+  fs.rmSync(routeRoot, { recursive: true, force: true });
 }
 
 /* --- 5. 後片付け --- */
