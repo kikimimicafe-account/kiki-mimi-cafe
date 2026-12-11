@@ -46,6 +46,13 @@ import generate  # noqa: E402
 def main() -> int:
     failed = 0
 
+    # `.env` に `LLM_BACKEND=ollama` が残っていると、下の `generate_raw_meta` の
+    # テストが `generate.call_gemini` の差し替えをすり抜けて**実際の Ollama** へ
+    # 出る（モデルが無い機械ではここで落ちる）。ここで試すのは Gemini の経路だけ
+    # なので、宛先の環境変数は外す（Ollama の契約は下で明示的に設定して試す）。
+    for key in ("LLM_BACKEND", "OLLAMA_MODEL", "OLLAMA_URL"):
+        os.environ.pop(key, None)
+
     def check(label: str, actual, expected) -> None:
         nonlocal failed
         if actual != expected:
