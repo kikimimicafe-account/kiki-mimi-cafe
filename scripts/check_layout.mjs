@@ -308,27 +308,43 @@ if (/\bflex-col\b/.test(footerTag) && /\bitems-center\b/.test(footerTag)) {
   ng('再生画面フッターの配置', '再生画面の <footer> は flex flex-col items-center にする');
 }
 
-/* --- フッターは運営ロゴだけ（2026-12。再生ボタンの近くの誤タップで別ページへ飛ばさない） ---
- * ご案内リンクは DOM に残す（外部・検索からは辿れる）が、表示はしない。
+/* --- 再生画面のフッターは運営ロゴだけ（2026-12。再生ボタンの近くの誤タップで別ページへ飛ばさない）
+ * 入店前画面のフッターは表記・リンクとも残す（利用規約・プライバシーポリシー等の入口）。
+ * ご案内リンクは DOM に残す（外部・検索からは辿れる）が、再生画面では表示しない。
  * `[hidden]` は Tailwind の flex に負けるため、インラインの `display: none` で消している。 */
-const guideNavs = [...html.matchAll(/<nav aria-label="ご案内"[^>]*>/g)].map((matched) => matched[0]);
-const shownNavs = guideNavs.filter((tag) => !/style="display:\s*none"/.test(tag));
-if (guideNavs.length >= 2 && shownNavs.length === 0) {
-  ok('ご案内リンクは非表示（入店前・再生中の両方）');
+const entranceFooter = seatedStart >= 0 ? html.slice(0, seatedStart) : html;
+
+const seatedGuideNav = seatedFooter.match(/<nav aria-label="ご案内"[^>]*>/)?.[0] || '';
+if (/style="display:\s*none"/.test(seatedGuideNav)) {
+  ok('再生画面のご案内リンクは非表示');
+} else {
+  ng('再生画面のご案内リンク', 'id="seated-footer-nav" の <nav aria-label="ご案内"> に style="display: none" を書く');
+}
+
+const entranceGuideNavs = [...entranceFooter.matchAll(/<nav aria-label="ご案内"[^>]*>/g)].map((matched) => matched[0]);
+const hiddenEntranceNavs = entranceGuideNavs.filter((tag) => /style="display:\s*none"/.test(tag));
+if (entranceGuideNavs.length >= 1 && hiddenEntranceNavs.length === 0) {
+  ok('入店前のご案内リンクは表示する（利用規約・プライバシーポリシー等の入口）');
 } else {
   ng(
-    'フッターのご案内リンク',
-    `<nav aria-label="ご案内"> に style="display: none" を書く（表示中のまま: ${shownNavs.length}）`
+    '入店前のご案内リンク',
+    `入店前の <nav aria-label="ご案内"> は非表示にしない（nav: ${entranceGuideNavs.length} / 非表示: ${hiddenEntranceNavs.length}）`
   );
 }
 
-// ロゴは残すが、リンクにはしない（誤タップで別タブへ飛ばないように）
-const playerLogos = [...html.matchAll(/<img[^>]*lifewarelab-logo\.svg[^>]*>/g)];
-const linkedLogos = [...html.matchAll(/<a[^>]*>\s*<img[^>]*lifewarelab-logo\.svg/g)];
-if (playerLogos.length >= 2 && linkedLogos.length === 0) {
-  ok('運営ロゴは画像だけ（lifewarelab.com へのリンクにしない）');
+// 運営ロゴ: 再生画面は画像だけ（誤タップで別タブへ飛ばない）、入店前はリンクを残す
+const seatedLogoLinked = /<a[^>]*>\s*<img[^>]*lifewarelab-logo\.svg/.test(seatedFooter);
+if (/lifewarelab-logo\.svg/.test(seatedFooter) && !seatedLogoLinked) {
+  ok('再生画面の運営ロゴは画像だけ（lifewarelab.com へのリンクにしない）');
 } else {
-  ng('運営ロゴのリンク', `プレイヤーのロゴを <a> で囲まない（img: ${playerLogos.length} / リンク: ${linkedLogos.length}）`);
+  ng('再生画面の運営ロゴ', `再生画面のロゴを <a> で囲まない（リンク: ${seatedLogoLinked ? 1 : 0}）`);
+}
+
+const entranceLogoLinked = /<a[^>]*href="https:\/\/lifewarelab\.com\/"[^>]*>\s*<img[^>]*lifewarelab-logo\.svg/.test(entranceFooter);
+if (entranceLogoLinked) {
+  ok('入店前の運営ロゴは lifewarelab.com へのリンク');
+} else {
+  ng('入店前の運営ロゴ', '入店前フッターのロゴは <a href="https://lifewarelab.com/"> で囲む（2026-12 の非リンク化は再生画面だけ）');
 }
 
 if (failed) {

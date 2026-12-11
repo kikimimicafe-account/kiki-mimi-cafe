@@ -1911,7 +1911,7 @@ npm run check:deploy           # 配信後の確認（--token "$INTERNAL_TOKEN" 
   お客さんの音量・字幕の設定を汚しません。
 - 収録向けの `space=1` は「入店を自動で押さない・スペースキーで席へ着く」（旧 `autoseat=1`）。
   `members=all|1〜4|random` は隣のテーブルの人数、`dur` + `exit=1` は目標時間で退店、
-  `footer=0` はフッターを簡易表示にします（2026-12 以降、ご案内リンクは既定で非表示なので、指定しても見た目はロゴだけのまま変わりません）。
+  `footer=0` は再生画面のフッターを簡易表示にします（2026-12 以降、再生画面のご案内リンクは既定で非表示なので、指定しても見た目はロゴだけのまま変わりません。入店前画面のフッターは表記・リンクともそのまま出ます）。
 
 ### デバッグの台本（シナリオ）に差し替える（本番とは別系統）
 
@@ -1996,7 +1996,7 @@ DEBUG_SITE_BASE_URL=http://127.0.0.1:8788 python scripts/debug_track.py scenario
   - 画面表記: `VOICEVOX:青山龍星 / 雀松朱司 / 玄野武宏 / 白上虎太郎 / 九州そら / もち子さん / 春日部つむぎ / 雨晴はう`
 - 効果音: [Pixabay](https://pixabay.com/)（詳細は `public/sounds/CREDITS.md`）
 - ホスティング: Cloudflare Pages / D1 / R2, GitHub Actions, Google Gemini API
-- 運営: [LifeWareLab](https://lifewarelab.com/)（プレイヤーのフッターはロゴ `public/img/lifewarelab-logo.svg` のみで、2026-12 にリンクを外した。ご案内 4 ページのロゴは `lifewarelab.com` へのリンク。URL のテキスト表記は置かない）
+- 運営: [LifeWareLab](https://lifewarelab.com/)（プレイヤーのフッターはロゴ `public/img/lifewarelab-logo.svg`。**入店前画面のロゴは `lifewarelab.com` へのリンク**、再生画面のロゴは 2026-12 にリンクを外して画像だけ。ご案内 4 ページのロゴもリンク。URL のテキスト表記は置かない）
 
 ## ご案内ページ
 
