@@ -20,6 +20,7 @@
     "check:sfxmap": "node scripts/check_sfx_map.mjs",
     "check:schedule": "node scripts/check_schedule.mjs",
     "check:media": "node scripts/check_media_headers.mjs",
+    "check:pwa": "node scripts/check_pwa.mjs",
     "check:layout": "node scripts/check_layout.mjs",
     "check:mute": "node scripts/check_mute.mjs",
     "check:notice": "node scripts/check_notice.mjs",

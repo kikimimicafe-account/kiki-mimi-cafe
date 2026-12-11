@@ -41,6 +41,7 @@ kikimimi/
 │   ├── check_clock.mjs           # 画面の時計が JST 固定か（端末 TZ 非依存か）を検証＝npm run check:clock
 │   ├── check_layout.mjs          # 字幕と「隣のテーブル」の位置・点灯の CSS＝npm run check:layout
 │   ├── check_media_headers.mjs   # /api/media のヘッダ契約（音声に 304 を返さない）＝npm run check:media
+│   ├── check_pwa.mjs             # PWA（manifest・アイコンの実在・SW の登録とキャッシュ範囲・_headers）＝npm run check:pwa
 │   ├── check_mute.mjs            # ミュート／解除（音量だけ 0・再生は止めない・消音中の見せ方）＝npm run check:mute
 │   ├── check_notice.mjs          # 準備中・停止中の告知（次に開く時刻・カウントダウン）＝npm run check:notice
 │   ├── check_scenario_quality.py # 読み辞書・季節語・sceneNote 類似度のセルフテスト＝npm run check:quality
@@ -1081,6 +1082,7 @@ Chrome は `net::ERR_HTTP2_PROTOCOL_ERROR` で再生を止めます（2026-12 �
 
 ```bash
 npm run check:media          # 配信ヘッダの契約（音声に 304 を返さない）＝CI でも実行
+npm run check:pwa            # PWA（manifest・登録・SW のキャッシュ範囲と _headers）＝CI でも実行
 npm run check:audio          # メディアエラーからの復旧（位置復元・リトライ上限）
 npm run check:layout         # 字幕と「隣のテーブル」の位置・点灯の CSS（発話中だけ明滅）
 npm run check:mute           # ミュート／解除（音量だけ 0・再生は止めない）
@@ -2036,7 +2038,7 @@ npm run icons:build   # = node scripts/build_icons.mjs（sharp を使用）
   <link rel="manifest" href="/site.webmanifest">
   <meta name="theme-color" content="#18120D">
   ```
-- キャッシュは `public/_headers` で指定（`/favicon.ico`・`/apple-touch-icon.png`・`/img/*` は 24 時間、`/site.webmanifest` は 1 時間＋`application/manifest+json`、`/js/*` は 24 時間＝URL に内容ハッシュが付く前提。**`/sw.js` だけは `no-cache`**）
+- キャッシュは `public/_headers` で指定（`/favicon.ico`・`/apple-touch-icon.png`・`/img/*` は 24 時間、`/site.webmanifest` は 1 時間＋`application/manifest+json`、`/js/*` は 24 時間＝URL に内容ハッシュが付く前提。**`/sw.js` だけは `no-store`**＝`no-cache` だとゾーンの Browser Cache TTL が `max-age=14400` に書き換える）
 - JS は参照 URL に内容ハッシュ（`?v=…`）を付ける（`npm run assets:stamp` / `gen_pages.py` / デプロイ時に自動更新）。理由は「画面の JS のキャッシュ（`?v=` を付ける理由）」を参照
 - アイコンを差し替えるときは元ファイルを置き換えて `npm run icons:build` → `git status` で `public/` の生成物を確認 → コミット（生成物もリポジトリに含めます）
 
@@ -2047,9 +2049,9 @@ npm run icons:build   # = node scripts/build_icons.mjs（sharp を使用）
 
 - `public/site.webmanifest`: `display: standalone`（ブラウザの UI を出さない）・`id`/`start_url`/`scope` は `/`・`lang: ja`・テーマ色 `#18120D`・アイコンは 192/512（`any`）と 512（`maskable`）。
 - `public/sw.js`: インストール要件を満たすために置いています。**キャッシュするのは `/js/` と `/img/` だけ**で、HTML・`/api/*`・`/internal/*`・音声は**素通し**にします。24/7 の配信で古い台本や古い告知を出さないための線引きなので、ここを広げないでください（`npm run check:pwa` が検査）。
-- `public/_headers` の `/sw.js` は `Cache-Control: no-cache`。`CACHE` の版（`kikimimi-static-v1`）を上げれば古いキャッシュは `activate` で消えます。
-- 登録は `public/js/app.js` の末尾（`load` 後・失敗は無視）。登録できなくても再生には影響しません。
-- セルフテストは `npm run check:pwa`（manifest の必須項目・アイコンの実在・SW の登録と構文・キャッシュ対象の限定・`_headers`。CI でも実行）。
+- `public/_headers` の `/sw.js` は `Cache-Control: no-store`。`CACHE` の版（`kikimimi-static-v1`）を上げれば古いキャッシュは `activate` で消えます。**`no-cache` では足りません**（Cloudflare ゾーンの Browser Cache TTL＝4 時間が「下限」として働き、カスタムドメインでは `max-age=14400` に書き換えられる。`*.pages.dev` は no-cache のまま。2026-12 実測）。
+- 登録は `public/js/app.js` の末尾（`load` 後・`register('/sw.js', { updateViaCache: 'none' })`・失敗は無視）。`updateViaCache: 'none'` は SW 本体の取得にブラウザの HTTP キャッシュを使わない指定で、上の TTL 上書きへの保険です。登録できなくても再生には影響しません。
+- セルフテストは `npm run check:pwa`（manifest の必須項目・アイコンの実在（PNG の実サイズまで）・SW の登録と構文・キャッシュ対象の限定・`_headers`。加えて `vm` で SW を動かし、install の事前キャッシュ／activate の旧版削除／fetch の素通しを確かめる。CI でも実行）。
 
 ## アクセス解析（Google タグマネージャ / Google Analytics 4）
 

@@ -195,7 +195,54 @@ async function verifyStampedScripts(label, body) {
 await verifyStampedScripts('/', top?.body ?? '');
 // 画面（tools/admin）は配信しないので、照合するのはプレイヤーの HTML だけ
 
-/* --- 8. トークンがあれば API まで通しで見る（読み取りのみ） --- */
+/* --- 8. PWA（ホーム画面に追加）の配信契約 --- */
+// `/sw.js` は `Cache-Control: no-cache` でないと、更新した SW が最大 4 時間
+// ブラウザに残って `CACHE` の版上げが効かない（public/_headers）。
+const swRes = await get('/sw.js');
+const swLocal = contentHash(fs.readFileSync(path.join(PUBLIC, 'sw.js')));
+check('/sw.js が配信されている', swRes.status === 200, `status=${swRes.status}`);
+check(
+  '/sw.js の中身が手元と同じ',
+  swRes.status === 200 && contentHash(swRes.body) === swLocal,
+  `配信=${contentHash(swRes.body)} / 手元=${swLocal}`
+);
+const swCache = (swRes.headers.get('cache-control') || '').toLowerCase();
+// `public/_headers` は `/sw.js` を no-store にしているが、Cloudflare ゾーンの
+// Browser Cache TTL（4 時間）がカスタムドメインでは `max-age=14400` に書き換える
+// （`*.pages.dev` では no-store のまま。2026-12 実測）。ゾーン設定はこの
+// リポジトリからは変えられないので、上書きされている場合は注意として出す。
+// SW 本体は `app.js` の `updateViaCache: 'none'` で毎回取りに行くため実害はない。
+const swMaxAge = Number((/max-age=(\d+)/.exec(swCache) || [])[1] || 0);
+if (swCache.includes('no-store') || swCache.includes('no-cache')) {
+  check('/sw.js はキャッシュされない（no-store / no-cache）', true, swCache);
+} else if (swMaxAge > 0 && swMaxAge <= 14400) {
+  warn(`/sw.js が max-age=${swMaxAge}（ゾーンの Browser Cache TTL による上書き）`);
+} else {
+  check('/sw.js が 1 日キャッシュされていない', false, swCache || '(ヘッダなし)');
+}
+
+const manifestRes = await get('/site.webmanifest');
+check('/site.webmanifest が配信されている', manifestRes.status === 200, `status=${manifestRes.status}`);
+check(
+  '/site.webmanifest の Content-Type は application/manifest+json',
+  (manifestRes.headers.get('content-type') || '').includes('application/manifest+json'),
+  manifestRes.headers.get('content-type') || ''
+);
+let liveManifest = null;
+try {
+  liveManifest = JSON.parse(manifestRes.body);
+} catch {
+  liveManifest = null;
+}
+check('配信中の manifest が JSON として読める', !!liveManifest);
+check('配信中の manifest の id は /', liveManifest?.id === '/', String(liveManifest?.id));
+check(
+  '配信中の manifest が standalone',
+  liveManifest?.display === 'standalone',
+  String(liveManifest?.display)
+);
+
+/* --- 9. トークンがあれば API まで通しで見る（読み取りのみ） --- */
 if (TOKEN) {
   const state = await get('/internal/admin', { authorization: `Bearer ${TOKEN}` });
   let json = null;
@@ -223,7 +270,7 @@ if (TOKEN) {
   warn('INTERNAL_TOKEN 未設定のため API の通し確認はスキップ（--token で指定可）');
 }
 
-/* --- 9. 次にデプロイできるか（トークン権限の事前確認） --- */
+/* --- 10. 次にデプロイできるか（トークン権限の事前確認） --- */
 const cfToken = process.env.CLOUDFLARE_API_TOKEN || '';
 const cfAccount = process.env.CLOUDFLARE_ACCOUNT_ID || '';
 if (cfToken && cfAccount) {

@@ -37,6 +37,16 @@
   Content-Type: application/manifest+json
   Cache-Control: public, max-age=3600
 
+# Service Worker 本体はキャッシュさせない。指定が無いと Pages 既定の
+# `max-age=14400, must-revalidate` が付き、更新した SW が最大 4 時間届かない
+# （古い版が居座る）。`CACHE` を上げても、新しい sw.js 自体が読まれないと
+# 入れ替わらないので、ここだけは no-store にする。
+# `no-cache` だけだと、ゾーンの Browser Cache TTL（4 時間）が「下限」として
+# 働き、カスタムドメインでは `max-age=14400` に書き換えられる（2026-12 実測。
+# `*.pages.dev` では no-cache のまま）。`no-store` は書き換えの対象にならない。
+/sw.js
+  Cache-Control: no-store
+
 # 運用コンソール（/admin）は公開しない。
 # 画面は tools/admin/ に置き、本番の /admin は functions/_middleware.ts が 404 にする。
 # ここに /admin のブロックを足さないこと（配らないファイルのヘッダは意味がなく、

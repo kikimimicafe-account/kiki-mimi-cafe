@@ -44,6 +44,9 @@ jobs:
       - name: メディア配信ヘッダ（音声に 304 を返さない）のセルフテスト
         run: node scripts/check_media_headers.mjs
 
+      - name: PWA（manifest・登録・SW のキャッシュ範囲）のセルフテスト
+        run: node scripts/check_pwa.mjs
+
       - name: 会話音声の復旧（メディアエラーからの立て直し）のセルフテスト
         run: node scripts/check_audio_recovery.mjs
 

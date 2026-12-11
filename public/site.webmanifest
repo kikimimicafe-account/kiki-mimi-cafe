@@ -4,9 +4,11 @@
   "description": "隣の席の会話が聞こえる、24時間営業のカフェ。会話劇をBGM代わりに流せるWebプレイヤー。",
   "lang": "ja",
   "dir": "ltr",
+  "id": "/",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
   "background_color": "#18120D",
   "theme_color": "#18120D",
   "icons": [

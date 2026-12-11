@@ -2476,9 +2476,15 @@
   // Service Worker は `/js/` と `/img/` のキャッシュだけを担当する（public/sw.js）。
   // 台本・音声・告知はキャッシュしないので、古い枠が流れることはない。
   // 登録できなくても再生には影響しないため、失敗は握りつぶす。
+  //
+  // `updateViaCache: 'none'` は「SW 本体の取得にブラウザの HTTP キャッシュを使わない」
+  // 指定。`public/_headers` の `/sw.js` は no-store にしてあるが、Cloudflare ゾーンの
+  // Browser Cache TTL（4 時間）がカスタムドメインで `max-age=14400` に書き換える
+  // （2026-12 実測。`*.pages.dev` では no-store のまま）。ヘッダだけに頼らず、
+  // ブラウザ側でも毎回ネットワークへ取りに行かせて、古い SW が居座らないようにする。
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('/sw.js').catch(() => {});
+      navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {});
     });
   }
 })();
