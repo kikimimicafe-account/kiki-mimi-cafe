@@ -52,7 +52,7 @@ JS_CACHE_REQUIRED = "max-age="
 # audio-engine.js が持つ音源バージョンの行（この 8 桁だけを書き換える）
 SOUND_VERSION_RE = re.compile(r"(const SOUND_VERSION = ')[0-9a-f]{8}(';)")
 SOUND_VERSION_PLACEHOLDER = "00000000"
-SOUND_SUFFIXES = {".mp3", ".ogg", ".wav"}
+SOUND_SUFFIXES = {".mp3", ".ogg", ".wav", ".m4a", ".aac"}
 
 
 def normalize_newlines(data: bytes) -> bytes:

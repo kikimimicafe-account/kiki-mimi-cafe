@@ -9,6 +9,9 @@ se/ の Pixabay 素材を public/sounds/ 配信用に正規化する。
   * ループ素材（loop）: 指定区間だけを切り出し、1.5 秒フェード付きで
     44.1kHz mono 64kbps MP3 にする。
   * 再エンコードのみ（reexport）: 既存の配信ファイルを軽いビットレートへ落とす。
+  * AAC で包み直すだけ（reexport_aac）: 音量・長さはそのまま、コンテナだけ
+    `.m4a`（AAC-LC）にする。出力の拡張子で書式を決めるので、MP3 の行と同じ
+    扱いで `.m4a` を指定できる。
   * 入店SE（entrance）: 先頭の無音を残したまま（入店シーケンスのタイミングを
     変えない）、`PRE_FILTERS` の音色補正だけを通して 96kbps MP3 にする。
 
@@ -104,12 +107,18 @@ TRACKS = [
     ("cup_put_2", "Cup and Saucer 2.mp3", "cup-put-2.mp3", "oneshot", None, 0.0, -20.0),
     ("cup_put_table_2", "cup_put_table2.mp3", "cup-put-table-2.mp3", "oneshot", None, 0.0, -20.0),
     ("mug_put", "mug hit.mp3", "mug-put.mp3", "oneshot", None, 0.0, -20.0),
-    # 環境音（既定は chatter-ambience ＝ 他の客の話し声。`audio-engine.js` の
-    # DEFAULT_AMBIENCE_FILE）。話し声が前に出るので、ループは -28 LUFS に揃える。
+    # 環境音。既定は下の `cafe_ambience`（店内のざわめき）。話し声が前に出るので、
+    # ループは -28 LUFS に揃える（既定に戻すときは `AMBIENCE_GAIN` も見直す）。
     ("chatter_ambience", "voices in cafe.mp3", "chatter-ambience.mp3", "loop", 56.0, 0.0, -28.0),
-    # 代替（system_configs.ambience_key = rain-ambience.mp3 / cafe-ambience.mp3）。
+    # 雨音（`system_configs.ambience_key = rain-ambience.mp3` で切り替える代替）。
     ("rain_ambience", "dragon-studio-relaxing-rain-444802.mp3", "rain-ambience.mp3", "loop", 60.0, 60.0, -30.0),
-    ("cafe_ambience", "environmenat-cafe.mp3", "cafe-ambience.mp3", "reexport", 60.7, 0.0, None),
+    # 店内のざわめき（既定）。2026-12 に「ループの継ぎ目でプツッと鳴る」との指摘があり、
+    # 素材の末尾が振幅 3000 のまま切れている（＝毎分の継ぎ目で不連続）ことを実測した。
+    # 原本を AAC にして**先頭 30ms／末尾 40ms をフェード**したものが `se/` に置かれた
+    # ので、そこから配信用の `.m4a`（AAC-LC 96kbps mono）を作る。フェードは素材側に
+    # 入っているので、書き出しでは音量も長さも変えない（再エンコードで継ぎ目が
+    # 崩れていないことは実測で確認: 段差 2/32768・-27.7 LUFS＝`AMBIENCE_GAIN` は 1.0）。
+    ("cafe_ambience", "environmenat-cafe.AAC", "cafe-ambience.m4a", "reexport_aac", 60.7, 0.0, None),
 ]
 
 # 音色補正（ラウドネス測定より前に通す。`entrance` のみ）。
@@ -154,7 +163,13 @@ PRE_FILTERS = {
     "register_open": "afade=t=out:st=1.25:d=0.20",
 }
 
-BITRATE = {"oneshot": "96k", "loop": "64k", "reexport": "64k", "entrance": "96k"}
+BITRATE = {"oneshot": "96k", "loop": "64k", "reexport": "64k", "reexport_aac": "96k", "entrance": "96k"}
+
+# 出力の拡張子がこれなら AAC（MP4 コンテナ）で書き出す。`.m4a` は Chrome / Safari /
+# Firefox のどれでも `<audio>` で鳴り、長さも素材どおり（60.697 秒）になる。
+# 生の ADTS（`.aac`）は再生できても 61.08 秒扱いになり（プリロール／パディング込み）、
+# ループのたびに約 0.39 秒の余分が入るため、必ずコンテナに入れる。
+AAC_SUFFIXES = {".m4a", ".mp4"}
 
 TRIM_HEAD = "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.02"
 # MP3 エンコード後のピーク超過（0.5〜1dB 程度）を見込んだマージン
@@ -244,7 +259,7 @@ def build_filters(mode: str, gain_db: float, seconds: float | None, pre: str = "
             f"volume={gain_db:.2f}dB",
             "aresample=44100",
         ]
-    else:  # reexport（音量はそのまま）
+    else:  # reexport / reexport_aac（音量はそのまま）
         chain = ["aresample=44100"]
     if pre:
         chain.insert(0, pre)
@@ -296,7 +311,7 @@ def main() -> int:
 
         gain_db = 0.0
         pre = PRE_FILTERS.get(key, "")
-        if mode != "reexport":
+        if mode not in ("reexport", "reexport_aac"):
             lufs, tp = measure(src, start, seconds, trim=(mode == "oneshot"), pre=pre)
             if not math.isfinite(lufs) or not math.isfinite(tp):
                 # 0.3〜0.5 秒の「置く・当たる」系は loudnorm が測れない（ゲートで落ちる）。
@@ -322,13 +337,18 @@ def main() -> int:
             cmd += ["-ss", f"{start:.2f}"]
         if seconds:
             cmd += ["-t", f"{seconds:.2f}"]
+        # 出力の拡張子で書式を決める（`.m4a` は AAC-LC。MP4 コンテナなので
+        # 長さが素材どおりになり、ループの継ぎ目に余分な無音が入らない）。
+        if dst.suffix.lower() in AAC_SUFFIXES:
+            codec = ["-c:a", "aac", "-b:a", BITRATE[mode], "-movflags", "+faststart"]
+        else:
+            codec = ["-c:a", "libmp3lame", "-b:a", BITRATE[mode]]
         cmd += [
             "-i", str(src),
             "-af", build_filters(mode, gain_db, seconds, pre),
             "-ac", "1",
             "-ar", "44100",
-            "-c:a", "libmp3lame",
-            "-b:a", BITRATE[mode],
+            *codec,
             "-map_metadata", "-1",
             str(dst),
         ]

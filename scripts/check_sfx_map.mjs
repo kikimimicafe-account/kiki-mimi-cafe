@@ -5,7 +5,7 @@
  * 「字幕は出るのに音が鳴らない」は、キー・ファイル・プロンプトの対応が
  * どこか 1 か所ずれたときに起きる。ここでは 4 つの層を突き合わせる。
  *
- *   1. 音源        public/sounds/*.mp3
+ *   1. 音源        public/sounds/*.mp3（環境音だけは AAC の .m4a も可）
  *   2. 再生        public/js/audio-engine.js（SFX_FILES / SFX_GAIN / SFX_SEQUENCES / SFX_ALIASES）
  *   3. 生成契約    functions/_lib/sfx.ts の SFX_KEYS（= metaContract.soundKeys）
  *   4. シナリオ    scripts/generate.py / scripts/validate_meta.py の
@@ -75,8 +75,10 @@ const aliases = [...aliasBlock.matchAll(/([A-Za-z0-9_]+)\s*:\s*'([^']+)'/g)].map
 // 2. 音源ファイル
 // ---------------------------------------------------------
 const soundDir = new URL('public/sounds/', ROOT);
-const soundFiles = fs.readdirSync(soundDir).filter((name) => name.endsWith('.mp3'));
-const AMBIENCE_FILES = ['cafe-ambience.mp3', 'rain-ambience.mp3', 'chatter-ambience.mp3'];
+// 環境音は AAC（`.m4a`）を配信する（mp3 のループ継ぎ目のプツッを消したため）。
+const SOUND_EXTENSIONS = ['.mp3', '.m4a'];
+const soundFiles = fs.readdirSync(soundDir).filter((name) => SOUND_EXTENSIONS.some((ext) => name.endsWith(ext)));
+const AMBIENCE_FILES = ['cafe-ambience.m4a', 'rain-ambience.mp3', 'chatter-ambience.mp3'];
 
 for (const { key, file } of pairs) {
   if (!soundFiles.includes(file)) {
@@ -113,7 +115,7 @@ else ok('未参照の音源なし（環境音を除く）');
 // 定数・音源・音量補正・実際の参照（createTrack / setAmbienceSource）を突き合わせる。
 const defaultAmbience = (engine.match(/const DEFAULT_AMBIENCE_FILE\s*=\s*'([^']+)'/) || [])[1];
 if (!defaultAmbience) {
-  ng('DEFAULT_AMBIENCE_FILE を読めない', "audio-engine.js の const DEFAULT_AMBIENCE_FILE = 'chatter-ambience.mp3';");
+  ng('DEFAULT_AMBIENCE_FILE を読めない', "audio-engine.js の const DEFAULT_AMBIENCE_FILE = 'cafe-ambience.m4a';");
 } else {
   const inList = AMBIENCE_FILES.includes(defaultAmbience);
   const hasFile = soundFiles.includes(defaultAmbience);
@@ -131,6 +133,34 @@ if (!defaultAmbience) {
   if (inList && hasFile && hasGain && usesCreateTrack && usesFallback) {
     ok('既定の環境音は定数 1 か所で切り替えられる', defaultAmbience);
   }
+}
+
+// ---------------------------------------------------------
+// 2c. 環境音の読み替え（`AMBIENCE_ALIASES`）と音量補正
+// ---------------------------------------------------------
+// 配信ファイルを mp3 → .m4a のように移すと、`system_configs.ambience_key` に
+// 残っている旧名が 404（＝無音）になる。読み替えが今のファイルを指していること、
+// 一覧の環境音すべてに音量補正があることを突き合わせる。
+const ambienceAliases = [
+  ...(block('AMBIENCE_ALIASES') || '').matchAll(/'([^']+)'\s*:\s*'([^']+)'/g),
+].map((m) => ({ from: m[1], to: m[2] }));
+const ambienceGain = block('AMBIENCE_GAIN') || '';
+const missingAmbienceGain = AMBIENCE_FILES.filter(
+  (file) => !new RegExp(`'${file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'\\s*:`).test(ambienceGain)
+);
+if (missingAmbienceGain.length) ng('環境音に音量補正（AMBIENCE_GAIN）が無い', missingAmbienceGain.join(', '));
+else ok('環境音すべてに音量補正がある', `${AMBIENCE_FILES.length} ファイル`);
+
+const badAliasTarget = ambienceAliases.filter(({ to }) => !soundFiles.includes(to));
+if (badAliasTarget.length) {
+  ng('AMBIENCE_ALIASES の読み替え先の音源が無い', badAliasTarget.map((a) => `${a.from}→${a.to}`).join(', '));
+} else if (ambienceAliases.length) {
+  ok('環境音の旧名は今の配信ファイルへ読み替わる', ambienceAliases.map((a) => `${a.from}→${a.to}`).join(', '));
+}
+
+// 読み替えを使っていること（表だけ足して実際に通していない、を防ぐ）
+if (ambienceAliases.length && !/resolveAmbienceFile\(/.test(engine)) {
+  ng('AMBIENCE_ALIASES が解決に使われていない', 'normalizeAmbienceUrl / setAmbienceSource で resolveAmbienceFile() を通す');
 }
 
 // 旧キーの置き土産（cup-clink.mp3 は 2026-12 に廃止）

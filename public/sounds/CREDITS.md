@@ -43,9 +43,33 @@
 
 | 配信ファイル | 用途 | 元素材（`se/`） | 出典 |
 | --- | --- | --- | --- |
-| `chatter-ambience.mp3` | 他の客の話し声（既定／2026-12 追加） | `voices in cafe.mp3` | [Pixabay](https://pixabay.com/) |
-| `cafe-ambience.mp3` | 店内のざわめき（`ambience_key` で切替） | `environmenat-cafe.mp3` | [Pixabay](https://pixabay.com/) |
+| `cafe-ambience.m4a` | 店内のざわめき（既定。AAC） | `environmenat-cafe.AAC` | [Pixabay](https://pixabay.com/) |
+| `chatter-ambience.mp3` | 他の客の話し声（`ambience_key` で切替／2026-12 追加） | `voices in cafe.mp3` | [Pixabay](https://pixabay.com/) |
 | `rain-ambience.mp3` | 雨の環境音（`/api/current` の `ambienceUrl` で切替） | `dragon-studio-relaxing-rain-444802.mp3` | [Pixabay](https://pixabay.com/) |
+
+### `cafe-ambience` を AAC（`.m4a`）にした理由（2026-12）
+
+`cafe-ambience.mp3` はループの継ぎ目で毎分「プツッ」と鳴っていた。波形を測ると
+**末尾が振幅 3000 のまま切れており**（先頭は無音付近）、ループのたびに不連続が
+入っていた（前後のサンプル差 169/32768）。拡張子を変えただけでは直らないため、
+素材側で前後にフェードを入れた AAC（`se/environmenat-cafe.AAC`）を作り、そこから
+配信用の `.m4a` を書き出す（`scripts/normalize_sfx.py` の `reexport_aac`）。
+
+| 項目 | 旧 `cafe-ambience.mp3` | 新 `cafe-ambience.m4a` |
+| --- | --- | --- |
+| コーデック | MP3 64kbps mono | AAC-LC 96kbps mono（MP4 コンテナ） |
+| 長さ | 60.70 秒 | 60.70 秒 |
+| ラウドネス | -27.5 LUFS / -8.1 dBTP | -27.7 LUFS / -8.1 dBTP |
+| 継ぎ目の段差 | 169/32768（末尾が振幅 3000 で切れる） | 2/32768（前後 30〜40ms のフェード） |
+| サイズ | 486KB | 743KB |
+
+- 生の ADTS（`.aac`）でも再生自体はできるが、ブラウザは長さを **61.08 秒**として
+  扱う（エンコーダのプリロール／パディングを含むため）。ループのたびに約 0.39 秒の
+  余分が入るので、MP4 コンテナ（`.m4a`）で置く（実測: `.m4a` は 60.697 秒＝素材どおり。
+  ヘッドレス Chrome で `loadedmetadata` の duration を比較）。`public/_headers` で
+  `/sounds/*.m4a` に `Content-Type: audio/mp4` を明示している。
+- 音量は変えていないので `audio-engine.js` の `AMBIENCE_GAIN` は 1.0 のまま。
+  旧名（`cafe-ambience.mp3`）は `AMBIENCE_ALIASES` で `.m4a` へ読み替える。
 
 ## 店内SE（`meta/{slot}.json` の `se[].sound`）
 

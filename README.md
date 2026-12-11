@@ -97,11 +97,23 @@ npm run sfx:normalize -- --only cup_put chair_pull
 （例: `cup_put` = `cup-put.mp3` → `cup-put-2.mp3` を順番に鳴らす）。キーは増えないので
 プロンプト・`SFX_KEYS` はそのままで、同じ「置く音」が続いても機械的に聞こえません。
 
-環境音の既定は `chatter-ambience.mp3`（他の客の話し声、`public/js/audio-engine.js` の
+環境音の既定は `cafe-ambience.m4a`（店内のざわめき、`public/js/audio-engine.js` の
 `DEFAULT_AMBIENCE_FILE`）。`system_configs.ambience_key` を入れれば上書きでき
-（例: `rain-ambience.mp3` / `cafe-ambience.mp3`）、空に戻せば既定へ戻ります。
+（例: `rain-ambience.mp3` / `chatter-ambience.mp3`）、空に戻せば既定へ戻ります。
 音量差は `AMBIENCE_GAIN` で補正するので、新しい環境音を足したときは実測 LUFS から
 倍率を決めてください。
+
+既定の環境音だけ **AAC（`.m4a`）** で配信しています。旧 `cafe-ambience.mp3` は
+ループの継ぎ目（毎分）で「プツッ」と鳴っていました。波形を測ると末尾が振幅 3000 の
+まま切れており、継ぎ目のサンプル差が 169/32768 あったためです。素材側で前後に
+フェードを入れた AAC（`se/environmenat-cafe.AAC`）から、`scripts/normalize_sfx.py`
+の `reexport_aac` で `.m4a` を書き出しています（継ぎ目の段差 2/32768・音量は
+-27.7 LUFS で従来と同じ）。生の ADTS `.aac` でも鳴りますが、ブラウザは長さを
+61.08 秒として扱い（プリロール／パディング込み）、ループのたびに約 0.39 秒の余分が
+入るため、MP4 コンテナ（`.m4a`）で置き、`public/_headers` で
+`Content-Type: audio/mp4` を明示します。旧名 `cafe-ambience.mp3` が `ambience_key` に
+残っていても、`AMBIENCE_ALIASES` が今のファイルへ読み替えます（詳細は
+`public/sounds/CREDITS.md`）。
 
 ### 効果音が鳴らないとき
 

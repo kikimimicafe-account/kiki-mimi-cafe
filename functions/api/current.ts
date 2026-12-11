@@ -462,10 +462,13 @@ function resolveMediaBase(env: Env, request: Request): string {
 
 /**
  * 環境音の指定（system_configs.ambience_key）を URL へ解決する。
- * 空なら null（フロントは既定の chatter-ambience を使う）。
+ * 空なら null（フロントは既定の cafe-ambience ＝ 店内のざわめきを使う）。
  *  - `rain-ambience.mp3` のような相対名 → `/sounds/rain-ambience.mp3`（同一オリジン）
  *  - `sounds/rain-ambience.mp3` → 同上
  *  - `/...` または絶対 URL（R2 カスタムドメイン等） → そのまま
+ * 既定の `cafe-ambience` は AAC（`cafe-ambience.m4a`）で配信する。旧名
+ * `cafe-ambience.mp3` が入っていても、フロント（audio-engine.js の
+ * `AMBIENCE_ALIASES`）が今の配信ファイルへ読み替える。
  */
 function resolveAmbienceUrl(value: string | null | undefined): string | null {
   const raw = (value ?? '').trim();

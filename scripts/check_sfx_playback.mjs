@@ -347,26 +347,37 @@ engine.state.ambienceEnabled = true;
   engine.setPaused(false);
 }
 
-// 15. 背景音（Track 2）の既定は chatter-ambience（他の客の話し声／2026-12）
-//     以前は cafe-ambience（店内のざわめき）。`ambience_key` が空のとき＝`null` を
-//     渡したときに必ず既定へ戻ることを、実際の src と音量補正で確かめる
-//     （定数だけ直して参照が残っていると、既定が鳴らないまま気づけない）。
+// 15. 背景音（Track 2）の既定は cafe-ambience（店内のざわめき）
+//     2026-12 に一度 chatter-ambience（他の客の話し声）へ差し替えたが、店内の
+//     ざわめきへ戻した（違和感のため）。配信は AAC の `.m4a`（mp3 のループ継ぎ目で
+//     プツッと鳴っていたのを、素材側のフェードで消したため）。`ambience_key` が
+//     空のとき＝`null` を渡したときに必ず既定へ戻ることを、実際の src と音量補正で
+//     確かめる（定数だけ直して参照が残っていると、既定が鳴らないまま気づけない）。
 //     以降の検証は環境音の src を書き換えるので、先に済ませる。
 {
   const src = engine.ambience.getAttribute('src');
-  check('既定の環境音は chatter-ambience（他の客の話し声）', /chatter-ambience\.mp3(\?v=[0-9a-f]{8})?$/.test(src), src);
+  check('既定の環境音は cafe-ambience（店内のざわめき／AAC）', /cafe-ambience\.m4a(\?v=[0-9a-f]{8})?$/.test(src), src);
   check('既定の環境音はループする', engine.ambience.loop === true);
-  check('既定の環境音の音量補正は 2.7 倍', near(engine.ambienceBoost, 2.7), `boost=${engine.ambienceBoost}`);
+  check('既定の環境音の音量補正は 1.0 倍（基準）', near(engine.ambienceBoost, 1.0), `boost=${engine.ambienceBoost}`);
 
-  engine.setAmbienceSource('cafe-ambience.mp3');
-  check('cafe-ambience へ切り替えると補正は 1.0', near(engine.ambienceBoost, 1.0), `boost=${engine.ambienceBoost}`);
+  engine.setAmbienceSource('chatter-ambience.mp3');
+  check('chatter-ambience へ切り替えると補正は 2.7', near(engine.ambienceBoost, 2.7), `boost=${engine.ambienceBoost}`);
 
   engine.setAmbienceSource(null);
   const back = engine.ambience.getAttribute('src');
   check(
-    'ambience_key が空なら既定（chatter-ambience）へ戻る',
-    /chatter-ambience\.mp3(\?v=[0-9a-f]{8})?$/.test(back) && near(engine.ambienceBoost, 2.7),
+    'ambience_key が空なら既定（cafe-ambience）へ戻る',
+    /cafe-ambience\.m4a(\?v=[0-9a-f]{8})?$/.test(back) && near(engine.ambienceBoost, 1.0),
     `${back} / boost=${engine.ambienceBoost}`
+  );
+
+  // 旧名（`ambience_key = cafe-ambience.mp3`）は今の配信ファイルへ読み替える。
+  engine.setAmbienceSource('cafe-ambience.mp3');
+  check(
+    '旧名 cafe-ambience.mp3 は .m4a へ読み替える',
+    /cafe-ambience\.m4a(\?v=[0-9a-f]{8})?$/.test(engine.ambience.getAttribute('src')) &&
+      near(engine.ambienceBoost, 1.0),
+    `${engine.ambience.getAttribute('src')} / boost=${engine.ambienceBoost}`
   );
 }
 

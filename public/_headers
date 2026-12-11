@@ -19,6 +19,12 @@
 /sounds/*
   Cache-Control: public, max-age=86400
 
+# 環境音は AAC（`.m4a`）。拡張子からの Content-Type 推定に頼らず明示する
+# （`audio/mp4` でないと Safari が `<audio>` で読めないことがある）。
+/sounds/*.m4a
+  Content-Type: audio/mp4
+  Cache-Control: public, max-age=86400
+
 # 画面の挙動を持つ JS も、参照 URL に内容ハッシュ（?v=…）が付くので
 # 長めにキャッシュしてよい（JS が変われば URL も変わる）。
 # なお Cloudflare の Browser Cache TTL（4 時間）が下限になるため、ここで

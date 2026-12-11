@@ -7,8 +7,8 @@
  * 素材（public/sounds/）
  *   door-open.mp3      … 入口のノブを回してドアを開ける音
  *   door-bell.mp3      … 入店ベル（カランコロン）
- *   chatter-ambience.mp3 … 他の客の話し声（ループ／既定）
- *   cafe-ambience.mp3  … 店内のざわめき（ループ／`ambience_key` で切り替え可）
+ *   cafe-ambience.m4a  … 店内のざわめき（ループ／既定。AAC の .m4a）
+ *   chatter-ambience.mp3 … 他の客の話し声（ループ／`ambience_key` で切り替え可）
  *   rain-ambience.mp3  … 雨の環境音（ループ／APIの ambienceUrl で差し替え可）
  *   door-close.mp3     … 背後でドアがパタンと閉まる音
  *   chair-pull.mp3 / cup-put.mp3 / cup-put-table.mp3
@@ -50,7 +50,7 @@
   // 差し替えても URL が同じままだと、**最大 1 日ぶん古い音が鳴る**（2026-12 に
   // ドアベルの高音を直した版が edge のキャッシュに阻まれて届かなかった）。
   // 音源が 1 つでも変わればこの値が変わり、URL ごと変わる＝取り直される。
-  const SOUND_VERSION = '79064815';
+  const SOUND_VERSION = '67fb78a2';
 
   /** 音源 URL（内容ハッシュ付き）。未 stamp（00000000）のときは付けない */
   function soundUrl(file) {
@@ -62,13 +62,33 @@
   /**
    * 店の背景音（Track 2）の既定。
    *
-   * この店の主役は「隣の席の話」なので、土台も**他の客の話し声**にした（2026-12 に
-   * `cafe-ambience.mp3`＝店内のざわめき から差し替え）。席に着いた瞬間から
-   * 「まわりに人がいる」と分かり、会話（VOICEVOX）がその声に重なって聞こえる。
-   * `/api/current` の `ambienceUrl`（`system_configs.ambience_key`）が来たときは
-   * そちらを優先するので、雨音などへは運用側で切り替えられる。
+   * 2026-12 に一度「他の客の話し声」(`chatter-ambience`) へ差し替えたが、店内の
+   * ざわめきの方が落ち着くと判断して **`cafe-ambience` に戻した**。話し声は
+   * `system_configs.ambience_key` で切り替えられるので、そちらは残してある。
+   *
+   * 既定のファイルは `.m4a`（AAC）。以前の `cafe-ambience.mp3` は素材の末尾が
+   * 振幅 3000 のまま切れており、ループの継ぎ目で毎分「プツッ」と鳴っていた。
+   * 素材側で前後に 30〜40ms のフェードを入れた AAC を配信し、継ぎ目の段差を
+   * 2/32768（＝ほぼ無音）まで落としてある。容器は MP4（`.m4a`）にすること:
+   * 生の ADTS（`.aac`）だとブラウザは長さを 61.08 秒として扱い（プリロール／
+   * パディングを含むため）、ループのたびに約 0.39 秒の余分が入る。MP4 なら
+   * 編集リストで 60.697 秒＝素材どおりに切れる（2026-12 にヘッドレス Chrome で実測）。
    */
-  const DEFAULT_AMBIENCE_FILE = 'chatter-ambience.mp3';
+  const DEFAULT_AMBIENCE_FILE = 'cafe-ambience.m4a';
+
+  /**
+   * 旧ファイル名の読み替え（`system_configs.ambience_key` に残っている値用）。
+   * `cafe-ambience` を `.m4a` へ移したので、mp3 を指していても 404 にせず
+   * 同じ音へ寄せる。音量補正（`AMBIENCE_GAIN`）は旧名でも引けるようにしてある。
+   */
+  const AMBIENCE_ALIASES = {
+    'cafe-ambience.mp3': 'cafe-ambience.m4a',
+  };
+
+  /** 環境音のファイル名を今の配信ファイルへ読み替える */
+  function resolveAmbienceFile(file) {
+    return AMBIENCE_ALIASES[file] || file;
+  }
 
   // meta/{slot}.json の sound 名 → 実ファイル名
   const SFX_FILES = {
@@ -230,9 +250,12 @@
   // 環境音ファイルごとの音量補正（-27.5 LUFS の cafe-ambience を 1.0 の基準に揃える）
   // chatter-ambience は素材の時点で -36 LUFS と小さい（人の声が遠い）ため、
   // 同じ体感音量になるまで持ち上げる（既定 30% では 0.3 × 0.4 × 2.7 ≒ 0.32）。
-  // 既定は chatter-ambience（§ DEFAULT_AMBIENCE_FILE）だが、基準値は動かさない
-  // （`ambience_key` で切り替えたときに音量差が出ないようにするため）。
+  // 既定は cafe-ambience（§ DEFAULT_AMBIENCE_FILE）。AAC へ移しても素材の
+  // ラウドネスは変えていないので、基準値（1.0）はそのまま使える
+  // （実測: 旧 mp3 -27.5 LUFS → 新 .m4a -27.7 LUFS）。旧 mp3 の名前も残すのは、
+  // `system_configs.ambience_key` に古い値が入っていても補正が外れないようにするため。
   const AMBIENCE_GAIN = {
+    'cafe-ambience.m4a': 1.0,
     'cafe-ambience.mp3': 1.0,
     'rain-ambience.mp3': 1.7,
     'chatter-ambience.mp3': 2.7,
@@ -291,8 +314,9 @@
     if (!raw) return null;
     if (/^(https?:)?\/\//i.test(raw) || raw.startsWith('/')) return raw;
     // ファイル名だけのときは効果音と同じく内容ハッシュを付ける（`/sounds/*` の
-    // キャッシュで差し替えが届かないのを防ぐ）。
-    return soundUrl(raw.replace(/^sounds\//, ''));
+    // キャッシュで差し替えが届かないのを防ぐ）。旧名（cafe-ambience.mp3）は
+    // 今の配信ファイル（.m4a）へ読み替える。
+    return soundUrl(resolveAmbienceFile(raw.replace(/^sounds\//, '')));
   }
 
   function createTrack(file, options) {
@@ -636,7 +660,7 @@
     /**
      * 環境音トラックを差し替える。
      * `/api/current` の `ambienceUrl`（例: R2 の rain-ambience.mp3）を渡すと雨音などに切り替わる。
-     * `null` を渡すと既定（chatter-ambience ＝ 他の客の話し声）へ戻る。
+     * `null` を渡すと既定（cafe-ambience ＝ 店内のざわめき／AAC の .m4a）へ戻る。
      * @param {string|null} url
      */
     setAmbienceSource(url) {
@@ -646,8 +670,9 @@
       // `src` の差し替えに伴う暗黙の pause を外側扱いしない（§ _handlePauseEvent）
       this._sourceChangeUntil = Date.now() + SOURCE_CHANGE_GUARD_MS;
 
-      // 音量補正の表はファイル名で引く（`?v=` が付くのでクエリを落としてから見る）
-      const file = String(src).split('?')[0].split('/').pop();
+      // 音量補正の表はファイル名で引く（`?v=` が付くのでクエリを落としてから見る）。
+      // `normalizeAmbienceUrl` が旧名を読み替えているので、ここでも同じ関数を通す。
+      const file = resolveAmbienceFile(String(src).split('?')[0].split('/').pop());
       const wasPlaying = this.state.seated && this.state.ambienceEnabled && !this.ambience.paused;
 
       this.ambienceBoost = AMBIENCE_GAIN[file] || 1.0;
