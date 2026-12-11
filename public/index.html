@@ -421,6 +421,21 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
             <!-- 音声クレジット（VOICEVOX / Pixabay）は利用規約の第3条に集約 -->
             <a href="./terms.html#credits" class="underline decoration-outline-variant/60 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">クレジット</a>
           </nav>
+          <!-- ホーム画面への追加のご案内（2 回目以降の来店でだけ出す 1 行）。
+               主 CTA（席に着く）と競合しないよう、ボタンではなくフッターの小さなリンクに留める。
+               出す条件は public/js/pwa-hint.js（2 回目以降・インストール済みでない・閉じていない・
+               デバッグでない）。押すと Chrome/Android はインストールの確認、iOS は共有メニューの手順を出す。
+               既定は hidden（app.js が条件を満たしたときだけ表示する）。
+               運営ロゴ（最後の行）より上に置き、フッターの最下部は運営表記のままにする。 -->
+          <div id="entrance-pwa-hint" class="hidden">
+            <div class="flex items-center justify-center gap-gutter-xs">
+              <button id="btn-pwa-install" type="button" class="font-body text-label-sm text-outline underline decoration-outline-variant/60 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary" data-design-text-token="label-sm">ホーム画面に追加</button>
+              <button id="btn-pwa-dismiss" type="button" aria-label="ホーム画面への追加のご案内を閉じる" class="inline-flex items-center justify-center rounded-full p-0.5 text-outline/60 hover:text-on-surface-variant transition-colors duration-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+                <span class="material-symbols-outlined text-[14px]" aria-hidden="true">close</span>
+              </button>
+            </div>
+            <p id="entrance-pwa-help" role="status" aria-live="polite" class="hidden mt-1 font-body text-label-sm text-outline/80 text-balance" data-design-text-token="label-sm"></p>
+          </div>
           <div class="flex items-center justify-center gap-gutter-md">
             <span class="font-body text-label-sm text-outline/70" data-design-text-token="label-sm">AIによる24時間自動生成プロジェクト</span>
             <!-- 入店前画面のロゴはリンク（運営サイトへ）。再生画面のロゴだけリンクを外している -->
@@ -600,10 +615,12 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
   </div>
 
   <!-- 音響エンジン / 告知の時刻計算 / プレイヤーUI -->
-  <script src="./js/audio-engine.js?v=6d0cc9e9"></script>
+  <script src="./js/audio-engine.js?v=f1e4e39c"></script>
   <script src="./js/notice-time.js?v=fd0a59eb"></script>
   <!-- 運用コンソールの「デバッグ」タブから ?debug=1&… で開かれたときの条件（app.js が読む） -->
   <script src="./js/debug-options.js?v=f16ef1c0"></script>
-  <script src="./js/app.js?v=865948ca"></script>
+  <!-- ホーム画面への追加のご案内を出すかどうかの判定（app.js が読む） -->
+  <script src="./js/pwa-hint.js?v=93fa3f56"></script>
+  <script src="./js/app.js?v=c158a49d"></script>
 
 </body></html>

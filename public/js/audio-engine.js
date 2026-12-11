@@ -7,7 +7,8 @@
  * 素材（public/sounds/）
  *   door-open.mp3      … 入口のノブを回してドアを開ける音
  *   door-bell.mp3      … 入店ベル（カランコロン）
- *   cafe-ambience.mp3  … 店内のざわめき（ループ／既定）
+ *   chatter-ambience.mp3 … 他の客の話し声（ループ／既定）
+ *   cafe-ambience.mp3  … 店内のざわめき（ループ／`ambience_key` で切り替え可）
  *   rain-ambience.mp3  … 雨の環境音（ループ／APIの ambienceUrl で差し替え可）
  *   door-close.mp3     … 背後でドアがパタンと閉まる音
  *   chair-pull.mp3 / cup-put.mp3 / cup-put-table.mp3
@@ -17,7 +18,6 @@
  *     … 2026-12 に足した動作音（物を置く・鞄・ファスナー・混ぜる・紙）
  *   cup-put-2.mp3 / cup-put-table-2.mp3 / mug-put.mp3 / zipper-2.mp3
  *     … 同じ動作の別テイク（`SFX_TAKES`。1 つのキーで順番に鳴らす）
- *   chatter-ambience.mp3 … 他の客の話し声（ループ／`ambience_key` で切り替え可）
  *   coffee-grinder.mp3 / espresso-machine.mp3 … マスターの淹れる音（背景）
  *   … 店内SE。meta/{slot}.json の se[].sound（アンダースコア名）で指定する。
  *   `coffee_brew` は合成キーで、ミル → エスプレッソの 2 音を続けて鳴らす
@@ -58,6 +58,17 @@
     const versioned = SOUND_VERSION && SOUND_VERSION !== '00000000';
     return versioned ? `${SOUND_BASE}${file}?v=${SOUND_VERSION}` : SOUND_BASE + file;
   }
+
+  /**
+   * 店の背景音（Track 2）の既定。
+   *
+   * この店の主役は「隣の席の話」なので、土台も**他の客の話し声**にした（2026-12 に
+   * `cafe-ambience.mp3`＝店内のざわめき から差し替え）。席に着いた瞬間から
+   * 「まわりに人がいる」と分かり、会話（VOICEVOX）がその声に重なって聞こえる。
+   * `/api/current` の `ambienceUrl`（`system_configs.ambience_key`）が来たときは
+   * そちらを優先するので、雨音などへは運用側で切り替えられる。
+   */
+  const DEFAULT_AMBIENCE_FILE = 'chatter-ambience.mp3';
 
   // meta/{slot}.json の sound 名 → 実ファイル名
   const SFX_FILES = {
@@ -196,9 +207,11 @@
   // 耳元で急に鳴る感じを避けつつ、会話の邪魔をしない帯にしている。
   const SFX_MASTER_GAIN = 0.72;
 
-  // 環境音ファイルごとの音量補正（-27.5 LUFS の cafe-ambience を基準に揃える）
+  // 環境音ファイルごとの音量補正（-27.5 LUFS の cafe-ambience を 1.0 の基準に揃える）
   // chatter-ambience は素材の時点で -36 LUFS と小さい（人の声が遠い）ため、
   // 同じ体感音量になるまで持ち上げる（既定 30% では 0.3 × 0.4 × 2.7 ≒ 0.32）。
+  // 既定は chatter-ambience（§ DEFAULT_AMBIENCE_FILE）だが、基準値は動かさない
+  // （`ambience_key` で切り替えたときに音量差が出ないようにするため）。
   const AMBIENCE_GAIN = {
     'cafe-ambience.mp3': 1.0,
     'rain-ambience.mp3': 1.7,
@@ -284,8 +297,8 @@
       });
 
       // 常時環境音（ループ）
-      this.ambience = createTrack('cafe-ambience.mp3', { loop: true });
-      this.ambienceBoost = AMBIENCE_GAIN['cafe-ambience.mp3'];
+      this.ambience = createTrack(DEFAULT_AMBIENCE_FILE, { loop: true });
+      this.ambienceBoost = AMBIENCE_GAIN[DEFAULT_AMBIENCE_FILE];
 
       // 隣の席の会話（VOICEVOX / R2 の audio/{slot}.mp3 を後から差し込む）
       this.dialogue = new Audio();
@@ -603,11 +616,11 @@
     /**
      * 環境音トラックを差し替える。
      * `/api/current` の `ambienceUrl`（例: R2 の rain-ambience.mp3）を渡すと雨音などに切り替わる。
-     * `null` を渡すと既定の店内ざわめきへ戻る。
+     * `null` を渡すと既定（chatter-ambience ＝ 他の客の話し声）へ戻る。
      * @param {string|null} url
      */
     setAmbienceSource(url) {
-      const src = normalizeAmbienceUrl(url) || soundUrl('cafe-ambience.mp3');
+      const src = normalizeAmbienceUrl(url) || soundUrl(DEFAULT_AMBIENCE_FILE);
       if (this.ambience.getAttribute('src') === src) return;
 
       // `src` の差し替えに伴う暗黙の pause を外側扱いしない（§ _handlePauseEvent）

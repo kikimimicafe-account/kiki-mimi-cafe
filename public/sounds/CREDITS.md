@@ -43,9 +43,9 @@
 
 | 配信ファイル | 用途 | 元素材（`se/`） | 出典 |
 | --- | --- | --- | --- |
-| `cafe-ambience.mp3` | 店内のざわめき（既定） | `environmenat-cafe.mp3` | [Pixabay](https://pixabay.com/) |
+| `chatter-ambience.mp3` | 他の客の話し声（既定／2026-12 追加） | `voices in cafe.mp3` | [Pixabay](https://pixabay.com/) |
+| `cafe-ambience.mp3` | 店内のざわめき（`ambience_key` で切替） | `environmenat-cafe.mp3` | [Pixabay](https://pixabay.com/) |
 | `rain-ambience.mp3` | 雨の環境音（`/api/current` の `ambienceUrl` で切替） | `dragon-studio-relaxing-rain-444802.mp3` | [Pixabay](https://pixabay.com/) |
-| `chatter-ambience.mp3` | 他の客の話し声（`ambience_key` で切替／2026-12 追加） | `voices in cafe.mp3` | [Pixabay](https://pixabay.com/) |
 
 ## 店内SE（`meta/{slot}.json` の `se[].sound`）
 

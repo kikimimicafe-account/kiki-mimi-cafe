@@ -16,7 +16,7 @@
  * 複数ある場合は、キーを増やさず audio-engine.js の SFX_TAKES（別テイク）で
  * 鳴らし分けるため、ここには 1 キーだけを載せる。
  * 環境音（cafe/rain/chatter-ambience）は system_configs.ambience_key で切り替える
- * ので、効果音キーには含めない。
+ * ので、効果音キーには含めない（既定は chatter-ambience ＝ 他の客の話し声）。
  * ========================================================= */
 
 export const SFX_KEYS = [

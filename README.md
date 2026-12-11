@@ -97,9 +97,11 @@ npm run sfx:normalize -- --only cup_put chair_pull
 （例: `cup_put` = `cup-put.mp3` → `cup-put-2.mp3` を順番に鳴らす）。キーは増えないので
 プロンプト・`SFX_KEYS` はそのままで、同じ「置く音」が続いても機械的に聞こえません。
 
-環境音は `system_configs.ambience_key` で切り替えます（空＝`cafe-ambience.mp3`、
-`rain-ambience.mp3` / `chatter-ambience.mp3` を指定可）。音量差は `AMBIENCE_GAIN` で
-補正するので、新しい環境音を足したときは実測 LUFS から倍率を決めてください。
+環境音の既定は `chatter-ambience.mp3`（他の客の話し声、`public/js/audio-engine.js` の
+`DEFAULT_AMBIENCE_FILE`）。`system_configs.ambience_key` を入れれば上書きでき
+（例: `rain-ambience.mp3` / `cafe-ambience.mp3`）、空に戻せば既定へ戻ります。
+音量差は `AMBIENCE_GAIN` で補正するので、新しい環境音を足したときは実測 LUFS から
+倍率を決めてください。
 
 ### 効果音が鳴らないとき
 
@@ -2028,6 +2030,7 @@ npm run icons:build   # = node scripts/build_icons.mjs（sharp を使用）
 | `public/img/icon-maskable-512.png` | Android のアダプティブアイコン（`purpose: maskable`。外周 10% を内側に寄せてセーフゾーンを確保） |
 | `public/site.webmanifest` | PWA マニフェスト（名前・テーマ色 `#18120D`・上記アイコン） |
 | `public/sw.js` | Service Worker（PWA のインストール要件。キャッシュは `/js/` と `/img/` だけ＝下記） |
+| `public/js/pwa-hint.js` | 「ホーム画面に追加」の案内を出すかどうかの判定（`window.cafePwaHint`）。2 回目以降・未インストール・閉じていない・デバッグでない、の 4 条件と来店回数（`kikimimi.pwa.v1`）を持つ |
 
 - `<head>` に読み込むタグは 5 ページ共通で次の 6 行（`index.html` と `scripts/gen_pages.py` の `page_head()` に入れてあります）:
   ```html
@@ -2051,7 +2054,8 @@ npm run icons:build   # = node scripts/build_icons.mjs（sharp を使用）
 - `public/sw.js`: インストール要件を満たすために置いています。**キャッシュするのは `/js/` と `/img/` だけ**で、HTML・`/api/*`・`/internal/*`・音声は**素通し**にします。24/7 の配信で古い台本や古い告知を出さないための線引きなので、ここを広げないでください（`npm run check:pwa` が検査）。
 - `public/_headers` の `/sw.js` は `Cache-Control: no-store`。`CACHE` の版（`kikimimi-static-v1`）を上げれば古いキャッシュは `activate` で消えます。**`no-cache` では足りません**（Cloudflare ゾーンの Browser Cache TTL＝4 時間が「下限」として働き、カスタムドメインでは `max-age=14400` に書き換えられる。`*.pages.dev` は no-cache のまま。2026-12 実測）。
 - 登録は `public/js/app.js` の末尾（`load` 後・`register('/sw.js', { updateViaCache: 'none' })`・失敗は無視）。`updateViaCache: 'none'` は SW 本体の取得にブラウザの HTTP キャッシュを使わない指定で、上の TTL 上書きへの保険です。登録できなくても再生には影響しません。
-- セルフテストは `npm run check:pwa`（manifest の必須項目・アイコンの実在（PNG の実サイズまで）・SW の登録と構文・キャッシュ対象の限定・`_headers`。加えて `vm` で SW を動かし、install の事前キャッシュ／activate の旧版削除／fetch の素通しを確かめる。CI でも実行）。
+- **案内（`public/js/pwa-hint.js`）**: 入店前フッターに「ホーム画面に追加」の 1 行を出します。主 CTA（席に着く）と競合させないため、ボタンではなく小さなリンクです。出すのは **2 回目以降の来店**（1 タブ＝1 回。同じタブの再読み込みでは増やさない）で、**インストール済み**（`display-mode: standalone` / `minimal-ui`・iOS の `navigator.standalone`）・**×で閉じた**・**デバッグ中**（`?debug=1`）は出しません。押すと Chrome/Android は `beforeinstallprompt` で OS のインストール確認を出し、iOS Safari は「共有 → ホーム画面に追加」の手順を文章で出します。記録は `kikimimi.pwa.v1`（音量の設定 `kikimimi.prefs.v1` とは別キー）。
+- セルフテストは `npm run check:pwa`（manifest の必須項目・アイコンの実在（PNG の実サイズまで）・SW の登録と構文・キャッシュ対象の限定・`_headers`。加えて `vm` で SW を動かし、install の事前キャッシュ／activate の旧版削除／fetch の素通しを確かめる。案内は `pwa-hint.js` を読み込んで、出す条件と来店回数の数え方を実行して確かめる。CI でも実行）。
 
 ## アクセス解析（Google タグマネージャ / Google Analytics 4）
 

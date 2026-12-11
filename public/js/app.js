@@ -507,6 +507,12 @@
   const entranceAlertTitle = document.getElementById('entrance-alert-title');
   const entranceAlertBody = document.getElementById('entrance-alert-body');
   const entranceAlertIcon = document.querySelector('[data-entrance-alert-icon]');
+  // 入店前フッターの「ホーム画面に追加」1 行（2 回目以降の来店でだけ出す）。
+  // 出すかどうかの判定は public/js/pwa-hint.js、DOM の出し入れは 11. PWA で行う
+  const entrancePwaHint = document.getElementById('entrance-pwa-hint');
+  const btnPwaInstall = document.getElementById('btn-pwa-install');
+  const btnPwaDismiss = document.getElementById('btn-pwa-dismiss');
+  const entrancePwaHelp = document.getElementById('entrance-pwa-help');
 
   const entranceToggleVoice = document.getElementById('entrance-toggle-voice');
   const entranceToggleAmbience = document.getElementById('entrance-toggle-ambience');
@@ -2487,6 +2493,105 @@
       navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {});
     });
   }
+
+  // ---------------------------------------------------------
+  // ホーム画面への追加のご案内（入店前フッターの小さな 1 行）
+  // ---------------------------------------------------------
+  // 「ホーム画面に置くとブラウザの UI 無しで開ける」ことは、初回の来店者には
+  // まだ価値が無い（まず「席に着く」で遊んでもらう）。そこで
+  //   - **2 回目以降の来店**でだけ出す（1 タブ＝1 回。再読み込みでは増やさない）
+  //   - インストール済み（`display-mode: standalone`）・×で閉じた・デバッグ中は出さない
+  // という条件を public/js/pwa-hint.js（`cafePwaHint`）に置き、ここは DOM だけを持つ。
+  //
+  // 押したときは Chrome/Android の `beforeinstallprompt` をそのまま使う（OS の
+  // インストール確認が出る）。iOS Safari にはそのイベントが無いので、
+  // 「共有 → ホーム画面に追加」の手順を文章で出す（押しても何も起きない状態にしない）。
+  // 記録は `kikimimi.pwa.v1` だけで、音量の設定（`kikimimi.prefs.v1`）とは分ける。
+  const pwaHint = window.cafePwaHint;
+  // `beforeinstallprompt` は 1 回しか使えないので、押したら手放す
+  let pwaInstallPrompt = null;
+  // インストールされたら、その場で案内を消す（`appinstalled`）
+  let pwaInstalled = false;
+
+  /** localStorage / sessionStorage を安全に取る（プライベートブラウズ等で例外になる環境） */
+  function safeStorage(name) {
+    try {
+      return window[name] || null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  const pwaLocal = safeStorage('localStorage');
+  // デバッグ中は端末の記録を読まない・書かない（音量の設定と同じ扱い）
+  const pwaVisit =
+    pwaHint && !debug
+      ? pwaHint.countVisit(pwaLocal, safeStorage('sessionStorage'))
+      : { visits: 0, dismissed: false, counted: false };
+
+  function pwaHintShouldShow() {
+    if (!pwaHint || !entrancePwaHint) return false;
+    if (pwaInstalled) return false;
+    return pwaHint.decide({
+      visits: pwaVisit.visits,
+      dismissed: pwaVisit.dismissed,
+      standalone: pwaHint.isStandalone(window),
+      debug: !!debug,
+    });
+  }
+
+  function renderPwaHint() {
+    if (!entrancePwaHint) return;
+    if (!pwaHintShouldShow()) {
+      entrancePwaHint.classList.add('hidden');
+      return;
+    }
+    entrancePwaHint.classList.remove('hidden');
+  }
+
+  /** `beforeinstallprompt` が使えない環境（iOS など）に、押したときだけ手順を出す */
+  function showPwaHelp() {
+    if (!entrancePwaHelp || !pwaHint) return;
+    entrancePwaHelp.textContent = pwaHint.helpText({ ios: pwaHint.isIos(window.navigator) });
+    entrancePwaHelp.classList.remove('hidden');
+  }
+
+  /** ×で閉じる。閉じたことは端末に残す（次からは出さない） */
+  function dismissPwaHint() {
+    // 先に控えを立てる（同じ読み込みで `beforeinstallprompt` が来ても再表示しない）
+    pwaVisit.dismissed = true;
+    if (entrancePwaHint) entrancePwaHint.classList.add('hidden');
+    if (!pwaHint || debug) return;
+    pwaHint.write(pwaLocal, { visits: pwaVisit.visits, dismissed: true });
+  }
+
+  if (btnPwaInstall) {
+    btnPwaInstall.addEventListener('click', () => {
+      const prompt = pwaInstallPrompt;
+      if (prompt && typeof prompt.prompt === 'function') {
+        pwaInstallPrompt = null;
+        Promise.resolve(prompt.prompt()).catch(() => {});
+        return;
+      }
+      showPwaHelp();
+    });
+  }
+  if (btnPwaDismiss) btnPwaDismiss.addEventListener('click', dismissPwaHint);
+
+  // ブラウザ既定のミニバーは出さず、こちらの 1 行から案内する。
+  // `load` より前に来ることがあるので、ここ（読み込み時）で受ける
+  window.addEventListener('beforeinstallprompt', (event) => {
+    if (event && typeof event.preventDefault === 'function') event.preventDefault();
+    pwaInstallPrompt = event;
+    renderPwaHint();
+  });
+  window.addEventListener('appinstalled', () => {
+    pwaInstalled = true;
+    pwaInstallPrompt = null;
+    if (entrancePwaHint) entrancePwaHint.classList.add('hidden');
+  });
+
+  renderPwaHint();
 })();
 
 

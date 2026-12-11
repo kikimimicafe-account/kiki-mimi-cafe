@@ -427,6 +427,8 @@ const PRESET_CLASS = {
   'table-roster-section': 'hidden',
   'entrance-notice': 'hidden',
   'entrance-alert': 'hidden',
+  // ホーム画面への追加のご案内（デバッグ中は出さない）
+  'entrance-pwa-hint': 'hidden',
 };
 
 const nodes = new Map();
@@ -480,6 +482,16 @@ globalThis.localStorage = {
     storageWrites.push([key, value]);
   },
 };
+
+/* window のイベントを配れるようにする（app.js の `beforeinstallprompt` /
+ * `appinstalled` / `load` の購読が例外にならないようにするため）。
+ * ブラウザでは `window.addEventListener` が必ずあるが、この箱には無い。 */
+const windowEvents = [];
+globalThis.window.addEventListener = (type, handler) => {
+  if (typeof handler !== 'function') return;
+  windowEvents.push(type);
+};
+globalThis.window.removeEventListener = () => {};
 
 class FakeAudio {
   constructor(src) {
@@ -577,6 +589,16 @@ if (started) {
   );
   check('ログの行が出る（log=1）', Boolean(logBox && logBox.childNodes.length > 0));
   check('端末の設定には書き込まない', storageWrites.length === 0, JSON.stringify(storageWrites));
+  // ホーム画面への追加のご案内: デバッグ中は出さない（収録の画面を汚さない）
+  check(
+    'デバッグ中はホーム画面への追加の案内を出さない',
+    node('entrance-pwa-hint').classList.contains('hidden')
+  );
+  check(
+    'ホーム画面への追加の案内は window のイベントで受ける',
+    windowEvents.includes('beforeinstallprompt') && windowEvents.includes('appinstalled'),
+    JSON.stringify(windowEvents)
+  );
   check('/api/current を取りに行く', fetched >= 1);
 
   const logText = () =>

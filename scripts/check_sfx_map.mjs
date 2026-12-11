@@ -105,6 +105,34 @@ const orphans = soundFiles.filter((file) => !referenced.has(file) && !AMBIENCE_F
 if (orphans.length) ng('参照されていない音源がある', orphans.join(', '));
 else ok('未参照の音源なし（環境音を除く）');
 
+// ---------------------------------------------------------
+// 2b. 環境音の既定（`DEFAULT_AMBIENCE_FILE`）
+// ---------------------------------------------------------
+// 「既定を差し替えたつもりで、実は存在しないファイル名を指していた」は
+// **画面が無音になるだけ**で気づきにくい（コンソールの警告しか出ない）。
+// 定数・音源・音量補正・実際の参照（createTrack / setAmbienceSource）を突き合わせる。
+const defaultAmbience = (engine.match(/const DEFAULT_AMBIENCE_FILE\s*=\s*'([^']+)'/) || [])[1];
+if (!defaultAmbience) {
+  ng('DEFAULT_AMBIENCE_FILE を読めない', "audio-engine.js の const DEFAULT_AMBIENCE_FILE = 'chatter-ambience.mp3';");
+} else {
+  const inList = AMBIENCE_FILES.includes(defaultAmbience);
+  const hasFile = soundFiles.includes(defaultAmbience);
+  const gainBlock = block('AMBIENCE_GAIN') || '';
+  const escaped = defaultAmbience.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const hasGain = new RegExp(`'${escaped}'\\s*:`).test(gainBlock);
+  const usesCreateTrack = /createTrack\(\s*DEFAULT_AMBIENCE_FILE\s*,/.test(engine);
+  const usesFallback = /soundUrl\(\s*DEFAULT_AMBIENCE_FILE\s*\)/.test(engine);
+
+  if (!inList) ng('既定の環境音が AMBIENCE_FILES に無い', `${defaultAmbience}（check_sfx_map.mjs の一覧へ）`);
+  if (!hasFile) ng('既定の環境音の音源が無い', `public/sounds/${defaultAmbience}`);
+  if (!hasGain) ng('既定の環境音に音量補正が無い', `AMBIENCE_GAIN['${defaultAmbience}']`);
+  if (!usesCreateTrack) ng('既定の環境音を定数から作っていない', 'constructor の createTrack( … )');
+  if (!usesFallback) ng('既定の環境音を定数から戻していない', 'setAmbienceSource の soundUrl( … )');
+  if (inList && hasFile && hasGain && usesCreateTrack && usesFallback) {
+    ok('既定の環境音は定数 1 か所で切り替えられる', defaultAmbience);
+  }
+}
+
 // 旧キーの置き土産（cup-clink.mp3 は 2026-12 に廃止）
 if (soundFiles.includes('cup-clink.mp3')) ng('廃止した cup-clink.mp3 が残っている', 'espresso-machine.mp3 に統合済み');
 

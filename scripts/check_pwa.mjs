@@ -6,15 +6,19 @@
  * **オフライン再生は目的にしない**（会話は毎時変わり、音声は /api/media 経由で
  * R2 から取るため、キャッシュすると古い枠を流す）。
  *
- * そのため、この検査で固定するのは次の 4 点：
+ * そのため、この検査で固定するのは次の 5 点：
  *   1. manifest が必須項目と実在するアイコンを持つ（`id` / `start_url` / `scope` は `/`）
  *   2. 全ページが manifest を参照する
  *   3. `app.js` が load 後に登録し、失敗しても再生を止めない
  *   4. `sw.js` のキャッシュ対象が `/js/` と `/img/` だけ（HTML・`/api/*`・
- *      `/internal/*`・`/sounds/*` は素通し）。`_headers` の `/sw.js` は no-cache
+ *      `/internal/*`・`/sounds/*` は素通し）。`_headers` の `/sw.js` は no-store
+ *   5. ホーム画面への追加のご案内（`public/js/pwa-hint.js`）が、主 CTA（席に着く）を
+ *      邪魔しない条件でだけ出る（2 回目以降・インストール済みでない・閉じていない・
+ *      デバッグでない）
  *
  * 4 は「コードを読む」だけだと取りこぼすので、`vm` で SW を実際に動かし、
- * install / activate / fetch の振る舞いまで確かめる。
+ * install / activate / fetch の振る舞いまで確かめる。5 も同じ理由で
+ * `public/js/pwa-hint.js` を読み込み、判定と来店回数の数え方を実行して確かめる。
  *
  *   npm run check:pwa
  * ========================================================= */
@@ -530,6 +534,281 @@ if (swExists) {
     !(cacheStores.get(runtime.CACHE) || new Map()).has(missingUrl)
   );
   nextStatus = 200;
+}
+
+// =========================================================
+// 5. ホーム画面への追加のご案内（public/js/pwa-hint.js ＋ 入店前フッターの 1 行）
+// =========================================================
+// 「ホーム画面に置くとアプリのように開ける」ことは、初回の来店者にはまだ価値が無い。
+// 主 CTA（席に着く）を邪魔しないよう、**2 回目以降の来店でだけ**、フッターに
+// 小さな 1 行を出す。ここでは出し方の条件（と閉じた記録）を固定する。
+const HINT_REL = 'public/js/pwa-hint.js';
+const INDEX_REL = 'public/index.html';
+const APP_REL = 'public/js/app.js';
+const hintIndexHtml = read(INDEX_REL);
+const appSource = read(APP_REL);
+const hintSource = existsSync(path.join(ROOT, HINT_REL)) ? read(HINT_REL) : '';
+
+const eq = (label, actual, expected) =>
+  check(label, actual === expected, `actual=${JSON.stringify(actual)} expected=${JSON.stringify(expected)}`);
+const same = (label, actual, expected) =>
+  check(label, JSON.stringify(actual) === JSON.stringify(expected), `actual=${JSON.stringify(actual)}`);
+
+check('ご案内: public/js/pwa-hint.js がある', hintSource.length > 0);
+check('ご案内: pwa-hint.js は DOM を触らない（判定だけを持つ）', !/document\./.test(hintSource));
+check(
+  'ご案内: index.html が pwa-hint.js を app.js より先に読む',
+  (() => {
+    const hintAt = hintIndexHtml.indexOf('js/pwa-hint.js');
+    const appAt = hintIndexHtml.indexOf('js/app.js');
+    return hintAt > 0 && appAt > 0 && hintAt < appAt;
+  })()
+);
+check(
+  'ご案内: pwa-hint.js の読み込みに ?v=（内容ハッシュ）が付く',
+  /src="\.\/js\/pwa-hint\.js\?v=[0-9a-f]{8}"/.test(hintIndexHtml)
+);
+check('ご案内: app.js が cafePwaHint を読む', /const pwaHint = window\.cafePwaHint;/.test(appSource));
+check(
+  'ご案内: standalone の判定は pwa-hint.js に置く（app.js に matchMedia を書かない）',
+  !/matchMedia\(/.test(appSource)
+);
+check(
+  'ご案内: beforeinstallprompt は読み込み時に受ける（load のコールバックに入れない）',
+  /^ {2}window\.addEventListener\('beforeinstallprompt'/m.test(appSource)
+);
+check('ご案内: appinstalled で案内を消す', /addEventListener\('appinstalled'/.test(appSource));
+check(
+  'ご案内: 押したら OS のインストール確認（prompt()）を使う',
+  /typeof prompt\.prompt === 'function'/.test(appSource) && /prompt\.prompt\(\)/.test(appSource)
+);
+check(
+  'ご案内: 閉じたら dismissed を残す',
+  /pwaHint\.write\(pwaLocal, \{ visits: pwaVisit\.visits, dismissed: true \}\)/.test(appSource)
+);
+check(
+  'ご案内: デバッグ中は記録を読まない・書かない',
+  /pwaHint && !debug/.test(appSource) && /if \(!pwaHint \|\| debug\) return;/.test(appSource)
+);
+
+// 入店前画面（#state-entrance から #state-seated の手前まで）に置く
+const entranceStart = hintIndexHtml.indexOf('id="state-entrance"');
+const seatedStartAt = hintIndexHtml.indexOf('id="state-seated"');
+const entranceHtml =
+  entranceStart >= 0 && seatedStartAt > entranceStart ? hintIndexHtml.slice(entranceStart, seatedStartAt) : '';
+check('ご案内: 入店前画面を取り出せる', entranceHtml.length > 0);
+check(
+  'ご案内: 案内は既定で hidden（条件を満たしたときだけ app.js が出す）',
+  /<div id="entrance-pwa-hint" class="hidden">/.test(entranceHtml)
+);
+check(
+  'ご案内: 「ホーム画面に追加」のボタンがある',
+  /<button id="btn-pwa-install"[^>]*>ホーム画面に追加<\/button>/.test(entranceHtml)
+);
+check(
+  'ご案内: 閉じるボタン（#btn-pwa-dismiss）に aria-label がある',
+  /<button id="btn-pwa-dismiss" type="button" aria-label="[^"]+"/.test(entranceHtml)
+);
+check(
+  'ご案内: 手順の文（#entrance-pwa-help）は既定で hidden・aria-live 付き',
+  /<p id="entrance-pwa-help" role="status" aria-live="polite" class="hidden/.test(entranceHtml)
+);
+check(
+  'ご案内: 主 CTA（席に着く）の後に置く（入店の導線を先に読ませる）',
+  entranceHtml.indexOf('id="btn-take-seat"') >= 0 &&
+    entranceHtml.indexOf('id="btn-take-seat"') < entranceHtml.indexOf('id="entrance-pwa-hint"')
+);
+check(
+  'ご案内: ご案内リンク（利用規約等）の下に置く',
+  entranceHtml.indexOf('aria-label="ご案内"') >= 0 &&
+    entranceHtml.indexOf('aria-label="ご案内"') < entranceHtml.indexOf('id="entrance-pwa-hint"')
+);
+check(
+  'ご案内: 運営ロゴの行より上に置く（フッターの最下部は運営表記のまま）',
+  entranceHtml.indexOf('id="entrance-pwa-hint"') < entranceHtml.indexOf('lifewarelab-logo.svg')
+);
+
+// --- 実行: 判定と来店回数の数え方（public/js/pwa-hint.js） ---
+let hintApi = null;
+try {
+  globalThis.window = globalThis;
+  await import('../public/js/pwa-hint.js');
+  hintApi = globalThis.cafePwaHint;
+} catch (error) {
+  check('ご案内（実行）: pwa-hint.js を読み込める', false, error.message);
+}
+
+if (hintApi) {
+  check('ご案内（実行）: cafePwaHint が読める', typeof hintApi.decide === 'function');
+  eq('ご案内（実行）: 記録のキーは kikimimi.pwa.v1', hintApi.STORAGE_KEY, 'kikimimi.pwa.v1');
+  check(
+    'ご案内（実行）: 記録は音量の設定（kikimimi.prefs.v1）と分ける',
+    hintApi.STORAGE_KEY !== 'kikimimi.prefs.v1'
+  );
+  eq('ご案内（実行）: 案内は 2 回目から', hintApi.MIN_VISITS, 2);
+
+  /** テスト用の Storage（localStorage / sessionStorage の代わり） */
+  const makeStorage = (initial) => {
+    const data = new Map(Object.entries(initial || {}));
+    return {
+      getItem: (key) => (data.has(key) ? data.get(key) : null),
+      setItem: (key, value) => {
+        data.set(key, String(value));
+      },
+      removeItem: (key) => {
+        data.delete(key);
+      },
+      raw: (key) => (data.has(key) ? data.get(key) : null),
+    };
+  };
+
+  same('ご案内（実行）: 未保存は 0 回・未クローズ', hintApi.read(makeStorage()), {
+    visits: 0,
+    dismissed: false,
+  });
+  same('ご案内（実行）: storage が無くても既定', hintApi.read(null), { visits: 0, dismissed: false });
+  same(
+    'ご案内（実行）: 壊れた JSON は既定',
+    hintApi.read(makeStorage({ [hintApi.STORAGE_KEY]: '{oops' })),
+    { visits: 0, dismissed: false }
+  );
+  same('ご案内（実行）: 配列や null は既定', hintApi.read(makeStorage({ [hintApi.STORAGE_KEY]: '[]' })), {
+    visits: 0,
+    dismissed: false,
+  });
+  eq(
+    'ご案内（実行）: visits は数値化する',
+    hintApi.read(makeStorage({ [hintApi.STORAGE_KEY]: '{"visits":"3"}' })).visits,
+    3
+  );
+  eq(
+    'ご案内（実行）: visits の負値は 0',
+    hintApi.read(makeStorage({ [hintApi.STORAGE_KEY]: '{"visits":-4}' })).visits,
+    0
+  );
+  eq(
+    'ご案内（実行）: visits の上限は 999',
+    hintApi.read(makeStorage({ [hintApi.STORAGE_KEY]: '{"visits":100000}' })).visits,
+    999
+  );
+  eq(
+    'ご案内（実行）: dismissed は true のときだけ',
+    hintApi.read(makeStorage({ [hintApi.STORAGE_KEY]: '{"dismissed":"yes"}' })).dismissed,
+    false
+  );
+
+  const written = makeStorage();
+  check(
+    'ご案内（実行）: write が visits と dismissed を保存する',
+    hintApi.write(written, { visits: 4, dismissed: true }) === true &&
+      written.raw(hintApi.STORAGE_KEY) === '{"visits":4,"dismissed":true}'
+  );
+  check('ご案内（実行）: storage が無ければ write は false', hintApi.write(null, { visits: 1 }) === false);
+
+  const local = makeStorage();
+  const session = makeStorage();
+  const firstVisit = hintApi.countVisit(local, session);
+  eq('ご案内（実行）: 初回の来店で 1 回', firstVisit.visits, 1);
+  eq('ご案内（実行）: 初回は数えた', firstVisit.counted, true);
+  const reload = hintApi.countVisit(local, session);
+  eq('ご案内（実行）: 同じタブの再読み込みでは増やさない', reload.visits, 1);
+  eq('ご案内（実行）: 2 回目は数えない', reload.counted, false);
+  eq('ご案内（実行）: 別のタブ・別の来店で 2 回', hintApi.countVisit(local, makeStorage()).visits, 2);
+
+  const blocked = () => ({
+    getItem: () => {
+      throw new Error('blocked');
+    },
+    setItem: () => {
+      throw new Error('blocked');
+    },
+  });
+  eq(
+    'ご案内（実行）: sessionStorage が使えなくても来店は数える',
+    hintApi.countVisit(makeStorage(), blocked()).visits,
+    1
+  );
+  eq('ご案内（実行）: localStorage が使えなくても落ちない', hintApi.countVisit(blocked(), makeStorage()).visits, 1);
+
+  const show = { visits: 2, dismissed: false, standalone: false, debug: false };
+  eq('ご案内（実行）: 1 回目の来店では出さない', hintApi.decide({ ...show, visits: 1 }), false);
+  eq('ご案内（実行）: 2 回目の来店で出す', hintApi.decide(show), true);
+  eq('ご案内（実行）: 閉じていたら出さない', hintApi.decide({ ...show, visits: 5, dismissed: true }), false);
+  eq('ご案内（実行）: インストール済み（standalone）なら出さない', hintApi.decide({ ...show, visits: 5, standalone: true }), false);
+  eq('ご案内（実行）: デバッグ中は出さない', hintApi.decide({ ...show, visits: 5, debug: true }), false);
+  eq('ご案内（実行）: 引数なしでも落ちない', hintApi.decide(), false);
+
+  eq('ご案内（実行）: iOS の navigator.standalone を検出', hintApi.isStandalone({ navigator: { standalone: true } }), true);
+  eq(
+    'ご案内（実行）: display-mode: standalone を検出',
+    hintApi.isStandalone({
+      navigator: {},
+      matchMedia: (query) => ({ matches: query === '(display-mode: standalone)' }),
+    }),
+    true
+  );
+  eq(
+    'ご案内（実行）: display-mode: minimal-ui を検出',
+    hintApi.isStandalone({
+      navigator: {},
+      matchMedia: (query) => ({ matches: query === '(display-mode: minimal-ui)' }),
+    }),
+    true
+  );
+  eq(
+    'ご案内（実行）: ブラウザ表示は standalone ではない',
+    hintApi.isStandalone({ navigator: {}, matchMedia: () => ({ matches: false }) }),
+    false
+  );
+  eq('ご案内（実行）: matchMedia が無くても落ちない', hintApi.isStandalone({ navigator: {} }), false);
+  eq(
+    'ご案内（実行）: matchMedia が例外でも落ちない',
+    hintApi.isStandalone({
+      navigator: {},
+      matchMedia: () => {
+        throw new Error('blocked');
+      },
+    }),
+    false
+  );
+  eq('ご案内（実行）: window が無くても false', hintApi.isStandalone(null), false);
+
+  eq(
+    'ご案内（実行）: iPhone を iOS と判定',
+    hintApi.isIos({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)' }),
+    true
+  );
+  eq(
+    'ご案内（実行）: iPad を iOS と判定',
+    hintApi.isIos({ userAgent: 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)' }),
+    true
+  );
+  eq(
+    'ご案内（実行）: iPadOS 13+（Macintosh ＋ タッチ）を iOS と判定',
+    hintApi.isIos({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', maxTouchPoints: 5 }),
+    true
+  );
+  eq(
+    'ご案内（実行）: Mac は iOS ではない（手順を出さない）',
+    hintApi.isIos({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', maxTouchPoints: 0 }),
+    false
+  );
+  eq(
+    'ご案内（実行）: Android は iOS ではない',
+    hintApi.isIos({ userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8)' }),
+    false
+  );
+  eq('ご案内（実行）: navigator が無くても落ちない', hintApi.isIos(null), false);
+
+  check('ご案内（実行）: iOS の手順は「共有」から始まる', /共有/.test(hintApi.helpText({ ios: true })));
+  check(
+    'ご案内（実行）: iOS 以外は「ホーム画面に追加」を案内する',
+    /ホーム画面に追加/.test(hintApi.helpText({ ios: false }))
+  );
+  check(
+    'ご案内（実行）: 手順は iOS と それ以外で変える',
+    hintApi.helpText({ ios: true }) !== hintApi.helpText({ ios: false })
+  );
 }
 
 console.log(failed === 0 ? '\nALL OK' : `\nFAILED ${failed}`);

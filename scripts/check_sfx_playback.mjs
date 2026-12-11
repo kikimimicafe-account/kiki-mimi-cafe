@@ -309,7 +309,30 @@ engine.state.ambienceEnabled = true;
   engine.setPaused(false);
 }
 
-// 15. 効果音・環境音の URL には内容ハッシュ（SOUND_VERSION）が付く（2026-12）
+// 15. 背景音（Track 2）の既定は chatter-ambience（他の客の話し声／2026-12）
+//     以前は cafe-ambience（店内のざわめき）。`ambience_key` が空のとき＝`null` を
+//     渡したときに必ず既定へ戻ることを、実際の src と音量補正で確かめる
+//     （定数だけ直して参照が残っていると、既定が鳴らないまま気づけない）。
+//     以降の検証は環境音の src を書き換えるので、先に済ませる。
+{
+  const src = engine.ambience.getAttribute('src');
+  check('既定の環境音は chatter-ambience（他の客の話し声）', /chatter-ambience\.mp3(\?v=[0-9a-f]{8})?$/.test(src), src);
+  check('既定の環境音はループする', engine.ambience.loop === true);
+  check('既定の環境音の音量補正は 2.7 倍', near(engine.ambienceBoost, 2.7), `boost=${engine.ambienceBoost}`);
+
+  engine.setAmbienceSource('cafe-ambience.mp3');
+  check('cafe-ambience へ切り替えると補正は 1.0', near(engine.ambienceBoost, 1.0), `boost=${engine.ambienceBoost}`);
+
+  engine.setAmbienceSource(null);
+  const back = engine.ambience.getAttribute('src');
+  check(
+    'ambience_key が空なら既定（chatter-ambience）へ戻る',
+    /chatter-ambience\.mp3(\?v=[0-9a-f]{8})?$/.test(back) && near(engine.ambienceBoost, 2.7),
+    `${back} / boost=${engine.ambienceBoost}`
+  );
+}
+
+// 16. 効果音・環境音の URL には内容ハッシュ（SOUND_VERSION）が付く（2026-12）
 //     `/sounds/*` は `_headers` で `max-age=86400`。URL が同じままだと、差し替えた
 //     音源が edge のキャッシュに阻まれて届かない（ドアベルの修正が反映されなかった）。
 {

@@ -38,6 +38,7 @@ jobs:
           node --check public/js/app.js
           node --check public/js/audio-engine.js
           node --check public/js/notice-time.js
+          node --check public/js/pwa-hint.js
           node --check tools/admin/admin.js
           node --check scripts/admin_local.mjs
 

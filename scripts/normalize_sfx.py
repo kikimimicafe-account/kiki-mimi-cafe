@@ -89,9 +89,10 @@ TRACKS = [
     ("cup_put_2", "Cup and Saucer 2.mp3", "cup-put-2.mp3", "oneshot", None, 0.0, -20.0),
     ("cup_put_table_2", "cup_put_table2.mp3", "cup-put-table-2.mp3", "oneshot", None, 0.0, -20.0),
     ("mug_put", "mug hit.mp3", "mug-put.mp3", "oneshot", None, 0.0, -20.0),
-    # 環境音の第 3 の選択肢（system_configs.ambience_key = chatter-ambience.mp3）。
-    # 既定の cafe-ambience より人の声が前に出るので、ループは -28 LUFS に揃える。
+    # 環境音（既定は chatter-ambience ＝ 他の客の話し声。`audio-engine.js` の
+    # DEFAULT_AMBIENCE_FILE）。話し声が前に出るので、ループは -28 LUFS に揃える。
     ("chatter_ambience", "voices in cafe.mp3", "chatter-ambience.mp3", "loop", 56.0, 0.0, -28.0),
+    # 代替（system_configs.ambience_key = rain-ambience.mp3 / cafe-ambience.mp3）。
     ("rain_ambience", "dragon-studio-relaxing-rain-444802.mp3", "rain-ambience.mp3", "loop", 60.0, 60.0, -30.0),
     ("cafe_ambience", "environmenat-cafe.mp3", "cafe-ambience.mp3", "reexport", 60.7, 0.0, None),
 ]
