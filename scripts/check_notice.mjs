@@ -148,7 +148,35 @@ eq(
 );
 
 const pastSlot = N.resumePlan({ status: 'pending', nextSlot: slot }, slotStart + 60 * 1000);
-eq('次の枠も過ぎていれば出さない', pastSlot, null);
+// 告知した時刻を過ぎても開店していない（枠の変わり目をまたいだ・API の応答が
+// 古いまま）。ここで null を返すと店内アナウンス 1 行だけになり、来店者は
+// 「いつ入れるのか」が分からずリロードして確かめることになる（2026-12-11 08:00
+// の枠が 09:00 まで準備中のままだった）。「まもなく」＋「自動で更新されます」へ。
+eq(
+  '告知した時刻を過ぎても開店していない（pending）は「まもなく」と伝える',
+  pastSlot && pastSlot.label,
+  'まもなく開店します'
+);
+eq('「まもなく」はカウントダウンを出さない', pastSlot && pastSlot.atMs, 0);
+eq(
+  '「まもなく」はリロードではなく自動更新を案内する',
+  pastSlot && pastSlot.note,
+  'この画面は自動で更新されます（お入りは「席に着く」から）'
+);
+check(
+  '「まもなく」は「自動で入店／自動で開店」と読める書き方をしない',
+  Boolean(pastSlot && !/自動で(入店|開店)/.test(`${pastSlot.label}${pastSlot.note || ''}`)),
+  pastSlot && `${pastSlot.label} / ${pastSlot.note}`
+);
+const pastPaused = N.resumePlan({ status: 'paused', nextSlot: slot }, slotStart + 60 * 1000);
+eq('時刻を過ぎた枠休止も「まもなく」', pastPaused && pastPaused.label, 'まもなく開店します');
+const pastLive = N.resumePlan({ status: 'live', nextSlot: slot, message: null }, slotStart + 60 * 1000);
+eq('時刻を過ぎた音声待ち（live）も「まもなく」', pastLive && pastLive.label, 'まもなく開店します');
+eq(
+  '手動停止は「まもなく」に丸めない（再開の目処が立っていない）',
+  N.resumePlan({ status: 'maintenance' }, slotStart + 60 * 1000).label,
+  '再開日時は分かり次第、この画面でお知らせします'
+);
 eq('payload が無ければ null', N.resumePlan(null, nowPending), null);
 
 // --- 4. 画面（index.html）と app.js の結線 ---
@@ -276,6 +304,54 @@ check(
   /#entrance-alert\.animate-alert-nudge \{/.test(html) &&
     /prefers-reduced-motion: reduce[\s\S]{0,160}animation: none;/.test(html) &&
     /entranceAlert\.classList\.add\('animate-alert-nudge'\)/.test(app)
+);
+
+// --- 6. 告知の時刻を過ぎたら、リロードせずに入れる（自動で見直す） ---
+// 2026-12-11 08:00 の枠が 09:00 まで「準備中」のままだった。告知に書いた時刻を
+// 過ぎると画面が止まり、来店者はリロードして状態を確かめるしかなかった。
+// 見直しは 3 つの入口から「いますぐ」叩けるようにする。
+check(
+  '告知を「いますぐ」見直す入口を用意する（refreshEntranceNoticeNow）',
+  /async function refreshEntranceNoticeNow\(\) \{/.test(app) &&
+    /if \(state\.seated \|\| typeof entranceTick !== 'function'\) return;/.test(app),
+  (app.match(/async function refreshEntranceNoticeNow[\s\S]{0,220}/) || [''])[0].replace(/\s+/g, ' ')
+);
+check(
+  '告知に書いた時刻（plan.atMs）に見直すタイマーを張る',
+  /function scheduleNoticeRecheck\(plan\) \{/.test(app) &&
+    /scheduleNoticeRecheck\(plan\);/.test(app) &&
+    /const wait = atMs - nowMs\(\);/.test(app)
+);
+check(
+  '告知とアラートの描き直しで同じタイマーを張る（告知・アラートで挙動を揃える）',
+  /el\.innerHTML = noticeHtml\(payload, plan, variant\);\s*\n\s*startNoticeCountdown\(noticeCountdownAtMs\(plan\)\);\s*\n\s*scheduleNoticeRecheck\(plan\);/.test(app) &&
+    /entranceAlertBody\.innerHTML = noticeHtml\(payload, plan, 'entrance'\);[\s\S]{0,220}scheduleNoticeRecheck\(plan\);/.test(app)
+);
+check(
+  'タブに戻ってきたら告知を見直す（背面タブではタイマーが間引かれる）',
+  /document\.addEventListener\('visibilitychange', \(\) => \{[\s\S]{0,320}void refreshEntranceNoticeNow\(\);/.test(app),
+  (app.match(/document\.addEventListener\('visibilitychange', \(\) => \{[\s\S]{0,320}/) || [''])[0].replace(/\s+/g, ' ')
+);
+check(
+  '「席に着く」は押された時点の状態で断る／通す（古い告知のまま断らない）',
+  /async function takeSeat\(\) \{[\s\S]{0,900}await refreshEntranceNoticeNow\(\);/.test(app),
+  (app.match(/async function takeSeat\(\)[\s\S]{0,900}/) || [''])[0].replace(/\s+/g, ' ')
+);
+// iOS はタップと同じタスクでないと音源をアンロックできない。取り直し（await）より前に呼ぶ。
+const unlockAt = app.indexOf('audio.unlock();\n\n    // 告知中でも「いま」の状態を取り直してから断る');
+check(
+  '音源のアンロックは取り直し（await）より前（iOS の自動再生制限）',
+  unlockAt > 0 && unlockAt < app.indexOf('await refreshEntranceNoticeNow();'),
+  `unlock=${unlockAt} await=${app.indexOf('await refreshEntranceNoticeNow();')}`
+);
+check(
+  '告知の描き直し判定に 2 行目（resumePlan）を含める（時刻が過ぎただけで文言が変わる）',
+  /function noticeKey\(payload\) \{[\s\S]{0,420}const plan = noticeTime \? noticeTime\.resumePlan\(payload, nowMs\(\)\) : null;/.test(app) &&
+    /function entranceNoticeKey\(payload\) \{/.test(app)
+);
+check(
+  '告知の見直しは失敗しても入店の操作を止めない（鎖を張り直す）',
+  /catch \(err\) \{[\s\S]{0,260}if \(!state\.seated\) startEntranceWatch\(\);/.test(app)
 );
 
 if (failed) {

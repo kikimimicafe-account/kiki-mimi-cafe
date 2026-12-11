@@ -24,6 +24,12 @@
   /** 枠（`YYYY-MM-DDTHH:00`）の形式。functions/_lib/time.ts と同じ */
   const SLOT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):00$/;
 
+  /**
+   * 告知を出す status（`app.js` の `NOTICE_STATUSES` と同じ並び＋`live`）。
+   * `live` は「配信中だが音声がまだ無い枠」で、告知と同じ扱いをする。
+   */
+  const NOTICE_STATUSES = ['maintenance', 'paused', 'pending', 'live'];
+
   const pad2 = (value) => String(value).padStart(2, '0');
 
   /**
@@ -88,6 +94,8 @@
    *      この枠の途中で終われば、告知した時刻より**早く**開くため（§ 3 の説明）。
    *      同じ理由で pending は残り時間を出さない（`atIsUpperBound`）。
    *   4. 手動停止（maintenanceUntil なし）→ 時刻は出さず「分かり次第」と伝える
+   *   5. 告知した時刻を過ぎても開店していない（pending / paused / live）→
+   *      「まもなく開店します」＋「この画面は自動で更新されます」（リロード不要）
    *
    * @param payload /api/current のレスポンス（status / message / resumeAt /
    *                resumeLabel / maintenanceUntil / nextSlot）
@@ -159,6 +167,22 @@
         atMs: 0,
         confirmed: false,
         note: '',
+      };
+    }
+
+    // 5) 告知した時刻を過ぎても開店していない（枠の変わり目をまたいだ・生成の遅れ）
+    //    `nextSlot` の頭を過ぎると 3) の分岐から外れ、店内アナウンス 1 行だけの
+    //    告知になる。来店者は「いつ入れるのか」が分からず、リロードして確かめる
+    //    ことになる（2026-12-11 08:00 の枠が 09:00 まで準備中のままで、
+    //    09:00 の枠から配信が戻った例）。時刻を出し直す代わりに「まもなく」と
+    //    伝え、**画面は自動で更新される**ことを明示する（リロードは要らない）。
+    //    入店は本人の操作（「席に着く」）なので「自動で入店」とは書かない。
+    if (NOTICE_STATUSES.includes(payload.status)) {
+      return {
+        label: 'まもなく開店します',
+        atMs: 0,
+        confirmed: false,
+        note: 'この画面は自動で更新されます（お入りは「席に着く」から）',
       };
     }
 

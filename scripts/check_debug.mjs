@@ -262,7 +262,7 @@ check(
 );
 check(
   'スペースキー入店も停止中・準備中は断る（takeSeat に任せる）',
-  /takeSeat\(\); \/\/ 停止中・準備中は takeSeat がアラートで断る/.test(app) &&
+  /void seatNow\(\); \/\/ 停止中・準備中は takeSeat がアラートで断る/.test(app) &&
     /NOTICE_STATUSES\.includes\(status\)/.test(app)
 );
 check(

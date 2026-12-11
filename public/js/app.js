@@ -213,7 +213,7 @@
       return;
     }
     debugLog('入店', 'スペースキーで「席に着く」');
-    takeSeat(); // 停止中・準備中は takeSeat がアラートで断る
+    void seatNow(); // 停止中・準備中は takeSeat がアラートで断る
     updateDebugSeatHint();
   }
 
@@ -335,6 +335,11 @@
         ? Number(window.__KIKI_RECHECK_MS__)
         : 15 * 1000;
 
+  // 告知に書いた時刻（`plan.atMs`）に見直すタイマーの上限（1 時間）。
+  // 先の時刻まで 1 本の `setTimeout` で待つと、端末の省電力・タブの凍結で
+  // 発火しないことがある。打ち切って、描き直しのたびに張り直す。
+  const NOTICE_RECHECK_MAX_MS = 60 * 60 * 1000;
+
   // 告知（アラート）の見出しとアイコン。closed=入店を断られた / interrupted=停止で
   // 席を立たされた / opened=開店した（自動で消える）
   const ALERT_HEADINGS = {
@@ -426,6 +431,9 @@
     suspended: false,
     // 告知のカウントダウン（毎秒更新）のタイマー
     noticeTimerId: null,
+    // 告知に書いた時刻（`plan.atMs`）ちょうどに見直すタイマー。
+    // 15 秒ごとの見回しは背面タブで間引かれるので、告知した時刻に自分で取り直す
+    noticeRecheckId: null,
     // 端末の時計とサーバ時刻のズレ（ms）。告知の残り時間をサーバ基準で出すために使う
     serverSkewMs: 0,
     // 履歴は枠に収まるだけ（最大 HISTORY_MAX_ROWS 行）。最新の 1 行は
@@ -1010,13 +1018,44 @@
     }
   }
 
-  /** 告知を描き直す（カウントダウンも同時に開始する） */
+  /**
+   * 告知に書いた時刻（`plan.atMs`）ちょうどに、告知を 1 回取り直す。
+   *
+   * 「15 秒ごとに見直す」（`startEntranceWatch`）だけだと、背面タブでタイマーが
+   * 間引かれた（1 分に 1 回・凍結されることもある）ときに告知が止まったままになり、
+   * 来店者はリロードして確かめることになる。告知した時刻に自分から見に行けば、
+   * 「9時00分までに開店します」と書いた時刻に画面が「開店しました」へ変わる。
+   *
+   * 時刻が遠いときは 1 時間で打ち切り、描き直しのたびに張り直す（長い
+   * `setTimeout` は端末の省電力で発火しないことがあるため）。
+   */
+  function scheduleNoticeRecheck(plan) {
+    stopNoticeRecheck();
+    const atMs = Number(plan && plan.atMs);
+    if (!(atMs > 0)) return;
+    const wait = atMs - nowMs();
+    if (wait <= 0) return; // もう過ぎている（通常の見直しに任せる）
+    state.noticeRecheckId = setTimeout(() => {
+      state.noticeRecheckId = null;
+      void refreshEntranceNoticeNow();
+    }, Math.min(wait + 500, NOTICE_RECHECK_MAX_MS));
+  }
+
+  function stopNoticeRecheck() {
+    if (state.noticeRecheckId) {
+      clearTimeout(state.noticeRecheckId);
+      state.noticeRecheckId = null;
+    }
+  }
+
+  /** 告知を描き直す（カウントダウンと「告知した時刻の見直し」も同時に張る） */
   function renderNotice(el, payload, variant) {
     if (!el) return;
     const plan = noticeTime ? noticeTime.resumePlan(payload, nowMs()) : null;
     el.dataset.hasContent = 'false';
     el.innerHTML = noticeHtml(payload, plan, variant);
     startNoticeCountdown(noticeCountdownAtMs(plan));
+    scheduleNoticeRecheck(plan);
   }
 
   /** 音を出してよい状態か（'mock' は /api/current 不通時のフォールバック） */
@@ -1038,7 +1077,10 @@
       entranceNotice.classList.add('hidden');
       // 停止が明けた: 待っていた人には「開店しました」を出して席へ促す
       if (isEntranceAlertVisible()) showEntranceAlert(payload, 'opened');
-      else hideEntranceAlert();
+      else {
+        hideEntranceAlert();
+        stopNoticeRecheck();
+      }
       return;
     }
 
@@ -1077,11 +1119,14 @@
         // 開店: 時刻は出さず、入り方だけ伝える（10 秒で自動的に消す）
         entranceAlertBody.textContent = 'どうぞお席へ。下の「席に着く」からお入りください。';
         stopNoticeCountdown();
+        stopNoticeRecheck();
         state.alertHideId = setTimeout(() => hideEntranceAlert(), ALERT_HIDE_MS);
       } else {
         const plan = noticeTime ? noticeTime.resumePlan(payload, nowMs()) : null;
         entranceAlertBody.innerHTML = noticeHtml(payload, plan, 'entrance');
         startNoticeCountdown(noticeCountdownAtMs(plan));
+        // アラートにも告知と同じ「次に開く時刻」が出るので、その時刻に見直す
+        scheduleNoticeRecheck(plan);
       }
     }
 
@@ -1099,6 +1144,7 @@
 
   function hideEntranceAlert() {
     stopAlertHideTimer();
+    stopNoticeRecheck();
     if (!entranceAlert) return;
     entranceAlert.classList.add('hidden');
     delete entranceAlert.dataset.alertKind;
@@ -1873,10 +1919,19 @@
     }
   }
 
-  /** 停止中のアナウンス内容を比較するためのキー（次の枠も含める） */
+  /**
+   * 停止中のアナウンス内容を比較するためのキー（次の枠・告知の 2 行目も含める）。
+   *
+   * 告知の 2 行目（`resumePlan`）を含めるのは、**時刻が過ぎただけでも文言が
+   * 変わる**ため。「9時00分までに開店します」の時刻を過ぎると
+   * 「まもなく開店します（この画面は自動で更新されます）」へ切り替わり、
+   * 描き直しのきっかけになる（API の応答が変わらなくても更新する）。
+   */
   function noticeKey(payload) {
     if (!payload) return '';
-    return `${payload.status || ''}|${payload.message || ''}|${payload.resumeLabel || ''}|${payload.nextSlot || ''}|${payload.maintenanceUntil || ''}`;
+    const plan = noticeTime ? noticeTime.resumePlan(payload, nowMs()) : null;
+    const planKey = plan ? `${plan.label}|${plan.note}|${plan.atIsUpperBound ? 1 : 0}` : '';
+    return `${payload.status || ''}|${payload.message || ''}|${payload.resumeLabel || ''}|${payload.nextSlot || ''}|${payload.maintenanceUntil || ''}|${planKey}`;
   }
 
   // =========================================================
@@ -1884,6 +1939,10 @@
   //     着席前は音を出さない。ふだんは 5 分に 1 回でよいが、停止中は
   //     「開店したらすぐ入れる」ように NOTICE_POLL_MS（15 秒）で見る。
   // =========================================================
+
+  /** 入店前画面の見直し 1 回分（`startEntranceWatch` が用意する） */
+  let entranceTick = null;
+
   function startEntranceWatch() {
     stopEntranceWatch();
 
@@ -1900,11 +1959,11 @@
       const payload = await fetchCurrentStream();
       if (state.seated) return;
       // 取得失敗（フォールバック）で本番の状態を上書きしない
-      if (payload.status === 'mock' && currentPayload.status !== 'mock') {
+      if (payload.status === 'mock' && currentPayload && currentPayload.status !== 'mock') {
         schedule();
         return;
       }
-      if (noticeKey(payload) !== noticeKey(currentPayload) || payload.slot !== currentPayload.slot) {
+      if (entranceNoticeKey(payload) !== entranceNoticeKey(currentPayload)) {
         currentPayload = payload;
         // 停止が明けたら告知を消し、待っていた人には「開店しました」を出す
         renderEntranceNotice(payload);
@@ -1912,7 +1971,47 @@
       schedule();
     };
 
+    entranceTick = tick;
     schedule();
+  }
+
+  /**
+   * 入店前画面の告知を「いますぐ」取り直す（待ちタイマーは張り直す）。
+   *
+   * これがあるので、告知の時刻を過ぎたあとにリロードは要らない。
+   * 呼ぶのは次の 3 か所。
+   *   1. 告知に書いた時刻になったとき（`scheduleNoticeRecheck`）
+   *   2. タブに戻ってきたとき（背面タブではタイマーが間引かれる）
+   *   3. 「席に着く」を押したとき（いまの状態で断る／通す）
+   *
+   * 連打やタイマーの重なりで 2 本走ると、見直しの鎖（`setTimeout`）が
+   * 二重に張られてポーリングが増える。実行中は同じ Promise を返して 1 本に保つ。
+   */
+  let entranceRefresh = null;
+
+  async function refreshEntranceNoticeNow() {
+    if (state.seated || typeof entranceTick !== 'function') return;
+    if (entranceRefresh) return entranceRefresh;
+    stopEntranceWatch();
+    entranceRefresh = (async () => {
+      try {
+        await entranceTick();
+      } catch (err) {
+        // 見直しの失敗で入店の操作を止めない（告知は次のポーリングで直る）
+        console.warn('[kiki-mimi] 告知の見直しに失敗しました:', err && err.message ? err.message : err);
+        // tick が途中で落ちると見直しの鎖が切れるので、張り直しておく
+        if (!state.seated) startEntranceWatch();
+      } finally {
+        entranceRefresh = null;
+      }
+    })();
+    return entranceRefresh;
+  }
+
+  /** 入店前画面の告知を描き直すかの判定キー（枠・告知の 2 行目を含む） */
+  function entranceNoticeKey(payload) {
+    if (!payload) return '';
+    return `${payload.slot || ''}|${noticeKey(payload)}`;
   }
 
   function stopEntranceWatch() {
@@ -2037,8 +2136,21 @@
   // =========================================================
   // 9. 状態遷移（入店前 <-> 着席中）
   // =========================================================
-  function takeSeat() {
+  async function takeSeat() {
     if (state.seated) return;
+
+    // iOS 対策: タップと同時に全音源をアンロックする。
+    // 下で /api/current を取り直す（await を挟む）ので、その前に呼んでおく
+    // （ジェスチャのタスクを外れると自動再生の制限に引っかかる）。
+    audio.unlock();
+
+    // 告知中でも「いま」の状態を取り直してから断る。告知に書いた時刻を過ぎた
+    // あとにリロードしないと入れない、という状態を作らないため（背面タブでは
+    // 15 秒ごとの見直しが間引かれ、告知も `currentPayload` も古いまま残る）。
+    if (currentPayload && NOTICE_STATUSES.includes(currentPayload.status)) {
+      await refreshEntranceNoticeNow();
+      if (state.seated) return;
+    }
 
     // 停止中（停止・休止・準備中）は席に着かせない。
     // アラートで「入れない理由」と再開予定を伝える（音も字幕も無い席に通さない）。
@@ -2052,9 +2164,6 @@
     hideEntranceAlert();
 
     debugLog('入店', `status=${currentPayload && currentPayload.status} offset=${dialogueOffsetSec(currentPayload)}s`);
-
-    // iOS 対策: タップと同時に全音源をアンロックする
-    audio.unlock();
 
     const playable = isPlayable(currentPayload);
 
@@ -2188,7 +2297,18 @@
     startEntranceWatch();
   }
 
-  if (btnTakeSeat) btnTakeSeat.addEventListener('click', takeSeat);
+  /**
+   * 「席に着く」の入口（ボタン・スペースキー・メディアキー）。
+   * `takeSeat` は告知中に `/api/current` を取り直すため async なので、
+   * 失敗を 1 か所で受けてから握りつぶさず記録する。
+   */
+  function seatNow() {
+    return Promise.resolve(takeSeat()).catch((err) => {
+      console.warn('[kiki-mimi] 入店の処理で失敗しました:', err && err.message ? err.message : err);
+    });
+  }
+
+  if (btnTakeSeat) btnTakeSeat.addEventListener('click', () => void seatNow());
   if (btnLeaveSeat) btnLeaveSeat.addEventListener('click', leaveSeat);
   // 一時停止ではなくミュート。ライブ配信を止めずに音だけ消す（字幕は進み続ける）
   if (btnMuteStream) btnMuteStream.addEventListener('click', () => setMuted(!state.muted));
@@ -2237,7 +2357,7 @@
       if (state.seated) leaveSeat();
       return;
     }
-    if (name === 'play' && !state.seated) takeSeat();
+    if (name === 'play' && !state.seated) void seatNow();
   }
 
   /** OS の再生パネル（Windows / macOS）にアプリ名と状態を出す */
@@ -2337,6 +2457,17 @@
 
   // 入店前画面でも「準備中／再開予定」が古くならないよう、5 分ごとに見直す
   startEntranceWatch();
+
+  // タブに戻ってきたら告知をすぐ見直す。背面タブではタイマーが 1 分に間引かれ
+  // （凍結されることもある）、告知に書いた時刻を過ぎても「準備中」のまま残る。
+  // その状態で「席に着く」を押すと入れず、リロードが必要に見えていた。
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState && document.visibilityState !== 'visible') return;
+    if (state.seated || !currentPayload) return;
+    const noticeShowing = NOTICE_STATUSES.includes(currentPayload.status);
+    if (!noticeShowing && !isEntranceAlertVisible()) return;
+    void refreshEntranceNoticeNow();
+  });
 
   // =========================================================
   // 11. PWA（ホーム画面に置いてアプリのように開く）

@@ -194,7 +194,8 @@ check(
 );
 check(
   '再生キーは「席に着く」',
-  /if \(name === 'play' && !state\.seated\) takeSeat\(\);/.test(app)
+  /if \(name === 'play' && !state\.seated\) void seatNow\(\);/.test(app) &&
+    /function seatNow\(\) \{[\s\S]{0,120}takeSeat\(\)/.test(app)
 );
 check(
   'ミュートキー（AudioVolumeMute）はミュート',
