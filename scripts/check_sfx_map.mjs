@@ -127,6 +127,59 @@ const aliasInCatalog = aliases.filter(({ from }) => pairs.some(({ key }) => key 
 if (aliasInCatalog.length) ng('旧キーが SFX_FILES に残っている', aliasInCatalog.map((a) => a.from).join(', '));
 else ok('旧キーは SFX_FILES に残っていない（alias のみ）');
 
+// カウンター席に座っている前提の距離感（2026-12）。ドア・食器・コーヒーは
+// 「自分の席の周りで鳴る音」として減らさず、それ以外（椅子・鞄・服・紙・
+// キーボード・スマホ・足音）だけを 60〜70% に抑える。
+const FOREGROUND_SFX = [
+  'door_open',
+  'door_bell',
+  'door_close',
+  'cup_put',
+  'cup_put_table',
+  'cup_stir',
+  'ice_glass',
+  'pour_water',
+  'coffee_grinder',
+  'espresso_machine',
+];
+
+const nearbyGain = Number((engine.match(/const SFX_NEARBY_GAIN\s*=\s*([\d.]+)/) || [])[1]);
+const nearbyBlock = (engine.match(/const SFX_NEARBY_KEYS\s*=\s*new Set\(\[([\s\S]*?)\]\)/) || [])[1] || '';
+const nearbyKeys = [...nearbyBlock.matchAll(/'([a-z0-9_]+)'/g)].map((match) => match[1]);
+
+if (!Number.isFinite(nearbyGain)) {
+  ng('SFX_NEARBY_GAIN を読めない', 'audio-engine.js の const SFX_NEARBY_GAIN = 0.65;');
+} else if (nearbyGain < 0.6 || nearbyGain > 0.7) {
+  ng('その他の効果音の掛け率が 60〜70% を外れている', `SFX_NEARBY_GAIN=${nearbyGain}`);
+} else {
+  ok('その他の効果音は 60〜70% に抑えている', `× ${nearbyGain}`);
+}
+
+if (!nearbyKeys.length) {
+  ng('SFX_NEARBY_KEYS を読めない', 'audio-engine.js の const SFX_NEARBY_KEYS = new Set([ … ]);');
+} else {
+  const unknownNearby = nearbyKeys.filter((key) => !pairs.some((pair) => pair.key === key));
+  if (unknownNearby.length) ng('SFX_NEARBY_KEYS に未定義のキー', unknownNearby.join(', '));
+
+  // 自分の席の周りで鳴る音（ドア・食器・コーヒー）を下げてしまうと距離感が崩れる
+  const loweredForeground = nearbyKeys.filter((key) => FOREGROUND_SFX.includes(key));
+  if (loweredForeground.length) ng('ドア・食器・コーヒーの音まで抑えている', loweredForeground.join(', '));
+
+  // キーを増やしたとき、どちら側で鳴らすかを決め忘れないようにする
+  const unclassified = pairs.map(({ key }) => key).filter((key) => !nearbyKeys.includes(key) && !FOREGROUND_SFX.includes(key));
+  if (unclassified.length) {
+    ng('距離感（抑える／抑えない）が未分類のキー', `${unclassified.join(', ')}（audio-engine.js の SFX_NEARBY_KEYS か check_sfx_map.mjs の FOREGROUND_SFX へ）`);
+  }
+
+  if (!unknownNearby.length && !loweredForeground.length && !unclassified.length) {
+    ok('ドア・食器・コーヒーはそのまま、その他だけを抑えている', `抑える ${nearbyKeys.length} キー / そのまま ${FOREGROUND_SFX.length} キー`);
+  }
+}
+
+// 表だけ直して再生側に反映し忘れるのを防ぐ
+if (/SFX_NEARBY_KEYS\.has\(name\)/.test(engine)) ok('再生時に距離感の掛け率を使っている');
+else ng('SFX_NEARBY_KEYS が再生に使われていない', '_playOneShot の音量計算');
+
 // ---------------------------------------------------------
 // 4. 生成契約（functions/_lib/sfx.ts の SFX_KEYS）
 // ---------------------------------------------------------

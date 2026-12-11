@@ -74,6 +74,18 @@ npm run sfx:normalize -- --only cup_put chair_pull
 `SFX_GAIN`（音量補正）に追記してください。キー一覧は `/internal/next-slot-config`
 の `metaContract.soundKeys` として生成側にも渡されます。
 
+音量は「視聴者がカウンターに座っている」前提で 3 段になっています。
+
+| 段 | 定数 | 対象 |
+| --- | --- | --- |
+| 素材ごとの補正 | `SFX_GAIN` | 実測 LUFS（-20〜-30）の差を埋める |
+| 全体の抑え | `SFX_MASTER_GAIN`（0.72） | イヤホンで耳元になりすぎない帯へ |
+| 距離感 | `SFX_NEARBY_GAIN`（0.65） | 隣の席の音だけ 65%。ドア・食器・コーヒーはそのまま |
+
+新しいキーを足したら、`chair_pull` のような「隣の席の音」なら `SFX_NEARBY_KEYS` へ、
+`cup_put` のような「自分の席の周りで鳴る音」なら入れずにおきます（未分類のキーがあると
+`npm run check:sfxmap` が NG にします。実音量は `npm run check:sfx` が検証）。
+
 複数の素材を決まった順番で鳴らす場合は `SFX_SEQUENCES` に合成キーを足します
 （例: `coffee_brew` = ミル → エスプレッソ。「背景でマスターがコーヒーを淹れている」）。
 合成キーは `functions/_lib/sfx.ts` の `SFX_KEYS` にも足すと、シナリオ側の
@@ -97,6 +109,7 @@ npm run sfx:normalize -- --only cup_put chair_pull
 | 背面タブ（別アプリを見ている間）だけ効果音が減る | ブラウザが `setInterval` を 1 秒〜1 分に間引き、その飛んだ分をまとめて捨てていた（効果音はセリフの 0.45 秒前にある） | 効果音は 3 秒まで遅れても鳴らし、それ以上遅れた分だけ捨てる（`nextIndexAfterGap` / `npm run check:schedule`）。ただし tick が間引かれたときだけで、音声へ寄せ直して位置が飛んだ直後は鳴らさない（`SFX_THROTTLE_GAP_MS`） |
 | 途中入店・再入店で字幕と音声がずれる／効果音が突然鳴る | 同じ枠の音声を「読み込み済み」と判断してシークし直さず、字幕の基準（`startOffsetSec`）だけが進んでいた（席を立っていた時間・開店待ちの時間・休止明けのぶん） | `setDialogueSource()` は同じ URL でも基準が 1 秒以上進んでいればシークし直す（`DIALOGUE_RESYNC_TOLERANCE_SEC`）。入店時は入店演出の裏で `/api/current` を取り直してから字幕を始める（`npm run check:sfx`） |
 | 特定の効果音がいつまでも出てこない | シナリオが同じ音（`cup_put` 等）に偏っている | プロンプトで動作音の分散を指示し、`validate_meta.py` が偏り・密度・背景の淹れる音の有無を警告 |
+| 効果音が耳元で鳴っているように感じる | その音が「隣の席の音」なのに距離感の掛け率が掛かっていない（`SFX_NEARBY_KEYS` 未登録、または `SFX_GAIN` の持ち上げすぎ） | `SFX_NEARBY_KEYS` へ足すと `SFX_NEARBY_GAIN`（65%）が掛かる。ドア・食器・コーヒーは対象外（`npm run check:sfxmap` が未分類キーを検出） |
 | ミュートボタンを押しても色が変わらない | 状態を Tailwind のクラス名（`bg-primary` 等）の付け替えで表していたため、CDN が生成するクラスの順番に負けていた | 状態を `aria-pressed` に持たせ、`index.html` の `<style>` が `#btn-mute-stream[aria-pressed="true"]` で色を固定する（`npm run check:mute` が検証） |
 | PC の再生／一時停止キーで音だけ消えて字幕が進む | ブラウザが MediaSession 経由で `<audio>` を直接 `pause` させ、アプリの状態が変わらなかった | キーを `pause`→「席を立つ」・`play`→「席に着く」に割り当てる（`runMediaAction`）。外側から止められた `pause` も `onExternalPause` 経由で「席を立つ」に読み替える |
 | 準備中の画面でドアの音だけして会話が無い／音声が無いのに字幕だけ進む | `/api/current` は `broadcast_logs.status='done'` で `live` を返すが、生成直後・R2 への反映待ちで mp3 がまだ 404 のことがある（自動で入り直すたびにドアの音だけ鳴り、字幕は壁時計で進む） | `audio.probeDialogue()` で実際の読み込みを確かめ、読み直しても駄目なときは告知（準備中）へ戻す。復帰も音声が読めるまで入店演出を鳴らさない（`confirmDialogueAudio` / `resumeAfterNotice`）。枠の途中で読めなくなったら `onDialogueUnavailable` で同じ扱い |

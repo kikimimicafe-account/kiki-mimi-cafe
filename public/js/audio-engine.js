@@ -164,6 +164,32 @@
     paper_rustle: 2.6,
   };
 
+  // カウンター席に座って聞いている前提の距離感（2026-12）。
+  // ドア・食器・コーヒーは自分の席の周りで鳴る音なのでそのまま鳴らし、
+  // それ以外（椅子・鞄・服・紙・キーボード・スマホ・足音・物を置く音）は
+  // 隣の席の音として `SFX_NEARBY_GAIN` だけ下げる。
+  // 試聴で「他の音がまだはっきり聞こえすぎて、耳元で鳴っているように感じる」
+  // との指摘があり、60〜70% に抑えた（`SFX_GAIN` の実測補正に対する追加の
+  // 掛け率なので、素材を差し替えてもラウドネスの揃え方は変わらない）。
+  // 手元の音（`page_turn` / `typing` / `phone_*`）も、実際には客席の少し先で
+  // 鳴っている想定にして同じ帯へ含める。
+  const SFX_NEARBY_GAIN = 0.65;
+  const SFX_NEARBY_KEYS = new Set([
+    'chair_pull',
+    'page_turn',
+    'typing',
+    'phone_tap',
+    'phone_vibrate',
+    'cloth_rustle',
+    'cloth_fall',
+    'footsteps',
+    'put_item',
+    'bag_open',
+    'bag_put',
+    'zipper',
+    'paper_rustle',
+  ]);
+
   // イヤホン視聴の基準。既定の「環境音・効果音」30% のとき、いちばん大きい
   // cup_put_table が 0.3 × 0.4 × 0.72 × 3.2 ≒ 0.276（システム音量の約 28%）に
   // 収まるよう、効果音だけを追加で抑える。環境音（0.12）より少し前に出るが、
@@ -858,7 +884,9 @@
       this._applyTake(name, audio);
       this._bumpPlayToken(audio); // unlock() の後片付け対象から外す
       this._resetTrack(audio);
-      audio.volume = clamp(this.sfxGain * (SFX_GAIN[name] || 1), 0, 1);
+      // 客席（カウンター）からの距離感。隣の席の音だけ SFX_NEARBY_GAIN を掛ける
+      const distance = SFX_NEARBY_KEYS.has(name) ? SFX_NEARBY_GAIN : 1;
+      audio.volume = clamp(this.sfxGain * (SFX_GAIN[name] || 1) * distance, 0, 1);
       const started = audio.play();
       if (started && typeof started.catch === 'function') started.catch(() => {});
     }

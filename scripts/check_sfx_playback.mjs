@@ -193,6 +193,42 @@ check(
   `max=${maxSfxVolume.toFixed(3)}`
 );
 
+// 5.5 カウンター席の距離感（SFX_NEARBY_GAIN）。視聴者はカウンターに座っている前提で、
+//     ドア・食器・コーヒー以外（椅子・鞄・服・紙・キーボード・スマホ・足音）は
+//     「隣の席の音」として 65% に抑える（試聴で「耳元で鳴っている」との指摘）。
+const SFX_NEARBY_GAIN = 0.65;
+const baseVolume = (gain) => 0.3 * 0.4 * SFX_MASTER_GAIN * gain;
+engine.playSfx('page_turn');
+check(
+  'その他の効果音は 65%（page_turn 2.2 倍）',
+  near(engine.sfx.page_turn.volume, baseVolume(2.2 * SFX_NEARBY_GAIN)),
+  `volume=${engine.sfx.page_turn.volume.toFixed(4)} / 期待 ${baseVolume(2.2 * SFX_NEARBY_GAIN).toFixed(4)}`
+);
+engine.playSfx('bag_put');
+check(
+  'いちばん大きい「その他」も 65%（bag_put 3.4 倍）',
+  near(engine.sfx.bag_put.volume, baseVolume(3.4 * SFX_NEARBY_GAIN)),
+  `volume=${engine.sfx.bag_put.volume.toFixed(4)}`
+);
+engine.playSfx('door_open');
+check(
+  'ドアの音は下げない（door_open 2.0 倍）',
+  near(engine.sfx.door_open.volume, baseVolume(2.0)),
+  `volume=${engine.sfx.door_open.volume.toFixed(4)}`
+);
+engine.playSfx('coffee_grinder');
+check(
+  'コーヒーの音は下げない（coffee_grinder 1.9 倍）',
+  near(engine.sfx.coffee_grinder.volume, baseVolume(1.9)),
+  `volume=${engine.sfx.coffee_grinder.volume.toFixed(4)}`
+);
+const loudestNearby = baseVolume(3.4 * SFX_NEARBY_GAIN);
+check(
+  '抑えた音は食器の最大より必ず小さい',
+  loudestNearby < maxSfxVolume,
+  `${loudestNearby.toFixed(3)} < ${maxSfxVolume.toFixed(3)}`
+);
+
 // 6. アンロック（自動再生の解除）と入店のドア音の競合
 engine._unlocked = false;
 const doorOpen = engine.sfx.door_open;
