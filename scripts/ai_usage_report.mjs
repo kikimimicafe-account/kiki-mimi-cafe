@@ -35,9 +35,9 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 /** 60 分枠で確保したい行数の目安（`generate.py` の `density_target()` と同じ式。
- *  3600 / LINE_INTERVAL_MAX_SEC(20) = 180 行 〜 3600 / LINE_INTERVAL_MIN_SEC(12) = 300 行） */
-const LINES_60MIN_FLOOR = Math.max(4, Math.ceil(3600 / 20));
-const LINES_60MIN_CEILING = Math.max(LINES_60MIN_FLOOR + 10, Math.round(3600 / 12));
+ *  3600 / LINE_INTERVAL_MAX_SEC(7.2) = 500 行 〜 3600 / LINE_INTERVAL_MIN_SEC(6.0) = 600 行） */
+const LINES_60MIN_FLOOR = Math.max(4, Math.ceil(3600 / 7.2));
+const LINES_60MIN_CEILING = Math.max(LINES_60MIN_FLOOR + 10, Math.round(3600 / 6.0));
 
 const HELP = `使い方: node scripts/ai_usage_report.mjs [--limit N] [--local] [--json]
 
@@ -92,7 +92,7 @@ function buildSql(limit) {
     `SELECT 'errors' AS part, error_code AS error_code, COUNT(*) AS slots` +
       ` FROM broadcast_logs WHERE error_code IS NOT NULL AND error_code <> ''` +
       ` GROUP BY error_code ORDER BY slots DESC`,
-    // 行数 = 出力トークンの量。目安（60 分枠で 180〜300 行）から外れた枠を数える。
+    // 行数 = 出力トークンの量。目安（60 分枠で 500〜600 行）から外れた枠を数える。
     // 1 時間の枠だけを対象にする（デバッグの短い枠・復元で混ざらないように）。
     `SELECT 'density' AS part, COUNT(*) AS slots,` +
       ` CAST(ROUND(AVG(s.line_count)) AS INTEGER) AS avg_lines,` +
@@ -212,7 +212,7 @@ function printReport(groups, options) {
     );
     if (Number(density.too_dense ?? 0) > 0) {
       console.log(
-        '  → 詰まりすぎは出力トークンの浪費（目標の 2 倍以上）。base_prompt の「12〜20 秒間隔」と\n' +
+        '  → 詰まりすぎは出力トークンの浪費（目標の 1.25 倍以上）。base_prompt の「4〜10 秒間隔」と\n' +
           '    `[WARN] stage=density` / `[WARN] gemini chunk=... lines=... 超過` を確認'
       );
     }
@@ -263,7 +263,7 @@ function printGuide() {
       → AI を使わない機械修正（既定の PROOFREAD_MODE=rules・Gemini 0 回）
     [WARN] stage=proofread remaining=3（規則では直せない疑い）
       → 残った疑いの件数。AI 校正は行わない（validate の警告と読みの指摘で扱う）
-    [WARN] stage=density lines=616 は目安 180〜300 行を超過
+    [WARN] stage=density lines=900 は目安 500〜600 行を超過
       → 詰まりすぎ（出力トークンの浪費・速舌）。base_prompt の間隔指定を確認
     [WARN] base_prompt が旧テンプレートです
       → D1 に seed/update_base_prompt.sql が未適用（行数・話題・属性が旧仕様のまま）

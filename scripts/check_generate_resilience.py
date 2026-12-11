@@ -138,13 +138,14 @@ def main() -> int:
 
     # 15 分あたりの下限（60 分枠の 1/4 が「ほぼ無音」にならない）
     low, high = generate.density_target(900)
-    check("chunk floor", low, 45)
-    check("chunk ceiling", high, 75)
+    check("chunk floor", low, 125)
+    check("chunk ceiling", high, 150)
 
-    # 詰まりすぎ（出力トークンの浪費）の判定: 60 分枠の目安は 180〜300 行
-    check("dense ok at ceiling", generate.is_script_too_dense(300, 3600), False)
-    check("dense over ceiling", generate.is_script_too_dense(376, 3600), True)
-    check("dense 616 lines", generate.is_script_too_dense(616, 3600), True)
+    # 詰まりすぎ（出力トークンの浪費）の判定: 60 分枠の目安は 500〜600 行
+    check("dense ok at ceiling", generate.is_script_too_dense(600, 3600), False)
+    check("dense over ceiling", generate.is_script_too_dense(751, 3600), True)
+    # 旧 base_prompt（12〜20 秒間隔）で出た 616 行は、4〜10 秒間隔の新しい目安では範囲内
+    check("dense 616 lines", generate.is_script_too_dense(616, 3600), False)
     check("dense unknown count", generate.is_script_too_dense(None, 3600), False)
     check("dense zero duration", generate.is_script_too_dense(616, 0), False)
 
@@ -613,12 +614,12 @@ def main() -> int:
     ):
         check(f"quota_kind → {expected}", generate.quota_kind(detail), expected)
 
-    # 「ほぼ無音の枠」の判定（60 分枠の目安は 180 行、しきい値は 90 行）
+    # 「ほぼ無音の枠」の判定（60 分枠の目安は 500 行、しきい値は 250 行）
     check("thin 28 lines", generate.is_thin_script(28, 3600), True)
     check("thin 60 lines", generate.is_thin_script(60, 3600), True)
-    check("thin 89 lines", generate.is_thin_script(89, 3600), True)
-    check("thin 90 lines", generate.is_thin_script(90, 3600), False)
-    check("thin 117 lines", generate.is_thin_script(117, 3600), False)
+    check("thin 249 lines", generate.is_thin_script(249, 3600), True)
+    check("thin 250 lines", generate.is_thin_script(250, 3600), False)
+    check("thin 300 lines", generate.is_thin_script(300, 3600), False)
     check("thin 600 lines", generate.is_thin_script(600, 3600), False)
     check("thin unknown count", generate.is_thin_script(None, 3600), False)
     check("thin zero duration", generate.is_thin_script(28, 0), False)
@@ -1180,26 +1181,37 @@ def main() -> int:
         check("v4 avoid keeps cafe words", "店の基本語彙は避けなくてよい" in v4_prompt, True)
         check("v4 caps duration", "（最大1200）" in v4_prompt, True)
         check("v4 no duplicate cast", v4_prompt.count("【登場人物】"), 0)
-        check("v4 interval 12-20", "12〜20秒前後" in v4_prompt, True)
-        # コード側の追記が古い数字を残すと、テンプレートの 12〜20 秒と食い違う
-        # （同じプロンプトに 12〜20 秒・そういえば 8 回・「……。」3〜18 回が並んでいた）。
+        check("v4 interval 4-10", "4〜10秒前後" in v4_prompt, True)
+        # コード側の追記が古い数字を残すと、テンプレートの 4〜10 秒と食い違う
+        # （同じプロンプトに 4〜10 秒・12〜20 秒が並んでいた）。
         check("v4 no stale interval", "15〜25 秒前後" in v4_prompt, False)
-        check("v4 hint interval matches", "12〜20 秒前後" in v4_prompt, True)
+        check("v4 no old interval", "12〜20秒前後" in v4_prompt, False)
+        check("v4 hint interval matches", "4〜10 秒前後" in v4_prompt, True)
         check("v4 no stale switch cap", "1 時間に 8 回まで" in v4_prompt, False)
         check("v4 switch cap 3", "「そういえば」「ところで」で始めるのだけに頼らない" in v4_prompt, True)
         check("v4 pause rows discouraged", "「……。」だけの行は書かない" in v4_prompt, True)
         check("v4 no outdoor talk allowed", "客が自分の行動として話すのは可" in v4_prompt, False)
+        # 本文の「台詞の量は、1800秒（30分）で250〜300行…」は尺に合わせて書き換わる
+        # （20 分のデバッグ枠で 30 分ぶんの物量を要求しない）。
+        check(
+            "v4 density scaled to span",
+            f"1200秒（20分）で{generate.density_target(1200.0)[0]}〜{generate.density_target(1200.0)[1]}行"
+            in v4_prompt,
+            True,
+        )
+        check("v4 no fixed 30min density", "1800秒（30分）で250〜300行" in v4_prompt, False)
+        check("v4 no fixed rate examples", "1200秒で約170〜200行" in v4_prompt, False)
 
         # 30 分枠（デバッグの上限 1800 秒 = `scripts/debug_track.py --minutes 30`）でも
         # 同じ組み立てが通る（`{duration_sec}` が 1800 になり、「（最大3600）」も 1800 へ）。
         # 行数の下限は本文ではなく**範囲ごと**の `timeline_hint()` が持つ（`episode_plan(1800)`
-        # は 3 範囲に分かれ、合計は `density_target(1800)` = 90〜150 行）。
-        # 本文は 30 分（1800 秒）で 90〜150 行を指図する（12〜20 秒に 1 行）。
+        # は 3 範囲に分かれ、合計は `density_target(1800)` = 250〜300 行）。
+        # 本文は 30 分（1800 秒）で 250〜300 行を指図する（4〜10 秒に 1 行）。
         v4_half = generate.build_prompt(v4_config, duration=1800.0)
         check("v4 30min no placeholder", generate.unresolved_placeholders(v4_half), [])
         check("v4 30min caps duration", "（最大1800）" in v4_half, True)
         check("v4 30min no stale cap", "（最大1200）" in v4_half, False)
-        check("v4 30min keeps rate rule", "1800秒（30分）で90〜150行" in v4_half, True)
+        check("v4 30min keeps rate rule", "1800秒（30分）で250〜300行" in v4_half, True)
         check(
             "v4 30min per-range floors",
             sum(

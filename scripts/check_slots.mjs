@@ -3,7 +3,7 @@
  * 配信の枠（30 分）の契約のセルフテスト（check_slots.mjs）
  * ---------------------------------------------------------
  * 枠の長さは配信・生成・管理画面・告知のすべての基準になる。ここが 60 分へ
- * 戻ると、台本（90〜150 行）と音声（30 分）はそのままに枠だけが 2 倍になり、
+ * 戻ると、台本（250〜300 行）と音声（30 分）はそのままに枠だけが 2 倍になり、
  * 後半が丸ごと無音になる。逆に台本側だけ 60 分の密度へ戻すと、30 分で音声が
  * 溢れて途中で切れる。片方だけ直して片方を忘れる事故を、ここで止める。
  *
@@ -154,13 +154,13 @@ check('レポートの枠数は時間 × 2', /float\(hours\) \* 60 \/ SLOT_MINUT
 const validateMeta = fs.readFileSync(path.join(ROOT, 'scripts/validate_meta.py'), 'utf8');
 check('検証の既定尺は 1800 秒', /^DEFAULT_DURATION_SEC = 1800$/m.test(validateMeta), true);
 
-/* --- 11. 台本の密度（30 分 = 90〜150 行。generate.density_target と同じ式） --- */
+/* --- 11. 台本の密度（30 分 = 250〜300 行。generate.density_target と同じ式） --- */
 const density = (duration) => {
-  const low = Math.max(4, Math.ceil(duration / 20));
-  const high = Math.max(low + 10, Math.round(duration / 12));
+  const low = Math.max(4, Math.ceil(duration / 7.2));
+  const high = Math.max(low + 10, Math.round(duration / 6.0));
   return [low, high];
 };
-check('30 分の行数', density(1800), [90, 150]);
+check('30 分の行数', density(1800), [250, 300]);
 
 if (failed > 0) {
   console.error(`\n${failed} 件が NG です`);

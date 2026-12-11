@@ -1105,7 +1105,7 @@ check(
     long_gap_findings([{"t": index * 6.0, "text": "静かですね。"} for index in range(600)]),
     [],
 )
-# 上限は `GAP_SEC_MAX`（30 秒）に合わせてある（セリフ同士は 12〜20 秒前後が目安）
+# 上限は `GAP_SEC_MAX`（30 秒）に合わせてある（セリフ同士は 4〜10 秒・最大 12 秒が目安）
 check(
     "long_gap 30 秒超は拾う",
     len(long_gap_findings([{"t": index * 40.0, "text": "静かですね。"} for index in range(60)])),

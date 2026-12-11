@@ -43,7 +43,7 @@ const MAX_JSON_BYTES = 256 * 1024;
 const MAX_AUDIO_BYTES = 24 * 1024 * 1024;
 /**
  * デバッグの尺の範囲（`/internal/next-slot-config` の dryRun と揃える）。
- * 上限 1800 秒（30 分）は「30 分枠の密度（90〜150 行・12〜20 秒間隔）」を試すため。
+ * 上限 1800 秒（30 分）は「30 分枠の密度（250〜300 行・4〜10 秒間隔）」を試すため。
  */
 const MIN_DURATION_SEC = 60;
 const MAX_DURATION_SEC = 1800;

@@ -58,7 +58,7 @@ WORK_ROOT = REPO_ROOT / ".tmp" / "debug"
 
 TEXT_VERSION = "kikimimi-debug-scenario-v1"
 DEFAULT_MINUTES = 15
-# 30 分まで試せる（30 分枠の密度 = 90〜150 行・12〜20 秒間隔を耳で確かめるため）。
+# 30 分まで試せる（30 分枠の密度 = 250〜300 行・4〜10 秒間隔を耳で確かめるため）。
 # API 側の上限（`/internal/next-slot-config` の dryRun / `/internal/debug-track`）と揃える。
 MAX_MINUTES = 30
 MIN_DURATION_SEC = 60
