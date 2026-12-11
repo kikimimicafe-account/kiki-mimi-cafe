@@ -658,13 +658,14 @@ def main() -> int:
     )
     check("スマホ操作は phone_tap", fixed_se[0]["sound"], "phone_tap")
     check("差し替え件数", (fixed_count, silent_count), (1, 0))
-    # 手書きの音源は無い → typing を鳴らさない（無音）
-    silent_se, silent_fixed, silent_dropped = repair_sfx_fit(
+    # 手書きは専用の音（pen_write）へ差し替える（typing のままにしない）
+    pen_se, pen_fixed, pen_dropped = repair_sfx_fit(
         [{"t": 10.0, "text": "ノートに書き込んでいます。"}],
         [{"t": 10.0, "sound": "typing", "label": "ノートに書き込む音"}],
         3600.0,
     )
-    check("手書きの typing は無音にする", (len(silent_se), silent_fixed, silent_dropped), (0, 0, 1))
+    check("手書きの typing は pen_write へ", (pen_se[0]["sound"], pen_fixed, pen_dropped), ("pen_write", 1, 0))
+    check("手書きの差し替えで label も揃う", pen_se[0].get("label"), "ペンで書く音")
     # 合っている音はそのまま
     kept_se, kept_fixed, kept_dropped = repair_sfx_fit(
         [{"t": 10.0, "text": "キーボードを叩いています。"}],

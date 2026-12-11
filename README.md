@@ -467,9 +467,13 @@ D1 の `base_prompt` は 2 世代あり、コード側の扱いが変わりま�
   布は `cloth_rustle`（座り直す・上着を直す）と `cloth_fall`（上着を脱いで膝に置く）。
   手元の動作にも専用の音がある（2026-12 追加）: `put_item`（物を置く）・
   `bag_open` / `bag_put`（鞄を開ける・置く）・`zipper`（ファスナー）・
-  `cup_stir`（スプーンで混ぜる）・`paper_rustle`（紙を広げる・包みを開ける）。
-  **音源の無い動作（ペンで手書きする・食事をする）は効果音を置かない**
+  `cup_stir`（スプーンで混ぜる）・`paper_rustle`（紙を広げる・包みを開ける）・
+  `pen_write`（ペンで書く・サインする）・`pen_click`（ペンを置く・ノックする）。
+  会計のレジは `register_open`。
+  **音源の無い動作（食事をする・腕を伸ばすだけ）は効果音を置かない**
   （無音でよい。`typing` や `paper_rustle` で代用すると「違う音」と分かる）。
+  手書きに `typing` を使うのも同じ理由で差し替え対象（2026-12 に `pen_write` を
+  用意したため、`SFX_FIT_RULES` は「手書き → `pen_write`」へ差し替える）。
   生成後は `repair_sfx_fit()` が `SFX_FIT_RULES`（`scripts/scenario_quality.py`）と
   ラベル・近くのセリフを突き合わせ、当てはまる音へ差し替え／音源が無ければ**その
   効果音を落とす**（`[INFO] scenario repair sfx_fit=… sfx_silent=…`）。

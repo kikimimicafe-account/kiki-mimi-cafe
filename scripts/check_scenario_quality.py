@@ -648,11 +648,34 @@ long_slot = [
 check("topic 長い枠の少数は拾わない", topic_slot_findings(long_slot), [])
 
 
-check("sfx 手書きは音源なし", sfx_cue("ノートに書き込む音"), ("ノートに書", ()))
+check("sfx 手書きは pen_write", sfx_cue("ノートに書き込む音"), ("ノートに書", ("pen_write",)))
 check("sfx スマホは phone_tap", sfx_cue("スマートフォンを操作する音"), ("スマートフォン", ("phone_tap",)))
 fit = sfx_fit_finding("typing", "ノートに書き込む音")
-check("sfx 手書きの typing は drop", (fit or {}).get("verdict"), "drop")
+check("sfx 手書きの typing は pen_write へ", (fit or {}).get("verdict"), "replace")
+check("sfx 手書きの差し替え先は pen_write", (fit or {}).get("expected"), ("pen_write",))
 check("sfx 合っている音は None", sfx_fit_finding("typing", "キーボードを叩く音"), None)
+check("sfx ペンで書く音はそのまま", sfx_fit_finding("pen_write", "ペンで書く音"), None)
+check(
+    "sfx ペンを置くは pen_click",
+    (sfx_fit_finding("put_item", "ペンを置く音") or {}).get("verdict"),
+    "replace",
+)
+check(
+    "sfx ペンを置くの差し替え先は pen_click",
+    (sfx_fit_finding("put_item", "ペンを置く音") or {}).get("expected"),
+    ("pen_click",),
+)
+check(
+    "sfx レジは register_open",
+    (sfx_fit_finding("put_item", "レジを開ける音") or {}).get("expected"),
+    ("register_open",),
+)
+# ドアのノックをペンのクリックと取り違えない
+check("sfx ドアのノックは巻き込まない", sfx_fit_finding("door_open", "ドアをノックする音"), None)
+check("sfx 手がかり語: レジ", sfx_cue("レジを開ける音"), ("レジ", ("register_open",)))
+check("sfx 手がかり語: ペンを置く", sfx_cue("ペンを置く音"), ("ペンを置", ("pen_click",)))
+check("sfx 手がかり語: サイン", sfx_cue("サインをする音"), ("サインを", ("pen_write",)))
+check("sfx 手がかり語: デザインは拾わない", sfx_cue("デザインの話し声"), ("", ()))
 check(
     "sfx 布は cloth",
     (sfx_fit_finding("cloth_rustle", "衣擦れの音") is None),

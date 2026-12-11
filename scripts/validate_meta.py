@@ -127,6 +127,10 @@ INDOOR_SFX = (
     "zipper",
     "cup_stir",
     "paper_rustle",
+    # 2026-12 追加。ペン（手書き・サイン・ペンを置く）とレジ（会計）。
+    "pen_write",
+    "pen_click",
+    "register_open",
 )
 # 1 人（電話）の枠で、通話だと分かる手がかり（冒頭 10 行に必要）
 PHONE_STRONG_CUES = ("もしもし", "電話", "受話器", "通話", "留守番電話")
@@ -153,6 +157,9 @@ ACTION_SFX = (
     "zipper",
     "cup_stir",
     "paper_rustle",
+    # 2026-12 追加（ペンの筆記に客が反応する場面）
+    "pen_write",
+    "pen_click",
 )
 # 背景の淹れる音の目安（1 時間あたり）。generate.py の BREW_PER_HOUR と同じ。
 BREW_PER_HOUR = (3, 6)

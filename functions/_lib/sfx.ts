@@ -15,6 +15,8 @@
  * paper_rustle）は「音源の無かった店内の動作」のためのもの。同じ動作の素材が
  * 複数ある場合は、キーを増やさず audio-engine.js の SFX_TAKES（別テイク）で
  * 鳴らし分けるため、ここには 1 キーだけを載せる。
+ * そのあと追加した 3 キー（pen_write / pen_click / register_open）も同じ考え方で、
+ * ペンの筆記は pen_write の別テイク（pen-write-2.mp3）を SFX_TAKES で交互に鳴らす。
  * 環境音（cafe/rain/chatter-ambience）は system_configs.ambience_key で切り替える
  * ので、効果音キーには含めない（既定は chatter-ambience ＝ 他の客の話し声）。
  * ========================================================= */
@@ -44,6 +46,9 @@ export const SFX_KEYS = [
   'zipper',
   'cup_stir',
   'paper_rustle',
+  'pen_write',
+  'pen_click',
+  'register_open',
 ] as const;
 
 export type SfxKey = (typeof SFX_KEYS)[number];
@@ -85,6 +90,9 @@ export const SFX_LABEL_TEXT: Record<SfxKey, string> = {
   zipper: 'ファスナーの音',
   cup_stir: 'スプーンで混ぜる音',
   paper_rustle: '紙を広げる音',
+  pen_write: 'ペンで書く音',
+  pen_click: 'ペンを置く音',
+  register_open: 'レジを開ける音',
 };
 
 /** 字幕として浮く「制作側の言葉」（背景音・環境音など） */

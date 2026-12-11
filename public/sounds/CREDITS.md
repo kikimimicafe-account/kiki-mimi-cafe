@@ -81,6 +81,39 @@
 | `cup_stir` | `cup-stir.mp3` | スプーンで混ぜる | `coffeeCupAndSpoon.mp3` | [Pixabay](https://pixabay.com/) |
 | `paper_rustle` | `paper-rustle.mp3` | 紙を広げる・包みを開ける | `CRUMPING PAPER.mp3` | [Pixabay](https://pixabay.com/) |
 
+### 2026-12 追加の店内SE（ペン・レジ）
+
+手書き（ノート・手帳・サイン）は「音源が無い動作」として無音にしていたが、字幕だけ
+動いて手元が静かなため、筆記音を用意した。`se/` の素材名と配信ファイル名が対応する。
+
+| キー | 配信ファイル | 用途 | 元素材（`se/`） | 出典 |
+| --- | --- | --- | --- | --- |
+| `pen_write` | `pen-write.mp3`（別テイク `pen-write-2.mp3`） | ペンで書く・サインする | `freesound_community-writingpensignaturepaper-102967.mp3` / `oxidvideos-signature-189086.mp3` | [Pixabay](https://pixabay.com/) |
+| `pen_click` | `pen-click.mp3` | ペンを置く・ノックする（0.54 秒の 1 打） | `soundreality-pen-click-411629.mp3` | [Pixabay](https://pixabay.com/) |
+| `register_open` | `register-open.mp3` | レジ（会計）を開ける | `register-open.mp3` | [Pixabay](https://pixabay.com/) |
+
+#### `pen-write.mp3` の音量補正（2026-12）
+
+素材は「-33.4 LUFS に対して True Peak -4.9 dBTP」と起伏が大きく、ピーク制限
+（`PEAK_CEILING_DB = -3.0`）のため **+1.9 dB しか上げられず、-31.9 LUFS にしか
+ならない**（他の店内SEは -20〜-22 LUFS）。そのままだと別テイク（`pen-write-2.mp3`、
+-22.9 LUFS）と 9 dB 差が出て、交互に鳴らすと音量が跳ねる。
+
+そこで `scripts/normalize_sfx.py` の `PRE_FILTERS["pen_write"]` で、弱いコンプ
+（`acompressor=threshold=-35dB:ratio=4:attack=3:release=130:makeup=8`）で起伏を
+ならしてから `alimiter=limit=0.6:level=disabled` でピークだけ抑えている。
+
+| 項目 | 素材（0.25〜2.95 秒） | 正規化後（配信ファイル） |
+| --- | --- | --- |
+| 長さ | 3.74 秒（筆記は 0.30〜3.14 秒） | 2.95 秒（0.25 秒から切り出し＋0.45 秒フェード） |
+| ラウドネス / True Peak | -33.4 LUFS / -4.9 dBTP | -23.1 LUFS / -3.3 dBTP |
+
+- `alimiter` は既定で自動ノーマライズ（`level=1`）するため、`level=disabled` を明示しないと
+  音量が 0dBFS まで持ち上がり、ラウドネス測定の意味がなくなる。
+- 別テイクは控えめな署名 2 画（配信 1.33 秒）。切り出したまま（0〜1.40 秒）では
+  -42.3 LUFS / -23.1 dBTP で、正規化で +20.1 dB 持ち上げて -22.9 LUFS に揃えている
+  （`SFX_TAKES` で交互に鳴らす）。
+
 ### 別テイク（`SFX_TAKES`）
 
 同じ動作の素材が複数あるときは、キーを増やさず `audio-engine.js` の `SFX_TAKES` に
@@ -91,6 +124,7 @@
 | `cup_put` | `cup-put.mp3` | `cup-put-2.mp3` | `put-cup-on-saucer.mp3` / `Cup and Saucer 2.mp3` |
 | `cup_put_table` | `cup-put-table.mp3` | `cup-put-table-2.mp3` / `mug-put.mp3` | `put-cup-on-table.mp3` / `cup_put_table2.mp3` / `mug hit.mp3` |
 | `zipper` | `zipper.mp3` | `zipper-2.mp3` | `zipper.mp3` / `zipper 2.mp3` |
+| `pen_write` | `pen-write.mp3` | `pen-write-2.mp3` | `freesound_community-writingpensignaturepaper-102967.mp3` / `oxidvideos-signature-189086.mp3` |
 
 - 別テイクはキーではないため、プロンプトのキー一覧・`SFX_KEYS`（生成契約）には載せない。
   `npm run check:sfxmap` が「別テイクの音源が `public/sounds/` にあり、参照もされている」ことを検証する。
@@ -106,7 +140,7 @@
 
 - 出典元サイト: **https://pixabay.com/**
 - ライセンス: Pixabay Content License（https://pixabay.com/service/license-summary/）
-- 取得日: 2026-12-04（追加分は 2026-12-09）
+- 取得日: 2026-12-04（追加分は 2026-12-09 / ペン・レジは 2026-12-10）
 - 形式: MP3 / 44.1kHz / mono / 単発SE 96kbps・ループ 64kbps（`scripts/normalize_sfx.py` で生成）
 - 音量: 単発SE は -20 LUFS を目標に正規化（ピーク制約で届かない素材は `SFX_GAIN` 側で補正）。
 

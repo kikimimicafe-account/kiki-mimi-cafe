@@ -50,7 +50,7 @@
   // 差し替えても URL が同じままだと、**最大 1 日ぶん古い音が鳴る**（2026-12 に
   // ドアベルの高音を直した版が edge のキャッシュに阻まれて届かなかった）。
   // 音源が 1 つでも変わればこの値が変わり、URL ごと変わる＝取り直される。
-  const SOUND_VERSION = 'a31ef813';
+  const SOUND_VERSION = '79064815';
 
   /** 音源 URL（内容ハッシュ付き）。未 stamp（00000000）のときは付けない */
   function soundUrl(file) {
@@ -96,6 +96,11 @@
     zipper: 'zipper.mp3',
     cup_stir: 'cup-stir.mp3',
     paper_rustle: 'paper-rustle.mp3',
+    // 2026-12 追加。ペン（手書き・サイン）とレジ。手書きは「音源が無い」として
+    // 無音にしていた動作で、字幕だけ動いて手元が静かだった。
+    pen_write: 'pen-write.mp3',
+    pen_click: 'pen-click.mp3',
+    register_open: 'register-open.mp3',
   };
 
   // 同じ動作の「別テイク」。1 つのキーで素材を順番に鳴らし、毎回同じ音が
@@ -105,6 +110,9 @@
     cup_put: ['cup-put-2.mp3'],
     cup_put_table: ['cup-put-table-2.mp3', 'mug-put.mp3'],
     zipper: ['zipper-2.mp3'],
+    // ペンの筆記は 3 秒近く続くので、同じ音の繰り返しが目立つ（署名 → メモ →
+    // また署名）。2 つの素材を交互に鳴らす。
+    pen_write: ['pen-write-2.mp3'],
   };
 
   // 合成キー（1 つの sound 名で複数素材を決まった順番に鳴らす）。
@@ -173,6 +181,14 @@
     zipper: 2.8,
     cup_stir: 2.6,
     paper_rustle: 2.6,
+    // 2026-12 追加（ペン・レジ）。実測 pen_write -23.1 / pen_write-2 -22.9 /
+    // pen_click -30.6（0.5 秒の 1 打）/ register_open -20.7 LUFS。
+    // ペンは紙と同じ擦れ系なので同じ 2.6。クリックは短い 1 打で LUFS が低く出る
+    // ため、ピーク基準で他の短い音（cup_put_table 3.2）に近づける。レジは金属音が
+    // 耳に残るので控えめ。
+    pen_write: 2.6,
+    pen_click: 3.4,
+    register_open: 2.0,
   };
 
   // カウンター席に座って聞いている前提の距離感（2026-12）。
@@ -199,6 +215,10 @@
     'bag_put',
     'zipper',
     'paper_rustle',
+    // ペンの筆記とクリック、レジは「隣の席の音」の帯（手元でも少し先で鳴る想定）。
+    'pen_write',
+    'pen_click',
+    'register_open',
   ]);
 
   // イヤホン視聴の基準。既定の「環境音・効果音」30% のとき、いちばん大きい

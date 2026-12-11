@@ -166,6 +166,19 @@ check('別テイクの 2 回目は別テイクへ切り替わる', takeSrc() !==
 engine.playSfx('cup_put');
 check('別テイクは 3 回目で第 1 テイクへ戻る', takeSrc() === firstTake, takeSrc());
 check('別テイクでも毎回鳴る', cupPut.playCalls === playsBeforeTakes + 3, `playCalls=${cupPut.playCalls}`);
+// ペンの筆記は 3 秒近く続くので、同じ音の繰り返しが目立つ（署名 → メモ → また署名）。
+// 素材 2 本を交互に鳴らす。
+const penWrite = engine.sfx.pen_write;
+const penSrc = () => penWrite.getAttribute('src');
+const firstPenTake = penSrc();
+const penPlaysBefore = penWrite.playCalls;
+engine.playSfx('pen_write');
+check('筆記の 1 回目は第 1 テイク', penSrc() === firstPenTake, penSrc());
+engine.playSfx('pen_write');
+check('筆記の 2 回目は別テイクへ切り替わる', penSrc() !== firstPenTake && penSrc().includes('pen-write-2.mp3'), penSrc());
+engine.playSfx('pen_write');
+check('筆記の別テイクは 3 回目で第 1 テイクへ戻る', penSrc() === firstPenTake, penSrc());
+check('筆記の別テイクでも毎回鳴る', penWrite.playCalls === penPlaysBefore + 3, `playCalls=${penWrite.playCalls}`);
 const chair = engine.sfx.chair_pull;
 const chairSrc = chair.getAttribute('src');
 engine.playSfx('chair_pull');
@@ -194,7 +207,7 @@ check(
 );
 
 // 5.5 カウンター席の距離感（SFX_NEARBY_GAIN）。視聴者はカウンターに座っている前提で、
-//     ドア・食器・コーヒー以外（椅子・鞄・服・紙・キーボード・スマホ・足音）は
+//     ドア・食器・コーヒー以外（椅子・鞄・服・紙・キーボード・スマホ・足音・ペン・レジ）は
 //     「隣の席の音」として 65% に抑える（試聴で「耳元で鳴っている」との指摘）。
 const SFX_NEARBY_GAIN = 0.65;
 const baseVolume = (gain) => 0.3 * 0.4 * SFX_MASTER_GAIN * gain;
@@ -227,6 +240,31 @@ check(
   '抑えた音は食器の最大より必ず小さい',
   loudestNearby < maxSfxVolume,
   `${loudestNearby.toFixed(3)} < ${maxSfxVolume.toFixed(3)}`
+);
+// 2026-12 追加（ペン・レジ）。ペンの筆記は紙（paper_rustle 2.6）と同じ擦れ系、
+// クリックは短い 1 打なので bag_put と同じ上限まで持ち上げる。レジは金属音が残るので控えめ。
+engine.playSfx('pen_write');
+check(
+  'ペンで書く音は紙と同じ（pen_write 2.6 倍）',
+  near(engine.sfx.pen_write.volume, baseVolume(2.6 * SFX_NEARBY_GAIN)),
+  `volume=${engine.sfx.pen_write.volume.toFixed(4)}`
+);
+engine.playSfx('pen_click');
+check(
+  'ペンのクリックは抑えた音の上限（pen_click 3.4 倍）',
+  near(engine.sfx.pen_click.volume, baseVolume(3.4 * SFX_NEARBY_GAIN)),
+  `volume=${engine.sfx.pen_click.volume.toFixed(4)}`
+);
+check(
+  'ペンのクリックは食器の最大を超えない',
+  baseVolume(3.4 * SFX_NEARBY_GAIN) < maxSfxVolume,
+  `${baseVolume(3.4 * SFX_NEARBY_GAIN).toFixed(3)} < ${maxSfxVolume.toFixed(3)}`
+);
+engine.playSfx('register_open');
+check(
+  'レジは控えめ（register_open 2.0 倍）',
+  near(engine.sfx.register_open.volume, baseVolume(2.0 * SFX_NEARBY_GAIN)),
+  `volume=${engine.sfx.register_open.volume.toFixed(4)}`
 );
 
 // 6. アンロック（自動再生の解除）と入店のドア音の競合

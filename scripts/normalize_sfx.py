@@ -84,6 +84,21 @@ TRACKS = [
     # 紙（包みを開ける・メモを破る）。素材は 7.0 秒と長いので 3.4 秒で切り、
     # `PRE_FILTERS["paper_rustle"]` のフェードで終わりを畳む（途中で切れた感じを出さない）。
     ("paper_rustle", "CRUMPING PAPER.mp3", "paper-rustle.mp3", "oneshot", 3.40, 0.0, -22.0),
+    # --- 2026-12 追加（ペン・レジ）------------------------------------------
+    # 「ノートに手で書く」動作は音源が無いため無音にしていた（`SFX_FIT_RULES`）が、
+    # 試聴で「字幕だけ動いて手元が無音」との指摘があり、ペンの筆記音を用意した。
+    # 素材は 0.30〜3.14 秒に筆記音、前後に無音。0.25 秒から 2.95 秒を切り出し、
+    # 終わりは `PRE_FILTERS["pen_write"]` のフェードで畳む（途中で切れた感じを出さない）。
+    # 擦れ系は耳に残るので、紙・布と同じ -22 LUFS に揃える。
+    ("pen_write", "freesound_community-writingpensignaturepaper-102967.mp3", "pen-write.mp3", "oneshot", 2.95, 0.25, -22.0),
+    # ペンの別テイク（`SFX_TAKES` が順番に鳴らす）。控えめな署名の 2 画で、
+    # 素材のままでは -42.3 LUFS / -23.1 dBTP と小さいため、正規化で持ち上げる。
+    ("pen_write_2", "oxidvideos-signature-189086.mp3", "pen-write-2.mp3", "oneshot", 1.40, 0.0, -22.0),
+    # ペンを置く・ノックする音（0.54 秒の 1 打）。0.6 秒で切って余韻を落とす。
+    ("pen_click", "soundreality-pen-click-411629.mp3", "pen-click.mp3", "oneshot", 0.60, 0.0, -22.0),
+    # レジ（会計）を開ける音。0〜1.36 秒の「ガチャッ」。カウンターの奥で鳴る音なので、
+    # 他の店内SEと同じ -20 LUFS に揃える。
+    ("register_open", "register-open.mp3", "register-open.mp3", "oneshot", 1.45, 0.0, -20.0),
     # 食器の別テイク（`audio-engine.js` の SFX_TAKES が順番に鳴らす）。
     # 同じキーでも毎回同じ音だと「置いた音」が機械的に聞こえるため、素材を増やした。
     ("cup_put_2", "Cup and Saucer 2.mp3", "cup-put-2.mp3", "oneshot", None, 0.0, -20.0),
@@ -123,6 +138,20 @@ PRE_FILTERS = {
     # 紙（CRUMPING PAPER 7.0 秒）は 3.4 秒で切るため、切れ際を 0.4 秒で畳む。
     # 素材は最後まで「くしゃくしゃ」が続くので、急に無音になると不自然に聞こえる。
     "paper_rustle": "afade=t=out:st=3.00:d=0.40",
+    # 筆記音は 2.95 秒で切るため、切れ際を 0.45 秒で畳む（書いている途中で
+    # プツッと切れるのを避ける）。素材の筆記は 3.14 秒まで続いている。
+    # 素材は「-33.4 LUFS に対してピーク -4.9 dBTP」と起伏が大きく、ピーク制限で
+    # 音量を上げられない（他の店内SEの -20〜-22 LUFS に届かない）。そこで弱い
+    # コンプで起伏をならしてから、ピークだけ `alimiter` で抑える。結果 -23.1 LUFS /
+    # -3.3 dBTP（mp3 後）まで上がり、別テイク（`pen-write-2.mp3` の -22.9）と
+    # 同じ帯になる。`level=disabled` を付けないと alimiter が自動でノーマライズする。
+    "pen_write": (
+        "afade=t=out:st=2.50:d=0.45,"
+        "acompressor=threshold=-35dB:ratio=4:attack=3:release=130:makeup=8,"
+        "alimiter=limit=0.6:level=disabled"
+    ),
+    # レジの「ガチャッ」は 1.36 秒で終わる。切れ際の跳ねを 0.20 秒で畳む。
+    "register_open": "afade=t=out:st=1.25:d=0.20",
 }
 
 BITRATE = {"oneshot": "96k", "loop": "64k", "reexport": "64k", "entrance": "96k"}
