@@ -409,9 +409,13 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
           </div>
         </div>
 
-        <!-- Entrance Footer: ご案内リンク / 運営ロゴ（スマホでも 2 行に収める） -->
+        <!-- Entrance Footer: 運営ロゴのみ（2026-12 にご案内リンクを非表示） -->
         <footer class="text-center pb-gutter-xs flex flex-col items-center gap-gutter-xs">
-          <nav aria-label="ご案内" class="flex flex-wrap items-center justify-center gap-x-gutter-sm gap-y-1 font-body text-label-sm text-outline" data-design-text-token="label-sm">
+          <!-- ご案内リンク（KIKI-MIMIについて / 利用規約 / プライバシーポリシー / 免責事項 /
+               クレジット）は、「席に着く」の押し間違いを避けるため 2026-12 に非表示にした。
+               リンク自体は残す（検索・外部からは辿れる状態を保つ）。
+               `[hidden]` は Tailwind の flex に負けるので、インラインで消している。 -->
+          <nav aria-label="ご案内" style="display: none" class="flex flex-wrap items-center justify-center gap-x-gutter-sm gap-y-1 font-body text-label-sm text-outline" data-design-text-token="label-sm">
             <a href="./about.html" class="underline decoration-outline-variant/60 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">KIKI-MIMIについて</a>
             <a href="./terms.html" class="underline decoration-outline-variant/60 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">利用規約</a>
             <a href="./privacy.html" class="underline decoration-outline-variant/60 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">プライバシーポリシー</a>
@@ -421,9 +425,10 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
           </nav>
           <div class="flex items-center justify-center gap-gutter-md">
             <span class="font-body text-label-sm text-outline/70" data-design-text-token="label-sm">AIによる24時間自動生成プロジェクト</span>
-            <a href="https://lifewarelab.com/" target="_blank" rel="noopener noreferrer" aria-label="運営: LifeWareLab（新しいタブで開きます）" class="inline-flex items-center rounded-sm opacity-70 hover:opacity-100 transition-opacity duration-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+            <!-- 運営ロゴは残す（2026-12 にリンクを外した。誤タップで別タブへ飛ばないように） -->
+            <span class="inline-flex items-center opacity-70">
               <img src="./img/lifewarelab-logo.svg" alt="LifeWareLab" width="1440" height="405" class="h-6 w-auto" loading="lazy" decoding="async">
-            </a>
+            </span>
           </div>
         </footer>
       </section>
@@ -571,9 +576,13 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
             </button>
           </div>
 
-          <!-- ご案内リンク / クレジット / 運営ロゴ（再生画面ではロゴを中央に置く） -->
+          <!-- 運営ロゴ（再生画面ではロゴを中央に置く）。
+               ご案内リンク（KIKI-MIMIについて / 利用規約 / プライバシーポリシー / 免責事項 /
+               クレジット）は、再生ボタン付近の誤タップを避けるため 2026-12 に非表示にした。
+               リンクは残す（`footer=0` のデバッグ指定も従来どおり効く）。
+               `[hidden]` は Tailwind の flex に負けるので、インラインで消している。 -->
           <footer class="pt-gutter-xs border-t border-outline-variant/20 flex flex-col items-center gap-y-gutter-xs" id="seated-footer">
-            <nav aria-label="ご案内" id="seated-footer-nav" class="flex flex-wrap items-center justify-center gap-x-gutter-sm gap-y-1 font-body text-label-sm text-outline/80" data-design-text-token="label-sm">
+            <nav aria-label="ご案内" style="display: none" id="seated-footer-nav" class="flex flex-wrap items-center justify-center gap-x-gutter-sm gap-y-1 font-body text-label-sm text-outline/80" data-design-text-token="label-sm">
               <a href="./about.html" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">KIKI-MIMIについて</a>
               <a href="./terms.html" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">利用規約</a>
               <a href="./privacy.html" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">プライバシーポリシー</a>
@@ -581,9 +590,9 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
               <!-- VOICEVOX / Pixabay のクレジットは利用規約の第3条に集約 -->
               <a href="./terms.html#credits" class="underline decoration-outline/40 underline-offset-2 hover:text-on-surface-variant transition-colors duration-state-change rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">クレジット</a>
             </nav>
-            <a href="https://lifewarelab.com/" target="_blank" rel="noopener noreferrer" aria-label="運営: LifeWareLab（新しいタブで開きます）" class="inline-flex items-center rounded-sm opacity-70 hover:opacity-100 transition-opacity duration-state-change focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+            <span class="inline-flex items-center opacity-70">
               <img src="./img/lifewarelab-logo.svg" alt="LifeWareLab" width="1440" height="405" class="h-6 w-auto" loading="lazy" decoding="async">
-            </a>
+            </span>
           </footer>
         </div>
 
@@ -596,7 +605,7 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
   <script src="./js/audio-engine.js?v=69919eba"></script>
   <script src="./js/notice-time.js?v=fd0a59eb"></script>
   <!-- 運用コンソールの「デバッグ」タブから ?debug=1&… で開かれたときの条件（app.js が読む） -->
-  <script src="./js/debug-options.js?v=527f46f3"></script>
-  <script src="./js/app.js?v=6ec494f0"></script>
+  <script src="./js/debug-options.js?v=f16ef1c0"></script>
+  <script src="./js/app.js?v=b409d765"></script>
 
 </body></html>

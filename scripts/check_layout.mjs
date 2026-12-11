@@ -308,6 +308,29 @@ if (/\bflex-col\b/.test(footerTag) && /\bitems-center\b/.test(footerTag)) {
   ng('再生画面フッターの配置', '再生画面の <footer> は flex flex-col items-center にする');
 }
 
+/* --- フッターは運営ロゴだけ（2026-12。再生ボタンの近くの誤タップで別ページへ飛ばさない） ---
+ * ご案内リンクは DOM に残す（外部・検索からは辿れる）が、表示はしない。
+ * `[hidden]` は Tailwind の flex に負けるため、インラインの `display: none` で消している。 */
+const guideNavs = [...html.matchAll(/<nav aria-label="ご案内"[^>]*>/g)].map((matched) => matched[0]);
+const shownNavs = guideNavs.filter((tag) => !/style="display:\s*none"/.test(tag));
+if (guideNavs.length >= 2 && shownNavs.length === 0) {
+  ok('ご案内リンクは非表示（入店前・再生中の両方）');
+} else {
+  ng(
+    'フッターのご案内リンク',
+    `<nav aria-label="ご案内"> に style="display: none" を書く（表示中のまま: ${shownNavs.length}）`
+  );
+}
+
+// ロゴは残すが、リンクにはしない（誤タップで別タブへ飛ばないように）
+const playerLogos = [...html.matchAll(/<img[^>]*lifewarelab-logo\.svg[^>]*>/g)];
+const linkedLogos = [...html.matchAll(/<a[^>]*>\s*<img[^>]*lifewarelab-logo\.svg/g)];
+if (playerLogos.length >= 2 && linkedLogos.length === 0) {
+  ok('運営ロゴは画像だけ（lifewarelab.com へのリンクにしない）');
+} else {
+  ng('運営ロゴのリンク', `プレイヤーのロゴを <a> で囲まない（img: ${playerLogos.length} / リンク: ${linkedLogos.length}）`);
+}
+
 if (failed) {
   console.error(`\n${failed} 件の NG`);
   process.exit(1);

@@ -115,7 +115,8 @@
     if (Number.isFinite(debug.ambience)) state.ambienceVolume = clamp(debug.ambience, 0, 100);
     if (debug.mute) state.muted = true;
     if (debug.subtitles === false) hideSubtitles();
-    // 再生画面のフッター: `footer=0` は簡易表示（LifeWareLab のロゴだけ残す）
+    // 再生画面のフッター: ご案内リンクは既定で非表示（2026-12。再生ボタン付近の誤タップ防止）。
+    // `footer=0` は収録用に残した指定で、今は既定と同じ見た目（LifeWareLab のロゴだけ）になる。
     if (debug.footer === false) {
       const footerNav = document.getElementById('seated-footer-nav');
       if (footerNav) footerNav.style.display = 'none'; // [hidden] は Tailwind の flex に負ける
