@@ -244,7 +244,7 @@ def main() -> int:
         True,
     )
     check("1 行の長さを指定", f"1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字" in hint, True)
-    check("行間の目標（平均 6 秒）", f"平均 {LINE_GAP_TARGET_SEC:.0f} 秒" in hint, True)
+    check("行間の目標（平均 6.5 秒）", f"平均 {LINE_GAP_TARGET_SEC:.1f} 秒" in hint, True)
     check("最後まで喋らせる", f"最後の行は {3600 - max(10, round(3600 * 0.02)):.0f}〜3600 秒に置く" in hint, True)
     check("「……」だけの行を書かせない", "「……」だけの行は書かない" in hint, True)
     check("同じ台詞の言い直しを禁じる", "同じ台詞を言い直して尺を埋めない" in hint, True)
@@ -351,7 +351,8 @@ def main() -> int:
     check("30 分の行数（250〜300 行）", density_target(1800.0), (250, 300))
     half_hint = timeline_hint(1800.0)
     check("30 分の行数の下限を秒数で指定", "行数は必ず 250 行以上" in half_hint, True)
-    check("30 分は 7.2 秒に 1 行が目安", "7.2 秒に 1 行が目安" in half_hint, True)
+    check("30 分は目標の行数を名指し", "**目標 275 行**" in half_hint, True)
+    check("30 分は 6.5 秒に 1 行が目標", "6.5 秒に 1 行" in half_hint, True)
     check("ショート 0 本も作れる", {segment[2] for segment in episode_plan(3600.0, "x", 0)}, {"major"})
     check(
         "範囲ごとの行数の下限の合計が枠と釣り合う",

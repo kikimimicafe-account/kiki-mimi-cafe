@@ -1323,10 +1323,10 @@ def main() -> int:
     # 1 枠の呼び出し上限（気づかないうちに呼びすぎるのを止める）
     os.environ.pop("GEMINI_SLOT_MAX_CALLS", None)
     generate.reset_gemini_usage()
-    check("slot cap default", generate.gemini_slot_max_calls(), 10)
-    check("slot budget fresh", generate.gemini_slot_budget_left(), 10)
+    check("slot cap default", generate.gemini_slot_max_calls(), generate.DEFAULT_GEMINI_SLOT_MAX_CALLS)
+    check("slot budget fresh", generate.gemini_slot_budget_left(), generate.DEFAULT_GEMINI_SLOT_MAX_CALLS)
     generate.touch_gemini_model("gemini-3.5-flash-lite")
-    check("slot budget after 1 call", generate.gemini_slot_budget_left(), 9)
+    check("slot budget after 1 call", generate.gemini_slot_budget_left(), generate.DEFAULT_GEMINI_SLOT_MAX_CALLS - 1)
     check("slot calls used", generate.gemini_calls_used(), 1)
     check("slot not exhausted", generate.gemini_slot_budget_exhausted(), False)
     os.environ["GEMINI_SLOT_MAX_CALLS"] = "1"

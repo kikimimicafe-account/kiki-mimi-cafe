@@ -438,8 +438,9 @@ D1 の `base_prompt` は 2 世代あり、コード側の扱いが変わりま�
   話題の切り替えは「そういえば」「ところで」で始めるのだけに頼らない（枠全体で 3 回まで）。
   「間」は**記号だけの行ではなく効果音と `t` の間隔**で作らせる（v4 は「……」だけの行を
   書かせない。置いても 1 枠 3 行まで・連続させない）。それでも話題や席の組の変わり目に
-  間が足りないときは、機械側の `switch_pause_findings()` が警告し、`ensure_switch_pauses()` が
-  不足分を差し込む（`「……」`の行は**音声合成せず無音**として置く。読む中身が無いまま尺だけ食わない）。
+  間が足りないときは、機械側の `switch_pause_findings()` が警告する（2026-12-12 に
+  `ensure_switch_pauses()` の自動差し込みは外した。差し込むと 1 枠の行数が目安より薄くなるため、
+  間は `t` の間隔と効果音で作る。`「……」`の行を置く道は残っているが、音声合成せず無音として扱う）。
   1 つの小話は 6〜8 分で着地させ、**席の組は 1 枠 2〜3 回（15〜25 分ごと）入れ替える**
   （`group_segment_findings()` が 20 分超を警告する）。
   **別れの挨拶（お疲れ様・またね・気をつけて・おやすみ・じゃあね）を言ったら、その組はその場で
@@ -1043,7 +1044,7 @@ python scripts/generate.py --no-complete --no-notify # とにかく溜める（�
   `responseMimeType` に相当）。
 - **無料枠の概念はありません。** モデルの巡回・日次上限（429 `PerDay`）・`GEMINI_MODEL_POOL`
   は使わず、`ollama:<model>` を 1 つのモデルとして扱います。それでも呼び出し回数は Gemini と
-  同じ `GEMINI_SLOT_MAX_CALLS`（1 枠の天井・ログの `calls=6/10`）で数えるので暴走しません。
+  同じ `GEMINI_SLOT_MAX_CALLS`（1 枠の天井・ログの `calls=6/16`）で数えるので暴走しません。
 - **失敗したとき**: 404 は `ollama_model_not_found`（`ollama pull` の案内付き）、接続できない
   ときは `ollama_unreachable` で**枠を failed** にします（残りの範囲を無駄に呼ばない）。
   タイムアウト・5xx・JSON の閉じ損ねは同じモデルで `--llm-attempts` の回数だけやり直します。
@@ -1098,7 +1099,7 @@ npm run check:quality                         # 規則そのものの回帰テ�
      （例:「外来語は最後まで書く」＝コースターを『コース』と切らない）
   3. **聞いて直す** … 読み・語の誤りは外部の比較（`reading_issues`）→ 人間の承認 → 辞書
 - チェックで Gemini を呼ばないため、無料枠（RPD）は**生成だけ**に使われます（1 枠 +0 回）。
-  `GEMINI_SLOT_MAX_CALLS`（1 枠の呼び出し上限・既定 10）に達したときに飛ばすのは
+  `GEMINI_SLOT_MAX_CALLS`（1 枠の呼び出し上限・既定 16）に達したときに飛ばすのは
   小話の穴埋め・行数不足の作り直しだけです（本編の生成は止めない）。
 - 効果音の「適否」は `scripts/scenario_quality.py` の `SFX_FIT_RULES` が唯一の定義です
   （`generate.py` の修復と `validate_meta.py` の警告が同じ表を読みます）。
@@ -1276,7 +1277,7 @@ npm run dev     # http://localhost:8788
 | `GEMINI_DAY_RATIO` | `0.9` | **本日ぶん**の使用量がそのモデルの日次上限の何割に達したら、その日はもう使わないか（`/internal/gemini-usage` の記録で判定）。`0.9` なら 3.5 が 450/500 になった時点で残りは 3.1 だけで回る＝実質一本化。**日次上限に当たる前に逃がす**ための安全弁 | 
 | `GEMINI_USAGE_SYNC` | （未設定＝有効） | 日次使用量の共有（`GET`/`POST /internal/gemini-usage`）の on/off。`off` で止める（エンドポイント未デプロイの環境・オフラインの単発実行用）。`SITE_BASE_URL` と `INTERNAL_TOKEN` が無いときも自動で止まる |
 | `GEMINI_SHORT_FILL_MAX` | `3` | 無音の穴を埋める小話（入店→会話→退店）の上限。枠が苦しいときは `1`〜`2` に下げる |
-| `GEMINI_SLOT_MAX_CALLS` | `10` | **1 枠**で使ってよい Gemini 呼び出しの上限（`0` で無制限）。上限に達したら「任意の処理」（小話の穴埋め・行数不足の作り直し）だけを飛ばし、本編の生成は止めない。ログに `calls=6/10` と出る |
+| `GEMINI_SLOT_MAX_CALLS` | `16` | **1 枠**で使ってよい Gemini 呼び出しの上限（`0` で無制限）。上限に達したら「任意の処理」（小話の穴埋め・行数不足の作り直し）だけを飛ばし、本編の生成は止めない。ログに `calls=6/16` と出る |
 | `GENERATION_SEGMENT_MINUTES` | `15` | 本編 1 回の生成で受け持つ長さ（分・10〜45）。30 分枠（本番）は 15 分＝**本編 2 回＋ショート 1 回**。30 にすると本編が 1 回減り、入力トークンもほぼ半減する（無料枠の RPD 対策）。範囲外の値は 15 に戻す |
 | `GENERATION_SHORTS` | 自動（60 分で 2 本） | ショートエピソードの本数。`1` で 1 回減、`0` で無し（1 本＝Gemini 1 回）。`--short-episodes` が優先 |
 | `PROOFREAD_MODE` | `rules` | 日本語チェックの強さ。`rules`＝機械で直せる型だけを決定的に直す（**AI は使わない**）／`off`＝何もしない（機械修正もしない）。`--proofread-mode` でも指定可。AI 校正（`suspect` / `full`）と `PROOFREAD_API_*` は 2026-12 に廃止（値を残していても `rules` で続行し、警告を 1 回出す） |
@@ -1346,9 +1347,9 @@ AI 校正（`suspect` / `full`・`PROOFREAD_API_*`）を撤去し、`PROOFREAD_M
 - 残った疑いを減らすのは **AI ではなく規則とプロンプト**です（`scripts/scenario_quality.py` に
   型を足す → `npm run check:quality` に例を足す → 必要なら `language_hint()` で書かせない）。
   読み・語の誤りは外部の比較（`reading_issues`）→ 人間の承認 → 辞書の順で直します。
-- `GEMINI_SLOT_MAX_CALLS`（既定 10）で 1 枠の呼び出しに天井を付けました。達したら
+- `GEMINI_SLOT_MAX_CALLS`（既定 16）で 1 枠の呼び出しに天井を付けました。達したら
   **任意の処理だけ**（小話の穴埋め・行数不足の作り直し）を飛ばし、**本編の生成は止めません**
-  （止めると枠そのものが無音になる）。ログは `[INFO] gemini slot calls=6/10 stage=script`。
+  （止めると枠そのものが無音になる）。ログは `[INFO] gemini slot calls=6/16 stage=script`。
 
 Gemini の費用（と無料枠の消費）は **出力トークン = 台本の行数** でほぼ決まります（lite の料金は入力 $0.30 / 出力 $2.50 per 1M なので、出力 1 トークンは入力の 8 倍）。30 分枠の目安は **250〜300 行（4〜10 秒に 1 行）** です。
 
@@ -1368,7 +1369,7 @@ npx wrangler d1 execute kiki-mimi --remote --json --command \
 - 効かないまま生成すると、実行ログに **`[WARN] base_prompt が旧テンプレートです`** が出ます（`build_prompt` の検出）。行数が目安を超えた枠は **`[WARN] stage=density lines=…`**（全体）と **`[WARN] gemini chunk=… lines=… は目安の上限 … を超過`**（範囲ごと）で分かります。
 - 呼び出し回数を減らす設定（品質とのトレードオフ。どれも任意）: `GENERATION_SEGMENT_MINUTES=30`（本編 4→2 回）・`GENERATION_SHORTS=1`（-1 回）・`GEMINI_SHORT_FILL_MAX=0`（穴埋めをやめる）。全部入れると 1 枠 **2〜3 回**（48 枠/日で 96〜144 回）まで下がります。チェック（`PROOFREAD_MODE`）は既定で Gemini を呼ばないので、ここには効きません。
 - 集計は `npm run report:ai-usage`（`■ 行数（＝出力トークンの量）` に平均行数と「詰まりすぎ／薄い」の枠数が出ます。`--limit 72` で期間を広げる）。
-- 枠が枯れかけているとき（`gemini_quota_tight()`）と、1 枠の呼び出しが `GEMINI_SLOT_MAX_CALLS`（既定 10）に達したときは、**小話の穴埋めと行数不足の作り直しを飛ばして**本編の生成を優先します。
+- 枠が枯れかけているとき（`gemini_quota_tight()`）と、1 枠の呼び出しが `GEMINI_SLOT_MAX_CALLS`（既定 16）に達したときは、**小話の穴埋めと行数不足の作り直しを飛ばして**本編の生成を優先します。
 
 ### VOICEVOX ENGINE の置き場所（ローカル依存にするか / サーバー側に置くか）
 

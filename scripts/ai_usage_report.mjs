@@ -280,7 +280,7 @@ function printGuide() {
   GENERATION_SEGMENT_MINUTES=30  … 本編 4 回 → 2 回（60 分枠。入力トークンも半減）
   GENERATION_SHORTS=1            … ショート 2 本 → 1 本（-1 回）。0 で無し
   PROOFREAD_MODE=rules           … 既定。AI を使わず機械で直す（0 回）。off で機械修正もしない
-  GEMINI_SLOT_MAX_CALLS=8        … 1 枠の上限。超えたら小話の穴埋めを飛ばす（既定 10）
+  GEMINI_SLOT_MAX_CALLS=8        … 1 枠の上限。超えたら小話の穴埋めを飛ばす（既定 16）
   GEMINI_SHORT_FILL_MAX=0        … 2 分以上の隙間の埋め直しを止める（-0〜3 回）
   既定は「生成だけに Gemini を使う」（本編 + ショート + 小話）。
   GitHub の Variables で上書きできる。

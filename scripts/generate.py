@@ -211,7 +211,7 @@ COVERAGE_MIN_RATIO = 0.08
 # 2026-12-10: 行数を増やしたい（30 分枠で 90〜150 行）との要望を受け、間隔を
 # 12〜20 秒へ詰めた。1 行の長さと役割ごとの間の比率は変えず、秒数だけ 0.75 倍。
 # 2026-12-12: 「まだ行数が少ない」との要望を受け、もう一段詰めた。
-# **セリフ同士 4〜10 秒（平均 6 秒）・1 行 15〜30 文字**で、30 分枠 250〜300 行
+# **行の頭から次の頭まで 4〜10 秒（平均 6.5 秒）・1 行 15〜30 文字**で、30 分枠 250〜300 行
 # （20 分 170〜200 行・60 分 500〜600 行）。1 行を短くして往復を増やす方向で
 # 行数を稼ぐ（長い独白で尺を埋めない）。間の長さは行数だけで決まる
 # （lay_out_timeline が枠いっぱいに配分する）ため、調整は行数側で行う。
@@ -291,18 +291,21 @@ TOPIC_SWITCH_PREFIXES = (
     "ちなみに",
     "それはそうと",
 )
-# セリフ同士の間隔（発話開始から次の発話開始まで）。2026-12-12 のプロンプト改訂に
-# 合わせ、**4〜10 秒（平均 6 秒）**を指示する。1 行 15〜30 文字（発話 2〜5 秒）＋
+# 行の間隔（1 行の頭から次の行の頭まで）。2026-12-12 のプロンプト改訂に
+# 合わせ、**4〜10 秒（平均 6.5 秒）**を指示する。1 行 15〜30 文字（発話 2〜5 秒）＋
 # 無言 2〜5 秒で、30 分枠 250〜300 行（1 行あたり平均 6.5 秒）。
 # 下限を割った枠は lay_out_timeline() が間を広げ、上限を超えた枠は詰める。
 LINE_INTERVAL_MAX_SEC = 7.2  # これより疎だと行数が足りない（30 分枠で 250 行が下限）
 LINE_INTERVAL_MIN_SEC = 6.0  # これより密だと速舌に聞こえる（30 分枠で 300 行が上限）
 # プロンプト（v5）と API の `metaContract.notes` が指示する「生成の狙い」。
 # 上の 2 つは「1 行あたりの平均」の許容幅（density_target の下限・上限）で、
-# こちらは 1 行ずつの間隔のばらつき幅（3〜12 秒）を持つ。
+# こちらは 1 行ずつの間隔のばらつき幅（4〜12 秒）を持つ。**無言ではなく
+# 発話開始から次の発話開始まで**の秒数（1 行の発話 2〜5 秒を含む）。
 PROMPT_INTERVAL_MIN_SEC = 4.0
 PROMPT_INTERVAL_MAX_SEC = 10.0
 PROMPT_INTERVAL_HARD_MAX_SEC = 12.0
+# これ以上空く行間には効果音を 1 つ置かせる（無言を音で埋める）。
+PROMPT_SFX_GAP_SEC = 6.0
 # 「配信はするが、ほぼ無音」の線引き。行数が目安（`density_target` の下限）の
 # この割合を下回ったら、通知とログで「薄い」と明示する。
 # 2026-12-07 の夜間、117 行・28 行の枠が「生成完了」とだけ通知されて配信された
@@ -1490,7 +1493,11 @@ def reset_gemini_day_usage() -> None:
 # 「気づいたら 20 回呼んでいた」を防ぐための天井。上限に達したら**任意の処理だけ**を
 # 飛ばす（小話の穴埋め・不足ぶんの作り直し）。本編の生成は止めない
 # （止めると枠そのものが無音になる）。
-DEFAULT_GEMINI_SLOT_MAX_CALLS = 10
+# 2026-12-12: 密度を上げたことで「範囲ごとの増やし直し（3〜4 回）→ 全体の作り直し
+# （3〜4 回）」が 10 回に収まらず、**作り直しの途中で天井に当たって短い範囲が残る**
+# ことがあった（実測 179 行）。1 枠 3〜5 回が基本なので、余裕を見て 16 回にする
+# （無料枠の RPD は 1 モデル 500/日。48 枠 × 16 でも 1 枠あたりの平均は 5〜7 回）。
+DEFAULT_GEMINI_SLOT_MAX_CALLS = 16
 
 
 def gemini_slot_max_calls() -> int:
@@ -1647,6 +1654,7 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
     end = duration if end is None else max(start + 60.0, min(float(end), duration))
     span = max(60.0, end - start)
     low, high = density_target(span)
+    mid = int(round((low + high) / 2))
     lead = max(3, min(15, int(round(span * 0.01))))
     tail = max(10, int(round(span * 0.02)))
     lines = [
@@ -1654,17 +1662,19 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
         f"- lines[].t と se[].t は枠の先頭からの絶対秒。t は {start:.0f}〜{end:.0f} 秒に置く。",
         "- 会話はずっと続いているように置く。数分の無言を作らない"
         "（長い無言は「放送が止まった」ように聞こえる）。",
-        f"- 行数は必ず {low} 行以上・{high} 行まで（{low} 行を下回ると無言が増え、"
-        f"{high} 行を超えると {LINE_INTERVAL_MIN_SEC:.0f} 秒より密になる）。"
-        f"{span / max(low, 1):.1f} 秒に 1 行が目安。",
+        f"- 行数は必ず {low} 行以上・{high} 行まで。**目標 {mid} 行**"
+        f"（1 分あたり {mid * 60 / span:.1f} 行・{span / max(mid, 1):.1f} 秒に 1 行）。",
         f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字（平均 {LINE_CHARS_TYPICAL} 文字・発話 2〜5 秒）。"
         "長い独白や説明台詞を作らず、短い掛け合いで進める。",
-        f"- セリフ同士の間隔は {PROMPT_INTERVAL_MIN_SEC:.0f}〜{PROMPT_INTERVAL_MAX_SEC:.0f} 秒前後"
-        f"（平均 {LINE_GAP_TARGET_SEC:.0f} 秒程度）にし、"
+        "行数が足りないときは、8 秒以上あいた箇所へ短い相槌・問いかけ・つぶやきを 1〜2 行ずつ足す"
+        "（行を長くして埋めない・同じ台詞の言い直しは禁止）。",
+        f"- 行の間隔（1 行の頭から次の行の頭まで）は {PROMPT_INTERVAL_MIN_SEC:.0f}〜"
+        f"{PROMPT_INTERVAL_MAX_SEC:.0f} 秒前後（平均 {LINE_GAP_TARGET_SEC:.1f} 秒）。"
+        "1 行の発話が 2〜5 秒あるので、**無言は 2〜5 秒**になる。"
         f"{PROMPT_INTERVAL_HARD_MAX_SEC:.0f} 秒を超える無言を作らない。"
-        f"3〜{PROMPT_INTERVAL_HARD_MAX_SEC:.0f} 秒の範囲でテンポよくばらつかせる"
-        "（同じ秒数を続けない）。",
-        f"- {PROMPT_INTERVAL_MAX_SEC:.0f} 秒以上空く行間には、効果音の総数上限"
+        f"{PROMPT_INTERVAL_MIN_SEC:.0f}〜{PROMPT_INTERVAL_HARD_MAX_SEC:.0f} 秒の範囲で"
+        "テンポよくばらつかせる（同じ秒数を続けない）。",
+        f"- {PROMPT_SFX_GAP_SEC:.0f} 秒以上空く行間には、効果音の総数上限"
         "（【効果音の置き方】の個数）を超えない範囲で、間に効果音を 1 つ置く"
         "（無音を効果音で埋める。上限に達している枠は無言のままでよい）。",
         "- 「間」は「……」だけの行ではなく、`t` の間隔と効果音で作る。"
@@ -2027,16 +2037,20 @@ def generate_raw_meta(
                 "base_prompt の行数指定を確認）"
             )
         if count < floor:
+            span_sec = max(60.0, end - start)
             retry_prompt = (
                 part_prompt
                 + "\n\n【この範囲の行数が不足】\n"
-                + f"- 前回は {count} 行でした。{floor} 行以上（{_ceiling} 行程度まで）に増やす。\n"
+                + f"- 前回は {count} 行（1 分あたり {count * 60 / span_sec:.1f} 行）でした。"
+                + f"{floor} 行以上（目標 {int(round((floor + _ceiling) / 2))} 行・"
+                + f"1 分あたり {floor * 60 / span_sec:.1f} 行以上）に増やす。\n"
                 + f"- t は {start:.0f}〜{end:.0f} 秒の範囲に置き、cast / attributes は変えない。\n"
-                + f"- 数分の無言を作らない（間隔は {PROMPT_INTERVAL_MIN_SEC:.0f}〜{PROMPT_INTERVAL_MAX_SEC:.0f} 秒前後）。\n"
-                + "- 増やすのは新しい行（小さな出来事を挟む・別の話題へ移る・相手に問いかける）。\n"
-                + "- 同じ台詞や別れの挨拶を言い直して行数を増やさない。\n"
+                + f"- 数分の無言を作らない（行の間隔は {PROMPT_INTERVAL_MIN_SEC:.0f}〜{PROMPT_INTERVAL_MAX_SEC:.0f} 秒前後・無言は 2〜5 秒）。\n"
+                + "- 増やすのは新しい行。8 秒以上あいた箇所へ短い相槌・問いかけ・つぶやきを"
+                + "1〜2 行ずつ足す（小さな出来事を挟む・別の話題へ移る・相手に問いかける）。\n"
+                + "- 行を長くして埋めない。同じ台詞や別れの挨拶を言い直して行数を増やさない。\n"
                 + "- 「……」だけの行は書かない（間は `t` の間隔と効果音で作る）。\n"
-                + "- 会話の往復（相手の返事）を必ず入れる。"
+                + "- 会話の往復（相手の返事）を必ず入れ、全体の JSON を省略せずに返す。"
             )
             if gemini_slot_budget_exhausted():
                 print(
@@ -2339,9 +2353,9 @@ def eavesdrop_hint() -> str:
             "- 途中から聴いても、席を立って戻っても、置いていかれる感覚がない。"
             "前の話題を知らなくても分かる、その場かぎりの日常の話にする。",
             "- 聞き手が「意識を向ければ会話、逸らせば生活音」を行き来できるよう、"
-            f"声を張らず、セリフ同士の間隔を {PROMPT_INTERVAL_MIN_SEC:.0f}〜"
+            f"声を張らず、行の間隔（1 行の頭から次の行の頭まで）を {PROMPT_INTERVAL_MIN_SEC:.0f}〜"
             f"{PROMPT_INTERVAL_MAX_SEC:.0f} 秒前後（最大 {PROMPT_INTERVAL_HARD_MAX_SEC:.0f} 秒）"
-            "に保ち、一定の間隔にしない。",
+            "に保ち、一定の間隔にしない（発話 2〜5 秒を引いた無言は 2〜5 秒）。",
             "- 話題は時間帯・人物・切り口で散らす。同じ話題の蒸し返しをしない。"
             "（例: 頼んだ飲み物 → 選んだ理由／好みの違い／相手とのズレ）",
         ]
@@ -6598,8 +6612,8 @@ def resolve_meta(
             f"- 前回は {count} 行・推定 {est_coverage * 100:.1f}% でした。"
             f"{min_lines} 行以上に増やすこと。\n"
             f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字。相槌・ため息・独り言・情景のつぶやきも 1 行として数える。\n"
-            f"- セリフ同士の間隔は {PROMPT_INTERVAL_MIN_SEC:.0f}〜{PROMPT_INTERVAL_MAX_SEC:.0f} 秒前後。"
-            f"{PROMPT_INTERVAL_HARD_MAX_SEC:.0f} 秒を超える無言を作らない"
+            f"- 行の間隔（1 行の頭から次の行の頭まで）は {PROMPT_INTERVAL_MIN_SEC:.0f}〜{PROMPT_INTERVAL_MAX_SEC:.0f} 秒前後"
+            f"（無言は 2〜5 秒）。{PROMPT_INTERVAL_HARD_MAX_SEC:.0f} 秒を超える無言を作らない"
             "（数分の無言は「放送が止まった」ように聞こえる）。\n"
             "- 増やすのは新しい行（小さな出来事を挟む・別の話題へ移る・相手に問いかける）。"
             "同じ台詞や別れの挨拶を言い直して行数を増やさない。\n"
