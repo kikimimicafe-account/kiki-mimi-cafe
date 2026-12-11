@@ -94,8 +94,15 @@ npm run sfx:normalize -- --only cup_put chair_pull
 ずれていないかは `npm run check:sfxmap` で検証できます。
 
 同じ動作の**別テイク**（素材が複数ある場合）はキーを増やさず `SFX_TAKES` に並べます
-（例: `cup_put` = `cup-put.mp3` → `cup-put-2.mp3` を順番に鳴らす）。キーは増えないので
+（例: `cup_put` = `cup-put.m4a` → `cup-put-2.m4a` を順番に鳴らす）。キーは増えないので
 プロンプト・`SFX_KEYS` はそのままで、同じ「置く音」が続いても機械的に聞こえません。
+
+店内SE は **AAC-LC 64kbps（`.m4a`）**、入店のドア 2 音だけ **AAC 128kbps stereo** で
+配信します（2026-12 まで MP3 96kbps / ドアは 256kbps stereo。同じ音量・長さのまま
+`public/sounds/` を 約2.5MB → 約2.0MB に削減）。作り直すときは `npm run sfx:normalize -- --force`
+（1 本だけなら `npm run sfx:normalize -- --only cup_put --force`）です。ビットレートは
+`scripts/normalize_sfx.py` の `BITRATE`、モード（`oneshot` / `entrance` / `raw_aac` など）は
+同ファイル冒頭の説明と `public/sounds/CREDITS.md` を参照してください。
 
 環境音の既定は `cafe-ambience.m4a`（店内のざわめき、`public/js/audio-engine.js` の
 `DEFAULT_AMBIENCE_FILE`）。`system_configs.ambience_key` を入れれば上書きでき
@@ -103,11 +110,11 @@ npm run sfx:normalize -- --only cup_put chair_pull
 音量差は `AMBIENCE_GAIN` で補正するので、新しい環境音を足したときは実測 LUFS から
 倍率を決めてください。
 
-既定の環境音だけ **AAC（`.m4a`）** で配信しています。旧 `cafe-ambience.mp3` は
+既定の環境音は **AAC（`.m4a`）** で配信しています。旧 `cafe-ambience.mp3` は
 ループの継ぎ目（毎分）で「プツッ」と鳴っていました。波形を測ると末尾が振幅 3000 の
 まま切れており、継ぎ目のサンプル差が 169/32768 あったためです。素材側で前後に
 フェードを入れた AAC（`se/environmenat-cafe.AAC`）から、`scripts/normalize_sfx.py`
-の `reexport_aac` で `.m4a` を書き出しています（継ぎ目の段差 2/32768・音量は
+の `reexport_aac` で `.m4a` を書き出しています（継ぎ目の段差 8/32768・音量は
 -27.7 LUFS で従来と同じ）。生の ADTS `.aac` でも鳴りますが、ブラウザは長さを
 61.08 秒として扱い（プリロール／パディング込み）、ループのたびに約 0.39 秒の余分が
 入るため、MP4 コンテナ（`.m4a`）で置き、`public/_headers` で
@@ -1146,7 +1153,7 @@ npm run check:brand          # 権利表記（LICENSE/NOTICE・公式サイト�
 - `public/_headers` の `/js/*` はその前提で長めの `max-age`（24 時間）を明示する
   （URL が内容で変わるので、長く持たせても古い JS を掴まない）
 - 同じ理由で `/sounds/*`（`max-age=86400`）も、`audio-engine.js` の `SOUND_VERSION`
-  （`public/sounds/*` 全体の内容ハッシュ）を `sounds/xxx.mp3?v=…` として付ける。
+  （`public/sounds/*` 全体の内容ハッシュ）を `sounds/xxx.m4a?v=…` として付ける。
   2026-12 にドアベルの音色を直したとき、**URL が同じままだと edge のキャッシュ
   （`cf-cache-status: HIT`, `Age: 12 時間`）が古い音を返し続けた**ため追加した
 

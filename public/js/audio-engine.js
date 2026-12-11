@@ -5,23 +5,28 @@
  * すべてこのモジュールで管理する。
  *
  * 素材（public/sounds/）
- *   door-open.mp3      … 入口のノブを回してドアを開ける音
- *   door-bell.mp3      … 入店ベル（カランコロン）
+ *   door-open.m4a      … 入口のノブを回してドアを開ける音（ステレオ AAC）
+ *   door-bell.m4a      … 入店ベル（カランコロン）
  *   cafe-ambience.m4a  … 店内のざわめき（ループ／既定。AAC の .m4a）
  *   chatter-ambience.mp3 … 他の客の話し声（ループ／`ambience_key` で切り替え可）
  *   rain-ambience.mp3  … 雨の環境音（ループ／APIの ambienceUrl で差し替え可）
- *   door-close.mp3     … 背後でドアがパタンと閉まる音
- *   chair-pull.mp3 / cup-put.mp3 / cup-put-table.mp3
- *   pour-water.mp3 / page-turn.mp3 / typing.mp3 / phone-tap.mp3 / phone-vibrate.mp3
- *   ice-glass.mp3 / footsteps.mp3
- *   put-item.mp3 / bag-open.mp3 / bag-put.mp3 / zipper.mp3 / cup-stir.mp3 / paper-rustle.mp3
+ *   door-close.m4a     … 背後でドアがパタンと閉まる音（ステレオ AAC）
+ *   chair-pull.m4a / cup-put.m4a / cup-put-table.m4a
+ *   pour-water.m4a / page-turn.m4a / typing.m4a / phone-tap.m4a / phone-vibrate.m4a
+ *   ice-glass.m4a / footsteps.m4a
+ *   put-item.m4a / bag-open.m4a / bag-put.m4a / zipper.m4a / cup-stir.m4a / paper-rustle.m4a
  *     … 2026-12 に足した動作音（物を置く・鞄・ファスナー・混ぜる・紙）
- *   cup-put-2.mp3 / cup-put-table-2.mp3 / mug-put.mp3 / zipper-2.mp3
+ *   cup-put-2.m4a / cup-put-table-2.m4a / mug-put.m4a / zipper-2.m4a
  *     … 同じ動作の別テイク（`SFX_TAKES`。1 つのキーで順番に鳴らす）
- *   coffee-grinder.mp3 / espresso-machine.mp3 … マスターの淹れる音（背景）
+ *   coffee-grinder.m4a / espresso-machine.m4a … マスターの淹れる音（背景）
  *   … 店内SE。meta/{slot}.json の se[].sound（アンダースコア名）で指定する。
  *   `coffee_brew` は合成キーで、ミル → エスプレッソの 2 音を続けて鳴らす
  *   （「背景でマスターがコーヒーを淹れている」＝1 杯ぶんの音）。
+ *
+ * 2026-12: 店内SE は MP3 96kbps → **AAC-LC 64kbps（`.m4a`）** へ移した。ラウドネスは
+ * 生成時に揃えているので `SFX_GAIN` は据え置き（実測差は 1.2dB 以内）。同じ音量で
+ * 1 ファイル 3 割ほど小さくなる（合計 839KB → 567KB）。環境音のうち代替の 2 本
+ * （chatter / rain）は MP3 64kbps のまま。
  *
  * 入店シーケンス（タップ＝0.0秒）
  *   0.0s ドアが開く
@@ -50,7 +55,7 @@
   // 差し替えても URL が同じままだと、**最大 1 日ぶん古い音が鳴る**（2026-12 に
   // ドアベルの高音を直した版が edge のキャッシュに阻まれて届かなかった）。
   // 音源が 1 つでも変わればこの値が変わり、URL ごと変わる＝取り直される。
-  const SOUND_VERSION = '67fb78a2';
+  const SOUND_VERSION = '5f0a97fa';
 
   /** 音源 URL（内容ハッシュ付き）。未 stamp（00000000）のときは付けない */
   function soundUrl(file) {
@@ -92,47 +97,47 @@
 
   // meta/{slot}.json の sound 名 → 実ファイル名
   const SFX_FILES = {
-    door_open: 'door-open.mp3',
-    door_bell: 'door-bell.mp3',
-    door_close: 'door-close.mp3',
-    chair_pull: 'chair-pull.mp3',
-    cup_put: 'cup-put.mp3',
-    cup_put_table: 'cup-put-table.mp3',
-    pour_water: 'pour-water.mp3',
-    page_turn: 'page-turn.mp3',
-    typing: 'typing.mp3',
-    phone_tap: 'phone-tap.mp3',
-    phone_vibrate: 'phone-vibrate.mp3',
-    ice_glass: 'ice-glass.mp3',
-    cloth_rustle: 'cloth-rustle.mp3',
-    cloth_fall: 'cloth-fall.mp3',
-    footsteps: 'footsteps.mp3',
-    coffee_grinder: 'coffee-grinder.mp3',
-    espresso_machine: 'espresso-machine.mp3',
+    door_open: 'door-open.m4a',
+    door_bell: 'door-bell.m4a',
+    door_close: 'door-close.m4a',
+    chair_pull: 'chair-pull.m4a',
+    cup_put: 'cup-put.m4a',
+    cup_put_table: 'cup-put-table.m4a',
+    pour_water: 'pour-water.m4a',
+    page_turn: 'page-turn.m4a',
+    typing: 'typing.m4a',
+    phone_tap: 'phone-tap.m4a',
+    phone_vibrate: 'phone-vibrate.m4a',
+    ice_glass: 'ice-glass.m4a',
+    cloth_rustle: 'cloth-rustle.m4a',
+    cloth_fall: 'cloth-fall.m4a',
+    footsteps: 'footsteps.m4a',
+    coffee_grinder: 'coffee-grinder.m4a',
+    espresso_machine: 'espresso-machine.m4a',
     // 2026-12 追加。音源の無かった店内の動作（物を置く・鞄・ファスナー・紙・混ぜる）
-    put_item: 'put-item.mp3',
-    bag_open: 'bag-open.mp3',
-    bag_put: 'bag-put.mp3',
-    zipper: 'zipper.mp3',
-    cup_stir: 'cup-stir.mp3',
-    paper_rustle: 'paper-rustle.mp3',
+    put_item: 'put-item.m4a',
+    bag_open: 'bag-open.m4a',
+    bag_put: 'bag-put.m4a',
+    zipper: 'zipper.m4a',
+    cup_stir: 'cup-stir.m4a',
+    paper_rustle: 'paper-rustle.m4a',
     // 2026-12 追加。ペン（手書き・サイン）とレジ。手書きは「音源が無い」として
     // 無音にしていた動作で、字幕だけ動いて手元が静かだった。
-    pen_write: 'pen-write.mp3',
-    pen_click: 'pen-click.mp3',
-    register_open: 'register-open.mp3',
+    pen_write: 'pen-write.m4a',
+    pen_click: 'pen-click.m4a',
+    register_open: 'register-open.m4a',
   };
 
   // 同じ動作の「別テイク」。1 つのキーで素材を順番に鳴らし、毎回同じ音が
   // 鳴る機械的な印象を避ける（`SFX_FILES` の音源が第 1 テイク）。
   // シナリオ側のキーは増やさないので、プロンプト・生成契約はそのまま。
   const SFX_TAKES = {
-    cup_put: ['cup-put-2.mp3'],
-    cup_put_table: ['cup-put-table-2.mp3', 'mug-put.mp3'],
-    zipper: ['zipper-2.mp3'],
+    cup_put: ['cup-put-2.m4a'],
+    cup_put_table: ['cup-put-table-2.m4a', 'mug-put.m4a'],
+    zipper: ['zipper-2.m4a'],
     // ペンの筆記は 3 秒近く続くので、同じ音の繰り返しが目立つ（署名 → メモ →
     // また署名）。2 つの素材を交互に鳴らす。
-    pen_write: ['pen-write-2.mp3'],
+    pen_write: ['pen-write-2.m4a'],
   };
 
   // 合成キー（1 つの sound 名で複数素材を決まった順番に鳴らす）。

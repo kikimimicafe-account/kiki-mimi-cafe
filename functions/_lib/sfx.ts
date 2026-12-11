@@ -16,7 +16,7 @@
  * 複数ある場合は、キーを増やさず audio-engine.js の SFX_TAKES（別テイク）で
  * 鳴らし分けるため、ここには 1 キーだけを載せる。
  * そのあと追加した 3 キー（pen_write / pen_click / register_open）も同じ考え方で、
- * ペンの筆記は pen_write の別テイク（pen-write-2.mp3）を SFX_TAKES で交互に鳴らす。
+ * ペンの筆記は pen_write の別テイク（pen-write-2.m4a）を SFX_TAKES で交互に鳴らす。
  * 環境音（cafe/rain/chatter-ambience）は system_configs.ambience_key で切り替える
  * ので、効果音キーには含めない（既定は cafe-ambience ＝ 店内のざわめき。AAC の .m4a）。
  * ========================================================= */

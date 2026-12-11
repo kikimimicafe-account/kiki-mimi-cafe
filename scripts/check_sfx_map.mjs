@@ -5,7 +5,7 @@
  * 「字幕は出るのに音が鳴らない」は、キー・ファイル・プロンプトの対応が
  * どこか 1 か所ずれたときに起きる。ここでは 4 つの層を突き合わせる。
  *
- *   1. 音源        public/sounds/*.mp3（環境音だけは AAC の .m4a も可）
+ *   1. 音源        public/sounds/*.m4a（AAC。代替の環境音 2 本だけ .mp3）
  *   2. 再生        public/js/audio-engine.js（SFX_FILES / SFX_GAIN / SFX_SEQUENCES / SFX_ALIASES）
  *   3. 生成契約    functions/_lib/sfx.ts の SFX_KEYS（= metaContract.soundKeys）
  *   4. シナリオ    scripts/generate.py / scripts/validate_meta.py の
@@ -75,7 +75,7 @@ const aliases = [...aliasBlock.matchAll(/([A-Za-z0-9_]+)\s*:\s*'([^']+)'/g)].map
 // 2. 音源ファイル
 // ---------------------------------------------------------
 const soundDir = new URL('public/sounds/', ROOT);
-// 環境音は AAC（`.m4a`）を配信する（mp3 のループ継ぎ目のプツッを消したため）。
+// 店内SE は AAC（`.m4a`）、代替の環境音 2 本（rain / chatter）は MP3 のまま。
 const SOUND_EXTENSIONS = ['.mp3', '.m4a'];
 const soundFiles = fs.readdirSync(soundDir).filter((name) => SOUND_EXTENSIONS.some((ext) => name.endsWith(ext)));
 const AMBIENCE_FILES = ['cafe-ambience.m4a', 'rain-ambience.mp3', 'chatter-ambience.mp3'];
@@ -106,6 +106,20 @@ const referenced = new Set([...pairs.map(({ file }) => file), ...takes.flatMap((
 const orphans = soundFiles.filter((file) => !referenced.has(file) && !AMBIENCE_FILES.includes(file));
 if (orphans.length) ng('参照されていない音源がある', orphans.join(', '));
 else ok('未参照の音源なし（環境音を除く）');
+
+// 店内SE は AAC（`.m4a`）に統一する（2026-12: MP3 96kbps → AAC 64kbps で 3 割減）。
+// 形式が混ざると `/sounds/*.m4a` の Content-Type 指定から外れた音だけ
+// `nosniff` で再生できなくなる（＝無音）ため、拡張子を 1 か所で固定する。
+const fileList = [...pairs.map(({ file }) => file), ...takes.flatMap((take) => take.files)];
+const notAac = [...new Set(fileList.filter((file) => !file.endsWith('.m4a')))];
+if (notAac.length) {
+  ng(
+    '店内SE が AAC（.m4a）になっていない',
+    `${notAac.join(', ')}（scripts/normalize_sfx.py で AAC 64kbps にし、SFX_FILES / SFX_TAKES も .m4a へ）`
+  );
+} else {
+  ok('店内SE はすべて AAC（.m4a）', `${new Set(fileList).size} ファイル`);
+}
 
 // ---------------------------------------------------------
 // 2b. 環境音の既定（`DEFAULT_AMBIENCE_FILE`）

@@ -5,17 +5,25 @@ se/ の Pixabay 素材を public/sounds/ 配信用に正規化する。
 
 方針
   * 単発SE（oneshot）: 先頭の無音を削り、ラウドネスを -20 LUFS / True Peak -2 dB
-    に揃えて 44.1kHz mono 96kbps MP3 で書き出す（素材ごとの音量差を吸収する）。
+    に揃えて 44.1kHz mono **64kbps AAC（`.m4a`）** で書き出す（素材ごとの音量差を
+    吸収する）。2026-12 まで MP3 96kbps だったが、同じ音量・長さのまま
+    1 ファイルあたり 3 割ほど小さくなることを実測して AAC へ移した
+    （AAC-LC 64kbps mono は MP3 96kbps mono と同等以上。詳細は CREDITS.md）。
   * ループ素材（loop）: 指定区間だけを切り出し、1.5 秒フェード付きで
-    44.1kHz mono 64kbps MP3 にする。
+    44.1kHz mono 64kbps MP3 にする（代替の環境音 2 本）。
   * 再エンコードのみ（reexport）: 既存の配信ファイルを軽いビットレートへ落とす。
   * AAC で包み直すだけ（reexport_aac）: 音量・長さはそのまま、コンテナだけ
     `.m4a`（AAC-LC）にする。出力の拡張子で書式を決めるので、MP3 の行と同じ
     扱いで `.m4a` を指定できる。
+  * ステレオのまま AAC 化（raw_aac）: 入店のドア 2 音（`open-door.mp3` /
+    `close-door.mp3`）用。**チャンネル数・サンプルレート・長さ・音量を変えず**、
+    256kbps stereo MP3 を 128kbps stereo AAC へ落とすだけ（左右の音像を残す）。
   * 入店SE（entrance）: 先頭の無音を残したまま（入店シーケンスのタイミングを
-    変えない）、`PRE_FILTERS` の音色補正だけを通して 96kbps MP3 にする。
+    変えない）、`PRE_FILTERS` の音色補正だけを通して 64kbps AAC にする。
 
-入店3点のうち door-open / door-close はタイミング調整済みのため触らない。
+入店3点のうち door-open / door-close はタイミング調整済みのため、先頭無音の削除
+（`silenceremove`）と音量補正はしない（`raw_aac`）。ステレオ素材をモノラルへ
+落とすと左右の音像が変わるので、この 2 音だけは `-ac 1` を付けない。
 door-bell は 2026-12 の試聴で「ドアベルのあとにキーンという高音が残る」との
 指摘があり、**素材の純音（5.9kHz / 9.0kHz / 11.5kHz）が刺さる**ため、
 1 オクターブ弱ピッチを下げて高域を落とした版をこのスクリプトで作る
@@ -47,25 +55,25 @@ OUT_DIR = ROOT / "public" / "sounds"
 # (key, 素材, 出力名, mode, 最大秒, 開始秒, 目標LUFS)
 # 目標LUFS は入店ドア音（約 -20 LUFS）に合わせ、店内SEの音量差を揃える。
 TRACKS = [
-    ("chair_pull", "pull-chair.mp3", "chair-pull.mp3", "oneshot", None, 0.0, -20.0),
-    ("cup_put", "put-cup-on-saucer.mp3", "cup-put.mp3", "oneshot", None, 0.0, -20.0),
-    ("cup_put_table", "put-cup-on-table.mp3", "cup-put-table.mp3", "oneshot", None, 0.0, -20.0),
-    ("pour_water", "Pour Hot Water In Cup.mp3", "pour-water.mp3", "oneshot", 7.0, 0.0, -20.0),
-    ("page_turn", "Page flip ( smaller page ).mp3", "page-turn.mp3", "oneshot", None, 0.0, -20.0),
-    ("typing", "Keyboard Typing Sound Effect.mp3", "typing.mp3", "oneshot", 6.0, 0.0, -22.0),
-    ("phone_vibrate", "mobile phone vibration.mp3", "phone-vibrate.mp3", "oneshot", 4.0, 0.0, -20.0),
-    ("ice_glass", "Ice Faling into Glass SFX.mp3", "ice-glass.mp3", "oneshot", None, 0.0, -20.0),
-    ("footsteps", "Pasos (steps).mp3", "footsteps.mp3", "oneshot", None, 0.0, -20.0),
-    ("coffee_grinder", "031079_Grannie's old coffee bean mill.mp3", "coffee-grinder.mp3", "oneshot", 8.0, 0.0, -20.0),
+    ("chair_pull", "pull-chair.mp3", "chair-pull.m4a", "oneshot", None, 0.0, -20.0),
+    ("cup_put", "put-cup-on-saucer.mp3", "cup-put.m4a", "oneshot", None, 0.0, -20.0),
+    ("cup_put_table", "put-cup-on-table.mp3", "cup-put-table.m4a", "oneshot", None, 0.0, -20.0),
+    ("pour_water", "Pour Hot Water In Cup.mp3", "pour-water.m4a", "oneshot", 7.0, 0.0, -20.0),
+    ("page_turn", "Page flip ( smaller page ).mp3", "page-turn.m4a", "oneshot", None, 0.0, -20.0),
+    ("typing", "Keyboard Typing Sound Effect.mp3", "typing.m4a", "oneshot", 6.0, 0.0, -22.0),
+    ("phone_vibrate", "mobile phone vibration.mp3", "phone-vibrate.m4a", "oneshot", 4.0, 0.0, -20.0),
+    ("ice_glass", "Ice Faling into Glass SFX.mp3", "ice-glass.m4a", "oneshot", None, 0.0, -20.0),
+    ("footsteps", "Pasos (steps).mp3", "footsteps.m4a", "oneshot", None, 0.0, -20.0),
+    ("coffee_grinder", "031079_Grannie's old coffee bean mill.mp3", "coffee-grinder.m4a", "oneshot", 8.0, 0.0, -20.0),
     # マスターが淹れている音（`coffee_brew` = ミル → エスプレッソの 2 音）の後半。
     # 以前ここには `Empty Cup.mp3`（食器が触れ合う音）を割り当てていたが、
     # 試聴で「金属音が不快」との指摘があり、エスプレッソマシンに差し替えた。
-    ("espresso_machine", "Espresso Machine.mp3", "espresso-machine.mp3", "oneshot", None, 0.0, -20.0),
+    ("espresso_machine", "Espresso Machine.mp3", "espresso-machine.m4a", "oneshot", None, 0.0, -20.0),
     # 布・衣擦れ（2026-12 追加）。効果音の無い動作（ノートに手で書く・上着を脱ぐ）に
     # typing や page_turn を当てていたため、専用の 2 音を用意した。
     # どちらも短く小さい音なので、他の店内SEより 2dB 控えめ（-22 LUFS）に揃える。
-    ("cloth_rustle", "Cloth shift.mp3", "cloth-rustle.mp3", "oneshot", 2.0, 0.0, -22.0),
-    ("cloth_fall", "Cloth Fall.mp3", "cloth-fall.mp3", "oneshot", 2.0, 0.0, -22.0),
+    ("cloth_rustle", "Cloth shift.mp3", "cloth-rustle.m4a", "oneshot", 2.0, 0.0, -22.0),
+    ("cloth_fall", "Cloth Fall.mp3", "cloth-fall.m4a", "oneshot", 2.0, 0.0, -22.0),
     # 入店ベル。素材は「電子チャイム」で、エネルギーがほぼ全部 2kHz 以上・
     # 5.9kHz の純音が 1 秒以上持続する（試聴で「キーンと残る」との指摘）。
     # ピッチを約 1 オクターブ弱下げ（5.9kHz → 2.5kHz 付近）、4kHz で切って
@@ -73,40 +81,40 @@ TRACKS = [
     # 2026-12: ピッチを下げただけでは「カランカランのあとに高音が残る」ため、
     # 下げたあとの純音（2.48kHz / 3.8kHz）をノッチで消し、余韻は 0.85 秒から
     # 0.35 秒で畳む（`seconds=1.30` でその先を切る）。
-    ("door_bell", "door-bell.mp3", "door-bell.mp3", "entrance", 1.30, 0.0, -20.0),
+    ("door_bell", "door-bell.mp3", "door-bell.m4a", "entrance", 1.30, 0.0, -20.0),
     # --- 2026-12 追加の店内SE（動作に音源が無かったもの）---------------------
     # 試聴で「音の無い動作（物を置く・鞄を開ける・紙を広げる）が字幕だけになる」と
     # 指摘があり、専用の素材を足した。どれも短い動作音なので、他の店内SEと同じ
     # -20 LUFS に揃える（紙・布・ファスナーの擦れ系だけは耳に残るので -22 LUFS）。
-    ("put_item", "put_item.mp3", "put-item.mp3", "oneshot", None, 0.0, -20.0),
-    ("bag_open", "open bag.mp3", "bag-open.mp3", "oneshot", None, 0.0, -20.0),
-    ("bag_put", "bag_put.mp3", "bag-put.mp3", "oneshot", None, 0.0, -22.0),
-    ("zipper", "zipper.mp3", "zipper.mp3", "oneshot", None, 0.0, -22.0),
-    ("zipper_2", "zipper 2.mp3", "zipper-2.mp3", "oneshot", None, 0.0, -22.0),
-    ("cup_stir", "coffeeCupAndSpoon.mp3", "cup-stir.mp3", "oneshot", None, 0.0, -20.0),
+    ("put_item", "put_item.mp3", "put-item.m4a", "oneshot", None, 0.0, -20.0),
+    ("bag_open", "open bag.mp3", "bag-open.m4a", "oneshot", None, 0.0, -20.0),
+    ("bag_put", "bag_put.mp3", "bag-put.m4a", "oneshot", None, 0.0, -22.0),
+    ("zipper", "zipper.mp3", "zipper.m4a", "oneshot", None, 0.0, -22.0),
+    ("zipper_2", "zipper 2.mp3", "zipper-2.m4a", "oneshot", None, 0.0, -22.0),
+    ("cup_stir", "coffeeCupAndSpoon.mp3", "cup-stir.m4a", "oneshot", None, 0.0, -20.0),
     # 紙（包みを開ける・メモを破る）。素材は 7.0 秒と長いので 3.4 秒で切り、
     # `PRE_FILTERS["paper_rustle"]` のフェードで終わりを畳む（途中で切れた感じを出さない）。
-    ("paper_rustle", "CRUMPING PAPER.mp3", "paper-rustle.mp3", "oneshot", 3.40, 0.0, -22.0),
+    ("paper_rustle", "CRUMPING PAPER.mp3", "paper-rustle.m4a", "oneshot", 3.40, 0.0, -22.0),
     # --- 2026-12 追加（ペン・レジ）------------------------------------------
     # 「ノートに手で書く」動作は音源が無いため無音にしていた（`SFX_FIT_RULES`）が、
     # 試聴で「字幕だけ動いて手元が無音」との指摘があり、ペンの筆記音を用意した。
     # 素材は 0.30〜3.14 秒に筆記音、前後に無音。0.25 秒から 2.95 秒を切り出し、
     # 終わりは `PRE_FILTERS["pen_write"]` のフェードで畳む（途中で切れた感じを出さない）。
     # 擦れ系は耳に残るので、紙・布と同じ -22 LUFS に揃える。
-    ("pen_write", "freesound_community-writingpensignaturepaper-102967.mp3", "pen-write.mp3", "oneshot", 2.95, 0.25, -22.0),
+    ("pen_write", "freesound_community-writingpensignaturepaper-102967.mp3", "pen-write.m4a", "oneshot", 2.95, 0.25, -22.0),
     # ペンの別テイク（`SFX_TAKES` が順番に鳴らす）。控えめな署名の 2 画で、
     # 素材のままでは -42.3 LUFS / -23.1 dBTP と小さいため、正規化で持ち上げる。
-    ("pen_write_2", "oxidvideos-signature-189086.mp3", "pen-write-2.mp3", "oneshot", 1.40, 0.0, -22.0),
+    ("pen_write_2", "oxidvideos-signature-189086.mp3", "pen-write-2.m4a", "oneshot", 1.40, 0.0, -22.0),
     # ペンを置く・ノックする音（0.54 秒の 1 打）。0.6 秒で切って余韻を落とす。
-    ("pen_click", "soundreality-pen-click-411629.mp3", "pen-click.mp3", "oneshot", 0.60, 0.0, -22.0),
+    ("pen_click", "soundreality-pen-click-411629.mp3", "pen-click.m4a", "oneshot", 0.60, 0.0, -22.0),
     # レジ（会計）を開ける音。0〜1.36 秒の「ガチャッ」。カウンターの奥で鳴る音なので、
     # 他の店内SEと同じ -20 LUFS に揃える。
-    ("register_open", "register-open.mp3", "register-open.mp3", "oneshot", 1.45, 0.0, -20.0),
+    ("register_open", "register-open.mp3", "register-open.m4a", "oneshot", 1.45, 0.0, -20.0),
     # 食器の別テイク（`audio-engine.js` の SFX_TAKES が順番に鳴らす）。
     # 同じキーでも毎回同じ音だと「置いた音」が機械的に聞こえるため、素材を増やした。
-    ("cup_put_2", "Cup and Saucer 2.mp3", "cup-put-2.mp3", "oneshot", None, 0.0, -20.0),
-    ("cup_put_table_2", "cup_put_table2.mp3", "cup-put-table-2.mp3", "oneshot", None, 0.0, -20.0),
-    ("mug_put", "mug hit.mp3", "mug-put.mp3", "oneshot", None, 0.0, -20.0),
+    ("cup_put_2", "Cup and Saucer 2.mp3", "cup-put-2.m4a", "oneshot", None, 0.0, -20.0),
+    ("cup_put_table_2", "cup_put_table2.mp3", "cup-put-table-2.m4a", "oneshot", None, 0.0, -20.0),
+    ("mug_put", "mug hit.mp3", "mug-put.m4a", "oneshot", None, 0.0, -20.0),
     # 環境音。既定は下の `cafe_ambience`（店内のざわめき）。話し声が前に出るので、
     # ループは -28 LUFS に揃える（既定に戻すときは `AMBIENCE_GAIN` も見直す）。
     ("chatter_ambience", "voices in cafe.mp3", "chatter-ambience.mp3", "loop", 56.0, 0.0, -28.0),
@@ -115,10 +123,20 @@ TRACKS = [
     # 店内のざわめき（既定）。2026-12 に「ループの継ぎ目でプツッと鳴る」との指摘があり、
     # 素材の末尾が振幅 3000 のまま切れている（＝毎分の継ぎ目で不連続）ことを実測した。
     # 原本を AAC にして**先頭 30ms／末尾 40ms をフェード**したものが `se/` に置かれた
-    # ので、そこから配信用の `.m4a`（AAC-LC 96kbps mono）を作る。フェードは素材側に
+    # ので、そこから配信用の `.m4a`（AAC-LC 64kbps mono）を作る。フェードは素材側に
     # 入っているので、書き出しでは音量も長さも変えない（再エンコードで継ぎ目が
-    # 崩れていないことは実測で確認: 段差 2/32768・-27.7 LUFS＝`AMBIENCE_GAIN` は 1.0）。
+    # 崩れていないことは実測で確認: 段差 8/32768・-27.7 LUFS＝`AMBIENCE_GAIN` は 1.0）。
+    # 96kbps → 64kbps は 2026-12 のサイズ削減（726KB → 489KB）で、ラウドネスは
+    # ビットレートに依存しないため `AMBIENCE_GAIN` は変更していない。
     ("cafe_ambience", "environmenat-cafe.AAC", "cafe-ambience.m4a", "reexport_aac", 60.7, 0.0, None),
+    # --- 入店のドア 2 音（`raw_aac`）-----------------------------------------
+    # 入店シーケンスは「0.0 秒にドアが開く → 0.4 秒にベル → 1.8 秒にドアが閉まる」の
+    # 固定タイミングなので、先頭無音を削らない・音量を動かさない（`reexport` 系と
+    # 同じ扱い）。素材が 256kbps stereo / 48kHz と重いため 128kbps stereo AAC へ
+    # 落とすが、`-ac 1`（モノラル化）はしない（左右で 1〜3dB 差があり、音像が
+    # 変わると「後ろで閉まった」感じが消える）。
+    ("door_open", "open-door.mp3", "door-open.m4a", "raw_aac", None, 0.0, None),
+    ("door_close", "close-door.mp3", "door-close.m4a", "raw_aac", None, 0.0, None),
 ]
 
 # 音色補正（ラウドネス測定より前に通す。`entrance` のみ）。
@@ -163,7 +181,11 @@ PRE_FILTERS = {
     "register_open": "afade=t=out:st=1.25:d=0.20",
 }
 
-BITRATE = {"oneshot": "96k", "loop": "64k", "reexport": "64k", "reexport_aac": "96k", "entrance": "96k"}
+BITRATE = {"oneshot": "64k", "loop": "64k", "reexport": "64k", "reexport_aac": "64k", "entrance": "64k", "raw_aac": "128k"}
+
+# チャンネル数・サンプルレートを変えないモード（`-ac 1` / `-ar 44100` を付けない）。
+KEEP_CHANNELS_MODES = {"raw_aac"}
+
 
 # 出力の拡張子がこれなら AAC（MP4 コンテナ）で書き出す。`.m4a` は Chrome / Safari /
 # Firefox のどれでも `<audio>` で鳴り、長さも素材どおり（60.697 秒）になる。
@@ -259,12 +281,15 @@ def build_filters(mode: str, gain_db: float, seconds: float | None, pre: str = "
             f"volume={gain_db:.2f}dB",
             "aresample=44100",
         ]
+    elif mode == "raw_aac":
+        # 入店のドア 2 音: 先頭無音・音量・チャンネル数・サンプルレートを触らない
+        # （タイミングと左右の音像を素材のまま保つ）。
+        chain = []
     else:  # reexport / reexport_aac（音量はそのまま）
         chain = ["aresample=44100"]
     if pre:
         chain.insert(0, pre)
     return ",".join(chain)
-
 
 
 def probe(path: Path) -> str:
@@ -311,7 +336,7 @@ def main() -> int:
 
         gain_db = 0.0
         pre = PRE_FILTERS.get(key, "")
-        if mode not in ("reexport", "reexport_aac"):
+        if mode not in ("reexport", "reexport_aac", "raw_aac"):
             lufs, tp = measure(src, start, seconds, trim=(mode == "oneshot"), pre=pre)
             if not math.isfinite(lufs) or not math.isfinite(tp):
                 # 0.3〜0.5 秒の「置く・当たる」系は loudnorm が測れない（ゲートで落ちる）。
@@ -343,15 +368,15 @@ def main() -> int:
             codec = ["-c:a", "aac", "-b:a", BITRATE[mode], "-movflags", "+faststart"]
         else:
             codec = ["-c:a", "libmp3lame", "-b:a", BITRATE[mode]]
-        cmd += [
-            "-i", str(src),
-            "-af", build_filters(mode, gain_db, seconds, pre),
-            "-ac", "1",
-            "-ar", "44100",
-            *codec,
-            "-map_metadata", "-1",
-            str(dst),
-        ]
+        filters = build_filters(mode, gain_db, seconds, pre)
+        cmd += ["-i", str(src)]
+        if filters:
+            cmd += ["-af", filters]
+        if mode not in KEEP_CHANNELS_MODES:
+            # 店内SEは 44.1kHz mono に揃える（`raw_aac` だけは素材のステレオ/
+            # 48kHz をそのまま残す＝左右の音像とタイミングを変えない）。
+            cmd += ["-ac", "1", "-ar", "44100"]
+        cmd += [*codec, "-map_metadata", "-1", str(dst)]
 
         run(cmd, args.dry_run)
         if args.dry_run:

@@ -413,7 +413,7 @@ if (swExists) {
     ['/about.html', false],
     ['/api/current', false],
     ['/internal/admin', false],
-    ['/sounds/door-open.mp3', false],
+    ['/sounds/door-open.m4a', false],
     ['/apple-touch-icon.png', false],
     ['/site.webmanifest', false],
   ]) {
@@ -515,7 +515,7 @@ if (swExists) {
     ['トップ（/）', `${ORIGIN}/`, undefined],
     ['/api/*', `${ORIGIN}/api/current`, undefined],
     ['/internal/*', `${ORIGIN}/internal/admin`, undefined],
-    ['/sounds/*', `${ORIGIN}/sounds/door-open.mp3?v=0123abcd`, undefined],
+    ['/sounds/*', `${ORIGIN}/sounds/door-open.m4a?v=0123abcd`, undefined],
     ['apple-touch-icon', `${ORIGIN}/apple-touch-icon.png`, undefined],
     ['別オリジン', 'https://example.com/js/app.js', undefined],
     ['GET 以外（POST）', `${ORIGIN}/js/app.js`, { method: 'POST' }],

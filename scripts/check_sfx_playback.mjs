@@ -162,7 +162,7 @@ const playsBeforeTakes = cupPut.playCalls;
 engine.playSfx('cup_put');
 check('別テイクの 1 回目は第 1 テイク', takeSrc() === firstTake, takeSrc());
 engine.playSfx('cup_put');
-check('別テイクの 2 回目は別テイクへ切り替わる', takeSrc() !== firstTake && takeSrc().includes('cup-put-2.mp3'), takeSrc());
+check('別テイクの 2 回目は別テイクへ切り替わる', takeSrc() !== firstTake && takeSrc().includes('cup-put-2.m4a'), takeSrc());
 engine.playSfx('cup_put');
 check('別テイクは 3 回目で第 1 テイクへ戻る', takeSrc() === firstTake, takeSrc());
 check('別テイクでも毎回鳴る', cupPut.playCalls === playsBeforeTakes + 3, `playCalls=${cupPut.playCalls}`);
@@ -175,7 +175,7 @@ const penPlaysBefore = penWrite.playCalls;
 engine.playSfx('pen_write');
 check('筆記の 1 回目は第 1 テイク', penSrc() === firstPenTake, penSrc());
 engine.playSfx('pen_write');
-check('筆記の 2 回目は別テイクへ切り替わる', penSrc() !== firstPenTake && penSrc().includes('pen-write-2.mp3'), penSrc());
+check('筆記の 2 回目は別テイクへ切り替わる', penSrc() !== firstPenTake && penSrc().includes('pen-write-2.m4a'), penSrc());
 engine.playSfx('pen_write');
 check('筆記の別テイクは 3 回目で第 1 テイクへ戻る', penSrc() === firstPenTake, penSrc());
 check('筆記の別テイクでも毎回鳴る', penWrite.playCalls === penPlaysBefore + 3, `playCalls=${penWrite.playCalls}`);
@@ -286,7 +286,7 @@ check('触っていない音源はアンロックで停止する', pageTurn.paus
 engine.sfx.typing.dispatchEvent(new Event('error'));
 check(
   '読み込み失敗を警告する',
-  warnings.some((line) => line.includes('効果音を読み込めませんでした') && line.includes('typing.mp3')),
+  warnings.some((line) => line.includes('効果音を読み込めませんでした') && line.includes('typing.m4a')),
   warnings.join(' / ')
 );
 
@@ -391,7 +391,7 @@ engine.state.ambienceEnabled = true;
   check('音源バージョン（SOUND_VERSION）が焼き込まれている', version && version !== '00000000', version);
   check(
     '効果音の URL に ?v= が付く',
-    engine.sfx.door_bell.src === `sounds/door-bell.mp3?v=${version}`,
+    engine.sfx.door_bell.src === `sounds/door-bell.m4a?v=${version}`,
     engine.sfx.door_bell.src
   );
 

@@ -19,8 +19,9 @@
 /sounds/*
   Cache-Control: public, max-age=86400
 
-# 環境音は AAC（`.m4a`）。拡張子からの Content-Type 推定に頼らず明示する
-# （`audio/mp4` でないと Safari が `<audio>` で読めないことがある）。
+# 音源は AAC（`.m4a`）。拡張子からの Content-Type 推定に頼らず明示する
+# （`audio/mp4` でないと Safari が `<audio>` で読めないことがある。`nosniff` 付きなので
+#  推定違いはそのまま「無音」になる）。
 /sounds/*.m4a
   Content-Type: audio/mp4
   Cache-Control: public, max-age=86400
