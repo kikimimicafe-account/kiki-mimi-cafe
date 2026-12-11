@@ -151,6 +151,10 @@ jobs:
           console.log('[OK] 1人枠の on/off');
           JS
 
+      - name: 誤読の指摘の意味検証（辞書に入れない指摘を落とす）のセルフテスト
+        run: node scripts/check_reading_rules.mjs
+
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

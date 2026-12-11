@@ -7,8 +7,11 @@
 `reading_issues` に入る。ここはその後半（人の承認 → 辞書 → 回帰テスト）だけを持つ。
 
   1. 一覧 … 未処理の指摘を slot / 行 / 語 / 期待読み / 実際に聞こえた読みで見る
-  2. 承認 … `--approve`（却下は `--reject`）。`--note` で理由を残せる
-  3. 反映 … `--apply` が承認済みを `DEFAULT_READINGS`（コード）と D1
+  2. 点検 … `--lint` が既にある指摘を機械検証する（`op=report` の `dryRun` に
+     投げ直して、辞書に入れてはいけないものを理由つきで洗い出す。書き込みなし）。
+     `--reject-invalid` を付けると落ちた指摘をまとめて `rejected` にする
+  3. 承認 … `--approve`（却下は `--reject`）。`--note` で理由を残せる
+  4. 反映 … `--apply` が承認済みを `DEFAULT_READINGS`（コード）と D1
      `tts_readings` の両方へ入れ、`check_scenario_quality.py` を通してから
      指摘を `applied` にする。回帰が落ちたら**元の辞書へ戻す**
 
@@ -17,6 +20,8 @@
 使い方:
   python scripts/readings_fix.py --list
   python scripts/readings_fix.py --list --slot 2026-12-09T15:00 --status open
+  python scripts/readings_fix.py --lint
+  python scripts/readings_fix.py --lint --reject-invalid
   python scripts/readings_fix.py --approve 12 15 --note "耳で確認した"
   python scripts/readings_fix.py --reject 18 --note "語尾の訛りで誤読ではない"
   python scripts/readings_fix.py --apply --dry-run
@@ -54,7 +59,11 @@ QUALITY_CHECK_PATH = REPO_ROOT / "scripts" / "check_scenario_quality.py"
 DEFAULT_READINGS_HEADER = "DEFAULT_READINGS: dict[str, str] = {"
 LEARNED_MARKER = "    # --- 誤読修正（readings:fix）。承認済みの指摘をここへ足す ---"
 KANA_RE = re.compile(r"^[ァ-ヶーヴ・]+$")
+#: サーバー（`functions/internal/reading-issues.ts` の `optionalKana`）が受ける形
+SERVER_KANA_RE = re.compile(r"^[ァ-ヶーヴ・\s]+$")
 MAX_ISSUES = 500
+#: `op=review` / `op=report` の 1 リクエスト上限（サーバー側の `MAX_ISSUES`）
+REVIEW_BATCH = 200
 LIST_LIMIT_DEFAULT = 50
 STATUSES = ("open", "approved", "rejected", "applied", "stale")
 
@@ -92,9 +101,19 @@ def fetch_issues(
 def review_issues(
     api: InternalApi, ids: list[int], status: str, note: str | None = None
 ) -> dict:
-    """承認 / 却下 / 差し戻し（`status` は API の allowlist 内）。"""
-    updates = [{"id": int(item), "status": status, "note": note or ""} for item in ids]
-    return api.post("reading-issues", {"op": "review", "updates": updates})
+    """承認 / 却下 / 差し戻し（`status` は API の allowlist 内）。
+
+    1 リクエスト 200 件までなので分けて送る（件数が多くても 400 にしない）。
+    """
+    updated: list[dict] = []
+    for start in range(0, len(ids), REVIEW_BATCH):
+        chunk = ids[start : start + REVIEW_BATCH]
+        updates = [{"id": int(item), "status": status, "note": note or ""} for item in chunk]
+        data = api.post("reading-issues", {"op": "review", "updates": updates})
+        got = data.get("updated")
+        if isinstance(got, list):
+            updated.extend(item for item in got if isinstance(item, dict))
+    return {"ok": True, "updated": updated}
 
 
 def mark_applied(api: InternalApi, ids: list[int]) -> dict:
@@ -235,6 +254,137 @@ def print_summary(api: InternalApi) -> None:
     print(f"[INFO] 誤読の指摘: total={data.get('total', 0)} {' '.join(parts)}")
 
 
+# =========================================================
+# --lint（既にある指摘の機械検証）
+# =========================================================
+
+
+def server_kana(value: object) -> str:
+    """サーバーが `expected` として受ける形のカナだけを返す（それ以外は空）。"""
+    text = "".join(to_katakana(str(value or "")).split())
+    if not text or len(text) > 60 or not SERVER_KANA_RE.match(text):
+        return ""
+    return text
+
+
+def build_lint_payload(issues: list[dict]) -> list[dict]:
+    """既存の指摘を `op=report` の形へ戻す（`--lint` 用）。
+
+    `expected` はカナだけが通るので、カナに寄せられない値は**送らない**
+    （＝サーバー側で `expected_missing` として洗い出される）。
+    `note` は人が書く欄なので送らない。
+    """
+    payload: list[dict] = []
+    for item in issues:
+        entry: dict = {
+            "slot": str(item.get("slot") or ""),
+            "lineKey": str(item.get("lineKey") or ""),
+            "kind": str(item.get("kind") or "misread"),
+            "word": str(item.get("word") or ""),
+        }
+        expected = server_kana(item.get("expected"))
+        if expected:
+            entry["expected"] = expected
+        heard = str(item.get("heard") or "").strip()
+        if heard and len(heard) <= 120:
+            entry["heard"] = heard
+        confidence = item.get("confidence")
+        if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+            if 0.0 <= float(confidence) <= 1.0:
+                entry["confidence"] = float(confidence)
+        payload.append(entry)
+    return payload
+
+
+def rejection_note(reasons: dict[str, int]) -> str:
+    """却下の note（理由コード別の件数を残す・500 文字まで）。"""
+    parts = [f"{reason or 'unknown'}={count}" for reason, count in sorted(reasons.items())]
+    return ("機械検証で却下（" + " ".join(parts) + "）")[:500]
+
+
+def lint_existing(
+    api: InternalApi,
+    *,
+    status: str = "open",
+    slot: str | None = None,
+    limit: int = MAX_ISSUES,
+    reject_invalid: bool = False,
+) -> int:
+    """既にある指摘をサーバーの検証（`dryRun`）に通し、落ちたものを洗い出す。
+
+    判定はサーバー（`functions/_lib/reading-rules.ts`）が持つ。ここは
+    送り直して結果を集計するだけで、規則を二重に持たない。
+    落ちたものを `--reject-invalid` で却下する（元に戻すときは `--approve`）。
+    """
+    issues = fetch_issues(api, status=status, slot=slot, limit=limit)
+    if not issues:
+        print(f"[INFO] 点検する指摘はありません（status={status}）")
+        return 0
+
+    rejected: list[dict] = []
+    for start in range(0, len(issues), REVIEW_BATCH):
+        chunk = issues[start : start + REVIEW_BATCH]
+        data = api.post(
+            "reading-issues",
+            {"op": "report", "dryRun": True, "issues": build_lint_payload(chunk)},
+        )
+        if not data.get("dryRun"):
+            print(
+                "[ERROR] サーバーが dryRun に対応していません。"
+                "先に Functions をデプロイしてください（docs/READING_FEEDBACK.md §5.2）",
+                file=sys.stderr,
+            )
+            return 2
+        got = data.get("rejected")
+        if not isinstance(got, list):
+            continue
+        for item in got:
+            if not isinstance(item, dict):
+                continue
+            index = item.get("index")
+            rejected.append(
+                {**item, "index": index + start if isinstance(index, int) else None}
+            )
+
+    ids: list[int] = []
+    reasons: dict[str, int] = {}
+    for item in rejected:
+        index = item.get("index")
+        if not isinstance(index, int) or not 0 <= index < len(issues):
+            continue
+        issue = issues[index]
+        if not isinstance(issue.get("id"), int):
+            continue
+        reason = str(item.get("reason") or "")
+        reasons[reason] = reasons.get(reason, 0) + 1
+        ids.append(int(issue["id"]))
+        print(
+            f"[WARN] id={issue['id']} word={issue.get('word')} reason={reason or '-'}"
+            f" detail={item.get('detail') or ''}"
+        )
+
+    valid = len(issues) - len(ids)
+    print(
+        f"[INFO] 点検した指摘: {len(issues)} 件"
+        f" / 問題なし: {valid} 件 / 却下すべき: {len(ids)} 件"
+    )
+    for reason, count in sorted(reasons.items()):
+        print(f"[INFO]   {reason or 'unknown'}: {count} 件")
+    if not ids:
+        return 0
+    if not reject_invalid:
+        print(
+            "[INFO] 却下するときは --reject-invalid を付けてください"
+            "（この時点では何も書き換えていません）"
+        )
+        return 1
+    note = rejection_note(reasons)
+    review_issues(api, ids, "rejected", note)
+    print(f"[INFO] 却下しました: {len(ids)} 件（note={note}）")
+    return 0
+
+
+
 
 # =========================================================
 # --apply（承認済み → 辞書 → 回帰 → applied）
@@ -371,18 +521,33 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="誤読の指摘のレビューと辞書への反映")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--list", action="store_true", help="指摘を一覧する")
+    actions.add_argument(
+        "--lint",
+        action="store_true",
+        help="既にある指摘を機械検証する（辞書に入れないものを理由つきで洗い出す・書き込みなし）",
+    )
     actions.add_argument("--approve", type=int, nargs="+", metavar="ID", help="承認する指摘の id")
     actions.add_argument("--reject", type=int, nargs="+", metavar="ID", help="却下する指摘の id")
     actions.add_argument("--apply", action="store_true", help="承認済みを辞書へ反映する")
     actions.add_argument("--self-test", action="store_true", help="ネットワークなしの検証")
-    parser.add_argument("--slot", help="--list の対象枠（YYYY-MM-DDTHH:00）")
+    parser.add_argument("--slot", help="--list / --lint の対象枠（YYYY-MM-DDTHH:00）")
     parser.add_argument(
         "--status",
-        help=f"--list の状態（カンマ区切り・{'/'.join(STATUSES)}）。省略時は全部",
+        help=f"--list / --lint の状態（カンマ区切り・{'/'.join(STATUSES)}）。省略時は全部",
     )
-    parser.add_argument("--limit", type=int, default=LIST_LIMIT_DEFAULT, help="表示件数")
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help=f"件数（既定: --list は {LIST_LIMIT_DEFAULT}・--lint は {MAX_ISSUES}）",
+    )
     parser.add_argument("--note", help="--approve / --reject に残すメモ")
     parser.add_argument("--dry-run", action="store_true", help="--apply で書き込まない")
+    parser.add_argument(
+        "--reject-invalid",
+        action="store_true",
+        help="--lint で落ちた指摘を却下する（元に戻すときは --approve）",
+    )
     parser.add_argument("--no-code", action="store_true", help="DEFAULT_READINGS を触らない")
     parser.add_argument("--no-d1", action="store_true", help="D1 tts_readings を触らない")
     parser.add_argument("--site-base-url", help="SITE_BASE_URL の上書き")
@@ -395,9 +560,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.self_test:
         return self_test()
-    if not any((args.list, args.approve, args.reject, args.apply)):
+    if not any((args.list, args.lint, args.approve, args.reject, args.apply)):
         print(
-            "[ERROR] --list / --approve / --reject / --apply / --self-test のどれかを指定してください",
+            "[ERROR] --list / --lint / --approve / --reject / --apply / --self-test の"
+            "どれかを指定してください",
             file=sys.stderr,
         )
         return 2
@@ -413,11 +579,19 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.list:
             status = (args.status or "").strip() or None
-            limit = max(1, int(args.limit))
+            limit = max(1, int(args.limit or LIST_LIMIT_DEFAULT))
             issues = fetch_issues(api, status=status, slot=args.slot, limit=limit)
             print_issues(issues, limit)
             print_summary(api)
             return 0
+        if args.lint:
+            return lint_existing(
+                api,
+                status=(args.status or "open").strip() or "open",
+                slot=args.slot,
+                limit=max(1, int(args.limit or MAX_ISSUES)),
+                reject_invalid=args.reject_invalid,
+            )
         if args.approve:
             review_issues(api, args.approve, "approved", args.note)
             print(f"[INFO] 承認しました: {', '.join(str(item) for item in args.approve)}")
@@ -506,6 +680,57 @@ def self_test() -> int:
     patched_real, added_real = patch_default_readings(real, {"読み修正テスト": "ヨミシュウセイテスト"})
     check("実ファイルへ追記できる", added_real, ["読み修正テスト"])
     check("実ファイルの行が増える", len(patched_real.splitlines()) > len(real.splitlines()), True)
+
+    # --lint 用の組み立て（`expected` はサーバーが受けるカナだけ送る）
+    check("server_kana ひらがなをカタカナへ", server_kana("ばいせん"), "バイセン")
+    check("server_kana 漢字は送らない", server_kana("焙煎"), "")
+    check("server_kana 句読点は送らない", server_kana("バイセン。"), "")
+    check("server_kana 空白は詰める", server_kana("バイ セン"), "バイセン")
+
+    payload = build_lint_payload(
+        [
+            {
+                "slot": "2026-12-10T17:00",
+                "lineKey": "2026-12-10T17:00#L1",
+                "kind": "misread",
+                "word": "焙煎",
+                "expected": "バイセン",
+                "heard": "ハイセン",
+                "confidence": 0.8,
+                "note": "人のメモ",
+            },
+            {
+                "slot": "2026-12-10T17:00",
+                "lineKey": "2026-12-10T17:00#L2",
+                "kind": "misread",
+                "word": "塩利",
+                "expected": None,
+                "heard": "",
+                "confidence": 1.7,
+            },
+        ]
+    )
+    check(
+        "lint の payload は report の形",
+        payload[0],
+        {
+            "slot": "2026-12-10T17:00",
+            "lineKey": "2026-12-10T17:00#L1",
+            "kind": "misread",
+            "word": "焙煎",
+            "expected": "バイセン",
+            "heard": "ハイセン",
+            "confidence": 0.8,
+        },
+    )
+    check("lint の payload は note を送らない", "note" in payload[0], False)
+    check("lint の payload は expected 無しをそのまま", "expected" in payload[1], False)
+    check("lint の payload は範囲外の confidence を落とす", "confidence" in payload[1], False)
+    check(
+        "却下の note に理由と件数",
+        rejection_note({"word_not_in_line": 4, "word_too_short": 1}),
+        "機械検証で却下（word_not_in_line=4 word_too_short=1）",
+    )
 
     if failed:
         print(f"\n{failed} 件の NG")

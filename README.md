@@ -1566,11 +1566,17 @@ mp3 の実体（サイズ・sha256・実測長）と行ごとの TTS 文字を�
     }
   ]
 }
-// → { "ok": true, "received": 1, "stale": 0, "scriptHashes": { "2026-12-09T15:00": "sha256:…" } }
+// → { "ok": true, "total": 1, "received": 1, "stale": 0, "rejected": [],
+//      "scriptHashes": { "2026-12-09T15:00": "sha256:…" } }
 ```
 
 - `scriptHash` が現在の台本と違う指摘は **`stale`** で入ります（作り直した枠の古い指摘を
   辞書へ入れないため）。`slot` が `slot_scripts` に無ければ **404 `slot_not_found`**。
+- **辞書のキーとして成立しない指摘は保存しません**（`received` は受け付けた件数、
+  `rejected[]` に `reason` と `detail`）。規則は `functions/_lib/reading-rules.ts`
+  （字幕に無い語・カナのみ・1 文字・`expected` が無い/語と同じ・`heard` が語と同じ・
+  再現せず `confidence` < 0.6・行番号が範囲外）。点検だけなら `"dryRun": true` を付ける
+  （書き込みなし・`npm run readings:fix -- --lint` が使う）。
 - 本体側の承認・却下は同じ API の `{ "op": "review", "updates": [{ "id": 12, "status": "approved", "note": "…" }] }`
   （`status` は `open` / `approved` / `rejected` / `stale`）。`{ "op": "applied", "ids": [...] }` は
   `readings:fix` が使います。

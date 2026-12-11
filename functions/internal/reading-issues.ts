@@ -6,7 +6,8 @@
  * 人が承認して辞書（`DEFAULT_READINGS` と D1 `tts_readings`）へ反映する
  * （`scripts/readings_fix.py` = `npm run readings:fix`）。
  *
- *   POST { op: "report",  issues: [...] } … 外部の指摘を UPSERT（既定）
+ *   POST { op: "report",  issues: [...] } … 外部の指摘を検証して UPSERT（既定）
+ *   POST { op: "report", dryRun: true, issues: [...] } … 検証だけ（書き込みなし）
  *   POST { op: "review",  updates: [...] } … 人が承認 / 却下 / 差し戻し
  *   POST { op: "applied", ids: [...] }     … 辞書へ反映済みにする
  *   GET  ?status=open&slot=&limit=         … レビュー用の一覧
@@ -15,6 +16,12 @@
  * 行の同一性は `{slot}#L{n}`（1 始まり）。`scriptHash`（指摘した時点の
  * `slot_scripts.lines_json` のハッシュ）と現在のハッシュが食い違う指摘は
  * `stale` で入れる＝台本を作り直した古い指摘で辞書を汚さない。
+ *
+ * **受け取る側でも意味を検証する**（`functions/_lib/reading-rules.ts`）。
+ * 辞書のキーとして成立しない指摘（字幕に無い語・カナのみ・1 文字・
+ * `expected` が無い / 語と同じ・`heard` が語と同じ・再現せず `confidence`
+ * も低い）は**保存せず** `rejected[]` で理由を返す。行番号が台本の範囲外
+ * （`line_out_of_range`）も落とす。`dryRun` は同じ検証だけを行う。
  *
  * この API は `reading_issues` だけを読み書きする（台本・音声・配信状態には
  * 触れない）。Bearer 認証必須。
@@ -31,17 +38,26 @@ import {
 } from '../_lib/http';
 import { isValidSlot } from '../_lib/time';
 import type { Env } from '../_lib/types';
+import {
+  MIN_CONFIDENCE,
+  REASON_LINE_OUT_OF_RANGE,
+  reviewIssue,
+  wordInText,
+} from '../_lib/reading-rules';
 
 interface ReadingIssuesRequest {
   op?: unknown;
   issues?: unknown;
   updates?: unknown;
   ids?: unknown;
+  dryRun?: unknown;
 }
 
 interface IssueInput {
   slot: string;
   lineKey: string;
+  /** `lineKey` から取った行番号（1 始まり） */
+  lineNo: number;
   kind: string;
   word: string;
   expected: string | null;
@@ -50,6 +66,16 @@ interface IssueInput {
   scriptHash: string | null;
   note: string | null;
   evidence: string | null;
+}
+
+/** 受け付けなかった指摘（`index` はリクエストの `issues` の位置・0 始まり） */
+interface RejectedIssue {
+  index: number;
+  slot: string;
+  lineKey: string;
+  word: string;
+  reason: string;
+  detail: string;
 }
 
 interface IssueRow {
@@ -95,7 +121,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 
     const body = (await parseJsonBody<ReadingIssuesRequest>(request)) ?? {};
     const op = typeof body.op === 'string' ? body.op : 'report';
-    if (op === 'report') return await report(env, body.issues);
+    if (op === 'report') return await report(env, body.issues, body.dryRun === true);
     if (op === 'review') return await review(env, body.updates);
     if (op === 'applied') return await markApplied(env, body.ids);
     return errorResponse(400, 'invalid_op');
@@ -109,7 +135,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
  * 外部の指摘（UPSERT）
  * ------------------------------------------------------- */
 
-async function report(env: Env, raw: unknown): Promise<Response> {
+async function report(env: Env, raw: unknown, dryRun: boolean): Promise<Response> {
   if (!Array.isArray(raw) || !raw.length) return errorResponse(400, 'invalid_issues');
   if (raw.length > MAX_ISSUES) return errorResponse(400, 'too_many_issues');
 
@@ -122,21 +148,79 @@ async function report(env: Env, raw: unknown): Promise<Response> {
 
   const slots = [...new Set(issues.map((issue) => issue.slot))];
   const hashes = new Map<string, string | null>();
+  const lines = new Map<string, string[]>();
   for (const slot of slots) {
     const row = await env.DB.prepare('SELECT lines_json FROM slot_scripts WHERE slot = ?')
       .bind(slot)
       .first<{ lines_json: string }>();
     if (!row) return errorResponse(404, 'slot_not_found');
     hashes.set(slot, await sha256Hex(row.lines_json));
+    lines.set(slot, lineTextsOf(row.lines_json));
+  }
+
+  // 辞書のキーとして成立しない指摘は保存しない（理由つきで返す）
+  const accepted: IssueInput[] = [];
+  const rejected: RejectedIssue[] = [];
+  issues.forEach((issue, index) => {
+    const texts = lines.get(issue.slot) ?? [];
+    if (issue.lineNo < 1 || issue.lineNo > texts.length) {
+      rejected.push({
+        index,
+        slot: issue.slot,
+        lineKey: issue.lineKey,
+        word: issue.word,
+        reason: REASON_LINE_OUT_OF_RANGE,
+        detail: `行番号が台本の範囲外（1〜${texts.length}）`,
+      });
+      return;
+    }
+    const review = reviewIssue(
+      {
+        word: issue.word,
+        expected: issue.expected,
+        heard: issue.heard,
+        kind: issue.kind,
+        lineText: texts[issue.lineNo - 1] ?? '',
+        confidence: issue.confidence,
+      },
+      { reproduced: reproducedIn(texts, issue.word), minConfidence: MIN_CONFIDENCE }
+    );
+    if (!review.ok) {
+      rejected.push({
+        index,
+        slot: issue.slot,
+        lineKey: issue.lineKey,
+        word: issue.word,
+        reason: review.reason,
+        detail: review.detail,
+      });
+      return;
+    }
+    accepted.push(issue);
+  });
+
+  if (dryRun) {
+    return jsonResponse(
+      {
+        ok: true,
+        dryRun: true,
+        total: issues.length,
+        received: accepted.length,
+        stale: 0,
+        rejected,
+        scriptHashes: Object.fromEntries(hashes),
+      },
+      200,
+      { 'cache-control': NO_STORE }
+    );
   }
 
   const statements: ReturnType<typeof env.DB.prepare>[] = [];
   let stale = 0;
-  for (const issue of issues) {
+  for (const issue of accepted) {
     const current = hashes.get(issue.slot) ?? null;
     const isStale = Boolean(issue.scriptHash && current && issue.scriptHash !== current);
     if (isStale) stale += 1;
-    const lineNo = Number(LINE_KEY_RE.exec(issue.lineKey)?.[2] ?? 0);
     statements.push(
       env.DB.prepare(
         'INSERT INTO reading_issues (slot, line_key, line_no, script_hash, kind, word, expected, ' +
@@ -155,7 +239,7 @@ async function report(env: Env, raw: unknown): Promise<Response> {
       ).bind(
         issue.slot,
         issue.lineKey,
-        lineNo,
+        issue.lineNo,
         issue.scriptHash ?? current,
         issue.kind,
         issue.word,
@@ -170,12 +254,36 @@ async function report(env: Env, raw: unknown): Promise<Response> {
     );
   }
 
-  await env.DB.batch(statements);
+  if (statements.length) await env.DB.batch(statements);
   return jsonResponse(
-    { ok: true, received: issues.length, stale, scriptHashes: Object.fromEntries(hashes) },
+    {
+      ok: true,
+      total: issues.length,
+      received: accepted.length,
+      stale,
+      rejected,
+      scriptHashes: Object.fromEntries(hashes),
+    },
     200,
     { 'cache-control': NO_STORE }
   );
+}
+
+/** 台本の行本文（`lines[].text`）。読めない台本は空配列（＝全件 `line_out_of_range`） */
+function lineTextsOf(linesJson: string): string[] {
+  const lines = parseJson<Array<{ text?: unknown }>>(linesJson);
+  if (!Array.isArray(lines)) return [];
+  return lines.map((line) => (typeof line?.text === 'string' ? line.text : ''));
+}
+
+/** 同じ語が同じ枠の複数行に出ているか（規則 7 の「再現した」） */
+function reproducedIn(texts: string[], word: string): boolean {
+  let hits = 0;
+  for (const text of texts) {
+    if (wordInText(word, text)) hits += 1;
+    if (hits > 1) return true;
+  }
+  return false;
 }
 
 
@@ -359,6 +467,7 @@ function normalizeIssue(raw: unknown): IssueInput | null {
   return {
     slot,
     lineKey,
+    lineNo: Number(matched[2]),
     kind,
     word,
     expected,
@@ -465,6 +574,16 @@ async function sha256Hex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
   return `sha256:${hex}`;
+}
+
+/** D1 の TEXT 列（JSON）を読む。壊れていれば null（例外にしない） */
+function parseJson<T>(raw: string | null | undefined): T | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
 }
 
 
