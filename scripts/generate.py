@@ -3933,6 +3933,9 @@ def ping_gemini(model: str, api_key: str, retries: int = 3) -> str:
             )
             time.sleep(5 * attempt)
             continue
+        # ping も 8 トークンだけ生成しているので、当時の使用量に足しておく
+        # （トークン数は台帳 `gemini_usage_daily` にも残る）。
+        record_gemini_tokens(model, data)
         return str(data.get("modelVersion") or model)
     raise last_error or GenerateError("gemini_failed")
 
