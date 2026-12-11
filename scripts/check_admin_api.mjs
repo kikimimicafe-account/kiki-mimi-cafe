@@ -48,8 +48,12 @@ const { onRequest } = require(path.join(OUT, 'internal', 'admin.js'));
  * ------------------------------------------------------- */
 const JST = 9 * 60 * 60 * 1000;
 const nowMs = Date.now();
-/** epoch ms → 枠（`YYYY-MM-DDTHH:00` / JST） */
-const slotOf = (ms) => `${new Date(ms + JST).toISOString().slice(0, 13)}:00`;
+/** epoch ms → 枠（`YYYY-MM-DDTHH:00` / `HH:30` / JST。30 分枠） */
+const slotOf = (ms) => {
+  const jst = new Date(ms + JST);
+  const minute = jst.getUTCMinutes() >= 30 ? '30' : '00';
+  return `${jst.toISOString().slice(0, 13)}:${minute}`;
+};
 const currentSlot = slotOf(nowMs);
 const soonSlot = slotOf(nowMs + 2 * 60 * 60 * 1000);
 
@@ -211,7 +215,12 @@ check('PUT は 405', (await call('PUT', {})).status === 405);
 const initial = await call('GET');
 check('GET は 200', initial.status === 200, JSON.stringify(initial.json));
 check('現在の枠を返す', initial.json.currentSlot === currentSlot, initial.json.currentSlot);
-check('24 枠を返す', initial.json.slots.length === 24, String(initial.json.slots.length));
+check('24 時間（48 枠）を返す', initial.json.slots.length === 48, String(initial.json.slots.length));
+check(
+  '枠の長さ（slotMinutes）は 30',
+  initial.json.slotMinutes === 30,
+  String(initial.json.slotMinutes)
+);
 check('停止していない', initial.json.maintenance.active === false);
 check(
   'no-store',
@@ -457,7 +466,7 @@ check('本文（lines）を返す', Array.isArray(script.lines) && script.lines.
 check('効果音（se）を返す', Array.isArray(script.se) && script.se.length === 1);
 check('話者名の対応（attributes）を返す', script.attributes && script.attributes.koharu === 'こはる');
 check('出演を属性名で返す', JSON.stringify(script.cast) === JSON.stringify(['こはる', 'みなみ']));
-check('行数・長さを返す', script.lineCount === 4 && script.durationSec === 3600, String(script.durationSec));
+check('行数・長さを返す', script.lineCount === 4 && script.durationSec === 1800, String(script.durationSec));
 check('秘匿設定（プロンプト等）は返さない', !('prompt' in script) && !('base_prompt' in script));
 check(
   'no-store（本文）',

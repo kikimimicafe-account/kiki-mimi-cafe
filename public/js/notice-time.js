@@ -21,8 +21,8 @@
 
   const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
 
-  /** 枠（`YYYY-MM-DDTHH:00`）の形式。functions/_lib/time.ts と同じ */
-  const SLOT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):00$/;
+  /** 枠（`YYYY-MM-DDTHH:00` / `HH:30`）の形式。functions/_lib/time.ts と同じ */
+  const SLOT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):(00|30)$/;
 
   /**
    * 告知を出す status（`app.js` の `NOTICE_STATUSES` と同じ並び＋`live`）。
@@ -33,22 +33,25 @@
   const pad2 = (value) => String(value).padStart(2, '0');
 
   /**
-   * 枠（`YYYY-MM-DDTHH:00`）→ 枠の開始時刻（epoch ms）。
+   * 枠（`YYYY-MM-DDTHH:00` / `HH:30`）→ 枠の開始時刻（epoch ms）。
    * 読めない値は 0（呼び出し側は「時刻が分からない」として扱う）。
    */
   function slotStartMs(slot) {
     const matched = SLOT_PATTERN.exec(String(slot == null ? '' : slot));
     if (!matched) return 0;
-    const [, year, month, day, hour] = matched;
-    return Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour)) - JST_OFFSET_MS;
+    const [, year, month, day, hour, minute] = matched;
+    return (
+      Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute)) -
+      JST_OFFSET_MS
+    );
   }
 
-  /** 枠 → 「2026年12月7日 19時00分」（JST）。読めなければ空文字 */
+  /** 枠 → 「2026年12月7日 19時30分」（JST）。読めなければ空文字 */
   function jstSlotLabel(slot) {
     const matched = SLOT_PATTERN.exec(String(slot == null ? '' : slot));
     if (!matched) return '';
-    const [, year, month, day, hour] = matched;
-    return `${Number(year)}年${Number(month)}月${Number(day)}日 ${pad2(Number(hour))}時00分`;
+    const [, year, month, day, hour, minute] = matched;
+    return `${Number(year)}年${Number(month)}月${Number(day)}日 ${pad2(Number(hour))}時${pad2(Number(minute))}分`;
   }
 
   /** 任意の瞬間（epoch ms）→ 「2026年12月7日 19時05分」（JST） */

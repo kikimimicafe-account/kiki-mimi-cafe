@@ -21,7 +21,7 @@ import {
   parseJsonBody,
   unauthorizedResponse,
 } from '../_lib/http';
-import { isValidSlot } from '../_lib/time';
+import { isValidSlot, SLOT_DURATION_MS } from '../_lib/time';
 import type { Env } from '../_lib/types';
 
 interface SlotScriptRequest {
@@ -85,7 +85,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
         ok: true,
         slot: row.slot,
         source: row.source,
-        durationSec: Number.isFinite(row.duration_sec) ? row.duration_sec : 3600,
+        durationSec: Number.isFinite(row.duration_sec) ? row.duration_sec : SLOT_DURATION_MS / 1000,
         castIds,
         attributes: parseJson<Record<string, string>>(row.attributes_json) ?? {},
         lines: parseJson<unknown[]>(row.lines_json) ?? [],

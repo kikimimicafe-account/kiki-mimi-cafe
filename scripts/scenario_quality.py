@@ -2149,7 +2149,50 @@ TOPIC_SWITCH_TERMS: tuple[str, ...] = (
     "話は変わり",
     "ところで",
 )
-TOPIC_SWITCH_PER_HOUR_MAX = 8
+# v4 のプロンプトは「「そういえば」「ところで」で始まる行は枠全体で 3 回まで」。
+# 機械側は 60 分枠で 4 行まで（＝3 行の指図に 1 行の余裕）を許し、5 行目から警告する。
+# 短い枠はレート換算だと 2 行しか許さなくなるため、**1 枠 3 行は常に許す**
+# （`topic_switch_findings()` の `allowed` を参照）。
+TOPIC_SWITCH_PER_HOUR_MAX = 4
+# 話題の切り替えとみなす入り方（行頭の定型句）。文中の「そういえば」は相槌の
+# 一部として使われることが多く（実測 728 行中 573 行が文中）、切り替えの合図には
+# ならない。行頭に来たときだけ「新しい話題に入った」と見る。
+SWITCH_LEAD_INS: tuple[str, ...] = (
+    "あ、",
+    "あっ、",
+    "うん、",
+    "ねえ、",
+    "ね、",
+    "えっと、",
+    "えーと、",
+    "はい、",
+    "そして、",
+    "じゃあ、",
+    "あの、",
+    "その、",
+    "いや、",
+)
+# 行頭とみなすとき、先に落とす記号。実測（2026-12-11 のデバッグ台本）は
+# 「……そういえば、さっき…」のように**間の記号から始まる**形で、記号を落とさないと
+# 切り替えとして拾えず（`switch_pause_findings()` も素通り）、逆に
+# `topic_switch_findings()` は文中の「そういえば」まで数えていた。
+SWITCH_LEAD_STRIP = " 　「『（(【*…‥。、，．,.・!?！？ー〜-—―:;：；"
+
+
+def switch_term_in_head(text: object) -> str:
+    """行頭（呼びかけ・記号を除く）に来た話題の切り替え定型句を返す（無ければ空文字）。"""
+    body = str(text or "").lstrip(SWITCH_LEAD_STRIP)
+    for lead in SWITCH_LEAD_INS:
+        if body.startswith(lead):
+            body = body[len(lead) :].lstrip(SWITCH_LEAD_STRIP)
+    return next((term for term in TOPIC_SWITCH_TERMS if body.startswith(term)), "")
+
+
+def starts_with_topic_term(text: object) -> bool:
+    """行頭（軽い呼びかけ・記号を除く）が話題の切り替え定型句で始まるか。"""
+    return bool(switch_term_in_head(text))
+
+
 # 行間（無言）の上限。generate.py の `GAP_SEC_MAX` と同じ 30 秒
 # （`lay_out_timeline()` が役割ごとに配る間の上限。実測 10:00 枠は 39 行が約 94 秒
 # 間隔で 1 時間の半分以上が無音だった。2026-12 のプロンプト改訂でセリフ同士の
@@ -2397,8 +2440,11 @@ def topic_switch_findings(
 ) -> list[dict[str, object]]:
     """「そういえば」など話題の切り替え定型句の多用を返す。
 
-    戻り値は `[{"term", "lines", "per_hour"}]`（多い順）。`per_hour` は枠の
-    長さで換算した 1 時間あたりの回数（短い枠でも同じ目安で見る）。
+    戻り値は `[{"term", "lines", "per_hour"}]`（多い順）。**行頭に来た行だけ**を
+    数える（文中の「そういえば」は相槌で、切り替えの合図ではない）。
+    `per_hour` は枠の長さで換算した 1 時間あたりの回数（参考値）。
+    警告するのは 1 時間換算の上限を超えたとき。ただし「1 枠 3 行まで」は枠の
+    長さに対する指図なので、**3 行はどの枠でも許す**（30 分枠で 4 行目から）。
     """
     counts: dict[str, int] = {}
     for line in lines or []:
@@ -2407,16 +2453,18 @@ def topic_switch_findings(
         text = str(line.get("text") or "")
         if not text or is_pause_text(text):
             continue
-        for term in TOPIC_SWITCH_TERMS:
-            if term in text:
-                counts[term] = counts.get(term, 0) + 1
+        term = switch_term_in_head(text)
+        if not term:
+            continue
+        counts[term] = counts.get(term, 0) + 1
     if not counts:
         return []
     hours = max(1.0 / 6.0, to_sec(duration) / 3600.0)
+    allowed = max(3.0, per_hour_max * hours)
     found = [
         {"term": term, "lines": count, "per_hour": round(count / hours, 1)}
         for term, count in counts.items()
-        if count / hours > per_hour_max
+        if count > allowed
     ]
     found.sort(key=lambda item: (-int(item["lines"]), str(item["term"])))
     return found[:limit]
@@ -2432,33 +2480,9 @@ def topic_switch_findings(
 SWITCH_PAUSE_WINDOW_LINES = 3  # 切り替えの直前、何行さかのぼって見るか
 SWITCH_PAUSE_MIN_LINES = 2  # そのうち「間」の行が何行あれば足りるか（生成側の指示は 2〜3 行）
 SWITCH_SFX_BEAT_SEC = 12.0  # 「間」の代わりに鳴っていればよい効果音の範囲（秒）
-# 話題の切り替えとみなす入り方（行頭の定型句）。文中の「そういえば」は相槌の
-# 一部として使われることが多く（実測 728 行中 573 行が文中）、切り替えの合図には
-# ならない。行頭に来たときだけ「新しい話題に入った」と見る。
-SWITCH_LEAD_INS: tuple[str, ...] = (
-    "あ、",
-    "あっ、",
-    "うん、",
-    "ねえ、",
-    "ね、",
-    "えっと、",
-    "えーと、",
-    "はい、",
-    "そして、",
-    "じゃあ、",
-    "あの、",
-    "その、",
-    "いや、",
-)
-
-
-def starts_with_topic_term(text: object) -> bool:
-    """行頭（軽い呼びかけを除く）が話題の切り替え定型句で始まるか。"""
-    body = str(text or "").lstrip(" 　「『（(【*")
-    for lead in SWITCH_LEAD_INS:
-        if body.startswith(lead):
-            body = body[len(lead) :].lstrip(" 　「『（(【*")
-    return any(body.startswith(term) for term in TOPIC_SWITCH_TERMS)
+# 行頭の判定（`SWITCH_LEAD_INS` / `SWITCH_LEAD_STRIP` / `starts_with_topic_term()`）は
+# 定数の並びの側（`TOPIC_SWITCH_PER_HOUR_MAX` のすぐ下）に置いてある。
+# 「文中の『そういえば』は切り替えではない」は `topic_switch_findings()` も守る。
 
 
 def switch_pause_findings(

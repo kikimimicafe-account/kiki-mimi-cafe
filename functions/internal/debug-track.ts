@@ -27,7 +27,7 @@ import {
 import { isSfxKey, sfxCaption } from '../_lib/sfx';
 import type { Env } from '../_lib/types';
 
-/** 台本 1 本の上限（20 分の台本でも数百行。壊れた入力を保存しない） */
+/** 台本 1 本の上限（30 分の台本でも数百行。壊れた入力を保存しない） */
 const MAX_LINES = 900;
 const MAX_SFX = 300;
 const MAX_TEXT = 400;
@@ -39,11 +39,14 @@ const MAX_SCENE_NOTE = 120;
 const MAX_LABEL = 60;
 /** 台本 JSON の上限（64KB を超える台本は異常） */
 const MAX_JSON_BYTES = 256 * 1024;
-/** 音声（mp3）の上限。20 分・64kbps モノラル ≒ 9.6MB なので 24MB で足りる */
+/** 音声（mp3）の上限。30 分・64kbps モノラル ≒ 14.4MB なので 24MB で足りる */
 const MAX_AUDIO_BYTES = 24 * 1024 * 1024;
-/** デバッグの尺の範囲（`/internal/next-slot-config` の dryRun と揃える） */
+/**
+ * デバッグの尺の範囲（`/internal/next-slot-config` の dryRun と揃える）。
+ * 上限 1800 秒（30 分）は「30 分枠の密度（90〜150 行・12〜20 秒間隔）」を試すため。
+ */
 const MIN_DURATION_SEC = 60;
-const MAX_DURATION_SEC = 1200;
+const MAX_DURATION_SEC = 1800;
 /** 台本 id（URL に載る capability。推測できない長さにする） */
 const ID_PATTERN = /^dbg_[a-z0-9]{8,32}$/;
 const CAST_PATTERN = /^[a-z0-9_]{1,40}$/;

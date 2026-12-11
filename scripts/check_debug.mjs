@@ -75,7 +75,7 @@ eq('debug=yes も有効', P.parse('?debug=yes').voice, P.DEFAULTS.voice);
 eq('seek はそのまま（秒）', P.parse('?debug=1&seek=120').seekSec, 120);
 eq('seek の端数は四捨五入', P.parse('?debug=1&seek=12.6').seekSec, 13);
 eq('seek の負値は 0', P.parse('?debug=1&seek=-5').seekSec, 0);
-eq('seek の上限は 3600', P.parse('?debug=1&seek=99999').seekSec, 3600);
+eq('seek の上限は 1800（30 分）', P.parse('?debug=1&seek=99999').seekSec, 1800);
 eq('seek が読めなければ既定', P.parse('?debug=1&seek=abc').seekSec, P.DEFAULTS.seekSec);
 eq('seek が空なら既定', P.parse('?debug=1&seek=').seekSec, P.DEFAULTS.seekSec);
 
@@ -103,7 +103,7 @@ eq('members が読めなければ全員', P.parse('?debug=1&members=many').membe
 eq('dur は分で受けて秒にする', P.parse('?debug=1&dur=15').targetSec, 900);
 eq('dur は小数も受ける', P.parse('?debug=1&dur=0.5').targetSec, 30);
 eq('dur の既定は無制限（0）', P.parse('?debug=1').targetSec, 0);
-eq('dur の上限は 60 分', P.parse('?debug=1&dur=999').targetSec, 3600);
+eq('dur の上限は 30 分', P.parse('?debug=1&dur=999').targetSec, 1800);
 eq('dur が読めなければ無制限', P.parse('?debug=1&dur=soon').targetSec, 0);
 eq('exit=1 で退店する', P.parse('?debug=1&exit=1').exitAtEnd, true);
 eq('退店の既定は false', P.parse('?debug=1').exitAtEnd, false);
@@ -157,7 +157,7 @@ const rounded = A.normalizeDebugSettings({
   exitAtEnd: 'yes',
   footer: null,
 });
-eq('開始位置は 0〜3600 に丸める', rounded.seekSec, 3600);
+eq('開始位置は 0〜1800 に丸める', rounded.seekSec, 1800);
 eq('会話の音量は 0 未満を 0 に', rounded.voice, 0);
 eq('環境音の音量は文字列でも読む', rounded.ambience, 45);
 eq('真偽は boolean だけ受け付ける（"off" は既定へ）', rounded.voiceOn, true);
@@ -165,7 +165,7 @@ eq('真偽は boolean だけ受け付ける（"on" も既定へ）', rounded.amb
 eq('数値の 0 は真偽にしない（字幕は既定のまま）', rounded.subtitles, true);
 eq('数値の 1 も真偽にしない（スペースキーは既定のまま）', rounded.space, true);
 eq('メンバーの読めない値は「全員」', rounded.members, 'all');
-eq('目標時間は 0〜3600 秒（6 秒単位）', rounded.targetSec, 3600);
+eq('目標時間は 0〜1800 秒（6 秒単位）', rounded.targetSec, 1800);
 eq('退店も boolean だけ（"yes" は既定へ）', rounded.exitAtEnd, false);
 eq('フッターも boolean だけ（null は既定へ）', rounded.footer, true);
 eq('消音も既定のまま', rounded.mute, false);

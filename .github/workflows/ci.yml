@@ -126,6 +126,9 @@ jobs:
           JS
           node .tmp/check_time.mjs
 
+      - name: 配信の枠（30 分・:00/:30・cron・キュー・デバッグ上限）のセルフテスト
+        run: node scripts/check_slots.mjs
+
       - name: 先読み（ストック）枠の選び方のセルフテスト
         run: node scripts/check_stock.mjs
 
@@ -164,7 +167,7 @@ jobs:
           python-version: '3.12'
 
       - name: Python 構文チェック
-        run: python -m py_compile scripts/normalize_sfx.py scripts/validate_meta.py scripts/generate.py scripts/check_timeline.py scripts/check_scenario_quality.py scripts/audit_readings.py scripts/readings_fix.py scripts/check_dictionary_license.py scripts/check_generate_resilience.py scripts/scenario_quality.py scripts/scenario_report.py scripts/sync_wrangler.py scripts/gen_pages.py scripts/asset_versions.py scripts/r2_lifecycle.py scripts/debug_track.py scripts/check_debug_track.py scripts/should_skip_generation.py
+        run: python -m py_compile scripts/normalize_sfx.py scripts/validate_meta.py scripts/generate.py scripts/check_timeline.py scripts/check_scenario_quality.py scripts/audit_readings.py scripts/readings_fix.py scripts/check_dictionary_license.py scripts/check_generate_resilience.py scripts/scenario_quality.py scripts/scenario_report.py scripts/sync_wrangler.py scripts/gen_pages.py scripts/asset_versions.py scripts/r2_lifecycle.py scripts/debug_track.py scripts/check_debug_track.py scripts/should_skip_generation.py scripts/slot_context.py scripts/pick_topic.py
 
       - name: JS 参照の ?v= と /js/* のキャッシュ指定（デプロイ直後の新旧混在を防ぐ）
         run: python scripts/asset_versions.py --check
@@ -189,6 +192,12 @@ jobs:
 
       - name: デバッグの台本（テキストの往復・直置き・キーの優先順位）のセルフテスト
         run: python scripts/check_debug_track.py
+
+      - name: 枠の日付・行事・明るさ（{calendar_context} / {daylight_hint}）のセルフテスト
+        run: python scripts/slot_context.py --selftest
+
+      - name: 本題の抽選・履歴（{topic_card} / {avoid_terms}）のセルフテスト
+        run: python scripts/pick_topic.py --selftest
 
       - name: シナリオレポート（日次取得）のセルフテスト
         run: python scripts/scenario_report.py --self-test

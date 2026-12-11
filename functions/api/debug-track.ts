@@ -110,7 +110,8 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
 function clampDuration(value: unknown): number {
   const num = Number(value);
   if (!Number.isFinite(num) || num <= 0) return 900;
-  return Math.min(1200, Math.max(60, Math.round(num)));
+  // 上限は `/internal/next-slot-config` の dryRun・`/internal/debug-track` と揃える（30 分）
+  return Math.min(1800, Math.max(60, Math.round(num)));
 }
 
 /** track.attributes（speaker_id → 属性名）を安全に取り出す */

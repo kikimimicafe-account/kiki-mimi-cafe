@@ -3,7 +3,7 @@
 """scripts/r2_lifecycle.py — R2 のライフサイクル（自動削除）を設定する
 
 背景（容量対策）:
-  `audio/{slot}.mp3` は 1 枠 約 28.8MB（3600 秒 × 64kbps モノラル）。
+  `audio/{slot}.mp3` は 1 枠 約 14.4MB（1800 秒＝30 分枠 × 64kbps モノラル）。
   ライフサイクルを設定しないと 1 日で 約 690MB、1 か月で 20GB 超になり
   R2 の無料枠（10GB）を超えて課金が発生する。
 
@@ -18,7 +18,7 @@
 
   audio/ は 2026-12-09 まで 1 日で消していた。誤読のフィードバック（外部プロジェクトが
   mp3 を文字起こしして字幕と突き合わせる）に mp3 が要るため **7 日** へ延ばした。
-  容量の目安: 1 枠 約 28.8MB × 24 枠 × 7 日 ≒ 4.8GB（無料枠 10GB に収まる）。
+  容量の目安: 1 枠 約 14.4MB × 48 枠 × 7 日 ≒ 4.8GB（無料枠 10GB に収まる）。
   延ばしすぎると課金されるので、上限は `AUDIO_RETENTION_DAYS` で管理する
   （`/internal/audit-manifest` も同じ値で「いつ消えるか」を返す）。
 
@@ -51,7 +51,7 @@ DAY_SEC = 24 * 60 * 60
 
 # prefix → 保存日数（0 は「削除しない」）
 # audio/ は 7 日: 外部の誤読フィードバック（mp3 の文字起こし × 字幕の突き合わせ）が
-#   読めるようにするため。7 日 × 24 枠 × 約 28.8MB ≒ 4.8GB（無料枠 10GB に収まる）。
+#   読めるようにするため。7 日 × 48 枠 × 約 14.4MB ≒ 4.8GB（無料枠 10GB に収まる）。
 #   短くするときは `--audio-days` か AUDIO_RETENTION_DAYS で下げる。
 DEFAULT_RULES: list[tuple[str, int]] = [
     ("audio/", 7),
@@ -62,8 +62,8 @@ DEFAULT_RULES: list[tuple[str, int]] = [
     ("debug/", 1),
 ]
 
-# 1 枠あたりの mp3 の目安（3600 秒 × 64kbps モノラル ≒ 28.8MB）
-SLOT_MP3_BYTES = 28_800_000
+# 1 枠あたりの mp3 の目安（1800 秒＝30 分枠 × 64kbps モノラル ≒ 14.4MB）
+SLOT_MP3_BYTES = 14_400_000
 FREE_TIER_BYTES = 10 * 1000 * 1000 * 1000
 
 
@@ -78,7 +78,7 @@ def _env_days(name: str, fallback: int) -> int:
         return fallback
 
 
-def estimate_audio_bytes(days: int, slots_per_day: int = 24) -> int:
+def estimate_audio_bytes(days: int, slots_per_day: int = 48) -> int:
     """audio/ の保存量の目安（日数 × 枠数 × 1 枠の mp3）"""
     return max(0, days) * max(0, slots_per_day) * SLOT_MP3_BYTES
 
@@ -88,7 +88,7 @@ def audio_footprint(days: int) -> str:
     total = estimate_audio_bytes(days)
     return (
         f"audio/ {days} 日分 ≒ {total / 1e9:.1f}GB"
-        f"（24 枠/日 × 28.8MB。無料枠 {FREE_TIER_BYTES / 1e9:.0f}GB）"
+        f"（48 枠/日 × 14.4MB。無料枠 {FREE_TIER_BYTES / 1e9:.0f}GB）"
     )
 
 

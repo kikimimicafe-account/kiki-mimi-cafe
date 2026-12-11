@@ -148,6 +148,22 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     trim_tail_pauses,
 )
 
+# v4 プロンプトの差し込み口（{calendar_context} / {daylight_hint} / {topic_card} /
+# {avoid_terms}）。日付・明るさの誤認と話題の使い回しを、生成前の事実で防ぐ。
+# どちらも標準ライブラリだけで動く純粋関数（ネットワーク・D1 不要）。
+from pick_topic import (  # noqa: E402  (scripts/ を sys.path に足した後に読み込む)
+    avoid_terms_text,
+    groups_for_duration,
+    pick_for_slot,
+    topic_card,
+)
+from slot_context import (  # noqa: E402
+    calendar_context,
+    daylight_hint,
+    parse_slot,
+)
+
+
 # Cloudflare の Browser Integrity Check（BIC）は既定の UA `Python-urllib/3.x` を
 # 403（error code: 1010）で遮断する。遮断されると 403 が返り、以前はそれを
 # 「INTERNAL_TOKEN 不一致」と誤って報告していた。必ず識別可能な UA を送る。
@@ -181,7 +197,7 @@ SPEECH_RATE_MIN_SAMPLES = 5  # 行がこれ未満だと速さの判定をしな�
 # 1 回の調整は 1.10 倍まで・絶対上限は 1.20 に抑える（遅い枠は行数側で補う）。
 SPEED_SCALE_MAX = 1.20  # 自動調整の上限（それ以上は早口に聞こえる）
 SPEED_STEP_MAX = 1.10  # 1 回の調整で上げる倍率の上限
-# 発話量が枠に対して少なすぎる（無音だらけ）判定。60 分枠で 5 分未満が目安
+# 発話量が枠に対して少なすぎる（無音だらけ）判定。30 分枠で 2.5 分未満が目安
 COVERAGE_MIN_RATIO = 0.08
 # --- 会話の「間」の設計 ---------------------------------------------------
 # 実測（2026-12-07T06:00）: 行間の中央値は 7 秒なのに、1 時間に 9 個の
@@ -190,10 +206,10 @@ COVERAGE_MIN_RATIO = 0.08
 # 「平均して何秒に 1 行か」で密度を決め、間の上限を切って連続させる。
 #
 # 2026-12 のプロンプト改訂（`seed/update_base_prompt.sql`）で、セリフ同士の
-# 間隔は 15〜25 秒（60 分枠で 144〜240 行）と決めた。2026-12-06〜07 の試聴では
+# 間隔は 12〜20 秒（30 分枠で 90〜150 行）と決めた。2026-12-06〜07 の試聴では
 # 3 秒の間（600〜679 行）まで詰めていたが、密になりすぎて「隣の席の静かな会話」
 # より「ずっと喋っている台本」に聞こえたため、プロンプト側の指定へ戻した。
-# 2026-12-10: 行数を増やしたい（60 分枠で 180〜300 行）との要望を受け、間隔を
+# 2026-12-10: 行数を増やしたい（30 分枠で 90〜150 行）との要望を受け、間隔を
 # 12〜20 秒へ詰めた。1 行の長さと役割ごとの間の比率は変えず、秒数だけ 0.75 倍。
 # 間の長さは行数だけで決まる（lay_out_timeline が枠いっぱいに配分する）ため、
 # 1 行を長くするのではなく行数側で調整する。1 行は 18〜38 文字（発話 3〜6 秒）。
@@ -213,7 +229,7 @@ LINE_GAP_MIN_SEC = 2.6
 # 値は「発話が終わってから次の発話が始まるまで」の秒数（無音の長さ）。
 # 2026-12 のプロンプト改訂で間隔が 15〜25 秒になったため、役割の比率は
 # そのままに秒数だけを約 5 倍へ広げた（相槌は短く・考え込みは長く）。
-# 2026-12-10 に間隔を 12〜20 秒（60 分枠で 180〜300 行）へ詰めたので、
+# 2026-12-10 に間隔を 12〜20 秒（30 分枠で 90〜150 行）へ詰めたので、
 # **比率はそのまま秒数だけ 0.75 倍**した（平均は `LINE_GAP_TARGET_SEC` が持つ）。
 GAP_SEC_BACKCHANNEL = (4.5, 6.0)  # 「うん」「たしかに」などの短い返し
 GAP_SEC_NORMAL = (9.8, 12.0)  # 普通の受け答え
@@ -273,11 +289,17 @@ TOPIC_SWITCH_PREFIXES = (
     "それはそうと",
 )
 # セリフ同士の間隔（発話開始から次の発話開始まで）。プロンプトの「12〜20 秒
-# 前後」に合わせ、60 分枠で 180〜300 行を確保する（1 行 18〜38 文字＝発話
+# 前後」に合わせ、30 分枠で 90〜150 行を確保する（1 行 18〜38 文字＝発話
 # 3〜6 秒＋平均 12 秒の無言）。下限を割った枠は lay_out_timeline() が間を
 # 広げ、上限を超えた枠は詰める。
-LINE_INTERVAL_MAX_SEC = 20.0  # これより疎だと間延びする（60 分枠で 180 行が下限）
-LINE_INTERVAL_MIN_SEC = 12.0  # これより密だと落ち着きが消える（60 分枠で 300 行が上限）
+LINE_INTERVAL_MAX_SEC = 20.0  # これより疎だと間延びする（30 分枠で 90 行が下限）
+LINE_INTERVAL_MIN_SEC = 12.0  # これより密だと落ち着きが消える（30 分枠で 150 行が上限）
+# プロンプト（v4）と API の `metaContract.notes` が指示する「生成の狙い」。
+# 上の 2 つは並べ直し（`lay_out_timeline`）が詰める先なので値が違ってよい
+# （行数が目安より少ない枠では、実際の間はこの 12〜20 秒側へ広がる）。
+PROMPT_INTERVAL_MIN_SEC = 12.0
+PROMPT_INTERVAL_MAX_SEC = 20.0
+PROMPT_INTERVAL_HARD_MAX_SEC = 30.0
 # 「配信はするが、ほぼ無音」の線引き。行数が目安（`density_target` の下限）の
 # この割合を下回ったら、通知とログで「薄い」と明示する。
 # 2026-12-07 の夜間、117 行・28 行の枠が「生成完了」とだけ通知されて配信された
@@ -309,7 +331,7 @@ CHUNK_MAX = 6
 EPISODE_SHORT_SEC = 300.0  # ショートエピソード 1 本の目安（5 分）
 EPISODE_SHORT_MIN_SEC = 240.0
 EPISODE_SHORT_MAX_SEC = 360.0
-EPISODE_SHORT_SHARE = 0.18  # 枠のうちショートが占める割合（60 分で 5 分 × 2 本ほど）
+EPISODE_SHORT_SHARE = 0.18  # 枠のうちショートが占める割合（30 分で 4〜6 分 × 1 本ほど）
 EPISODE_MAJOR_MAX_SEC = CHUNK_MINUTES * 60.0  # 本編 1 回の上限（15 分）
 EPISODE_MIN_DURATION = 1800.0  # これ未満は分割しない（1 回で作る）
 
@@ -470,8 +492,9 @@ REPEATED_TOPIC_MAX_LINES = 2
 # --rebuild（台本からの音声復元）で使う書き出し設定（通常生成の既定と同じ）
 REBUILD_BITRATE_KBPS = 64
 REBUILD_CHANNELS = 1
-# 枠文字列（--rebuild の入力検証）
-SLOT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):00$")
+# 枠文字列（`--slot` / `--rebuild` の入力検証）。配信は 30 分枠（:00 / :30）
+SLOT_DURATION_SEC = 1800
+SLOT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):(?:00|30)$")
 
 
 # =========================================================
@@ -755,7 +778,7 @@ def notify_topic_created(
     source = {"theme": "theme", "script": "script"}.get(plan_kind, "llm")
     suffix = " (dry-run)" if dry_run else ""
     duration = to_float(meta.get("durationSec"), 0.0) or to_float(
-        config.get("durationSec"), 3600.0
+        config.get("durationSec"), SLOT_DURATION_SEC
     )
     floor, ceiling = density_target(duration)
     thin = is_thin_script(lines, duration)
@@ -973,7 +996,7 @@ GEMINI_MODEL_FALLBACKS = (
 # キーを増やしても枠は増えない（`GEMINI_API_KEY` をカンマ区切りにすると、別プロジェクト
 # のキーを混ぜたときだけ効く）。1 枠では Gemini を 8〜12 回呼ぶため（分割生成 6 +
 # 行数不足の作り直し + 小話の差し込み + 疎通 1〜2）、1 モデルに寄せると
-# 24 枠/日で 200〜290 回になり、500 RPD のモデルでも余裕が消える。
+# 48 枠/日で 200〜290 回になり、500 RPD のモデルでも余裕が消える。
 #
 # そこで `GEMINI_MODEL_POOL` に並べたモデルへ **枠ごとに開始位置をずらして** 巡回させ、
 # 負担を配る（例: 3.5-flash-lite と 3.1-flash-lite の 2 本 → 1 本あたり 100〜145 回/日）。
@@ -1291,7 +1314,7 @@ RETRYABLE_HTTP_STATUSES = (429, 500, 502, 503, 504)
 # 枠が丸ごと落ちた（2026-12-08T10:00 は 15 分 49 秒で run ごと失敗）。
 # 分割生成の 1 チャンク（15 分・150 行程度）は実測 30〜120 秒で返るので、
 # 300 秒あれば十分。予算は TTS（35 分ほど）と合わせて 75 分のジョブに収める
-# （2026-12-10 に 60 分枠の行数を 180〜300 行へ増やしたため 1200 → 1500 秒）。
+# （2026-12-10 に行数を増やしたため 1200 → 1500 秒）。
 DEFAULT_GEMINI_TIMEOUT_SEC = 300.0
 DEFAULT_GEMINI_BUDGET_SEC = 1500.0
 # 締切（time.monotonic()）。0 は無制限（--from-meta / --rebuild / テスト）。
@@ -1352,7 +1375,7 @@ SYSTEM_HINTS = "出力は JSON オブジェクト1つだけ。前後に説明文
 def density_target(duration: float) -> tuple[int, int]:
     """枠の長さから、確保したい行数（下限・上限）を出す。
 
-    「何秒に 1 行か」から逆算する（60 分枠で 180〜300 行）。
+    「何秒に 1 行か」から逆算する（30 分枠で 90〜150 行）。
     以前は 1.3 行/分（60 分で 78 行）だったが、実測では 133 行でも
     「11 行喋って 4〜5 分黙る」山になり、体感は無言の連続だった。
     行数がそのまま会話の密度になるので、行ではなく秒で指定する
@@ -1420,8 +1443,8 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
 def chunk_windows(duration: float) -> list[tuple[float, float]]:
     """枠を `CHUNK_MINUTES` ずつに分けた時間枠の一覧を返す（`--no-episodes` 用）。
 
-    1 回の生成で 1 時間ぶんを作らせると「喋る→数分黙る」山になるため分けて作らせ、
-    あとで 1 本の台本にまとめる（60 分枠で 4 分割）。既定は `episode_plan` の
+    1 回の生成で枠ぶんを作らせると「喋る→数分黙る」山になるため分けて作らせ、
+    あとで 1 本の台本にまとめる（30 分枠で 2 分割）。既定は `episode_plan` の
     「本編 + ショートエピソード」で、こちらは従来の等分割へ戻すときだけ使う。
     """
     duration = max(60.0, float(duration))
@@ -1444,9 +1467,8 @@ def episode_plan(
     ショートは本編と本編の**あいだ**にだけ差し込み、枠の先頭と最後には置かない
     （最後は退店で締めるため。先頭は店内の空気を見せるため）。
 
-    例（60 分・ショート 5 分 × 2 本）:
-        本編 0-750 / 本編 750-1500 / ショート 1500-1800 /
-        本編 1800-2550 / ショート 2550-2850 / 本編 2850-3600
+    例（30 分・ショート 5 分 × 1 本）:
+        本編 0-750 / ショート 750-1050 / 本編 1050-1800
     """
     span = max(60.0, float(duration))
     if span < EPISODE_MIN_DURATION:
@@ -1960,7 +1982,7 @@ def plan_hint(duration: float, phone: bool = False) -> str:
         "- 人数は固定しない。途中で席に加わる／先に帰るのは可。"
         "その場合は `lines[].present` を変えた行で更新し、加わった最初の発話の前に着席/入店の音、"
         "抜ける最後の発話の後に椅子の音を置く（全員退店は最後だけ）。",
-        "- 1 時間を 6〜8 分の小話 7〜9 本で組む（1 本＝1 話題）。1 つの話題を 10 分以上"
+        "- 30 分を 6〜8 分の小話 4〜5 本で組む（1 本＝1 話題）。1 つの話題を 10 分以上"
         "引っぱらない（間延びとネタ切れの予防。短く着地させて次へ移る）。"
         "小話の切り替えでは「……。」を 2〜3 行挟み、間を置いてから次の話題に入る。",
         "- 席の組を丸ごと入れ替えるのは 1 枠に 2〜3 回（15〜25 分ごと＝回転を上げる）。"
@@ -2068,9 +2090,11 @@ def eavesdrop_hint() -> str:
             "- 途中から聴いても、席を立って戻っても、置いていかれる感覚がない。"
             "前の話題を知らなくても分かる、その場かぎりの日常の話にする。",
             "- 聞き手が「意識を向ければ会話、逸らせば生活音」を行き来できるよう、"
-            f"声を張らず、セリフ同士の間隔を {LINE_INTERVAL_MIN_SEC:.0f}〜{LINE_INTERVAL_MAX_SEC:.0f} 秒前後に保つ。",
+            f"声を張らず、セリフ同士の間隔を {PROMPT_INTERVAL_MIN_SEC:.0f}〜"
+            f"{PROMPT_INTERVAL_MAX_SEC:.0f} 秒前後（最大 {PROMPT_INTERVAL_HARD_MAX_SEC:.0f} 秒）"
+            "に保ち、一定の間隔にしない。",
             "- 話題は時間帯・人物・切り口で散らす。同じ話題の蒸し返しをしない。"
-            "（例: 本 → 買ったきっかけ／積読／失敗談／相手とのズレ）",
+            "（例: 頼んだ飲み物 → 選んだ理由／好みの違い／相手とのズレ）",
         ]
     )
 
@@ -2094,13 +2118,12 @@ def rhythm_hint() -> str:
             "- **同じ並びのやり取りを 2 周以上くり返さない**（「はい。→失礼します。→はい。→"
             "またね。」のような 3〜4 行の周期を作らない）。1 周で終えたら、"
             "会話を戻さずに退店の動作へ進める。",
-            "- 話題の切り替えは「そういえば」だけに頼らない（1 時間に 8 回まで）。"
+            "- 話題の切り替えは「そういえば」「ところで」で始めるのだけに頼らない"
+            "（枠全体で 3 回まで）。"
             "相手の発言を受ける・効果音に反応する・目の前の物に触れる、などで入る。",
-            "- 「間」は無音ではなく、記号だけの行（「……。」）か効果音で作る。"
-            f"1 枠に 3〜{PAUSE_LINES_PER_HOUR_MAX} 回まで。"
-            "**話題（小話）や席の組が変わるときは「……。」だけの行を 2〜3 行続けて間を置く**"
-            f"（{MAX_CONSECUTIVE_PAUSES} 行まで。同じ組のまま喋り続けたまま話題が変わると唐突に聞こえる）。"
-            "切り替え以外では 1 行まで（ひたすら連続させない）。"
+            "- 「間」は無音の行ではなく、効果音と `t` の間隔で作る"
+            "（「……。」だけの行は書かない。調子を出したいときは次の行の `cue` で示す）。"
+            f"どうしても置くときは 1 枠 {MAX_CONSECUTIVE_PAUSES} 行まで・連続させない。"
             "枠の最後は記号で終えない（会話か退店の一言で締める）。",
         ]
     )
@@ -2162,7 +2185,7 @@ def staging_hint(phone: bool = False) -> str:
         lines += [
             "- 店の外を持ち込まない。窓の外は「雨・灯り・人の気配」まで。"
             "信号・横断歩道・駅前・一駅・電車の音・街の音・街路樹・帰り道の景色を"
-            "**店内の情景として描写しない**（客が自分の行動として話すのは可）。",
+            "**店内の情景として描写しない**（客の話題にも出さない）。",
             "- 何かを始めると言ったら（「そろそろ作業しよう」「書きものしよっか」）、"
             "その場で動作の音（typing / page_turn など）に切り替え、"
             "宣言のあと 3 行以上その話を続けない。作業中の雑談は短い相槌だけにする。",
@@ -2191,7 +2214,7 @@ def staging_hint(phone: bool = False) -> str:
     return "\n".join(lines)
 
 
-def sfx_hint(phone: bool = False, span: float = 3600.0) -> str:
+def sfx_hint(phone: bool = False, span: float = SLOT_DURATION_SEC) -> str:
     """効果音の置き方（動作に紐づける・鳴ったら反応する・背景の淹れる音）。"""
     low = max(1, int(round(span / 3600.0 * BREW_PER_HOUR[0])))
     high = max(low + 1, int(round(span / 3600.0 * BREW_PER_HOUR[1])))
@@ -2315,7 +2338,7 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
 
     lines = [line for line in (meta.get("lines") or []) if isinstance(line, dict)]
     body = "\n".join(str(line.get("text") or "") for line in lines)
-    hours = max(1.0, to_float(meta.get("durationSec"), 3600.0) / 3600.0)
+    hours = max(1.0, to_float(meta.get("durationSec"), SLOT_DURATION_SEC) / 3600.0)
     per_hour = season_term_count(body) / hours
     if per_hour > SEASON_TERMS_PER_HOUR_MAX:
         print(
@@ -2329,7 +2352,7 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             "（飲み物の言い回しが繰り返されています）"
         )
 
-    duration = to_float(meta.get("durationSec"), 3600.0)
+    duration = to_float(meta.get("durationSec"), SLOT_DURATION_SEC)
 
     # 誤字脱字の疑い（本文は出さない。件数と t だけ）
     proof = proofread_slot(lines)
@@ -2557,6 +2580,11 @@ TEMPLATE_PLACEHOLDERS: tuple[str, ...] = (
     "month",
     "time_of_day_hint",
     "duration_sec",
+    # v4（2026-12-11）で追加された差し込み口。日付・明るさ・本題・避ける語。
+    "calendar_context",
+    "daylight_hint",
+    "topic_card",
+    "avoid_terms",
 )
 
 # テンプレート自身が書いている内容を、コード側で二重に足さないための目印。
@@ -2633,6 +2661,91 @@ def template_mode_prompt(prompt: str) -> bool:
     return any(f"{{{key}}}" in prompt for key in TEMPLATE_PLACEHOLDERS)
 
 
+def slot_moment(config: dict) -> datetime.datetime | None:
+    """枠（`2026-12-11T12:00`）を naive datetime（JST）にする。読めなければ None。"""
+    return parse_slot(str(config.get("slot") or ""))
+
+
+def recent_topic_history(config: dict) -> list[dict]:
+    """直近の枠（API の `recent[].sceneNote`）を `{avoid_terms}` 用の履歴にする。
+
+    D1 の `topic_history`（pick_topic の履歴）がまだ無い環境でも、
+    直近で書いた場面と同じ切り口を繰り返さないための材料になる。
+    """
+    rows: list[dict] = []
+    recent = config.get("recent")
+    if not isinstance(recent, list):
+        return rows
+    for item in recent:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("sceneNote") or "").strip()
+        if not text:
+            continue
+        rows.append(
+            {"slot": str(item.get("slot") or ""), "id": "", "text": text, "domain": ""}
+        )
+    return rows
+
+
+def calendar_context_text(config: dict) -> str:
+    """`{calendar_context}`（今日の日付・行事の前/最中/後）。"""
+    moment = slot_moment(config)
+    if moment is None:
+        return (
+            "【日付の前提】\n"
+            "- 枠の日付が読めない。日付・行事・季節を断定して書かない。"
+        )
+    return calendar_context(moment.date())
+
+
+def daylight_text(config: dict, span_sec: float) -> str:
+    """`{daylight_hint}`（日の出・日の入りと、この枠で書いてよい明るさ）。"""
+    moment = slot_moment(config)
+    if moment is None:
+        return (
+            "【窓の外の明るさ】\n"
+            "- 枠の時刻が読めない。急な明暗の変化は書かない（1 枠 1 回まで）。"
+        )
+    return daylight_hint(
+        moment.date(),
+        moment.hour,
+        moment.minute,
+        max(0.0, float(span_sec or 0.0)) / 60.0,
+    )
+
+
+def topic_picks(config: dict, span_sec: float = 0.0) -> list[dict]:
+    """この枠の本題（グループ数 + 予備）。同じ枠なら毎回同じ話題になる。"""
+    season = config.get("season") if isinstance(config.get("season"), dict) else {}
+    try:
+        return pick_for_slot(
+            str(config.get("slot") or "unknown"),
+            str(config.get("timeOfDay") or ""),
+            float(span_sec or 0.0),
+            str(season.get("key") or ""),
+            history=recent_topic_history(config),
+        )
+    except (OSError, ValueError) as err:
+        # 種のファイルが壊れていても生成は止めない（テンプレートは「候補なし」で動く）。
+        print(f"[WARN] topic_seeds.json を読めません（本題カードなしで続行）: {err}")
+        return []
+
+
+def topic_card_text(config: dict, span_sec: float = 0.0, request_topic: str = "") -> str:
+    """`{topic_card}`（グループごとの本題と予備 1 件）。"""
+    return topic_card(
+        topic_picks(config, span_sec),
+        request_topic=request_topic,
+        groups=groups_for_duration(float(span_sec or 0.0)),
+    )
+
+
+def avoid_terms_for(config: dict) -> str:
+    """`{avoid_terms}`（定番ネタ＋直近の使い回し。店の基本語彙は避けさせない）。"""
+    return avoid_terms_text(recent_topic_history(config))
+
+
 def fill_template_placeholders(
     prompt: str,
     config: dict,
@@ -2659,6 +2772,11 @@ def fill_template_placeholders(
         "{month}": str(season.get("month") or ""),
         "{time_of_day_hint}": TIME_OF_DAY_AIR.get(of_day, TIME_OF_DAY_AIR_FALLBACK),
         "{duration_sec}": str(int(round(float(span_sec)))),
+        # v4: 日付・明るさ・本題・避ける語（テンプレートが持っているときだけ置換される）
+        "{calendar_context}": calendar_context_text(config),
+        "{daylight_hint}": daylight_text(config, span_sec),
+        "{topic_card}": topic_card_text(config, span_sec, request_topic),
+        "{avoid_terms}": avoid_terms_for(config),
     }
     out = prompt
     for key, value in table.items():
@@ -2691,6 +2809,8 @@ def align_span_numbers(prompt: str, span_sec: float) -> str:
     out = out.replace("（0〜3600）", f"（0〜{span_int}）")
     out = out.replace("0〜3600 目安", f"0〜{span_int} 目安")
     out = out.replace("目安・最大3600", f"目安・最大{span_int}")
+    # v4 は「{duration_sec} 以下（最大3600）」と書く（20 分のデバッグ枠では 3600 が邪魔）
+    out = out.replace("（最大3600）", f"（最大{span_int}）")
     out = out.replace('"durationSec": 3600', f'"durationSec": {span_int}')
     out = out.replace(
         "全体で600行前後（600〜679行）を目標に",
@@ -2769,7 +2889,7 @@ def build_prompt(
 
     # 構成・関係・呼吸（試聴レビューの 3 つの根: 終わりが決まらない／関係が無い／
     # リズムが一定）。台詞より先に構造を決めさせるため、キャスト・文体の直後に置く。
-    span_sec = duration if duration else to_float(config.get("durationSec"), 3600.0)
+    span_sec = duration if duration else to_float(config.get("durationSec"), SLOT_DURATION_SEC)
     phone_slot = is_phone_slot(config)
 
     # base_prompt が新テンプレート（`{cast_blocks}` などを持つ）なら、ここで埋める。
@@ -3679,7 +3799,7 @@ def retime_timeline(
     戻り値は (lines, se, 動かした件数, 枠に収まらず重なった行数)。
     入力の dict は変更しない。
     """
-    span = float(duration) if duration and duration > 0 else 3600.0
+    span = float(duration) if duration and duration > 0 else SLOT_DURATION_SEC
     out_lines: list[dict] = []
     moved = 0
     overlapped = 0
@@ -4389,7 +4509,7 @@ def fill_short_episodes(
     """
     lines = [dict(line) for line in (meta.get("lines") or []) if isinstance(line, dict)]
     se = [dict(item) for item in (meta.get("se") or []) if isinstance(item, dict)]
-    span = float(duration or to_float(meta.get("durationSec"), 3600.0) or 3600.0)
+    span = float(duration or to_float(meta.get("durationSec"), SLOT_DURATION_SEC) or SLOT_DURATION_SEC)
     if not lines or span <= 0 or is_phone_slot(config):
         return meta, 0
     cast_ids = [str(value) for value in (meta.get("cast") or []) if isinstance(value, str)]
@@ -4914,7 +5034,7 @@ def trim_farewell_loop(lines: list[dict], duration: float) -> tuple[list[dict], 
     """
     if not lines or duration <= 0:
         return lines, 0
-    span = max(1.0, to_float(duration, 0.0) or 3600.0)
+    span = max(1.0, to_float(duration, 0.0) or SLOT_DURATION_SEC)
     start = span - FAREWELL_LOOP_WINDOW_SEC
     seen: dict[str, int] = {}
     kept: list[dict] = []
@@ -5128,7 +5248,7 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
     fallback_labels = {str(member["id"]): str(member.get("name") or member["id"]) for member in cast}
 
     duration = duration_sec if duration_sec and duration_sec > 0 else to_float(
-        config.get("durationSec"), 3600.0
+        config.get("durationSec"), SLOT_DURATION_SEC
     )
 
     raw_cast = raw.get("cast")
@@ -5331,7 +5451,7 @@ def is_thin_script(count: object, duration: float) -> bool:
     """行数が目安（`density_target` の下限）の `THIN_SCRIPT_RATIO` 未満か。
 
     「ほぼ無音の枠」を通知・ログで明示するための判定（配信は止めない）。
-    60 分枠なら目安 180 行・しきい値 90 行。2026-12-07 の夜間に配信された
+    30 分枠なら目安 90 行・しきい値 45 行。2026-12-07 の夜間に配信された
     117 行・28 行のうち、今の目安では 28 行が該当する。
     件数が読めないときは False（誤検知しない）。
     """
@@ -5856,7 +5976,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--slot",
-        help="対象枠 YYYY-MM-DDTHH:00（JST）。省略時はサーバが未生成の一番早い枠（既定で 2 枠先）を返す",
+        help="対象枠 YYYY-MM-DDTHH:00 / YYYY-MM-DDTHH:30（JST）。省略時はサーバが未生成の一番早い枠（既定で 2 枠先）を返す",
     )
     parser.add_argument(
         "--from-meta", help="Gemini を使わず、この meta JSON から音声を作る（ローカル検証用）"
@@ -5938,7 +6058,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--short-episodes",
         type=int,
-        help="1 枠に入れるショートエピソードの本数（既定: 枠の 2 割弱を 5 分で割った数。60 分で 2 本）",
+        help="1 枠に入れるショートエピソードの本数（既定: 枠の 2 割弱を 5 分で割った数。30 分で 1 本）",
     )
     parser.add_argument(
         "--no-episodes",
@@ -6030,7 +6150,7 @@ def resolve_meta(
     # slot_scripts.source に残す生成元（差し込み枠は後から監査できるようにする）
     plan_kind = str((config.get("plan") or {}).get("kind") or "")
     generated_source = "theme" if plan_kind == "theme" else "script" if plan_kind == "script" else "llm"
-    duration = to_float(args.max_seconds, 0.0) or to_float(config.get("durationSec"), 3600.0)
+    duration = to_float(args.max_seconds, 0.0) or to_float(config.get("durationSec"), SLOT_DURATION_SEC)
     min_lines, _max_lines = density_target(duration)
     cast_gender = cast_gender_arg(config)
     voices = voice_map(config)
@@ -6240,7 +6360,7 @@ def rebuild_from_archive(args: argparse.Namespace, api: "InternalApi") -> int:
     """
     slot = str(args.rebuild or "").strip()
     if not SLOT_RE.match(slot):
-        raise GenerateError("invalid_slot", "slot は YYYY-MM-DDTHH:00 形式で指定してください")
+        raise GenerateError("invalid_slot", "slot は YYYY-MM-DDTHH:00 / YYYY-MM-DDTHH:30 形式で指定してください")
 
     print(f"[INFO] slot={slot} stage=archive")
     data = api.post("slot-script", {"slot": slot}, timeout=90.0)
@@ -6483,7 +6603,7 @@ def main(argv: list[str] | None = None) -> int:
                         "mp3Key": delivery.get("mp3Key"),
                         "metaKey": delivery.get("metaKey"),
                         "isSponsor": True,
-                        "durationSec": int(to_float(config.get("durationSec"), 3600)),
+                        "durationSec": int(to_float(config.get("durationSec"), SLOT_DURATION_SEC)),
                     },
                 )
             print(f"[INFO] slot={slot} status=done sponsor=true")
@@ -6539,7 +6659,7 @@ def main(argv: list[str] | None = None) -> int:
         log_gemini_usage("script")
         # 行数が目安の半分未満（ほぼ無音）なら、通知だけでなく Actions のログにも残す
         # （Discord を見落としても `status=thin` で検索できるようにする）。
-        meta_duration = to_float(meta.get("durationSec"), 0.0) or 3600.0
+        meta_duration = to_float(meta.get("durationSec"), 0.0) or SLOT_DURATION_SEC
         if is_thin_script(len(meta.get("lines") or []), meta_duration):
             print(
                 f"[WARN] slot={slot} status=thin lines={len(meta.get('lines') or [])}"
@@ -6578,7 +6698,7 @@ def main(argv: list[str] | None = None) -> int:
         if raw_readings:
             print(f"[INFO] slot={slot} stage=tts readings={len(readings)}")
         duration_span = float(meta.get("durationSec") or 0.0)
-        min_lines, _max_lines = density_target(duration_span or 3600.0)
+        min_lines, _max_lines = density_target(duration_span or SLOT_DURATION_SEC)
 
         # TTS → 実測の検査 →（遅ければ speedScale を上げて TTS だけやり直す）。
         # --retake-on-audio のときだけ、それでも会話量が足りない場合に台本を作り直す

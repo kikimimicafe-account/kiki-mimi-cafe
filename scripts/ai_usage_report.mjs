@@ -21,7 +21,7 @@
  * このスクリプトは最後にその見方を案内する。
  *
  * 使い方:
- *   npm run report:ai-usage                # 直近 24 枠（remote）
+ *   npm run report:ai-usage                # 直近 48 枠＝24 時間（remote）
  *   npm run report:ai-usage -- --limit 72  # 直近 72 枠
  *   npm run report:ai-usage -- --local     # ローカル D1
  *   npm run report:ai-usage -- --json      # 集計結果を JSON で出す
@@ -41,13 +41,13 @@ const LINES_60MIN_CEILING = Math.max(LINES_60MIN_FLOOR + 10, Math.round(3600 / 1
 
 const HELP = `使い方: node scripts/ai_usage_report.mjs [--limit N] [--local] [--json]
 
-  --limit N   集計する枠数（既定 24 = 1 日ぶん）
+  --limit N   集計する枠数（既定 48 = 1 日ぶん。30 分枠）
   --local     ローカル D1 を見る（既定は --remote）
   --json      集計結果を JSON で出す
   --help      この文面`;
 
 function parseArgs(argv) {
-  const options = { limit: 24, local: false, json: false, help: false };
+  const options = { limit: 48, local: false, json: false, help: false };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--help' || arg === '-h') options.help = true;
@@ -66,7 +66,7 @@ function parseArgs(argv) {
 /** 1 回の wrangler 呼び出しで済むよう、集計を 1 つの SQL（`;` 区切り）にまとめる
  *  （`--file` は結果を返さず集計だけになるため、`--command` に渡す 1 行にする） */
 function buildSql(limit) {
-  const slots = Math.max(1, Math.min(720, Number(limit) || 24));
+  const slots = Math.max(1, Math.min(720, Number(limit) || 48));
   return [
     `SELECT 'totals' AS part, COUNT(*) AS slots,` +
       ` SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done,` +

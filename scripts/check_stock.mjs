@@ -68,19 +68,19 @@ check('通常の値はそのまま', parseStockDepth(' 3 '), 3);
 check('数値型も受ける', parseStockDepth(4), 4);
 
 /* --- 3. 窓の作り方 --- */
-check('次の正時から 2 枠', stockWindow('2026-12-10T18:00', 2), [
+check('次の枠から 2 枠', stockWindow('2026-12-10T18:00', 2), [
+  '2026-12-10T18:30',
   '2026-12-10T19:00',
-  '2026-12-10T20:00',
 ]);
 check('日をまたぐ', stockWindow('2026-12-10T23:00', 2), [
+  '2026-12-10T23:30',
   '2026-12-11T00:00',
-  '2026-12-11T01:00',
 ]);
 check('年をまたぐ', stockWindow('2026-12-31T23:00', 2), [
+  '2026-12-31T23:30',
   '2027-01-01T00:00',
-  '2027-01-01T01:00',
 ]);
-check('深さ 1 は従来どおり 1 枠', stockWindow('2026-12-10T18:00', 1), ['2026-12-10T19:00']);
+check('深さ 1 は従来どおり 1 枠', stockWindow('2026-12-10T18:00', 1), ['2026-12-10T18:30']);
 
 /* --- 4. 用意済みの判定 --- */
 check('done は用意済み', isStockSlotReady({ slot: 'a', status: 'done', planKind: null }), true);
@@ -94,12 +94,12 @@ const row = (slot, status = null, planKind = null) => ({ slot, status, planKind 
 
 /* --- 5. 窓から 1 枠を選ぶ --- */
 // 2 枠とも未生成 → 一番早い枠
-check('両方未生成なら次の正時', pickStockSlot(window2.map((slot) => row(slot)), 2), '2026-12-10T19:00');
-// 次の正時だけ done → 1 枠先を先に作る（＝これがストック）
+check('両方未生成なら次の枠', pickStockSlot(window2.map((slot) => row(slot)), 2), '2026-12-10T18:30');
+// 次の枠だけ done → その次を先に作る（＝これがストック）
 check(
-  '次の正時が done なら 2 枠目を作る',
+  '次の枠が done なら 2 枠目を作る',
   pickStockSlot([row(window2[0], 'done'), row(window2[1])], 2),
-  '2026-12-10T20:00'
+  '2026-12-10T19:00'
 );
 // 2 枠とも done → 何もしない（同じ枠を二度作らない）
 check(
@@ -111,19 +111,19 @@ check(
 check(
   '休止枠は飛ばす',
   pickStockSlot([row(window2[0], null, 'rest'), row(window2[1])], 2),
-  '2026-12-10T20:00'
+  '2026-12-10T19:00'
 );
 // 失敗した枠（pending のまま）は作り直す
 check(
   '失敗した枠は作り直す',
   pickStockSlot([row(window2[0], 'pending'), row(window2[1])], 2),
-  '2026-12-10T19:00'
+  '2026-12-10T18:30'
 );
 // 順序がばらばらでも slot の昇順で見る
 check(
   '順序は slot の昇順に直す',
   pickStockSlot([row(window2[1]), row(window2[0], 'done')], 2),
-  '2026-12-10T20:00'
+  '2026-12-10T19:00'
 );
 // 窓の外（3 枠目）は深さ 2 では作らない
 const window3 = stockWindow('2026-12-10T18:00', 3);
@@ -138,18 +138,18 @@ check(
 check('深さ 1 では 2 枠目を作らない（従来の動き）', pickStockSlot([row(window2[0], 'done'), row(window2[1])], 1), null);
 
 /* --- 6. 止まらないための筋書き（本番の障害を再現） --- */
-// 18:10 の生成が 19:00 をまたいで 19:26 に終わった日でも、
-// 19:00 と 20:00 が先にできていれば 19 時台は止まらない。
+// 18:10 の生成が 18:30 をまたいで 18:56 に終わった日でも、
+// 18:30 と 19:00 が先にできていれば次の枠は止まらない。
 const outageWindow = stockWindow('2026-12-10T18:00', 2);
 check(
-  '19 時台・20 時台が先にできていれば何も作らない',
+  '次の枠・その次が先にできていれば何も作らない',
   pickStockSlot([row(outageWindow[0], 'done'), row(outageWindow[1], 'done')], 2),
   null
 );
 check(
-  '20 時台だけ抜けていれば 20 時台を作る',
+  '2 枠目だけ抜けていれば 2 枠目を作る',
   pickStockSlot([row(outageWindow[0], 'done'), row(outageWindow[1])], 2),
-  '2026-12-10T20:00'
+  '2026-12-10T19:00'
 );
 
 /* --- 7. 呼び出し側の契約（枠を勝手に動かさない・深さは D1 から読む） --- */

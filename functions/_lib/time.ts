@@ -1,18 +1,20 @@
 /* =========================================================
  * 枠（slot）と JST 時刻のユーティリティ
  * ---------------------------------------------------------
- * slot 形式: `YYYY-MM-DDTHH:00`（JST 固定・分は常に 00）
- * 例: 2026-12-04T15:00 → UTC では 2026-12-04T06:00Z
+ * slot 形式: `YYYY-MM-DDTHH:00` または `YYYY-MM-DDTHH:30`（JST 固定・30 分枠）
+ * 例: 2026-12-04T15:30 → UTC では 2026-12-04T06:30Z
  * ========================================================= */
 
 const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
-export const SLOT_DURATION_MS = 60 * 60 * 1000;
+/** 1 枠の長さ（分）。配信・生成・管理画面のすべてがこの値から導かれる */
+export const SLOT_MINUTES = 30;
+export const SLOT_DURATION_MS = SLOT_MINUTES * 60 * 1000;
 
-const SLOT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):00$/;
+const SLOT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):(00|30)$/;
 
 const pad2 = (value: number): string => String(value).padStart(2, '0');
 
-/** 任意の時刻（ms）を JST の枠文字列へ丸める */
+/** 任意の時刻（ms）を JST の枠文字列へ丸める（30 分単位へ切り下げ） */
 export function slotFromMs(ms: number): string {
   const jst = new Date(ms + JST_OFFSET_MS);
   return [
@@ -23,7 +25,8 @@ export function slotFromMs(ms: number): string {
     pad2(jst.getUTCDate()),
     'T',
     pad2(jst.getUTCHours()),
-    ':00',
+    ':',
+    jst.getUTCMinutes() >= SLOT_MINUTES ? '30' : '00',
   ].join('');
 }
 
@@ -31,8 +34,11 @@ export function slotFromMs(ms: number): string {
 export function slotStartMs(slot: string): number {
   const matched = SLOT_PATTERN.exec(slot);
   if (!matched) throw new Error('invalid slot');
-  const [, year, month, day, hour] = matched;
-  return Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour)) - JST_OFFSET_MS;
+  const [, year, month, day, hour, minute] = matched;
+  return (
+    Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute)) -
+    JST_OFFSET_MS
+  );
 }
 
 /** 枠文字列として妥当か（実在日付かどうかまで検証する） */
@@ -196,8 +202,9 @@ export function jstSlotLabel(slot: string): string {
   const month = Number(slot.slice(5, 7));
   const day = Number(slot.slice(8, 10));
   const hour = Number(slot.slice(11, 13));
-  if (![year, month, day, hour].every((value) => Number.isFinite(value))) return slot;
-  return `${year}年${month}月${day}日 ${String(hour).padStart(2, '0')}時00分`;
+  const minute = Number(slot.slice(14, 16));
+  if (![year, month, day, hour, minute].every((value) => Number.isFinite(value))) return slot;
+  return `${year}年${month}月${day}日 ${String(hour).padStart(2, '0')}時${String(minute).padStart(2, '0')}分`;
 }
 
 /**

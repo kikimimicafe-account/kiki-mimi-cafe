@@ -30,7 +30,8 @@
   const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
   const REFRESH_MS = 60 * 1000;
   const JST_INPUT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/;
-  const SLOT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):00$/;
+  /** 枠は 30 分刻み（配信は 30 分枠）: `HH:00` と `HH:30` だけを受け付ける */
+  const SLOT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):(00|30)$/;
 
   const MAX_MESSAGE = 200;
   const MAX_THEME = 200;
@@ -181,10 +182,11 @@
     else if (slot.logStatus === 'pending') parts.push('生成中');
     else if (slot.logStatus === 'failed') parts.push('生成失敗');
     else parts.push('未生成');
+    // 30 分枠なので「まもなく開始」は枠の長さ（30 分）以内を目安にする
     const soon =
       typeof nowMs === 'number' &&
       typeof slot.startMs === 'number' &&
-      slot.startMs - nowMs < 60 * 60 * 1000;
+      slot.startMs - nowMs < 30 * 60 * 1000;
     if (soon && !slot.ready) parts.push('まもなく開始');
     return parts.join('・');
   }
@@ -205,7 +207,7 @@
     if (generation && generation.paused === true) {
       return '停止中（新しい台本を作りません。配信と停止はそのまま）';
     }
-    return '稼働中（毎時 10 分に 2 枠先まで用意します）';
+    return '稼働中（毎時 10 分・40 分に、1 時間先まで＝2 枠先まで用意します）';
   }
 
   /** 停止の操作ペイロード（mode: 'on' | 'off' | 'schedule'） */
@@ -291,7 +293,7 @@
     not_connected: '先にトークンを入れて接続してください',
     invalid_action: '操作の種類が不正です',
     invalid_mode: '作業の種類が不正です',
-    invalid_slot: '枠の指定が不正です（YYYY-MM-DDTHH:00）',
+    invalid_slot: '枠の指定が不正です（YYYY-MM-DDTHH:00 / YYYY-MM-DDTHH:30）',
     slot_in_past: 'その枠はもう終わっています。先の枠を選んでください',
     slot_too_far: '31 日より先の枠には登録できません',
     invalid_kind: '種類の指定が不正です',
@@ -330,8 +332,30 @@
    * 配信キュー（いまの枠から時間ごとに消化していく並び）
    * ------------------------------------------------------- */
 
-  /** 1 枠の長さ（ms） */
-  const SLOT_MS = 60 * 60 * 1000;
+  /** 1 枠の長さ（ms）。配信は 30 分枠（サーバーが `slotMinutes` を返すのでそちらを優先） */
+  const SLOT_MS = 30 * 60 * 1000;
+
+  /**
+   * サーバーが返す 1 枠の長さ（ms）。
+   * 枠の長さを決めるのはサーバー（`functions/_lib/time.ts` の `SLOT_MINUTES`）なので、
+   * 画面は `slotMinutes` に従う。古いサーバー（60 分枠）を相手にしても、残り時間や
+   * 経過バーが 30 分で頭打ちにならない。読めないときだけ 30 分とみなす。
+   */
+  function slotMsOf(data) {
+    const minutes = Number(data && data.slotMinutes);
+    return Number.isFinite(minutes) && minutes > 0 ? minutes * 60 * 1000 : SLOT_MS;
+  }
+
+  /**
+   * サーバーの枠の長さが 30 分でないときの案内（未デプロイの発見用）。
+   * 30 分なら空文字（画面には出さない）。
+   */
+  function slotWarning(data) {
+    const minutes = Number(data && data.slotMinutes);
+    if (!Number.isFinite(minutes) || minutes <= 0) return '';
+    if (minutes === SLOT_MS / 60000) return '';
+    return `サーバーは ${minutes} 分枠のままです（この画面は 30 分枠）。functions/ をデプロイすると 30 分 × 48 枠になります。`;
+  }
 
   /** ms を「1時間5分」「12分」「まもなく」の形にする */
   function durationText(ms) {
@@ -344,9 +368,10 @@
   }
 
   /** 1 枠ぶんのキュー行（状態・予約内容・残り時間・進行度） */
-  function queueRow(slot, index, nowMs, beyond) {
+  function queueRow(slot, index, nowMs, beyond, slotMs = SLOT_MS) {
     const plan = slot.plan || null;
     const startMs = typeof slot.startMs === 'number' ? slot.startMs : 0;
+    const lengthMs = Number.isFinite(slotMs) && slotMs > 0 ? slotMs : SLOT_MS;
     const isCurrent = !beyond && index === 0;
 
     let tone = 'empty';
@@ -380,9 +405,9 @@
     if (beyond) {
       note = '24時間より先';
     } else if (isCurrent && startMs) {
-      const elapsed = Math.min(SLOT_MS, Math.max(0, nowMs - startMs));
-      progress = Math.round((elapsed / SLOT_MS) * 100);
-      note = `残り ${durationText(SLOT_MS - elapsed)}`;
+      const elapsed = Math.min(lengthMs, Math.max(0, nowMs - startMs));
+      progress = Math.round((elapsed / lengthMs) * 100);
+      note = `残り ${durationText(lengthMs - elapsed)}`;
     } else if (startMs) {
       note = nowMs >= startMs ? '配信待ち' : `あと ${durationText(startMs - nowMs)}`;
     }
@@ -417,7 +442,8 @@
   function queueRows(data) {
     const slots = data && Array.isArray(data.slots) ? data.slots : [];
     const nowMs = data && typeof data.nowMs === 'number' ? data.nowMs : 0;
-    const rows = slots.map((slot, index) => queueRow(slot, index, nowMs, false));
+    const slotMs = slotMsOf(data);
+    const rows = slots.map((slot, index) => queueRow(slot, index, nowMs, false, slotMs));
     const lastSlot = slots.length ? String(slots[slots.length - 1].slot || '') : '';
     const plans = data && Array.isArray(data.plans) ? data.plans : [];
     for (const plan of plans) {
@@ -638,7 +664,7 @@
 
   /** 目標時間（秒）。URL の `dur`（分）と往復で一致するよう 6 秒単位に丸める */
   function debugTargetSec(value) {
-    const seconds = debugNumber(value, DEBUG_DEFAULTS.targetSec, 0, 3600);
+    const seconds = debugNumber(value, DEBUG_DEFAULTS.targetSec, 0, 1800);
     return Math.round(seconds / 6) * 6;
   }
 
@@ -646,7 +672,7 @@
   function debugMinutesToSec(value) {
     const minutes = Number(value);
     if (!Number.isFinite(minutes) || minutes <= 0) return 0;
-    return Math.min(3600, Math.max(1, Math.round(minutes * 60)));
+    return Math.min(1800, Math.max(1, Math.round(minutes * 60)));
   }
 
   /** 秒を画面の「分」へ（0 は '0'。10 分の 1 分まで） */
@@ -690,7 +716,7 @@
     const source = input && typeof input === 'object' ? input : {};
     return {
       origin: normalizeDebugOrigin(source.origin),
-      seekSec: debugNumber(source.seekSec, DEBUG_DEFAULTS.seekSec, 0, 3600),
+      seekSec: debugNumber(source.seekSec, DEBUG_DEFAULTS.seekSec, 0, 1800),
       voice: debugNumber(source.voice, DEBUG_DEFAULTS.voice, 0, 100),
       voiceOn: debugFlag(source.voiceOn, DEBUG_DEFAULTS.voiceOn),
       ambience: debugNumber(source.ambience, DEBUG_DEFAULTS.ambience, 0, 100),
@@ -821,6 +847,8 @@
     describeStatus,
     durationText,
     queueRows,
+    slotMsOf,
+    slotWarning,
     timecode,
     describeArchive,
     formatScriptText,
@@ -884,6 +912,7 @@
     warnings: byId('admin-warnings'),
     queueBody: byId('queue-rows'),
     queueEmpty: byId('queue-empty'),
+    queueSlotWarn: byId('queue-slot-warn'),
     queueScriptBlock: byId('queue-script-block'),
     queueScriptNote: byId('queue-script-note'),
     queueScriptOutput: byId('queue-script-output'),
@@ -1296,6 +1325,12 @@
       })
     );
     ui.queueEmpty.hidden = rows.length > 0;
+    // サーバーの枠の長さが 30 分でない（＝古いコードのまま）なら、その旨を出す
+    const warn = slotWarning(data);
+    if (ui.queueSlotWarn) {
+      ui.queueSlotWarn.textContent = warn;
+      ui.queueSlotWarn.hidden = !warn;
+    }
   }
 
   /**
@@ -1601,7 +1636,7 @@
       notes.push('音声が用意済みなので、お題や台本を入れても反映されません。');
       if (slot.hasGenerated) notes.push('キューの「消去」で台本を消すと、次の生成で作り直せます。');
     } else {
-      notes.push('生成は毎時 10 分（2 枠先まで作り置き）。枠の 2 時間前までに登録すると確実です。');
+      notes.push('生成は毎時 10 分・40 分（2 枠先＝1 時間先まで作り置き）。枠の 1 時間前までに登録すると確実です。');
     }
     if (slot.plan) notes.push(`いまの予約: ${kindText(slot.plan.kind)} / ${planSummary(slot.plan)}`);
     ui.planHint.textContent = notes.join('');
@@ -2667,7 +2702,7 @@
     const data = await runLocalDebug(
       '/local/debug/scenario',
       {
-        minutes: debugNumber(minutes, 15, 1, 20),
+        minutes: debugNumber(minutes, 15, 1, 30),
         members: members === 'all' ? 0 : debugNumber(members, 0, 2, 4),
         theme: theme,
         prompt: prompt,

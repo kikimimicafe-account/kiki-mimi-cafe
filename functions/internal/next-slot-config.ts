@@ -8,7 +8,7 @@
  * `dryRun: true` は**デバッグ（収録用）の台本**を作るときの読み出し専用モード。
  * 本番の台帳（broadcast_logs の attempts・status）には**書かない**ので、
  * 何度呼んでも枠を消費しない。尺（durationSec）・人数（members）・お題（theme）
- * だけをデバッグ側の指定で差し替えて返す（本番の枠は 1 時間・抽選のまま）。
+ * だけをデバッグ側の指定で差し替えて返す（本番の枠は 30 分・抽選のまま）。
  *
  * 生成しない枠（`skipGeneration: true`）は 4 種類。呼び出し側は
  * status / plan.kind を見て complete-slot を呼ぶかどうかを変える。
@@ -59,7 +59,7 @@ interface NextSlotRequest {
   slot?: string;
   /** デバッグ（収録用）。true なら D1 へ書かず、尺・人数・お題だけ差し替える */
   dryRun?: unknown;
-  /** dryRun のときの尺（秒）。60〜1200 に丸める */
+  /** dryRun のときの尺（秒）。60〜1800 に丸める */
   durationSec?: unknown;
   /** dryRun のときの人数（1〜4）。省略時は有効なキャスト全員 */
   members?: unknown;
@@ -68,8 +68,14 @@ interface NextSlotRequest {
   brief?: unknown;
 }
 
-/** デバッグの尺の上限（20 分。TTS と転送の時間を抑える） */
-const DEBUG_MAX_DURATION_SEC = 1200;
+/**
+ * デバッグの尺の上限（30 分 = 本番の枠と同じ長さ）。
+ *
+ * 20 分（1200 秒）にしていたのは TTS と転送の時間を抑えるため。30 分まで広げたのは
+ * 「30 分枠の密度（`density_target(1800)` = 90〜150 行・12〜20 秒間隔）を耳で確かめる」
+ * ためで、本番の枠も 30 分（`SLOT_DURATION_MS`）になったので上限＝本番と同じ。
+ */
+const DEBUG_MAX_DURATION_SEC = 1800;
 /** デバッグの人数の上限（プレイヤーの 2 行 2 列に合わせる） */
 const DEBUG_MAX_MEMBERS = 4;
 /** dryRun のお題・補足の文字数上限 */
@@ -159,12 +165,11 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 
     // 0.7) 先読み（ストック）: 枠を明示されていないときだけ、対象を「窓のうち、
     //      まだ用意できていない一番早い枠」へ進める。1 枠先だけを作ると、生成が
-    //      正時をまたいだ時点でその枠が「準備中」のまま 1 時間止まる（本番の
-    //      台帳では 76 枠中 10 枠＝13%、最大 38 分遅れ）。既定 2 枠先まで
-    //      作っておけば、生成が 1 時間遅れても放送は止まらない。
+    //      枠の頭をまたいだ時点でその枠が「準備中」のまま 30 分止まる。既定 2 枠先
+    //      （＝1 時間先）まで作っておけば、生成が 30 分遅れても放送は止まらない。
     //      深さは system_configs.generation_stock_slots（1〜6。1 で従来どおり）。
     //      休止枠と生成済みの枠は飛ばすだけで、attempts も汚さない（読み取りのみ）。
-    //      デバッグ（dryRun）は「次の正時枠」のまま（収録の対象を勝手に動かさない）。
+    //      デバッグ（dryRun）は「次の枠」のまま（収録の対象を勝手に動かさない）。
     const stockDepth = await readStockDepth(env);
     if (!askedSlot && !dryRun) {
       const picked = await pickStockSlotForRequest(env, requested, stockDepth);
@@ -300,6 +305,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 
     const tts = parseTts(configMap.get('tts_settings'));
     const isSponsor = Boolean(sponsor);
+    // 尺は応答と metaContract の両方が使う（30 分のデバッグ枠で se の個数を半分へ揃える）
+    const durationSec = dryRun ? debugDurationSec(body.durationSec) : SLOT_DURATION_MS / 1000;
 
     return noStoreJson({
       ok: true,
@@ -308,7 +315,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       slotStartMs: slotStart,
       slotStartUnix: Math.floor(slotStart / 1000),
       slotEndUnix: Math.floor(slotEndMs(slot) / 1000),
-      durationSec: dryRun ? debugDurationSec(body.durationSec) : SLOT_DURATION_MS / 1000,
+      durationSec,
       timeOfDay: timeOfDay(slot),
       // 季節感（月・行事）。生成側はプロンプトの {season_label} / {month}
       // （互換で {season} / {season_note}）へ差し込む（docs/SPEC.md §3.4）。
@@ -376,7 +383,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
         slot,
         selection.cast,
         sponsor?.r2_json_key ?? undefined,
-        effectivePlan
+        effectivePlan,
+        durationSec
       ),
     });
   } catch {
@@ -388,7 +396,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
  * 内部処理
  * ------------------------------------------------------- */
 
-/** dryRun の尺（秒）。60〜1200 に丸める（指定が無ければ 15 分） */
+/** dryRun の尺（秒）。60〜1800 に丸める（指定が無ければ 15 分） */
 function debugDurationSec(value: unknown): number {
   const num = Number(value);
   if (!Number.isFinite(num) || num <= 0) return 900;
@@ -415,7 +423,7 @@ function noStoreJson(payload: unknown): Response {
   return jsonResponse(payload, 200, { 'cache-control': NO_STORE });
 }
 
-/** body の slot を検証。未指定なら「次の正時枠」を返す */
+/** body の slot を検証。未指定なら「次の枠」を返す */
 function resolveSlot(value: unknown): string | null {
   if (value === undefined || value === null || value === '') {
     return nextSlot(slotFromMs(Date.now()));
@@ -441,7 +449,7 @@ async function readStockDepth(env: Env): Promise<number> {
 /**
  * 窓（`fromSlot` の次の枠から depth 枠）のうち、生成が要る一番早い枠を返す。
  *
- * すべて用意済みなら null。そのとき呼び出し側は「次の正時枠」のまま進むので、
+ * すべて用意済みなら null。そのとき呼び出し側は「次の枠」のまま進むので、
  * 生成バッチは alreadyGenerated で数秒で終わる（＝余計な生成をしない）。
  * 読み取りに失敗したときも null（従来どおり 1 枠先で進める）。
  */
@@ -542,12 +550,35 @@ function parseReadings(raw: string | null | undefined): Record<string, string> |
 
 /** public/js/audio-engine.js の SFX_FILES と一致（未定義の sound は無音スキップ） */
 
+/**
+ * se（効果音）の個数の指示。
+ *
+ * 本番（30 分）は 1 時間あたり 20〜36 個の割合＝10〜18 個。短い枠は**尺に比例**させる。
+ * 20 分のデバッグ枠に「1 時間あたり 20〜36 個」を渡すと 1 時間換算で 40〜72 個になり、
+ * 音が詰まって会話が聞き取りにくくなる（`validate_meta.py` は 1 時間あたり 20〜60 個で警告する）。
+ */
+function seCountNote(durationSec: number): string {
+  const base =
+    '会話の合間（行間の短い無音）に置き、同じ効果音を短時間に連続で置かない。' +
+    'セリフで音を話題にしたら、その直前か同時に鳴らす。';
+  const full = SLOT_DURATION_MS / 1000;
+  if (Math.round(Number(durationSec)) === full) {
+    return `se は 30 分（${full} 秒）あたり 10〜18 個（1 時間あたり 20〜36 個の割合）。${base}`;
+  }
+  const span = Math.max(60, Math.round(Number(durationSec) || full));
+  const scale = span / full;
+  const low = Math.max(3, Math.round(10 * scale));
+  const high = Math.max(low + 2, Math.round(18 * scale));
+  return `se は ${span} 秒の枠で ${low}〜${high} 個（1 時間あたり 20〜36 個の割合）。${base}`;
+}
+
 /** 生成スクリプトとフロントの共通契約（meta/{slot}.json） */
 function buildMetaContract(
   slot: string,
   cast: CharacterRow[],
   metaKey = `meta/${slot}.json`,
-  plan: SlotPlanRow | null = null
+  plan: SlotPlanRow | null = null,
+  durationSec = SLOT_DURATION_MS / 1000
 ) {
   const season = seasonOf(slot);
   const firstSpeaker = cast[0]?.id ?? 'young_man';
@@ -558,12 +589,12 @@ function buildMetaContract(
     '属性名は人物の性別・年齢層と矛盾させない（男性キャラに「女子高生」「主婦」、女性キャラに「男子学生」「お父さん」を付けない）。',
     '人数は固定しない。全員を必ず登場させなくてよく、途中参加・途中退席も可。`lines[].present` に、その行の時点で席に居る cast の id を入れ、人数が変わった最初の行だけ更新する（最大 4 名）。',
     '舞台は店内の同じ席。客が店を出た後の外の描写・歩きながらの会話は書かない。全員退店は枠の最後の 1 回だけ。15 分ごとの場面転換で店を出させない。退店した組を同じ枠で再入店させない（出て行った組がまた会話を始めると「退店したのに話している」になる）。',
-    'lines[].t / se[].t は枠内の絶対秒（0〜3600）。会話の間は 12〜20 秒を目安にし、最大でも 30 秒。20 秒以上空くときは間に効果音を 1 つ置く。',
+    `lines[].t / se[].t は枠内の絶対秒（0〜${Math.round(Number(durationSec))}）。会話の間隔（発話開始から次の発話開始まで）は 15〜25 秒を目安にし、最大でも 30 秒。20 秒以上空くときは間に効果音を 1 つ置く。`,
     'speaker_id は characters.id（属性スラッグ）。字幕に出るのは attributes の値（無ければ characters.display_name）。',
     'sound は soundKeys のいずれか。未定義キーは無音スキップで字幕だけ出る。coffee_brew は「ミル → エスプレッソ」の合成キー（マスターが淹れている背景）。',
-    'se は 1 時間あたり 20〜36 個（20 分・1200 秒枠は 8〜14 個）。会話の合間（行間の短い無音）に置き、同じ効果音を短時間に連続で置かない。セリフで音を話題にしたら、その直前か同時に鳴らす。',
+    seCountNote(durationSec),
     '店内 BGM・有線・流れている曲は話題にしない（実際には流していない）。音の話はドアベル・カップ・足音など実際に鳴る音にする。',
-    '客の動作音（cup_put / page_turn / typing / phone_tap / ice_glass など）は偏らせず、場面に合えば 1 枠で 1 回は使う。スマホ操作は phone_tap、PC のキーボードは typing（スマホに typing を使わない）。布は cloth_rustle（座り直す・上着を直す）と cloth_fall（上着を脱いで膝に置く）。手元の動作には専用の音がある（物を置く put_item・鞄を開ける bag_open / 置く bag_put・ファスナー zipper・スプーンで混ぜる cup_stir・紙を広げる paper_rustle・ペンで書く/サインする pen_write・ペンを置く pen_click・会計のレジ register_open）。音源の無い動作（食事をする・腕を伸ばすだけ）は効果音を置かない（無音でよい。typing や page_turn で代用しない）。背景の淹れる音は coffee_brew を 1 時間に 3〜6 回、鳴ったことに誰も触れなくてよい。',
+    '客の動作音（cup_put / page_turn / typing / phone_tap / ice_glass など）は偏らせず、場面に合えば 1 枠で 1 回は使う。スマホ操作は phone_tap、PC のキーボードは typing（スマホに typing を使わない）。布は cloth_rustle（座り直す・上着を直す）と cloth_fall（上着を脱いで膝に置く）。手元の動作には専用の音がある（物を置く put_item・鞄を開ける bag_open / 置く bag_put・ファスナー zipper・スプーンで混ぜる cup_stir・紙を広げる paper_rustle・ペンで書く/サインする pen_write・ペンを置く pen_click・会計のレジ register_open）。音源の無い動作（食事をする・腕を伸ばすだけ）は効果音を置かない（無音でよい。typing や page_turn で代用しない）。背景の淹れる音は coffee_brew を 1 時間あたり 3〜6 回の割合で、鳴ったことに誰も触れなくてよい。',
     '構成はグループ制。1 グループ 5〜25 分で、話す話題は 1 グループ 1 本（最低 8 往復）に絞り、小さな脱線を挟む。隣り合うグループは関係・話題・退き方の型を変える。大逆転や強いギャグは使わない。数分の無言を作らない。枠の最後を「……」だけの行で終えない（残り時間を記号や情景の呟きで埋めない）。',
     'lines[].cue は 10 文字以内の調子・動き（例「小声で」「窓の外を見る」）。TTS では読み上げず、字幕にだけ添える。感情や意図が変わる所だけ、全体の 1 割まで。',
     '1人（電話）の枠は冒頭 3 行以内に「もしもし」を入れ、相手の返答待ちの間を入れる。オチは「勘違いに気づいて照れる」等の穏やかな着地か、オチなしの余韻で終える。',
@@ -593,7 +624,7 @@ function buildMetaContract(
     key: metaKey,
     example: {
       slot,
-      durationSec: 3600,
+      durationSec: Math.round(Number(durationSec)),
       sceneNote: '夕方の窓際で、若い男性と女子高生が帰り道のことをぼんやり話しています',
       cast: cast.map((character) => character.id),
       attributes: { [firstSpeaker]: attributeExample },

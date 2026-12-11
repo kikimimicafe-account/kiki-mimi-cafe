@@ -110,7 +110,12 @@ check(
 const themeMissing = A.buildPlanPayload({ slot: '2026-12-08T09:00', kind: 'theme', theme: '  ' });
 check('テーマ予約はお題が必須', !themeMissing.ok && themeMissing.error === 'theme_required');
 const badSlot = A.buildPlanPayload({ slot: '2026-12-08 09:00', kind: 'theme', theme: '雨' });
-check('枠は YYYY-MM-DDTHH:00 のみ', !badSlot.ok && badSlot.error === 'invalid_slot');
+check('枠の区切りが違えば拒否', !badSlot.ok && badSlot.error === 'invalid_slot');
+// 配信は 30 分枠なので :30 の予約も通す（:15 は枠にならない）
+const halfSlot = A.buildPlanPayload({ slot: '2026-12-08T09:30', kind: 'theme', theme: '雨の日の珈琲豆' });
+check(':30 の枠を予約できる（30 分枠）', halfSlot.ok && halfSlot.payload.slot === '2026-12-08T09:30');
+const quarterSlot = A.buildPlanPayload({ slot: '2026-12-08T09:15', kind: 'theme', theme: '雨' });
+check(':15 は枠でない（拒否）', !quarterSlot.ok && quarterSlot.error === 'invalid_slot');
 const rest = A.buildPlanPayload({
   slot: '2026-12-08T09:00',
   kind: 'rest',
@@ -209,7 +214,8 @@ eq('1 分未満は「まもなく」', A.durationText(20 * 1000), 'まもなく'
 
 const qBase = Date.UTC(2026, 11, 8, 0, 0); // 2026-12-08 09:00 JST
 const queueData = {
-  nowMs: qBase + 15 * 60 * 1000, // 09:15（現在の枠を 25% 消化）
+  nowMs: qBase + 15 * 60 * 1000, // 09:15（30 分枠を 50% 消化）
+  slotMinutes: 30,
   slots: [
     {
       slot: '2026-12-08T09:00',
@@ -222,9 +228,9 @@ const queueData = {
       plan: null,
     },
     {
-      slot: '2026-12-08T10:00',
-      startMs: qBase + 60 * 60 * 1000,
-      label: '12月8日 10:00',
+      slot: '2026-12-08T09:30',
+      startMs: qBase + 30 * 60 * 1000,
+      label: '12月8日 09:30',
       ready: false,
       logStatus: 'pending',
       isSponsor: false,
@@ -232,18 +238,18 @@ const queueData = {
       plan: { kind: 'theme', theme: '雨の日の珈琲豆' },
     },
     {
-      slot: '2026-12-08T11:00',
-      startMs: qBase + 2 * 60 * 60 * 1000,
-      label: '12月8日 11:00',
+      slot: '2026-12-08T10:00',
+      startMs: qBase + 60 * 60 * 1000,
+      label: '12月8日 10:00',
       ready: false,
       logStatus: null,
       isSponsor: true,
       plan: null,
     },
     {
-      slot: '2026-12-08T12:00',
-      startMs: qBase + 3 * 60 * 60 * 1000,
-      label: '12月8日 12:00',
+      slot: '2026-12-08T10:30',
+      startMs: qBase + 90 * 60 * 1000,
+      label: '12月8日 10:30',
       ready: false,
       logStatus: 'failed',
       isSponsor: false,
@@ -252,7 +258,7 @@ const queueData = {
   ],
   plans: [
     // 24 時間の中にある予約は、枠の行と重ねない（二重に出さない）
-    { slot: '2026-12-08T10:00', label: '12月8日 10:00', kind: 'theme', theme: '雨の日の珈琲豆' },
+    { slot: '2026-12-08T09:30', label: '12月8日 09:30', kind: 'theme', theme: '雨の日の珈琲豆' },
     // 24 時間より先の予約はキュー末尾に足す
     { slot: '2026-12-20T09:00', label: '12月20日 09:00', kind: 'theme', theme: '年末の挨拶' },
   ],
@@ -260,10 +266,10 @@ const queueData = {
 const queue = A.queueRows(queueData);
 eq('キューは 24 枠ぶん＋先の予約', queue.length, 5);
 eq('先頭は現在の枠（配信中）', `${queue[0].statusText}/${queue[0].current}`, '配信中/true');
-eq('現在の枠は経過 25%', queue[0].progress, 25);
-eq('現在の枠の残り時間', queue[0].note, '残り 45分');
+eq('現在の枠は経過 50%', queue[0].progress, 50);
+eq('現在の枠の残り時間', queue[0].note, '残り 15分');
 eq('次の枠は生成中＋テーマ予約', `${queue[1].statusText}/${queue[1].planText}`, '生成中/雨の日の珈琲豆');
-eq('次の枠までのめやす', queue[1].note, 'あと 45分');
+eq('次の枠までのめやす', queue[1].note, 'あと 15分');
 eq('案件枠は「案件」', queue[2].statusText, '案件');
 eq('休止枠は止めて見せる', `${queue[3].statusText}/${queue[3].tone}`, '休止/stop');
 eq(
@@ -294,6 +300,23 @@ eq(
   `${queue[4].hasPlan}/${queue[4].hasGenerated}`,
   'true/false'
 );
+
+// 枠の長さはサーバーの値を使う（古いサーバー＝60 分枠でも残り時間が狂わない）
+eq('枠の長さはサーバーの 30 分', A.slotMsOf({ slotMinutes: 30 }), 30 * 60 * 1000);
+eq('枠の長さはサーバーの 60 分', A.slotMsOf({ slotMinutes: 60 }), 60 * 60 * 1000);
+eq('slotMinutes が無ければ 30 分', A.slotMsOf({}), 30 * 60 * 1000);
+eq('30 分枠なら案内は出さない', A.slotWarning({ slotMinutes: 30 }), '');
+check(
+  'サーバーが 60 分枠のままなら案内を出す（未デプロイ検知）',
+  A.slotWarning({ slotMinutes: 60 }).includes('60 分枠のまま')
+);
+const staleQueue = A.queueRows({
+  nowMs: qBase + 40 * 60 * 1000, // 09:40
+  slotMinutes: 60,
+  slots: [{ slot: '2026-12-08T09:00', startMs: qBase, label: '12月8日 09:00', ready: true }],
+  plans: [],
+});
+eq('60 分枠を返すサーバーでは残り時間も 60 分基準', staleQueue[0].note, '残り 20分');
 
 /* --- 4. エラー表示 --- */
 check('401 はトークンの案内', A.errorText('', 401).includes('INTERNAL_TOKEN'));
@@ -396,6 +419,7 @@ check(
 /* --- 7. 画面（tools/admin）と JS の結線 --- */
 const html = read('tools/admin/admin.html');
 const adminJs = read('tools/admin/admin.js');
+const debugOptions = read('public/js/debug-options.js');
 
 const ids = [...adminJs.matchAll(/byId\('([A-Za-z0-9_-]+)'\)/g)].map((matched) => matched[1]);
 const missingIds = ids.filter((id) => !html.includes(`id="${id}"`));
@@ -411,6 +435,17 @@ check(
 check(
   '予約フォームに「一字一句の台本」がある（本文は 2000 文字まで）',
   /name="plan-kind" value="script"/.test(html) && /id="plan-script-text"[^>]*maxlength="2000"/.test(html)
+);
+check(
+  'デバッグの尺は 1〜30 分・目標時間（再生タイマー）も 0〜30 分',
+  // 生成する台本の尺（`debug-scenario-minutes`）と、プレイヤーが着席から数える
+  // 目標時間（`debug-duration`）は別物。配信が 30 分枠になったので、どちらも上限
+  // 30 分。`seek` も 30 分（1800 秒）まで。
+  /id="debug-scenario-minutes"[^>]*min="1"[^>]*max="30"/.test(html) &&
+    /id="debug-duration"[^>]*min="0"[^>]*max="30"/.test(html) &&
+    /id="debug-seek"[^>]*min="0"[^>]*max="1800"/.test(html) &&
+    /debugNumber\(minutes, 15, 1, 30\)/.test(adminJs) &&
+    /Math\.min\(1800, Math\.max\(1, Math\.round\(minutes \* 60\)\)\)/.test(debugOptions)
 );
 check(
   '配信キューに操作の列と台本の表示枠がある',

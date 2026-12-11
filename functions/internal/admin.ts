@@ -53,11 +53,14 @@ import {
   nextSlot,
   slotFromMs,
   slotStartMs,
+  SLOT_DURATION_MS,
+  SLOT_MINUTES,
 } from '../_lib/time';
 import type { Env } from '../_lib/types';
 
-/** 画面に出す枠数（現在の枠から 24 時間） */
-const HORIZON_SLOTS = 24;
+/** 画面に出す枠数（現在の枠から 24 時間。30 分枠なので 48） */
+const HORIZON_HOURS = 24;
+const HORIZON_SLOTS = (HORIZON_HOURS * 60) / SLOT_MINUTES;
 /** 予約一覧の最大件数 */
 const PLANS_LIMIT = 50;
 
@@ -65,8 +68,8 @@ const PLANS_LIMIT = 50;
 const ARCHIVE_DEFAULT_DAYS = 3;
 /** さかのぼれる上限（誤操作で全件を読まないため） */
 const ARCHIVE_MAX_DAYS = 30;
-/** 一覧で返す最大枠数（30 日 = 720 枠をそのまま返さない） */
-const ARCHIVE_MAX_SLOTS = 240;
+/** 一覧で返す最大枠数（30 日 = 1440 枠をそのまま返さない。10 日ぶんまで） */
+const ARCHIVE_MAX_SLOTS = 480;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** 誤操作で数年先に予約しないための上限（internal/system-config と同じ 31 日） */
@@ -256,6 +259,8 @@ export interface AdminState {
     mode: 'on' | 'off';
   };
   defaults: { maintenanceMessage: string; restMessage: string };
+  /** 1 枠の長さ（分）。画面はこれに従う（配信は 30 分枠なので 30） */
+  slotMinutes: number;
   slots: Array<{
     slot: string;
     startMs: number;
@@ -449,6 +454,8 @@ async function buildState(env: Env): Promise<AdminState> {
       maintenanceMessage: DEFAULT_MAINTENANCE_MESSAGE,
       restMessage: DEFAULT_REST_MESSAGE,
     },
+    // 枠の長さはサーバーが決める（画面はこの値に従う。30 分枠なら 30）
+    slotMinutes: SLOT_MINUTES,
     slots: slots.map((slot) => {
       const log = logBySlot.get(slot) ?? null;
       const plan = planBySlot.get(slot) ?? null;
@@ -643,7 +650,7 @@ function normalizePlan(
   if (!isValidSlot(slot)) return { ok: false, code: 'invalid_slot' };
   const startMs = slotStartMs(slot);
   // 終わった枠には予約できない（今の枠はまだ間に合うので許可）
-  if (startMs + 60 * 60 * 1000 <= nowMs) return { ok: false, code: 'slot_in_past' };
+  if (startMs + SLOT_DURATION_MS <= nowMs) return { ok: false, code: 'slot_in_past' };
   if (startMs - nowMs > MAX_PLAN_DAYS * DAY_MS) return { ok: false, code: 'slot_too_far' };
 
   const rawKind = typeof body.kind === 'string' ? body.kind.trim() : '';
@@ -841,7 +848,7 @@ function stateWarnings(state: AdminState, applied: Record<string, unknown>): str
         'この枠は音声が用意済みです。予約しても反映されません（「消去」で台本を消してから登録し直してください）'
       );
     }
-    if (entry.startMs - state.nowMs < 60 * 60 * 1000 && !entry.ready) {
+    if (entry.startMs - state.nowMs < SLOT_DURATION_MS && !entry.ready) {
       warnings.push('1 時間以内に始まる枠です。生成は毎時 10 分なので、間に合わないことがあります');
     }
     if (state.maintenance.active) {
@@ -866,7 +873,7 @@ function stateWarnings(state: AdminState, applied: Record<string, unknown>): str
     } else {
       warnings.push('この枠の予約はありません。次の生成では、いつもの自動生成の内容になります');
     }
-    if (entry.startMs - state.nowMs < 60 * 60 * 1000) {
+    if (entry.startMs - state.nowMs < SLOT_DURATION_MS) {
       warnings.push('1 時間以内に始まる枠です。生成は毎時 10 分なので、間に合わないことがあります');
     }
     if (state.generation.paused) {
@@ -1017,7 +1024,7 @@ async function readScript(env: Env, slot: string): Promise<AdminScript | null> {
     startMs: slotStartMs(row.slot),
     source: row.source || 'llm',
     // 長さが無い古い行は 1 枠ぶん（60 分）として返す（画面の時刻表示を壊さない）
-    durationSec: numberOrNull(row.duration_sec) ?? 3600,
+    durationSec: numberOrNull(row.duration_sec) ?? SLOT_DURATION_MS / 1000,
     lineCount: Number(row.line_count) || lines.length,
     sfxCount: Number(row.sfx_count) || se.length,
     sceneNote: row.scene_note ?? null,

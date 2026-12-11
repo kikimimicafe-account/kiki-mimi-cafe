@@ -344,6 +344,14 @@ def main() -> int:
         [(segment[2], segment[0], segment[1]) for segment in episode_plan(1200.0, "x")],
         [("major", 0.0, 1200.0)],
     )
+    # 30 分枠（デバッグの上限 1800 秒）は「本編 + ショート + 本編」の 3 範囲に分かれる
+    half_plan = episode_plan(1800.0, "2026-12-11T12:00")
+    check("30 分は 3 範囲", [segment[2] for segment in half_plan], ["major", "short", "major"])
+    check("30 分の範囲は枠を隙間なく覆う", (half_plan[0][0], half_plan[-1][1]), (0.0, 1800.0))
+    check("30 分の行数（90〜150 行）", density_target(1800.0), (90, 150))
+    half_hint = timeline_hint(1800.0)
+    check("30 分の行数の下限を秒数で指定", "行数は必ず 90 行以上" in half_hint, True)
+    check("30 分は 20 秒に 1 行が目安", "20.0 秒に 1 行が目安" in half_hint, True)
     check("ショート 0 本も作れる", {segment[2] for segment in episode_plan(3600.0, "x", 0)}, {"major"})
     check(
         "範囲ごとの行数の下限の合計が枠と釣り合う",

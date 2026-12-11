@@ -356,10 +356,11 @@
         <ul class="warnings" id="admin-warnings" hidden></ul>
       </section>
 
-      <!-- 3. 配信キュー（時間ごとに消化していく並び） -->
+      <!-- 3. 配信キュー（30 分ごとに消化していく並び） -->
       <section class="card" id="queue-card" aria-labelledby="queue-heading">
         <h2 id="queue-heading">配信キュー</h2>
-        <p class="lead">いまの枠から 24 時間ぶんを上から順に消化します（現在の枠は経過バー付き）。テーマ・台本・休止の予約と、24 時間より先の予約も同じ並びに入ります。各行の「台本」で中身を読み、「編集」で予約を直し、「消去」で作り直せます。60 秒ごとに自動で読み直します。</p>
+        <p class="lead">いまの枠から 24 時間ぶん（30 分 × 48 枠）を上から順に消化します（現在の枠は経過バー付き）。テーマ・台本・休止の予約と、24 時間より先の予約も同じ並びに入ります。各行の「台本」で中身を読み、「編集」で予約を直し、「消去」で作り直せます。60 秒ごとに自動で読み直します。</p>
+        <p class="hint" id="queue-slot-warn" hidden></p>
         <table>
           <thead>
             <tr><th scope="col">枠</th><th scope="col">状態</th><th scope="col">内容</th><th scope="col">めやす</th><th scope="col">操作</th></tr>
@@ -424,7 +425,7 @@
         <div class="subsection" id="generation-block">
           <h3>シナリオの自動生成</h3>
           <p class="lead">
-            Gemini が止まったとき（ポリシー違反・障害・クォータ）に、<strong>台本の自動生成だけ</strong>を止めます。配信と停止はそのままなので、いま流れている枠は続きます（作り置きは 2 枠先までなので、止めた直後の 1〜2 時間は用意済みの枠が流れ、それが尽きると「準備中」になります）。毎時 10 分のバッチは VOICEVOX を起動する前にスキップします。
+            Gemini が止まったとき（ポリシー違反・障害・クォータ）に、<strong>台本の自動生成だけ</strong>を止めます。配信と停止はそのままなので、いま流れている枠は続きます（作り置きは 2 枠先＝1 時間先までなので、止めた直後の 30 分〜1 時間は用意済みの枠が流れ、それが尽きると「準備中」になります）。毎時 10 分・40 分のバッチは VOICEVOX を起動する前にスキップします。
           </p>
           <p class="hint" id="generation-view">—</p>
           <div class="actions">
@@ -441,7 +442,7 @@
       <!-- 5. 枠の予約（テーマ／一字一句の台本／休止） -->
       <section class="card" id="plan-card" aria-labelledby="plan-heading">
         <h2 id="plan-heading">枠の予約（テーマ・台本・休止）</h2>
-        <p class="lead">枠を選んで「お題」「一字一句の台本」「休止」のどれかを渡せます。生成は毎時 10 分に<strong>2 枠先まで作り置き</strong>するので、<strong>対象枠の 2 時間前まで</strong>に登録してください（例: 20:00 枠なら 18:10 の生成まで）。同じ枠に登録し直すと上書きします。</p>
+        <p class="lead">枠を選んで「お題」「一字一句の台本」「休止」のどれかを渡せます。生成は毎時 10 分・40 分に<strong>2 枠先（1 時間先）まで作り置き</strong>するので、<strong>対象枠の 1 時間前まで</strong>に登録してください（例: 20:30 枠なら 19:40 の生成まで）。同じ枠に登録し直すと上書きします。</p>
         <form id="plan-form" class="grid">
           <label class="field">
             <span>対象の枠（JST）</span>
@@ -586,11 +587,11 @@
           <div class="grid two">
             <label class="field">
               <span>開始位置（枠の頭から何秒後か）</span>
-              <input type="number" id="debug-seek" min="0" max="3600" step="5" value="0">
+              <input type="number" id="debug-seek" min="0" max="1800" step="5" value="0">
             </label>
             <label class="field">
               <span>目標時間（分・0 で無制限）</span>
-              <input type="number" id="debug-duration" min="0" max="60" step="0.5" value="0">
+              <input type="number" id="debug-duration" min="0" max="30" step="0.5" value="0">
             </label>
             <label class="field">
               <span>隣のテーブルのメンバー</span>
@@ -661,7 +662,7 @@
             <strong>Ollama</strong> はこの端末のローカル（キー不要・無料）。
             選んだ宛先は <code>.env</code> の <code>LLM_BACKEND</code> に保存され、この画面の台本づくりにも
             <code>python scripts/generate.py</code> の作り溜めにも同じように効きます
-            （毎時 10 分のバッチは GitHub Actions の Gemini のままで、影響しません）。
+            （毎時 10 分・40 分のバッチは GitHub Actions の Gemini のままで、影響しません）。
           </p>
           <div class="grid two">
             <label class="field">
@@ -693,8 +694,8 @@
         </div>
         <div class="grid two">
           <label class="field">
-            <span>尺（分・1〜20）</span>
-            <input type="number" id="debug-scenario-minutes" min="1" max="20" step="1" value="15">
+            <span>尺（分・1〜30）</span>
+            <input type="number" id="debug-scenario-minutes" min="1" max="30" step="1" value="15">
           </label>
           <label class="field">
             <span>登場させる人数</span>

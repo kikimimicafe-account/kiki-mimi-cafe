@@ -70,7 +70,9 @@ from scenario_quality import (  # noqa: E402
 )
 
 JST = datetime.timezone(datetime.timedelta(hours=9))
-SLOT_FORMAT = "%Y-%m-%dT%H:00"
+# 配信は 30 分枠（:00 / :30）
+SLOT_MINUTES = 30
+SLOT_FORMAT = "%Y-%m-%dT%H:%M"
 DEFAULT_HOURS = 24
 MAX_HOURS = 168  # 1 週間まで（それ以上は D1 を直接見る）
 DEFAULT_OUT_DIR = REPO_ROOT / ".tmp" / "reports"
@@ -84,29 +86,33 @@ READINGS_LIST_LIMIT = 8  # レポートに並べる語数
 
 
 def parse_slot(slot: str) -> datetime.datetime:
-    """`YYYY-MM-DDTHH:00`（JST）を naive datetime にする。"""
+    """`YYYY-MM-DDTHH:00` / `HH:30`（JST）を naive datetime にする。"""
     if not isinstance(slot, str) or not SLOT_RE.match(slot.strip()):
         raise ValueError("invalid slot")
     return datetime.datetime.strptime(slot.strip(), "%Y-%m-%dT%H:%M")
 
 
 def slot_range(end_slot: str, hours: int) -> list[str]:
-    """`end_slot` を末尾として、1 時間刻みの枠を `hours` 個返す（古い順）。"""
+    """`end_slot` を末尾として、30 分刻みの枠を `hours` 時間ぶん返す（古い順）。"""
     end = parse_slot(end_slot)
+    count = max(1, int(round(float(hours) * 60 / SLOT_MINUTES)))
     return [
-        (end - datetime.timedelta(hours=offset)).strftime(SLOT_FORMAT)
-        for offset in range(hours - 1, -1, -1)
+        (end - datetime.timedelta(minutes=SLOT_MINUTES * offset)).strftime(SLOT_FORMAT)
+        for offset in range(count - 1, -1, -1)
     ]
 
 
 def latest_completed_slot(now: datetime.datetime | None = None) -> str:
     """直近の「終わった枠」を返す（実行中の枠は含めない）。
 
-    毎日 00:10 JST に回すと、前日の 23:00 枠が末尾になる。
+    毎日 00:10 JST に回すと、前日の 23:30 枠が末尾になる。
     """
     current = now or datetime.datetime.now(datetime.timezone.utc)
-    hour = current.astimezone(JST).replace(minute=0, second=0, microsecond=0)
-    return (hour - datetime.timedelta(hours=1)).strftime(SLOT_FORMAT)
+    jst = current.astimezone(JST)
+    slot_start = jst.replace(
+        minute=(jst.minute // SLOT_MINUTES) * SLOT_MINUTES, second=0, microsecond=0
+    )
+    return (slot_start - datetime.timedelta(minutes=SLOT_MINUTES)).strftime(SLOT_FORMAT)
 
 
 # =========================================================
@@ -684,18 +690,27 @@ def self_test() -> int:
             print(f"[NG] {label}: actual={actual} expected={expected}")
             failed += 1
 
-    # 枠の計算（JST 固定）
-    day = slot_range("2026-12-06T23:00", 24)
-    check("24 枠の先頭", day[0], "2026-12-06T00:00")
-    check("24 枠の末尾", day[-1], "2026-12-06T23:00")
-    check("24 枠の件数", len(day), 24)
+    # 枠の計算（JST 固定・30 分枠）
+    day = slot_range("2026-12-06T23:30", 24)
+    check("24 時間の先頭", day[0], "2026-12-06T00:00")
+    check("24 時間の末尾", day[-1], "2026-12-06T23:30")
+    check("24 時間の件数（48 枠）", len(day), 48)
     check(
         "月をまたぐ",
-        slot_range("2026-12-01T02:00", 4),
-        ["2026-11-30T23:00", "2026-12-01T00:00", "2026-12-01T01:00", "2026-12-01T02:00"],
+        slot_range("2026-12-01T02:30", 4),
+        [
+            "2026-11-30T23:00",
+            "2026-11-30T23:30",
+            "2026-12-01T00:00",
+            "2026-12-01T00:30",
+            "2026-12-01T01:00",
+            "2026-12-01T01:30",
+            "2026-12-01T02:00",
+            "2026-12-01T02:30",
+        ],
     )
     now_utc = datetime.datetime(2026, 12, 6, 15, 10, tzinfo=datetime.timezone.utc)  # 00:10 JST
-    check("直近の完了枠", latest_completed_slot(now_utc), "2026-12-06T23:00")
+    check("直近の完了枠", latest_completed_slot(now_utc), "2026-12-06T23:30")
     check("不正な枠", _raises_value_error(lambda: slot_range("2026-12-06 23:00", 1)), True)
 
     # 1 枠の整形（属性名・効果音・平均間隔）

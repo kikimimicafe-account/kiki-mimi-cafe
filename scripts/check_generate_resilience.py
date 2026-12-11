@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -954,6 +955,71 @@ def main() -> int:
     check("old prompt appends timeline", "【タイムコード（最重要）】" in old_prompt, True)
     check("old prompt no placeholder", generate.unresolved_placeholders(old_prompt), [])
     check("old prompt aligns span", "（0〜1200）" in old_prompt, True)
+
+    # v4（2026-12-11）の base_prompt を seed から読んで、そのまま組み立てる。
+    # 新しい差し込み口（{calendar_context} {daylight_hint} {topic_card} {avoid_terms}）が
+    # 埋まらないまま送られると、モデルには記号だけが渡り、日付・明るさ・本題が消える
+    # （12/11 の枠で「クリスマスは終わった」、12 時の枠で「日が傾いてきた」が起きていた）。
+    seed_sql = (Path(__file__).resolve().parents[1] / "seed" / "update_base_prompt.sql").read_text(
+        encoding="utf-8"
+    )
+    seed_match = re.search(
+        r"UPDATE system_configs SET config_value = '(.*?)', updated_at = datetime\('now'\)",
+        seed_sql,
+        re.S,
+    )
+    check("v4 seed prompt readable", bool(seed_match), True)
+    if seed_match:
+        v4_config = dict(template_config)
+        v4_config["slot"] = "2026-12-11T12:00"
+        v4_config["recent"] = [{"slot": "2026-12-11T11:00", "sceneNote": "傘を忘れた話"}]
+        v4_config["config"] = dict(
+            template_config["config"],
+            basePrompt=seed_match.group(1).replace("''", "'"),
+        )
+        v4_prompt = generate.build_prompt(v4_config, duration=1200.0)
+        check("v4 no placeholder", generate.unresolved_placeholders(v4_prompt), [])
+        check("v4 calendar date", "今日: 2026-12-11（金）" in v4_prompt, True)
+        check("v4 christmas ongoing", "クリスマスの最中" in v4_prompt, True)
+        check("v4 christmas not over", "クリスマスは1日前に終わった" in v4_prompt, False)
+        check("v4 daylight noon", "昼（日が高い）" in v4_prompt, True)
+        check("v4 daylight bans dusk", "日が傾く" in v4_prompt, True)
+        check("v4 topic card", "【この枠の本題（グループごとに 1 本）】" in v4_prompt, True)
+        check("v4 topic card spare", "予備（グループが増えたとき）" in v4_prompt, True)
+        check("v4 avoid header", "【避ける語（定番ネタ・直近の使い回し）】" in v4_prompt, True)
+        check("v4 avoid recent topic", "直近の本題（そのまま繰り返さない）: 傘を忘れた話" in v4_prompt, True)
+        check("v4 avoid keeps cafe words", "店の基本語彙は避けなくてよい" in v4_prompt, True)
+        check("v4 caps duration", "（最大1200）" in v4_prompt, True)
+        check("v4 no duplicate cast", v4_prompt.count("【登場人物】"), 0)
+        check("v4 interval 12-20", "12〜20秒前後" in v4_prompt, True)
+        # コード側の追記が古い数字を残すと、テンプレートの 12〜20 秒と食い違う
+        # （同じプロンプトに 12〜20 秒・そういえば 8 回・「……。」3〜18 回が並んでいた）。
+        check("v4 no stale interval", "15〜25 秒前後" in v4_prompt, False)
+        check("v4 hint interval matches", "12〜20 秒前後" in v4_prompt, True)
+        check("v4 no stale switch cap", "1 時間に 8 回まで" in v4_prompt, False)
+        check("v4 switch cap 3", "「そういえば」「ところで」で始めるのだけに頼らない" in v4_prompt, True)
+        check("v4 pause rows discouraged", "「……。」だけの行は書かない" in v4_prompt, True)
+        check("v4 no outdoor talk allowed", "客が自分の行動として話すのは可" in v4_prompt, False)
+
+        # 30 分枠（デバッグの上限 1800 秒 = `scripts/debug_track.py --minutes 30`）でも
+        # 同じ組み立てが通る（`{duration_sec}` が 1800 になり、「（最大3600）」も 1800 へ）。
+        # 行数の下限は本文ではなく**範囲ごと**の `timeline_hint()` が持つ（`episode_plan(1800)`
+        # は 3 範囲に分かれ、合計は `density_target(1800)` = 90〜150 行）。
+        # 本文は 30 分（1800 秒）で 90〜150 行を指図する（12〜20 秒に 1 行）。
+        v4_half = generate.build_prompt(v4_config, duration=1800.0)
+        check("v4 30min no placeholder", generate.unresolved_placeholders(v4_half), [])
+        check("v4 30min caps duration", "（最大1800）" in v4_half, True)
+        check("v4 30min no stale cap", "（最大1200）" in v4_half, False)
+        check("v4 30min keeps rate rule", "1800秒（30分）で90〜150行" in v4_half, True)
+        check(
+            "v4 30min per-range floors",
+            sum(
+                generate.density_target(seg[1] - seg[0])[0]
+                for seg in generate.episode_plan(1800.0, "2026-12-11T12:00")
+            )
+            >= generate.density_target(1800.0)[0],
+            True,
+        )
 
     generate.reset_gemini_usage()
     generate.reset_gemini_pool_cursor()

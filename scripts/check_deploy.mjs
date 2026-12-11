@@ -257,8 +257,8 @@ if (TOKEN) {
     `status=${state.status} / ${state.body.slice(0, 40)}`
   );
   check(
-    '停止状態と 24 枠が返る',
-    json?.ok === true && Array.isArray(json?.slots) && json.slots.length === 24,
+    '停止状態と 48 枠（24 時間）が返る',
+    json?.ok === true && Array.isArray(json?.slots) && json.slots.length === 48,
     `slots=${json?.slots?.length}`
   );
   check(

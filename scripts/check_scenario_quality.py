@@ -52,6 +52,7 @@ from scenario_quality import (
     sfx_fit_finding,
     sfx_label_findings,
     switch_pause_findings,
+    switch_term_in_head,
     tail_pause_findings,
     topic_concentration,
     topic_slot_findings,
@@ -1042,6 +1043,58 @@ check(
     ),
     [],
 )
+# 文中の「そういえば」は相槌で、切り替えの合図ではない（実測 728 行中 573 行が文中）
+check(
+    "topic_switch 文中の定型句は数えない",
+    topic_switch_findings(
+        [{"t": index * 60.0, "text": "今日は寒いね、そういえば。"} for index in range(10)],
+        3600.0,
+    ),
+    [],
+)
+# 行頭の見方（実測 2026-12-11 のデバッグ台本は「……そういえば、さっき…」の形）
+check("switch 行頭は「……」を飛ばす", switch_term_in_head("……そういえば、さっきね。"), "そういえば")
+check("switch 行頭は呼びかけのあとも見る", switch_term_in_head("ねえ、ところでさ。"), "ところで")
+check("switch 文中は行頭ではない", switch_term_in_head("今日は寒いね、そういえば。"), "")
+# v4 は「枠全体で 3 回まで」。機械側は 60 分枠で 1 行の余裕を見る（5 行目から警告）
+check(
+    "topic_switch 60 分枠の 4 行は警告しない",
+    topic_switch_findings(
+        [{"t": index * 600.0, "text": "そういえば、話があるんだ。"} for index in range(4)],
+        3600.0,
+    ),
+    [],
+)
+check(
+    "topic_switch 60 分枠の 5 行で警告",
+    [
+        (item["term"], int(item["lines"]))
+        for item in topic_switch_findings(
+            [{"t": index * 600.0, "text": "そういえば、話があるんだ。"} for index in range(5)],
+            3600.0,
+        )
+    ],
+    [("そういえば", 5)],
+)
+# 30 分枠はレート換算だと 2 行になるが、「1 枠 3 行」は枠の長さに対する指図なので許す
+check(
+    "topic_switch 30 分枠の 3 行は警告しない",
+    topic_switch_findings(
+        [{"t": index * 500.0, "text": "そういえば、話があるんだ。"} for index in range(3)],
+        1800.0,
+    ),
+    [],
+)
+check(
+    "topic_switch 30 分枠の 4 行で警告",
+    len(
+        topic_switch_findings(
+            [{"t": index * 400.0, "text": "そういえば、話があるんだ。"} for index in range(4)],
+            1800.0,
+        )
+    ),
+    1,
+)
 
 # 8j. 行間（無言）が長すぎる（94 秒間隔の枠と、6 秒間隔の枠）
 sparse_lines = [{"t": index * 94.0, "text": "静かですね。"} for index in range(38)]
@@ -1396,6 +1449,18 @@ switch_plain = [
 check(
     "switch_pause 間の無い話題転換を拾う",
     [(item["kind"], item["pauses"]) for item in switch_pause_findings(switch_plain)],
+    [("topic", 0)],
+)
+# 実測（2026-12-11 のデバッグ台本）の切り替えは「……そういえば、さっき…」の形。
+# 記号を落として見ないと切り替えを素通りしていた（話題の切り替えとして拾えない）。
+switch_ellipsis = [
+    {"t": 0.0, "text": "今日は寒いね。"},
+    {"t": 6.0, "text": "手袋してきた。"},
+    {"t": 12.0, "text": "……そういえば、さっきね。"},
+]
+check(
+    "switch_pause 「……」から始まる切り替えも拾う",
+    [(item["kind"], item["pauses"]) for item in switch_pause_findings(switch_ellipsis)],
     [("topic", 0)],
 )
 switch_paused = [

@@ -316,7 +316,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** 枠内の絶対秒（0〜3600）。範囲外・NaN は null */
+/** 枠内の絶対秒（0〜SLOT_SEC＝1800）。範囲外・NaN は null */
 function toSeconds(value: unknown): number | null {
   const num = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(num) || num < 0 || num > SLOT_SEC) return null;

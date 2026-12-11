@@ -77,7 +77,7 @@ from scenario_quality import (  # noqa: E402
     topic_switch_findings,
 )
 
-DEFAULT_DURATION_SEC = 3600
+DEFAULT_DURATION_SEC = 1800
 SCENE_NOTE_LIMITS = (10, 80)  # これより短い/長いと脚注として不自然
 SCENE_NOTE_IDEAL = (20, 60)
 # 効果音の密度（1 時間あたり）。枠の長さに比例させて見る（30 分未満は判定しない）。

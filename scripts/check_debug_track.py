@@ -6,7 +6,7 @@
 
   - 台本テキストの往復（`format_scenario` → `parse_scenario` で元に戻る）
   - 壊れたテキストは行番号つきで断る（`---` 無し・cast 無し・未知の話者・未知の効果音）
-  - 尺の丸め（1〜20 分）と秒の丸め
+  - 尺の丸め（1〜30 分）と秒の丸め
   - 別系統の契約（D1 を書かない・`debug/` に置く・`/api/current` を読まない・
     プレイヤーは本番へ落とさない・ローカル中継だけが Python を起こす・R2 は 1 日で消す）
 
@@ -111,7 +111,11 @@ def main() -> int:
     short = debug_track.parse_scenario("duration: 5\ncast: a=店員\n---\n[0] a: やあ\n")
     check("尺の下限は 60 秒", short["durationSec"], 60)
     long = debug_track.parse_scenario("duration: 99999\ncast: a=店員\n---\n[0] a: やあ\n")
-    check("尺の上限は 20 分", long["durationSec"], debug_track.MAX_DURATION_SEC)
+    check("尺の上限は 30 分", long["durationSec"], debug_track.MAX_DURATION_SEC)
+    # 30 分（1800 秒）は丸めずに通す（30 分枠の密度を試せる上限）
+    half = debug_track.parse_scenario("duration: 1800\ncast: a=店員\n---\n[0] a: やあ\n")
+    check("30 分はそのまま", half["durationSec"], 1800)
+    check("上限は 1800 秒", debug_track.MAX_DURATION_SEC, 1800)
     check("負の秒は 0", debug_track._clamp_time(-5, 900), 0.0)
     check("尺より後の秒は尺へ", debug_track._clamp_time(9999, 900), 900.0)
     check("秒は小数 2 桁", debug_track._clamp_time(12.345, 900), 12.35)

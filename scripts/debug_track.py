@@ -58,7 +58,9 @@ WORK_ROOT = REPO_ROOT / ".tmp" / "debug"
 
 TEXT_VERSION = "kikimimi-debug-scenario-v1"
 DEFAULT_MINUTES = 15
-MAX_MINUTES = 20
+# 30 分まで試せる（30 分枠の密度 = 90〜150 行・12〜20 秒間隔を耳で確かめるため）。
+# API 側の上限（`/internal/next-slot-config` の dryRun / `/internal/debug-track`）と揃える。
+MAX_MINUTES = 30
 MIN_DURATION_SEC = 60
 MAX_DURATION_SEC = MAX_MINUTES * 60
 MAX_LINES = 900
@@ -637,7 +639,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     sub = parser.add_subparsers(dest="mode", required=True)
 
     scenario = sub.add_parser("scenario", help="Gemini で台本を作り、テキストに出す")
-    scenario.add_argument("--minutes", type=int, default=DEFAULT_MINUTES, help="尺（分・1〜20）")
+    scenario.add_argument("--minutes", type=int, default=DEFAULT_MINUTES, help=f"尺（分・1〜{MAX_MINUTES}）")
     scenario.add_argument("--members", type=int, choices=(2, 3, 4), help="登場させる人数（既定: 全員）")
     scenario.add_argument("--theme", help="お題（本番の slot_plans は触らない）")
     scenario.add_argument("--label", help="台本の名前（既定: デバッグ <日時>）")

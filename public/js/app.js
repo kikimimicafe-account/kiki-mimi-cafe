@@ -1742,8 +1742,8 @@
   const SLOT_WAIT_MAX_MS = 5 * 60 * 1000; // 1 回の待ちの上限（早く終わった枠でも 5 分おき）
 
   /**
-   * 次の枠（毎時 00 分・JST）の開始時刻（epoch ms）。
-   * `/api/current` の `nextSlot` を優先し、無ければ端末時計から毎時 00 分を出す
+   * 次の枠（毎時 00 分・30 分・JST）の開始時刻（epoch ms）。
+   * `/api/current` の `nextSlot` を優先し、無ければ端末時計から次の 30 分の頭を出す
    * （サーバ時刻とのズレは `state.serverSkewMs` で補正済み）。
    */
   function nextSlotStartMs() {
@@ -1754,7 +1754,8 @@
     if (fromPayload > 0) return fromPayload;
     const now = nowMs();
     const jst = now + JST_OFFSET_MS;
-    return Math.floor(jst / 3600000) * 3600000 + 3600000 - JST_OFFSET_MS;
+    const slotMs = 30 * 60 * 1000;
+    return Math.floor(jst / slotMs) * slotMs + slotMs - JST_OFFSET_MS;
   }
 
   /** 枠の終わり際に、次の枠を取りに行くまでの待ち時間 */

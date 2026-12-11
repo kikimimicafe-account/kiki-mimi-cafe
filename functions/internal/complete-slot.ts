@@ -53,6 +53,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 
   const castIds = normalizeCastIds(body.castIds);
   const isSponsor = body.isSponsor === true ? 1 : 0;
+  // 上限は 60 分（3600）のまま。配信は 30 分枠だが、切り替え前に生成した 60 分枠の
+  // 復元（--rebuild）を通すため。新規の生成は 1800 秒で届く。
   const durationSec = toBoundedInt(body.durationSec, 60, 3600);
   const errorCode = normalizeErrorCode(body.errorCode);
 
