@@ -960,15 +960,26 @@ def main() -> int:
     # 新しい差し込み口（{calendar_context} {daylight_hint} {topic_card} {avoid_terms}）が
     # 埋まらないまま送られると、モデルには記号だけが渡り、日付・明るさ・本題が消える
     # （12/11 の枠で「クリスマスは終わった」、12 時の枠で「日が傾いてきた」が起きていた）。
-    seed_sql = (Path(__file__).resolve().parents[1] / "seed" / "update_base_prompt.sql").read_text(
-        encoding="utf-8"
+    # seed/ は Git 管理外（.gitignore）なので、CI のチェックアウトには入っていない。
+    # 無いときはこの節だけ飛ばす（本番 D1 へは `seed/update_base_prompt.sql` を手で流す）。
+    seed_path = Path(__file__).resolve().parents[1] / "seed" / "update_base_prompt.sql"
+    seed_sql = seed_path.read_text(encoding="utf-8") if seed_path.exists() else ""
+    if not seed_sql:
+        print(
+            "[INFO] v4 seed prompt: seed/update_base_prompt.sql が無いためスキップ"
+            "（CI では想定どおり。ローカルでは D1 用の SQL を置くと検証される）"
+        )
+    seed_match = (
+        re.search(
+            r"UPDATE system_configs SET config_value = '(.*?)', updated_at = datetime\('now'\)",
+            seed_sql,
+            re.S,
+        )
+        if seed_sql
+        else None
     )
-    seed_match = re.search(
-        r"UPDATE system_configs SET config_value = '(.*?)', updated_at = datetime\('now'\)",
-        seed_sql,
-        re.S,
-    )
-    check("v4 seed prompt readable", bool(seed_match), True)
+    if seed_sql:
+        check("v4 seed prompt readable", bool(seed_match), True)
     if seed_match:
         v4_config = dict(template_config)
         v4_config["slot"] = "2026-12-11T12:00"
