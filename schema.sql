@@ -211,4 +211,28 @@ CREATE TABLE IF NOT EXISTS reading_issues (
 CREATE INDEX IF NOT EXISTS idx_reading_issues_status ON reading_issues (status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_reading_issues_slot ON reading_issues (slot);
 
+-- ------------------------------------------------------------
+-- Gemini の日次使用量（無料枠の残りを見積もるための台帳）
+--   POST /internal/gemini-usage が加算し、GET が当日の内訳を返す。
+--   生成バッチ（GitHub Actions）は 1 実行ごとに「その実行で使った回数」を
+--   加算するので、**実行をまたいで**その日の消費が分かる。
+--   `scripts/generate.py` はこれを見て、日次上限の 90%（GEMINI_DAY_RATIO）に
+--   達したモデルを候補から外す（例: 3.5-flash-lite が 450/500 になったら
+--   3.1-flash-lite だけで回す）。
+--   usage_date は JST の YYYY-MM-DD（Gemini 側の日次リセットに合わせる）。
+--   プロンプト本文は保存しない（回数とトークン数だけ）。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS gemini_usage_daily (
+  usage_date    TEXT NOT NULL,                      -- JST の YYYY-MM-DD
+  model         TEXT NOT NULL,                      -- 例: gemini-3.5-flash-lite
+  calls         INTEGER NOT NULL DEFAULT 0,         -- 試行回数（失敗も含む）
+  prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  last_slot     TEXT,                               -- 最後に記録した枠（追跡用・任意）
+  updated_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (usage_date, model)
+);
+
+CREATE INDEX IF NOT EXISTS idx_gemini_usage_daily_date ON gemini_usage_daily (usage_date);
+
 

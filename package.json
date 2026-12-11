@@ -15,6 +15,7 @@
     "icons:build": "node scripts/build_icons.mjs",
     "check:clock": "node scripts/check_clock.mjs",
     "check:slots": "node scripts/check_slots.mjs",
+    "check:usage": "node scripts/check_gemini_usage.mjs",
     "check:stock": "node scripts/check_stock.mjs",
     "check:audio": "node scripts/check_audio_recovery.mjs",
     "check:sfx": "node scripts/check_sfx_playback.mjs",

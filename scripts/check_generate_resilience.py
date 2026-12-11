@@ -703,12 +703,44 @@ def main() -> int:
         ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"),
     )
 
-    # 枠ごとに開始位置がずれる（24 枠で両方のモデルが使われる＝負担が偏らない）
-    starts = set()
-    for hour in range(24):
-        generate.reset_gemini_pool_cursor(f"2026-12-08T{hour:02d}:00")
-        starts.add(generate.gemini_call_chain("gemini-3.5-flash-lite")[0])
-    check("slots spread across pool", len(starts), 2)
+    # 枠ごとに開始位置が交互になる（30 分枠 48 本で 24:24 = 負担が完全に均等）。
+    # 以前は sha256 の下位ビットで決めていたため、ある日の 48 枠が 30:18 に偏り、
+    # 3.5-flash-lite だけ 1.5 倍使われた（実測 167 回 / 3.1 は 95 回）。
+    starts = {"gemini-3.5-flash-lite": 0, "gemini-3.1-flash-lite": 0}
+    for half in range(48):
+        hour, minute = divmod(half * 30, 60)
+        generate.reset_gemini_pool_cursor(f"2026-12-08T{hour:02d}:{minute:02d}")
+        starts[generate.gemini_call_chain("gemini-3.5-flash-lite")[0]] += 1
+    check(
+        "slots split evenly across pool",
+        starts,
+        {"gemini-3.5-flash-lite": 24, "gemini-3.1-flash-lite": 24},
+    )
+
+    # 同じ枠なら毎回同じ順（作り直しても再現できる）
+    generate.reset_gemini_pool_cursor("2026-12-08T07:30")
+    again = generate.gemini_call_chain("gemini-3.5-flash-lite")[0]
+    generate.reset_gemini_pool_cursor("2026-12-08T07:30")
+    check("same slot same start", generate.gemini_call_chain("gemini-3.5-flash-lite")[0], again)
+    check("slot index", generate.slot_pool_index("2026-12-08T07:30"), 15)
+    check("slot index invalid", generate.slot_pool_index("nope"), None)
+
+    # 疎通（self-check の 1 回）も巡回に参加させた状態で 1 日を回すと、
+    # 48 枠 × 6 回（疎通 1 + 生成 5）がちょうど半々になる。
+    generate.reset_gemini_usage()
+    day_calls = {"gemini-3.5-flash-lite": 0, "gemini-3.1-flash-lite": 0}
+    for half in range(48):
+        hour, minute = divmod(half * 30, 60)
+        generate.reset_gemini_pool_cursor(f"2026-12-08T{hour:02d}:{minute:02d}")
+        for _ in range(6):
+            used = generate.gemini_call_chain("gemini-3.5-flash-lite")[0]
+            day_calls[used] += 1
+            generate.advance_gemini_pool(used)
+    check(
+        "day split is even",
+        day_calls,
+        {"gemini-3.5-flash-lite": 144, "gemini-3.1-flash-lite": 144},
+    )
 
     # 日次上限に当たったモデルは、その実行の候補から外れる
     generate.mark_model_exhausted("gemini-3.5-flash-lite", "429 PerDay")
@@ -786,6 +818,152 @@ def main() -> int:
     check("usage summary counts calls", "gemini-3.1-flash-lite:calls=2/375" in usage, True)
     check("usage summary counts tokens", ",tokens=30" in usage, True)
     check("usage summary marks exhausted", ",exhausted" in usage, True)
+
+    # ---------------------------------------------------------------------
+    # 日次使用量の共有（D1 `gemini_usage_daily` / GET・POST /internal/gemini-usage）
+    #   無料枠は「プロジェクト × モデル」で 1 日 500 回。生成は 1 実行 1 プロセス
+    #   なので、実行をまたいだ当日の合計は D1 に残す。`GEMINI_DAY_RATIO`（既定
+    #   0.9）に達したモデルはその日は使わない → 「3.5 が 90% を超えたら 3.1 一本化」。
+    # ---------------------------------------------------------------------
+    saved_site = os.environ.get("SITE_BASE_URL")
+    saved_token = os.environ.get("INTERNAL_TOKEN")
+    os.environ["SITE_BASE_URL"] = "https://example.test"
+    os.environ["INTERNAL_TOKEN"] = "test-token"
+    os.environ.pop("GEMINI_DAY_RATIO", None)
+    os.environ.pop("GEMINI_USAGE_SYNC", None)
+    generate.reset_gemini_usage()
+    generate.reset_gemini_day_usage()
+
+    check("day ratio default", generate.gemini_day_ratio(), 0.9)
+    os.environ["GEMINI_DAY_RATIO"] = "0.5"
+    check("day ratio from env", generate.gemini_day_ratio(), 0.5)
+    os.environ["GEMINI_DAY_RATIO"] = "2"
+    check("day ratio clamped", generate.gemini_day_ratio(), 1.0)
+    os.environ.pop("GEMINI_DAY_RATIO", None)
+    check("usage sync enabled", generate.gemini_usage_sync_enabled(), True)
+
+    class FakeDayApi:
+        """`/internal/gemini-usage` の代役（GET で当日の回数・POST で記録）。"""
+
+        def __init__(self, models: dict | None = None, fail: bool = False) -> None:
+            self.models = models or {}
+            self.fail = fail
+            self.posts: list[tuple[str, dict]] = []
+
+        def get(self, endpoint: str, params: dict | None = None, timeout: float = 30.0) -> dict:
+            if self.fail:
+                raise generate.GenerateError("api_gemini-usage_500", "boom")
+            models = {name: {"calls": calls} for name, calls in self.models.items()}
+            return {"ok": True, "date": "2026-12-12", "models": models, "totalCalls": 0}
+
+        def post(self, endpoint: str, payload: dict, timeout: float = 60.0) -> dict:
+            self.posts.append((endpoint, payload))
+            return {"ok": True}
+
+    # 取得（GET）: 1 プロセス 1 回だけ読む（2 回目はキャッシュ）
+    day_api = FakeDayApi({"gemini-3.5-flash-lite": 449})
+    check(
+        "day usage fetched",
+        generate.fetch_gemini_day_usage(day_api),
+        {"gemini-3.5-flash-lite": 449},
+    )
+    check(
+        "day usage cached",
+        generate.fetch_gemini_day_usage(FakeDayApi({})),
+        {"gemini-3.5-flash-lite": 449},
+    )
+
+    # 449/500（89.8%）はまだ使う
+    generate.apply_gemini_day_usage(day_api)
+    check(
+        "day usage under ratio keeps model",
+        "gemini-3.5-flash-lite" in generate.gemini_call_chain("gemini-3.5-flash-lite"),
+        True,
+    )
+
+    # 450/500（90%）で 3.5 を候補から外す → 残りは 3.1 だけで回る
+    generate.reset_gemini_usage()
+    generate.reset_gemini_day_usage()
+    over_api = FakeDayApi({"gemini-3.5-flash-lite": 450})
+    generate.apply_gemini_day_usage(over_api)
+    chain = generate.gemini_call_chain("gemini-3.5-flash-lite")
+    check("day quota drops model", "gemini-3.5-flash-lite" in chain, False)
+    check("day quota keeps other model", "gemini-3.1-flash-lite" in chain, True)
+
+    # 両方のモデルが 90% に達したら、プールの 2 本は候補から外れる（残るのは
+    # フォールバックの latest 系だけ。それぞれ別の枠を持つので 0 にはならない）
+    generate.reset_gemini_usage()
+    generate.reset_gemini_day_usage()
+    both_api = FakeDayApi({"gemini-3.5-flash-lite": 450, "gemini-3.1-flash-lite": 450})
+    generate.apply_gemini_day_usage(both_api)
+    both_chain = generate.gemini_call_chain("gemini-3.5-flash-lite")
+    check(
+        "day quota drops both pool models",
+        [name for name in both_chain if name in {"gemini-3.5-flash-lite", "gemini-3.1-flash-lite"}],
+        [],
+    )
+
+    # 取得に失敗しても生成は止めない（判定はこの実行ぶんだけになる）
+    generate.reset_gemini_usage()
+    generate.reset_gemini_day_usage()
+    fail_api = FakeDayApi({}, fail=True)
+    check("day usage failure is empty", generate.fetch_gemini_day_usage(fail_api), {})
+    generate.apply_gemini_day_usage(fail_api)
+    fail_chain = generate.gemini_call_chain("gemini-3.5-flash-lite")
+    check(
+        "day usage failure keeps pool",
+        [name for name in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite") if name in fail_chain],
+        ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+    )
+
+    # 記録（POST）: 差分だけ送る（成功後に増えたぶんは 2 回目で送る）
+    generate.reset_gemini_usage()
+    generate.reset_gemini_day_usage()
+    generate.touch_gemini_model("gemini-3.5-flash-lite")
+    generate.record_gemini_tokens(
+        "gemini-3.5-flash-lite",
+        {"usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 20}},
+    )
+    sync_api = FakeDayApi({})
+    generate.sync_gemini_usage(sync_api, "2026-12-12T08:00")
+    check("usage sync endpoint", sync_api.posts[0][0] if sync_api.posts else "", "gemini-usage")
+    synced = sync_api.posts[0][1]["usage"]["gemini-3.5-flash-lite"] if sync_api.posts else {}
+    check("usage sync calls", synced.get("calls"), 1)
+    check("usage sync prompt tokens", synced.get("promptTokens"), 100)
+    check("usage sync output tokens", synced.get("outputTokens"), 20)
+    check(
+        "usage sync keeps slot",
+        sync_api.posts[0][1].get("slot") if sync_api.posts else "",
+        "2026-12-12T08:00",
+    )
+    check("usage sync date is jst", len(str(sync_api.posts[0][1].get("date"))) if sync_api.posts else 0, 10)
+    generate.sync_gemini_usage(sync_api)
+    check("usage sync skips unchanged", len(sync_api.posts), 1)
+    generate.touch_gemini_model("gemini-3.5-flash-lite")
+    generate.sync_gemini_usage(sync_api)
+    check("usage sync sends delta", len(sync_api.posts), 2)
+    check(
+        "usage sync delta is one call",
+        sync_api.posts[1][1]["usage"]["gemini-3.5-flash-lite"]["calls"],
+        1,
+    )
+
+    # `GEMINI_USAGE_SYNC=off` で止められる（エンドポイント未デプロイの環境用）
+    os.environ["GEMINI_USAGE_SYNC"] = "off"
+    generate.touch_gemini_model("gemini-3.5-flash-lite")
+    generate.sync_gemini_usage(sync_api)
+    check("usage sync can be disabled", len(sync_api.posts), 2)
+    os.environ.pop("GEMINI_USAGE_SYNC", None)
+
+    # 設定が無ければ同期しない（オフラインの単発実行）
+    os.environ.pop("SITE_BASE_URL", None)
+    os.environ.pop("INTERNAL_TOKEN", None)
+    check("usage sync needs env", generate.gemini_usage_sync_enabled(), False)
+    if saved_site is not None:
+        os.environ["SITE_BASE_URL"] = saved_site
+    if saved_token is not None:
+        os.environ["INTERNAL_TOKEN"] = saved_token
+    generate.reset_gemini_day_usage()
 
     # キーを複数（カンマ区切り）持つときは、拒否・枠切れで次のキーへ回す。
     # 無料枠はプロジェクト単位なので、別プロジェクトのキーを混ぜたときだけ効く。
@@ -1315,6 +1493,23 @@ def main() -> int:
         os.environ.pop("LLM_BACKEND", None)
         os.environ.pop("OLLAMA_MODEL", None)
         generate.reset_gemini_usage()
+
+    # ---------------------------------------------------------------------
+    # 日次使用量の置き場（スキーマ・内部 API）が揃っているか
+    #   生成側だけ先にデプロイされると「記録は送るが受け皿が無い」状態になる
+    #   （生成は止まらないが、90% の判定が効かない）。静的に突き合わせておく。
+    # ---------------------------------------------------------------------
+    root = Path(__file__).resolve().parents[1]
+    schema_text = (root / "schema.sql").read_text(encoding="utf-8")
+    check("schema has gemini_usage_daily", "CREATE TABLE IF NOT EXISTS gemini_usage_daily" in schema_text, True)
+    check("schema keys usage by date+model", "PRIMARY KEY (usage_date, model)" in schema_text, True)
+    usage_api = root / "functions" / "internal" / "gemini-usage.ts"
+    check("gemini-usage endpoint exists", usage_api.is_file(), True)
+    usage_src = usage_api.read_text(encoding="utf-8") if usage_api.is_file() else ""
+    check("gemini-usage requires bearer", "isAuthorized(request, env)" in usage_src, True)
+    check("gemini-usage increments", "ON CONFLICT (usage_date, model) DO UPDATE" in usage_src, True)
+    check("gemini-usage reads jst date", "jstDateKey" in usage_src, True)
+    check("gemini-usage answers GET", "request.method === 'GET'" in usage_src, True)
 
     if failed:
         print(f"結果: NG（{failed} 件）")

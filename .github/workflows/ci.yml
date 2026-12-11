@@ -129,6 +129,9 @@ jobs:
       - name: 配信の枠（30 分・:00/:30・cron・キュー・デバッグ上限）のセルフテスト
         run: node scripts/check_slots.mjs
 
+      - name: Gemini の日次使用量（加算・90% の判定・認証）のセルフテスト
+        run: node scripts/check_gemini_usage.mjs
+
       - name: 先読み（ストック）枠の選び方のセルフテスト
         run: node scripts/check_stock.mjs
 

@@ -879,6 +879,36 @@ class InternalApi:
                 ) from None
             raise GenerateError(f"api_{endpoint}_{err.status}", err.detail) from None
 
+    def get(self, endpoint: str, params: dict[str, str] | None = None, timeout: float = 30.0) -> dict:
+        """GET（読み取り専用）。失敗の切り分けは `post` と同じ。"""
+        url = f"{self.base}/internal/{endpoint.lstrip('/')}"
+        if params:
+            query = urllib.parse.urlencode(params)
+            url = f"{url}{'&' if '?' in url else '?'}{query}"
+        try:
+            return http_json(
+                url,
+                method="GET",
+                headers={"authorization": f"Bearer {self.token}"},
+                timeout=timeout,
+            )
+        except ApiError as err:
+            if err.status == 401:
+                raise GenerateError("unauthorized", "INTERNAL_TOKEN が一致しません") from None
+            if err.status == 403:
+                raise GenerateError(
+                    "edge_blocked",
+                    "Cloudflare が 403 で遮断しました（"
+                    + (err.detail or "body なし")
+                    + "）。User-Agent / Browser Integrity Check / WAF ルールを確認してください",
+                ) from None
+            if err.status in (HTTP_STATUS_TIMEOUT, HTTP_STATUS_NETWORK):
+                raise GenerateError(
+                    "api_timeout" if err.status == HTTP_STATUS_TIMEOUT else "api_network",
+                    f"{endpoint}: {err.detail}",
+                ) from None
+            raise GenerateError(f"api_{endpoint}_{err.status}", err.detail) from None
+
 
 def self_check(args: argparse.Namespace) -> int:
     """本番 API との疎通だけを確認する（生成はしない）。
@@ -936,6 +966,11 @@ def self_check_gemini(args: argparse.Namespace) -> int:
         print("[WARN] self-check GEMINI_API_KEY 未設定のため Gemini はスキップします")
         return 0
     requested = args.model or env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+    # self-check の疎通 1 回もプールの巡回に参加させる。以前は毎回プールの先頭
+    # （= 3.5）から始まり、それだけで 1 日 48 回ぶん 3.5 に寄っていた。
+    reset_gemini_pool_cursor(str(getattr(args, "slot", "") or "") or current_slot())
+    # 本日の使用量が 90% に達したモデルは self-check でも使わない（残りは他モデルへ）
+    apply_gemini_day_usage()
     try:
         model, version = probe_gemini_model(requested, api_key)
     except GenerateError as err:
@@ -944,7 +979,12 @@ def self_check_gemini(args: argparse.Namespace) -> int:
             "[INFO] self-check 利用可能モデル: "
             + (", ".join(list_gemini_models(api_key)[:15]) or "(取得できません)")
         )
+        if not getattr(args, "dry_run", False):
+            sync_gemini_usage()
         return 1
+    # 疎通で使った 1 回も当日の合計へ足す（実行をまたいだ残りを見積もるため）
+    if not getattr(args, "dry_run", False):
+        sync_gemini_usage()
     print(f"[INFO] self-check gemini requested={requested} resolved={model}")
     print(f"[OK] self-check Gemini 疎通成功（model={model} modelVersion={version}）")
     # 生成ステップは同じキーで走るので、確定したモデルを渡して ping を 1 回節約する。
@@ -1017,6 +1057,20 @@ GEMINI_MODEL_QUOTAS: dict[str, dict[str, int]] = {
 }
 DEFAULT_MODEL_QUOTA = {"rpm": 5, "tpm": 250_000, "rpd": 20}
 DEFAULT_QUOTA_RATIO = 0.75
+
+# 日次使用量の共有（D1 `gemini_usage_daily` / GET・POST /internal/gemini-usage）
+# ------------------------------------------------------------
+# 無料枠は「プロジェクト × モデル」で 1 日 500 回（lite 系）。生成は 1 実行
+# 1 プロセスなので、上の `model_run_cap` は「その実行で使う上限」しか見ていない。
+# 実行をまたいだ当日の合計は D1 に残し、`GEMINI_DAY_RATIO`（既定 0.9）に
+# 達したモデルはその日は使わない → 例: 3.5-flash-lite が 450/500 になったら
+# 残りの枠は 3.1-flash-lite だけで回る（＝実質一本化）。
+# 同期に失敗しても生成は止めない（記録が無いだけで、従来どおり動く）。
+DEFAULT_DAY_QUOTA_RATIO = 0.9
+_DAY_USAGE: dict[str, int] = {}
+_DAY_USAGE_LOADED = False
+# 直前に D1 へ送った値（差分だけ送る・成功後の作り直しで二重計上しない）
+_USAGE_SENT: dict[str, dict[str, int]] = {}
 
 # プロセス内の使用量（calls / tokens）と、その実行で使わないと決めたモデル。
 _MODEL_USAGE: dict[str, dict[str, float]] = {}
@@ -1098,6 +1152,7 @@ def reset_gemini_usage() -> None:
     """使用量と枯渇の記録を消す（テストと 1 プロセス内のやり直し用）。"""
     _MODEL_USAGE.clear()
     _MODEL_EXHAUSTED.clear()
+    _USAGE_SENT.clear()
 
 
 def gemini_model_pool() -> tuple[str, ...]:
@@ -1123,11 +1178,31 @@ def gemini_pool_enabled() -> bool:
     return bool(gemini_model_pool())
 
 
+def slot_pool_index(slot: str) -> int | None:
+    """枠（`2026-12-12T07:30`）→ その日の 30 分インデックス（0〜47）。読めなければ None。"""
+    moment = parse_slot(slot)
+    if moment is None:
+        return None
+    return (moment.hour * 60 + moment.minute) // (SLOT_DURATION_SEC // 60)
+
+
 def reset_gemini_pool_cursor(seed: str = "") -> None:
-    """巡回の開始位置を枠ごとにずらす（同じ枠なら毎回同じ順＝再現できる）。"""
+    """巡回の開始位置を枠ごとにずらす（同じ枠なら毎回同じ順＝再現できる）。
+
+    枠は「その日の 30 分インデックス」で決める（00:00→0 / 00:30→1 / 01:00→2 …）。
+    1 日 48 枠・2 モデルなら開始位置が 24:24 になるので、**1 枠あたりの呼び出しが
+    奇数回でも 1 日では均等**になる。以前は sha256 の下位ビットで決めていたが、
+    ある日の 48 枠が 30:18 に偏り、3.5-flash-lite だけ 1.5 倍使われた（実測
+    167 回 / 3.1 は 95 回）。枠でない seed は従来どおりハッシュ（テスト・単発用）。
+    """
     global _POOL_CURSOR
+    pool = gemini_model_pool()
     if not seed:
         _POOL_CURSOR = 0
+        return
+    index = slot_pool_index(seed)
+    if index is not None and pool:
+        _POOL_CURSOR = index % len(pool)
         return
     digest = hashlib.sha256(f"pool:{seed}".encode("utf-8")).hexdigest()
     _POOL_CURSOR = int(digest[:8], 16)
@@ -1241,6 +1316,171 @@ def gemini_quota_tight() -> bool:
         if to_float(usage.get("calls"), 0) >= model_run_cap(model) * 0.8:
             return True
     return False
+
+
+def current_slot(now: datetime.datetime | None = None) -> str:
+    """いまの JST の 30 分枠（`2026-12-12T07:30`）。self-check の巡回位置決めに使う。"""
+    moment = now or datetime.datetime.now(datetime.timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    jst = moment.astimezone(datetime.timezone(datetime.timedelta(hours=9)))
+    minute = SLOT_DURATION_SEC // 60 if jst.minute >= SLOT_DURATION_SEC // 60 else 0
+    return jst.strftime("%Y-%m-%dT%H:") + f"{minute:02d}"
+
+
+def gemini_day_ratio() -> float:
+    """日次上限に対して「もう使わない」と決める割合（`GEMINI_DAY_RATIO`・既定 0.9）。"""
+    ratio = to_float(env("GEMINI_DAY_RATIO"), DEFAULT_DAY_QUOTA_RATIO)
+    return min(1.0, max(0.1, ratio))
+
+
+def jst_date_key(now: datetime.datetime | None = None) -> str:
+    """JST の日付キー（`2026-12-12`）。D1 の `gemini_usage_daily.usage_date` と同じ。"""
+    moment = now or datetime.datetime.now(datetime.timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    return (moment + datetime.timedelta(hours=9)).strftime("%Y-%m-%d")
+
+
+def internal_api() -> "InternalApi | None":
+    """`.env` / 環境変数から内部 API のクライアントを作る（未設定なら None）。"""
+    site = env("SITE_BASE_URL")
+    token = env("INTERNAL_TOKEN")
+    if not site or not token:
+        return None
+    return InternalApi(site, token)
+
+
+def gemini_usage_sync_enabled() -> bool:
+    """日次使用量の共有（GET/POST /internal/gemini-usage）を使うか。
+
+    既定は有効。`GEMINI_USAGE_SYNC=off`（`none` / `0` / `false` / `-`）で止められる
+    （エンドポイントが未デプロイの環境・オフラインの単発実行用）。
+    """
+    if env("GEMINI_USAGE_SYNC").lower() in {"none", "off", "-", "0", "false"}:
+        return False
+    return bool(env("SITE_BASE_URL") and env("INTERNAL_TOKEN"))
+
+
+def day_usage_calls(model: str) -> int:
+    """本日そのモデルが使われた回数（D1 の記録・バージョン付きの名前も拾う）。"""
+    calls = int(to_float(_DAY_USAGE.get(model), 0))
+    for name, value in _DAY_USAGE.items():
+        if name.startswith(f"{model}-"):
+            calls = max(calls, int(to_float(value, 0)))
+    return calls
+
+
+def fetch_gemini_day_usage(api: "InternalApi | None" = None) -> dict[str, int]:
+    """本日のモデル別使用量を 1 プロセス 1 回だけ読む（失敗しても生成は止めない）。
+
+    読めなかったときは空のまま返す（＝日次上限の判定はこの実行ぶんだけになる）。
+    """
+    global _DAY_USAGE_LOADED, _DAY_USAGE
+    if _DAY_USAGE_LOADED:
+        return _DAY_USAGE
+    _DAY_USAGE_LOADED = True
+    if not gemini_usage_sync_enabled():
+        return _DAY_USAGE
+    client = api or internal_api()
+    if client is None:
+        return _DAY_USAGE
+    try:
+        data = client.get("gemini-usage")
+    except GenerateError as err:
+        print(
+            f"[WARN] gemini usage の取得に失敗（{err.code}）。"
+            "日次上限の判定はこの実行ぶんだけで行います"
+        )
+        return _DAY_USAGE
+    models = data.get("models")
+    if not isinstance(models, dict):
+        return _DAY_USAGE
+    parsed: dict[str, int] = {}
+    for name, value in models.items():
+        calls = int(to_float((value or {}).get("calls") if isinstance(value, dict) else 0, 0))
+        if calls > 0:
+            parsed[str(name)] = calls
+    _DAY_USAGE = parsed
+    return _DAY_USAGE
+
+
+def apply_gemini_day_usage(api: "InternalApi | None" = None) -> None:
+    """本日の使用量が `GEMINI_DAY_RATIO` に達したモデルを候補から外す。
+
+    例: 3.5-flash-lite が 450/500（＝90%）になったら、その日は 3.1-flash-lite
+    だけで回す。日次上限に当たってから切り替えるのではなく、**当たる前に**
+    逃がすための安全弁（1 日分を使い切ると自然回復しない）。
+    """
+    usage = fetch_gemini_day_usage(api)
+    if not usage:
+        return
+    ratio = gemini_day_ratio()
+    candidates = [*gemini_model_pool(), *gemini_model_chain(env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL))]
+    for model in dict.fromkeys(candidates):
+        if not model_known(model):
+            continue
+        rpd = int(to_float(model_quota(model).get("rpd"), 20))
+        if rpd <= 0:
+            continue
+        used = day_usage_calls(model)
+        if not used:
+            continue
+        if used >= rpd * ratio:
+            mark_model_exhausted(model, f"本日の使用量 {used}/{rpd}（{ratio:.0%} 超）")
+        else:
+            print(f"[INFO] gemini model={model} 本日={used}/{rpd}（{used / rpd:.0%}）")
+
+
+def sync_gemini_usage(api: "InternalApi | None" = None, slot: str = "") -> None:
+    """この実行で使った回数を D1 へ加算する（差分だけ送る・失敗しても生成は止めない）。
+
+    `resolve_meta` の直後と終了時の 2 回呼ばれる。2 回目は「前回送った値との差」
+    だけを送るので、二重計上にならない（音声づくりの TTS 作り直しぶんも拾える）。
+    """
+    global _USAGE_SENT
+    if not gemini_usage_sync_enabled() or not _MODEL_USAGE:
+        return
+    client = api or internal_api()
+    if client is None:
+        return
+    payload: dict[str, dict[str, int]] = {}
+    snapshot: dict[str, dict[str, int]] = {}
+    for model, usage in _MODEL_USAGE.items():
+        calls = int(to_float(usage.get("calls"), 0))
+        prompt = int(to_float(usage.get("prompt"), 0))
+        output = int(to_float(usage.get("output"), 0))
+        sent = _USAGE_SENT.get(model, {})
+        delta = {
+            "calls": calls - int(to_float(sent.get("calls"), 0)),
+            "promptTokens": prompt - int(to_float(sent.get("promptTokens"), 0)),
+            "outputTokens": output - int(to_float(sent.get("outputTokens"), 0)),
+        }
+        if delta["calls"] <= 0 and delta["promptTokens"] <= 0 and delta["outputTokens"] <= 0:
+            continue
+        payload[model] = delta
+        snapshot[model] = {"calls": calls, "promptTokens": prompt, "outputTokens": output}
+    if not payload:
+        return
+    body: dict[str, object] = {"date": jst_date_key(), "usage": payload}
+    if slot:
+        body["slot"] = slot
+    try:
+        client.post("gemini-usage", body, timeout=30.0)
+    except GenerateError as err:
+        print(f"[WARN] gemini usage の記録に失敗（{err.code}）。次回の判定は少なめに見えます")
+        return
+    _USAGE_SENT.update(snapshot)
+    total = sum(item["calls"] for item in payload.values())
+    print(f"[INFO] gemini usage synced calls={total} models={len(payload)}")
+
+
+def reset_gemini_day_usage() -> None:
+    """本日の使用量（D1 から読んだ値・送信済みの値）を忘れる（テスト用）。"""
+    global _DAY_USAGE_LOADED, _DAY_USAGE
+    _DAY_USAGE = {}
+    _DAY_USAGE_LOADED = False
+    _USAGE_SENT.clear()
 
 
 # 1 枠で使う Gemini 呼び出しの上限（`GEMINI_SLOT_MAX_CALLS`・0 で無制限）。
@@ -3543,7 +3783,11 @@ def call_gemini_any(
                 "代替モデルを試します"
             )
             continue
-        if candidate != preferred:
+        if candidate != preferred and last_error is not None:
+            # 失敗して別モデルへ逃げたときだけ「切り替え」として覚える。
+            # プール巡回（GEMINI_MODEL_POOL）で最初から別モデルが選ばれた場合は
+            # 切り替えではないので、WARN を出さず `_MODEL_SWITCHES` も触らない
+            # （毎枠 WARN が出ると、本当の 503・429 と区別できなくなる）。
             _MODEL_SWITCHES[origin] = candidate
             print(f"[WARN] gemini model={origin} → {candidate} に切り替えました")
         advance_gemini_pool(candidate)
@@ -3609,7 +3853,7 @@ def probe_gemini_model(requested: str, api_key: str) -> tuple[str, str]:
             first_error = first_error or err
             print(f"[WARN] gemini model={candidate} は今は使えません（{err.code}）")
             continue
-        if candidate != requested:
+        if candidate != requested and first_error is not None:
             _MODEL_SWITCHES[requested] = candidate
             print(
                 f"[WARN] GEMINI_MODEL={requested} の代わりに {candidate} を使用します"
@@ -6095,15 +6339,10 @@ def resolve_gemini_model(args: argparse.Namespace, api_key: str, slot: str) -> s
         name = name.strip()
         if name:
             mark_model_exhausted(name, "self-check で日次上限（429 PerDay）を検出")
-    resolved = env("GEMINI_MODEL_RESOLVED")
-    if resolved and resolved in gemini_model_chain(requested) and not model_exhausted(resolved):
-        # self-check（同じキー・同じジョブ）が確定したモデル。疎通 ping を 1 回節約する。
-        model = resolved
-        print(f"[INFO] gemini model={model}（self-check の疎通結果を再利用）")
-    else:
-        model, _version = probe_gemini_model(requested, api_key)
-        print(f"[INFO] gemini model={model}")
-    # 無料枠の配分: 巡回の開始位置を枠ごとにずらす
+    # 無料枠の配分: 巡回の開始位置を枠ごとにずらす。**疎通（probe）より先**に決める。
+    # 以前は probe の後にリセットしていたため、probe は常にプールの先頭
+    # （= gemini-3.5-flash-lite）から始まり、それだけで 1 日 48 回ぶん 3.5 に
+    # 寄っていた（実測 167 回 / 3.1 は 95 回）。
     reset_gemini_pool_cursor(slot)
     if gemini_pool_enabled():
         pool = gemini_model_pool()
@@ -6112,6 +6351,17 @@ def resolve_gemini_model(args: argparse.Namespace, api_key: str, slot: str) -> s
             f" ratio={gemini_quota_ratio():.2f}"
             f" cap={','.join(str(model_run_cap(name)) for name in pool)}"
         )
+    # 本日の使用量（D1 `gemini_usage_daily`）が 90% に達したモデルは使わない
+    # → 例: 3.5 が 450/500 になったら、その日は 3.1 だけで回る。
+    apply_gemini_day_usage()
+    resolved = env("GEMINI_MODEL_RESOLVED")
+    if resolved and resolved in gemini_model_chain(requested) and not model_exhausted(resolved):
+        # self-check（同じキー・同じジョブ）が確定したモデル。疎通 ping を 1 回節約する。
+        model = resolved
+        print(f"[INFO] gemini model={model}（self-check の疎通結果を再利用）")
+    else:
+        model, _version = probe_gemini_model(requested, api_key)
+        print(f"[INFO] gemini model={model}")
     return model
 
 
@@ -6530,6 +6780,11 @@ def handle_failure(
     if not args.no_notify and notify_alert(build_alert_message(slot, err, kind, stopped, until)):
         # ワークフロー側の failure 通知と二重に送らない
         mark_alert_sent()
+    # 使った回数は失敗でも消費しているので、D1 の当日合計へ足す（差分だけ）。
+    # 枠の状態（complete-slot）を確定させた後に回す（こちらが遅くても failed は残る）。
+    # ローカルの試走（--dry-run）は開発用キーのことがあるので台帳に混ぜない。
+    if not args.dry_run:
+        sync_gemini_usage(api, slot or "")
     return 1
 
 
@@ -6657,6 +6912,10 @@ def main(argv: list[str] | None = None) -> int:
         meta, source, _topic_window = resolve_meta(args, config, work)
         # 無料枠の使用量を 1 行残す（どのモデルに何回・何トークン使ったかを CI から確認できる）
         log_gemini_usage("script")
+        # 当日の合計を D1 に足す（この後 TTS が長いので、ここで一度確定させておく。
+        # 終了時にも差分だけ送るので、音声づくりの作り直しで増えたぶんも拾える）
+        if not args.dry_run:
+            sync_gemini_usage(api, slot)
         # 行数が目安の半分未満（ほぼ無音）なら、通知だけでなく Actions のログにも残す
         # （Discord を見落としても `status=thin` で検索できるようにする）。
         meta_duration = to_float(meta.get("durationSec"), 0.0) or SLOT_DURATION_SEC
@@ -6827,6 +7086,9 @@ def main(argv: list[str] | None = None) -> int:
         # 音声の配置と broadcast_logs の確定が済んだので、ここで初めて「完了」を知らせる
         if not args.no_notify:
             notify_topic_created(config, meta, save, slot, False)
+        # 台本づくりの後に増えたぶん（TTS の作り直しなど）を D1 へ足す（差分だけ）
+        if not args.dry_run:
+            sync_gemini_usage(api, slot)
         print(f"[INFO] slot={slot} status=done")
         return 0
     except GenerateError as err:

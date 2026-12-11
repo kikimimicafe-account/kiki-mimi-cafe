@@ -30,6 +30,7 @@ kikimimi/
 │   ├── internal/next-slot-config.ts  # POST /internal/next-slot-config（Bearer）
 │   ├── internal/save-script.ts       # POST /internal/save-script（Bearer・台本を D1/R2 へ保存）
 │   ├── internal/slot-script.ts       # POST /internal/slot-script（Bearer・台本の読み出し＝音声復元用）
+│   ├── internal/gemini-usage.ts      # GET/POST /internal/gemini-usage（Bearer・Gemini の日次使用量）
 │   └── internal/complete-slot.ts     # POST /internal/complete-slot（Bearer）
 ├── schema.sql                  # D1 スキーマ（DDL のみ）
 ├── seed.example.sql            # 初期データのテンプレート（値は空）
@@ -51,6 +52,7 @@ kikimimi/
 │   ├── check_sfx_playback.mjs    # 合成キー（coffee_brew）・旧キー・アンロック競合・途中入店のシーク＝npm run check:sfx
 │   ├── check_schedule.mjs        # 字幕・効果音の進行（背面タブでの取りこぼし）＝npm run check:schedule
 │   ├── check_stock.mjs           # 先読み（ストック）枠の選び方＝npm run check:stock
+│   ├── check_gemini_usage.mjs    # Gemini の日次使用量 API（加算・90% の判定・認証）＝npm run check:usage
 │   ├── check_timeline.py         # 実測長での t 引き直し・速さ/会話量の判定を検証＝npm run check:timeline
 │   ├── scenario_quality.py       # 読み辞書・季節語・sceneNote の重複判定（generate/validate で共有）
 │   ├── r2_lifecycle.py         # R2 の自動削除ルール（容量対策）の確認・適用
@@ -1142,6 +1144,7 @@ npm run check:mute           # ミュート／解除（音量だけ 0・再生�
 npm run check:notice         # 準備中・停止中の告知（次に開く時刻・カウントダウン）
 npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote の重複
 npm run check:stock          # 先読み（ストック）枠の選び方（既定 2 枠・休止枠は飛ばす・枠の明示時は動かさない）
+npm run check:usage          # Gemini の日次使用量（加算・90% で別モデルへ・認証と入力検証）＝CI でも実行
 npm run check:security       # 本番 /admin が 404・no-store・レート制限（ハンドラごと）
 npm run check:admin          # 運用コンソールの画面・JS の結線（過去の台本の一覧・書き出し、キューの操作を含む）・ローカル配信の配線
 npm run check:admin:local    # admin.bat のローカル配信と中継（127.0.0.1・トークン注入）
@@ -1270,6 +1273,8 @@ npm run dev     # http://localhost:8788
 | `GEMINI_MODEL_POOL` | `gemini-3.5-flash-lite,gemini-3.1-flash-lite`（Actions の既定） | 無料枠の負担分散。カンマ区切りで並べたモデルへ **枠ごとに開始位置をずらして巡回**させる。**Variables 未設定でもワークフローが 2 本プールを既定にする**ので設定は任意。`none`（`off` / `0`）で 1 モデルに戻せる。ローカルの `.env` では未設定＝従来どおり `GEMINI_MODEL`（＋代替）だけ。下記「Gemini 無料枠の配分」を参照 |
 | `GEMINI_QUOTA_RATIO` | `0.75` | 1 回の実行で、そのモデルの **日次上限の何割まで**使うか。残りは安全マージン（上限を超えると自然回復しないため）。日次上限（429 `PerDay`）に当たったモデルはその実行では使わない |
 | `GEMINI_PACE_FACTOR` | `1.0` | `GEMINI_MODEL_POOL` 使用時、同じモデルへの連続呼び出しの間隔（RPM から逆算）に掛ける倍率。`0` で無効 |
+| `GEMINI_DAY_RATIO` | `0.9` | **本日ぶん**の使用量がそのモデルの日次上限の何割に達したら、その日はもう使わないか（`/internal/gemini-usage` の記録で判定）。`0.9` なら 3.5 が 450/500 になった時点で残りは 3.1 だけで回る＝実質一本化。**日次上限に当たる前に逃がす**ための安全弁 | 
+| `GEMINI_USAGE_SYNC` | （未設定＝有効） | 日次使用量の共有（`GET`/`POST /internal/gemini-usage`）の on/off。`off` で止める（エンドポイント未デプロイの環境・オフラインの単発実行用）。`SITE_BASE_URL` と `INTERNAL_TOKEN` が無いときも自動で止まる |
 | `GEMINI_SHORT_FILL_MAX` | `3` | 無音の穴を埋める小話（入店→会話→退店）の上限。枠が苦しいときは `1`〜`2` に下げる |
 | `GEMINI_SLOT_MAX_CALLS` | `10` | **1 枠**で使ってよい Gemini 呼び出しの上限（`0` で無制限）。上限に達したら「任意の処理」（小話の穴埋め・行数不足の作り直し）だけを飛ばし、本編の生成は止めない。ログに `calls=6/10` と出る |
 | `GENERATION_SEGMENT_MINUTES` | `15` | 本編 1 回の生成で受け持つ長さ（分・10〜45）。30 分枠（本番）は 15 分＝**本編 2 回＋ショート 1 回**。30 にすると本編が 1 回減り、入力トークンもほぼ半減する（無料枠の RPD 対策）。範囲外の値は 15 に戻す |
@@ -1298,7 +1303,9 @@ npm run dev     # http://localhost:8788
 
 1 枠（30 分）で Gemini を呼ぶ回数は、分割生成（本編 2 回＋ショート 1 回）・行数不足の作り直し・無音の穴埋め（最大 3 回）・疎通で **3〜5 回**。48 枠/日だと **144〜240 回/日** です（2026-12 にチェックを AI 抜きへ移したため、以前の「10〜14 回」から下がりました）。**チェック（校正）では Gemini を呼びません。**
 
-`GEMINI_MODEL_POOL` を設定すると、並べたモデルへ **枠ごとに開始位置をずらして巡回**します（同じ枠を作り直すと同じ順＝再現可能）。1 本あたりの負担は 1/N になり、`GEMINI_QUOTA_RATIO`（既定 0.75）に届きそうなモデルはその実行では使わず、別モデルへ回します。
+`GEMINI_MODEL_POOL` を設定すると、並べたモデルへ **枠ごとに開始位置をずらして巡回**します（同じ枠を作り直すと同じ順＝再現可能）。開始位置は **その日の 30 分インデックス**（00:00→0 / 00:30→1 / …）で決まるので、48 枠 × 2 モデルなら開始位置が 24:24 になり、**1 日で完全に半々**になります。`--self-check` の疎通 1 回も巡回に参加します（以前は毎回プールの先頭＝3.5 から始まり、それだけで 1 日 48 回ぶん 3.5 に寄っていました。実測 167 回 / 3.1 は 95 回）。
+
+**実行をまたいだ当日の合計は D1（`gemini_usage_daily`）に残します。** 生成バッチは実行ごとに「その実行で使った回数」を `POST /internal/gemini-usage` で足し、次の実行は `GET` で当日の合計を読んでから始めます。当日の使用量が **`GEMINI_DAY_RATIO`（既定 0.9）** に達したモデルは、その日はもう使いません → **3.5 が 450/500 になったら、残りの枠は自動で 3.1 だけで回ります**（＝実質一本化）。日次上限に当たってから切り替えるのではなく、当たる前に逃がすための安全弁です。読めなかったときは従来どおり「この実行ぶんだけ」で判定し、生成は止めません。
 
 **設定は任意です。** `hourly-generate.yml` が Variables 未設定でも 2 本プールを既定にしているため、push した時点で配分が効きます（`GEMINI_QUOTA_RATIO` は未設定なら既定 0.75）。1 モデルに戻したいときだけ、Variables に `GEMINI_MODEL_POOL=none` を入れてください。
 
@@ -1308,11 +1315,13 @@ GEMINI_MODEL_POOL=gemini-3.5-flash-lite,gemini-3.1-flash-lite
 GEMINI_QUOTA_RATIO=0.75
 ```
 
-- 2 本のプールなら 1 本あたり **100〜145 回/日（枠の 20〜29%）**。作り直しが続いても 500 に届きません。
+- 2 本のプールなら 1 本あたり **72〜120 回/日（枠の 14〜24%）**。開始位置が 24:24 で交互になるため、作り直しが続いても片方に寄りません。
 - **日次上限（429 `PerDay`）は待っても戻りません**。当たったモデルはその実行では使わず（`GEMINI_MODEL_SKIP` として次のステップにも引き継ぎ）、すぐ別モデルへ回します（`PerMinute` は従来どおり短い再試行）。
 - `--self-check` で確定したモデルは `GEMINI_MODEL_RESOLVED` として生成ステップへ渡し、疎通 ping を 1 回節約します（`GEMINI_MODEL_SKIP` も同じ経路）。
 - 本番（Actions の `GEMINI_API_KEY`）と開発（ローカルの `.env`）を **別プロジェクトのキー**にすると、試行錯誤で本番の日次枠を削りません。同じプロジェクトの 2 本目のキーでは枠が増えないため、`GEMINI_API_KEY` のカンマ区切り（`key1,key2`）は「別プロジェクトのキーを混ぜたとき」だけ意味があります。
 - 使用量は実行ごとに 1 行でログに出ます（`[INFO] gemini usage stage=script gemini-3.5-flash-lite:calls=5/375,tokens=52000 ...`）。ここを見れば、どのモデルにどれだけ使ったか＝残りの目安が分かります。
+- 当日の合計は D1 `gemini_usage_daily` に残り、`GET /internal/gemini-usage`（Bearer）で確認できます。生成ログには `[INFO] gemini model=gemini-3.5-flash-lite 本日=167/500（33%）` と出ます。
+- 実際の使用量は AI Studio のコンソール（プロジェクト × モデル）でも見られます。D1 の記録と大きくずれる（＝記録が送られていない）ときは、`POST /internal/gemini-usage` のデプロイ漏れか `GEMINI_USAGE_SYNC=off` を疑ってください。
 - 枠が苦しいとき（日次上限に当たったモデルがある、または実行内の上限の 8 割に達した）は、**会話量が足りない台本の作り直しを止めて** 1 回目の台本で進めます（`--force-retry` で強制できます）。
 
 ### Gemini の使い方（生成だけ）と使用量の見直し
