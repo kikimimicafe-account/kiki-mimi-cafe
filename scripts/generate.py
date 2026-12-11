@@ -157,6 +157,10 @@ DEFAULT_SAMPLE_RATE = 24000
 CHUNK_SECONDS = 30
 TARGET_PEAK = 0.95
 MAX_TEXT_LEN = 400
+# `lines[].cue`（読み上げない字幕用の調子・動き。例「小声で」「窓の外を見る」）。
+# プロンプトは 10 文字以内を指示しているが、切るのは 12 文字までにして
+# 「窓の外を見ながら」程度は残す（読み上げには使わない）。
+MAX_CUE_LEN = 12
 META_MAX_BYTES = 512 * 1024
 # 実測した発話長で t を引き直すときの、行間の最小無音（息継ぎ）と効果音の余白
 RETIME_MIN_GAP_SEC = 0.35
@@ -2545,6 +2549,7 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
 # 重なったため（`.tmp/debug/*/prompt.txt` に `{cast_blocks}` が残っていた）。
 TEMPLATE_PLACEHOLDERS: tuple[str, ...] = (
     "cast_blocks",
+    "request_topic",
     "topic_seeds",
     "evergreen_seeds",
     "recent_slots",
@@ -2556,13 +2561,15 @@ TEMPLATE_PLACEHOLDERS: tuple[str, ...] = (
 
 # テンプレート自身が書いている内容を、コード側で二重に足さないための目印。
 # 二重になると「店内のみ」と「退店後に場面を移す」のような矛盾した指示が並ぶ。
+# **埋める前の本文**（`{request_topic}` などの記号が残っている状態）で照合する。
 TEMPLATE_DUPLICATE_MARKERS: dict[str, tuple[str, ...]] = {
-    "cast": ("speaker_id:",),
+    "cast": ("{cast_blocks}",),
     "plan": ("逆算",),
     "topics": ("話題の種",),
     "sfx": ("door_open",),
     "timeline": ("タイムコード", "絶対秒"),
     "contract": ('"sceneNote"',),
+    "theme": ("{request_topic}",),
 }
 
 # {time_of_day_hint} に入れる一文（API の timeOfDay コード別）。
@@ -2633,12 +2640,18 @@ def fill_template_placeholders(
     topics: str,
     season: dict,
     span_sec: float,
+    request_topic: str = "",
 ) -> str:
-    """新テンプレートのプレースホルダを埋める（埋め残しは `[WARN]` で知らせる）。"""
+    """新テンプレートのプレースホルダを埋める（埋め残しは `[WARN]` で知らせる）。
+
+    `request_topic` は `slot_plans` のお題（`config["config"]["theme"]`）。
+    指定が無ければ空文字のまま（テンプレート側は「空なら無視」と書いてある）。
+    """
     season = season if isinstance(season, dict) else {}
     of_day = str(config.get("timeOfDay") or "").strip().lower()
     table = {
         "{cast_blocks}": "\n".join(cast_lines) or "（候補キャストの指定なし）",
+        "{request_topic}": request_topic,
         "{topic_seeds}": seed_list_text(topics),
         "{evergreen_seeds}": ", ".join(EVERGREEN_TOPICS),
         "{recent_slots}": recent_slots_text(config.get("recent")),
@@ -2763,13 +2776,21 @@ def build_prompt(
     # 埋めないまま送るとモデルには `{cast_blocks}` の文字列だけが渡り、キャスト・
     # 直近の履歴・季節・尺が抜け落ちる（2026-12-08 の 20 分デバッグが 1 人の独白に
     # なった原因）。埋めたうえで、テンプレートが既に書いている項目は二重に足さない。
+    # 目印（`{request_topic}` など）は**埋める前の本文**で照合する（埋めた後だと
+    # お題の文字列に置き換わって一致しない）。
     template_dup: set[str] = set()
     if template_mode_prompt(prompt):
+        template_dup = template_duplicates(prompt)
         prompt = fill_template_placeholders(
-            prompt, config, cast_lines, topics, season, span_sec
+            prompt,
+            config,
+            cast_lines,
+            topics,
+            season,
+            span_sec,
+            request_topic=theme,
         )
         sections[0] = prompt
-        template_dup = template_duplicates(prompt)
 
     if cast_lines and "cast" not in template_dup:
         sections.append(
@@ -2820,7 +2841,7 @@ def build_prompt(
             + script_text
             + "\nこの台本に沿って話し、台本にない話題の追加はしない。"
         )
-    elif theme:
+    elif theme and "theme" not in template_dup:
         theme_block = f"【この枠のお題】\n{theme}"
         if brief:
             theme_block += f"\n補足: {brief}"
@@ -2829,6 +2850,10 @@ def build_prompt(
             "お題から外れた日常の雑談を挟んでもよい（枠全体を一つの話題で埋めなくてよい）。"
         )
         sections.append(theme_block)
+    elif theme and brief:
+        # テンプレート側が【お題】の扱い（本題にする・8 分以上など）を持っている。
+        # 二重に足すとルールが食い違うので、補足だけを渡す。
+        sections.append(f"【お題の補足】\n{brief}")
     if ng_words:
         sections.append(f"【禁止（セリフ・sceneNote に含めない）】\n{ng_words}")
     # 効果音のルールはキー一覧の直前に置く（どの音を・どこに・鳴ったら何をする）。
@@ -2848,9 +2873,10 @@ def build_prompt(
         sections.append("【注意】\n" + "\n".join(f"- {note}" for note in notes))
     if include_timeline and "timeline" not in template_dup:
         sections.append(timeline_hint(span_sec))
-    # 直置きの本文は出力契約まで持ち込む前提。既に書いてあるなら重ねない
-    # （D1 のテンプレートは従来どおり足す＝版ずれで契約が抜けていても生成を止めない）。
-    if not (custom_base and "コードフェンスを付けない" in prompt):
+    # 直置きの本文も D1 のテンプレートも、出力契約（説明文・コードフェンスなし）を
+    # 自分で書いていれば重ねない。書いていなければ足す（版ずれで契約が抜けていても
+    # 生成を止めない）。
+    if "コードフェンスを付けない" not in prompt:
         sections.append(SYSTEM_HINTS)
     joined = align_span_numbers("\n\n".join(sections), span_sec)
     leftover = unresolved_placeholders(joined)
@@ -5144,6 +5170,12 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
                     for value in present
                     if isinstance(value, str) and value in cast_ids
                 ][:MAX_PRESENT]
+            # 調子・動きの字幕（読み上げない）。TTS は `text` しか読まない。
+            cue = item.get("cue")
+            if isinstance(cue, str):
+                cue_text = re.sub(r"\s+", " ", cue).strip()[:MAX_CUE_LEN]
+                if cue_text:
+                    entry["cue"] = cue_text
             lines.append(entry)
     lines.sort(key=lambda line: line["t"])
     # 括弧書きの演出・読みを落とし、「……」の連続を 1 行にまとめる。

@@ -87,6 +87,8 @@ SFX_PER_HOUR = (20, 60)
 # 1 行の長さ（短すぎると相槌だけになり、長すぎると VOICEVOX が間延びする）
 LINE_TEXT_LIMITS = (2, 120)
 LINE_TEXT_IDEAL = (6, 45)
+# 調子・動きの字幕（`lines[].cue`）。読み上げないが字幕の行が伸びるので長さを見る。
+MAX_CUE_LEN = 12
 # 属性名と性別の食い違い（男性キャラに「女子高生」等）は画面にそのまま出るため機械的に見る。
 # 誤検知で枠を落とさないよう警告に留め、--strict（CI）でだけ NG にする。
 # 家族（兄・妹・母・父など）は話者本人の性別を決めないので比較しない（「兄の店を手伝う」等）。
@@ -457,6 +459,22 @@ def main() -> int:
                 errors.append(
                     f"lines[{index}] の属性（{line_attribute.strip()}）が枠の attributes（{expected}）と違います"
                 )
+        # 調子・動きの字幕（読み上げない）。長いと字幕の行が伸びるので警告に留める。
+        cue = line.get("cue")
+        if cue is not None:
+            if not isinstance(cue, str):
+                warnings.append(
+                    f"lines[{index}] の cue は文字列にしてください（字幕にだけ添える調子・動き）"
+                )
+            else:
+                cue_text = cue.strip()
+                if not cue_text:
+                    warnings.append(f"lines[{index}] の cue が空です（付けるなら「小声で」など）")
+                elif len(cue_text) > MAX_CUE_LEN:
+                    warnings.append(
+                        f"lines[{index}] の cue が {len(cue_text)} 文字"
+                        f"（{MAX_CUE_LEN} 文字以内。字幕の行が伸びる）"
+                    )
 
     if present_seen and lines and not isinstance(lines[0].get("present"), list):
         warnings.append(

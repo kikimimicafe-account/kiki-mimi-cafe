@@ -1365,9 +1365,13 @@
     const name = entry.speaker
       ? `<span class="font-label text-[10px] leading-[14px] text-outline/70 tracking-[0.08em]">${escapeHtml(entry.speaker)}</span>`
       : '';
+    const cue = entry.cue
+      ? `<span class="font-body text-[10px] leading-[14px] text-outline/70 italic">（${escapeHtml(entry.cue)}）</span>`
+      : '';
     return `<div class="flex flex-col gap-px">
       ${name}
       <p class="font-body text-[13px] leading-[19px] text-outline text-pretty line-clamp-2">${escapeHtml(entry.text || '')}</p>
+      ${cue}
     </div>`;
   }
 
@@ -1418,7 +1422,7 @@
       event.type === 'sfx' ? '効果音' : '字幕',
       event.type === 'sfx'
         ? `${event.sound || ''}｜${event.text || ''}`
-        : `${event.speaker || ''}｜${event.text || ''}`
+        : `${event.speaker || ''}｜${event.text || ''}${event.cue ? `（${event.cue}）` : ''}`
     );
 
     // 案件枠のPR表記（イベント単位 → 枠単位の順で解決）
@@ -1462,18 +1466,28 @@
         </p>
       `;
     } else {
+      // 調子・動きの `cue`（例「小声で」）は読み上げない字幕。本文の下に淡く添える。
+      const cueTag = event.cue
+        ? `<span class="font-body text-label-sm text-outline/80 italic" data-design-text-token="label-sm" data-line-cue="true">（${escapeHtml(event.cue)}）</span>`
+        : '';
       subtitleCurrent.innerHTML = `
         <div class="flex flex-col gap-gutter-xs">
           <span class="font-label text-label-md text-primary tracking-wide" data-design-text-token="label-md">${escapeHtml(event.speaker)}</span>
           <p class="font-display text-body-lg text-on-surface text-pretty" data-design-text-token="body-lg">
             ${escapeHtml(event.text)}
           </p>
+          ${cueTag}
         </div>
       `;
     }
 
     // 次に進むときに履歴へ積めるよう、表示した内容を覚えておく（履歴は 13px で描き直す）
-    state.lastEvent = { type: event.type, speaker: event.speaker || '', text: event.text || '' };
+    state.lastEvent = {
+      type: event.type,
+      speaker: event.speaker || '',
+      text: event.text || '',
+      cue: event.cue || '',
+    };
   }
 
   /**

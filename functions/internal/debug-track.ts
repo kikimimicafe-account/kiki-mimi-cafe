@@ -31,6 +31,7 @@ import type { Env } from '../_lib/types';
 const MAX_LINES = 900;
 const MAX_SFX = 300;
 const MAX_TEXT = 400;
+const MAX_CUE = 12;
 const MAX_CAST = 8;
 const MAX_PRESENT = 4;
 const MAX_ATTRIBUTE = 40;
@@ -74,6 +75,8 @@ export interface DebugTrackFile {
     speaker_id: string;
     text: string;
     attribute?: string;
+    /** 字幕に添える調子・動き（例「小声で」）。読み上げない */
+    cue?: string;
     present?: string[];
   }>;
   se: Array<{ t: number; sound: string; label?: string }>;
@@ -246,6 +249,10 @@ function normalizeTrack(body: DebugTrackRequest): ParseResult {
     if (typeof item.attribute === 'string') {
       const attribute = item.attribute.replace(/\s+/g, ' ').trim().slice(0, MAX_ATTRIBUTE);
       if (attribute) line.attribute = attribute;
+    }
+    if (typeof item.cue === 'string') {
+      const cue = item.cue.replace(/\s+/g, ' ').trim().slice(0, MAX_CUE);
+      if (cue) line.cue = cue;
     }
     if (Array.isArray(item.present)) {
       const present = item.present.filter(

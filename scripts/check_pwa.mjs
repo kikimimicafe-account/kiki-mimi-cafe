@@ -207,10 +207,12 @@ if (swExists) {
   const syntax = spawnSync(process.execPath, ['--check', swPath], { encoding: 'utf8' });
   check('sw.js: 構文が正しい（node --check）', syntax.status === 0, (syntax.stderr || '').trim());
 
-  // 版の名前（activate で旧版を消すためのキー）
+  // 版の名前（activate で旧版を消すためのキー）。上げるときは数字だけ変える
+  const cacheName = /const CACHE = 'kikimimi-static-v(\d+)';/.exec(swSource);
   check(
-    "sw.js: CACHE が 'kikimimi-static-v1'",
-    /const CACHE = 'kikimimi-static-v1';/.test(swSource)
+    'sw.js: CACHE が kikimimi-static-v<数字>',
+    Boolean(cacheName) && Number(cacheName[1]) >= 2,
+    cacheName ? cacheName[0] : 'CACHE が見つからない'
   );
 
   // 事前キャッシュ（インストール要件の最低限＝manifest とアイコン）

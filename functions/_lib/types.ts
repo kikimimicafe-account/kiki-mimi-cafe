@@ -100,6 +100,8 @@ export interface SlotMetaFile {
     speaker_id?: string;
     text?: string;
     attribute?: string;
+    /** 字幕に添える調子・動き（例「小声で」「窓の外を見る」）。読み上げない */
+    cue?: string;
     /** その行の時点で席に居る cast の id（人数が変わった行だけ入れる） */
     present?: string[];
   }>;

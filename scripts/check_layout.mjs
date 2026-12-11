@@ -347,6 +347,19 @@ if (entranceLogoLinked) {
   ng('入店前の運営ロゴ', '入店前フッターのロゴは <a href="https://lifewarelab.com/"> で囲む（2026-12 の非リンク化は再生画面だけ）');
 }
 
+// 字幕の `cue`（調子・動き。読み上げない）。最新行と履歴の両方に出し、
+// 本文（text）には混ぜない（TTS は text だけを読む）。
+if (appSource.includes('data-line-cue') && /entry\.cue/.test(appSource)) {
+  ok('字幕の cue を最新行と履歴に出す');
+} else {
+  ng('字幕の cue', 'app.js は event.cue を最新行（data-line-cue）と履歴の両方に描く');
+}
+if (!/cue[^;]{0,40}\$\{escapeHtml\([^)]*text/.test(appSource)) {
+  ok('cue を本文に混ぜない');
+} else {
+  ng('cue の出し方', 'cue は text に連結せず、別の行として描く（TTS に読ませない）');
+}
+
 if (failed) {
   console.error(`\n${failed} 件の NG`);
   process.exit(1);

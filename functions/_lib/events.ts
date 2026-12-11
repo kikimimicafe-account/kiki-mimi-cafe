@@ -24,6 +24,8 @@ export interface PublicEvent {
   speaker?: string;
   speakerId?: string;
   sound?: string;
+  /** 字幕に添える調子・動き（例「小声で」）。音声では読まない */
+  cue?: string;
   /** その行の時点で席に居る cast（UI の人数表示を途中で更新する） */
   presentIds?: string[];
 }
@@ -60,6 +62,7 @@ export function buildPublicEvents(
         speaker_id?: unknown;
         text?: unknown;
         attribute?: unknown;
+        cue?: unknown;
         present?: unknown;
       };
       const text = typeof line.text === 'string' ? line.text.trim() : '';
@@ -67,6 +70,8 @@ export function buildPublicEvents(
       const speakerId = typeof line.speaker_id === 'string' ? line.speaker_id : '';
       // 行単位の attribute があれば最優先（無ければ枠の attributes → display_name）
       const lineAttribute = typeof line.attribute === 'string' ? line.attribute.trim() : '';
+      // 調子・動き（読み上げない字幕）。長すぎると字幕枠を潰すので 12 文字で切る。
+      const cue = typeof line.cue === 'string' ? line.cue.replace(/\s+/g, ' ').trim().slice(0, 12) : '';
       const presentIds = Array.isArray(line.present)
         ? line.present.filter((id): id is string => typeof id === 'string' && id.length > 0)
         : [];
@@ -76,6 +81,7 @@ export function buildPublicEvents(
         speaker: lineAttribute || attributeById.get(speakerId) || nameById.get(speakerId) || UNKNOWN_SPEAKER,
         text,
         delayMs,
+        ...(cue ? { cue } : {}),
         ...(presentIds.length ? { presentIds } : {}),
       });
       continue;

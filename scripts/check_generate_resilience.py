@@ -890,6 +890,54 @@ def main() -> int:
     check("template no duplicate sfx keys", template_prompt.count("【効果音キー"), 0)
     check("template no duplicate timeline", "【タイムコード（最重要）】" in template_prompt, False)
 
+    # 2026-12-10 テンプレート: お題の差し込み口（{request_topic}）を持つ場合、
+    # コード側の【この枠のお題】を重ねない（テンプレート側が本題の作り方まで決める）。
+    topic_template = (
+        "対象の時間枠: {slot_time}\n"
+        "リクエストされたお題（空なら無視）: {request_topic}\n"
+        "【登場人物と属性・人数】\n{cast_blocks}\n"
+        "【お題】\n{request_topic} が空でない場合：本題にする。\n"
+        '【タイムコードと出力形式】\n{"sceneNote": "…"}\n'
+    )
+    topic_config = dict(template_config)
+    topic_config["config"] = dict(
+        template_config["config"], basePrompt=topic_template, theme="雨の日の過ごし方"
+    )
+    topic_prompt = generate.build_prompt(topic_config, duration=1200.0)
+    check("template fills request topic", "雨の日の過ごし方 が空でない場合" in topic_prompt, True)
+    check("template no duplicate theme block", topic_prompt.count("【この枠のお題】"), 0)
+    check("template topic no leftover", generate.unresolved_placeholders(topic_prompt), [])
+
+    # `lines[].cue`（調子・動きの字幕。TTS には渡さない）は前後の空白を落として
+    # MAX_CUE_LEN で切る（字幕の行が伸びるのを防ぐ）。
+    cue_meta = generate.normalize_meta(
+        {
+            "cast": ["office_man"],
+            "attributes": {"office_man": "会社員の男性"},
+            "lines": [
+                {"t": 100.0, "speaker_id": "office_man", "text": "今日は少し寒いですね。", "cue": "  小声で  "},
+                {
+                    "t": 160.0,
+                    "speaker_id": "office_man",
+                    "text": "窓の外も暗くなってきました。",
+                    "cue": "窓の外を見ながら長い補足",
+                },
+            ],
+            "se": [],
+        },
+        topic_config,
+        1200.0,
+    )
+    cue_lines = cue_meta.get("lines") or []
+    check("cue trimmed", cue_lines[0].get("cue") if cue_lines else None, "小声で")
+    check(
+        "cue clamped",
+        max((len(str(line.get("cue") or "")) for line in cue_lines), default=0)
+        <= generate.MAX_CUE_LEN,
+        True,
+    )
+    check("cue not in text", "小声で" in str(cue_lines[0].get("text") if cue_lines else ""), False)
+
     # 旧テンプレート（現行 D1・1858 字）は今までどおり: コード側の追記が入る
     old_config = dict(template_config)
     old_config["config"] = {

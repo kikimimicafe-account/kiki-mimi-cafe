@@ -31,6 +31,7 @@ const MAX_PRESENT = 4;
 const MAX_LINES = 2000;
 const MAX_SFX = 400;
 const MAX_TEXT = 400;
+const MAX_CUE = 12;
 const MAX_LABEL = 60;
 const MAX_ATTRIBUTE = 40;
 const MAX_SCENE_NOTE = 120;
@@ -52,6 +53,8 @@ interface NormalizedLine {
   speaker_id: string;
   text: string;
   attribute?: string;
+  /** 字幕に添える調子・動き（例「小声で」）。TTS には渡さない */
+  cue?: string;
   /** その行の時点で席に居る cast の id（最大 4 名） */
   present?: string[];
 }
@@ -231,6 +234,11 @@ function parseRequest(body: SaveScriptRequest): ParseResult {
     if (typeof item.attribute === 'string') {
       const attribute = item.attribute.replace(/\s+/g, ' ').trim().slice(0, MAX_ATTRIBUTE);
       if (attribute) line.attribute = attribute;
+    }
+    if (typeof item.cue === 'string') {
+      // 調子・動き（読み上げない字幕）。長すぎると字幕枠を潰すので 12 文字で切る。
+      const cue = item.cue.replace(/\s+/g, ' ').trim().slice(0, MAX_CUE);
+      if (cue) line.cue = cue;
     }
     if (Array.isArray(item.present)) {
       const present = item.present.filter(
