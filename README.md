@@ -397,6 +397,11 @@ D1 の `base_prompt` は 2 世代あり、コード側の扱いが変わりま�
     時間帯・季節で絞り、グループごとの本題 1 本＋予備 1 件を渡す（同じ枠は毎回同じ＝作り直しで話題が変わらない）。
   - `{avoid_terms}` … 同じく `pick_topic.py`。定番ネタ（手帳・積読・レシートなど）と、直近の枠の
     `sceneNote`（直近の本題）。**店の基本語彙（コーヒー・席・注文など）は避けさせない**。
+  - 本題の履歴（`system_configs.topic_history`）… 生成成功後に `generate.py` が
+    `POST /internal/system-config` で書き戻す（直近 24 グループ・種の id 付き）。次枠の
+    `/internal/next-slot-config` が `topicHistory` として返し、`pick_for_slot()` が
+    **同じ種を 24 グループのあいだ選ばない**。履歴が空でも生成は動くが、id が無いため
+    除外は効かない（`scripts/pick_topic.py --history-file` で中身を確認できる）。
 - セリフ同士の間隔はテンプレートが **4〜10 秒**（平均 6 秒・最大 12 秒）を指定する。`lay_out_timeline()` の
   並べ直しは `LINE_INTERVAL_MAX_SEC`（7.2 秒）を上限に詰め、**行数が足りない枠だけ**平均まで広げる
   （30 分枠の目安 250〜300 行なら 6〜7.2 秒に収まる）。
