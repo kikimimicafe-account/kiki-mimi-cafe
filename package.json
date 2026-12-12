@@ -26,6 +26,7 @@
     "check:layout": "node scripts/check_layout.mjs",
     "check:mute": "node scripts/check_mute.mjs",
     "check:notice": "node scripts/check_notice.mjs",
+    "check:autoseat": "node scripts/check_autoseat.mjs",
     "check:admin": "node scripts/check_admin.mjs",
     "check:admin:api": "node scripts/check_admin_api.mjs",
     "check:admin:local": "node scripts/check_admin_local.mjs",

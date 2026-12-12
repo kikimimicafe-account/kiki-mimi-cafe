@@ -280,7 +280,12 @@ check(
 check(
   '席を立つ処理は共通化する（手動の退席と締め出しで同じ後片付け）',
   /function returnToEntrance\(\)/.test(app) &&
-    /function leaveSeat\(\) \{\s*\n\s*returnToEntrance\(\);/.test(app)
+    /function leaveSeat\(\) \{[\s\S]{0,420}returnToEntrance\(\);/.test(app)
+);
+check(
+  '自分で席を立ったら自動入店は解除する（立った直後に入り直さない）',
+  /function leaveSeat\(\) \{[\s\S]{0,200}state\.autoSeat = false;/.test(app),
+  (app.match(/function leaveSeat\(\)[\s\S]{0,260}/) || [''])[0].replace(/\s+/g, ' ')
 );
 check(
   '開店したらアラートを「開店しました」に切り替える',
@@ -324,7 +329,7 @@ check(
 );
 check(
   '告知とアラートの描き直しで同じタイマーを張る（告知・アラートで挙動を揃える）',
-  /el\.innerHTML = noticeHtml\(payload, plan, variant\);\s*\n\s*startNoticeCountdown\(noticeCountdownAtMs\(plan\)\);\s*\n\s*scheduleNoticeRecheck\(plan\);/.test(app) &&
+  /el\.innerHTML = noticeHtml\(payload, plan, variant, options\);\s*\n\s*startNoticeCountdown\(noticeCountdownAtMs\(plan\)\);\s*\n\s*scheduleNoticeRecheck\(plan\);/.test(app) &&
     /entranceAlertBody\.innerHTML = noticeHtml\(payload, plan, 'entrance'\);[\s\S]{0,220}scheduleNoticeRecheck\(plan\);/.test(app)
 );
 check(
@@ -352,6 +357,55 @@ check(
 check(
   '告知の見直しは失敗しても入店の操作を止めない（鎖を張り直す）',
   /catch \(err\) \{[\s\S]{0,260}if \(!state\.seated\) startEntranceWatch\(\);/.test(app)
+);
+
+// --- 7. 「再開したら自動で入店する」（2026-12 追加・既定オフ） ---
+// 停止の解除を待っている人を、開店と同時に席へ通す。音はタップ起点でないと
+// 鳴らせない端末があるので、トグルのタップで audio.unlock() を済ませ、
+// 実際に鳴らせたかは audio.playBlocked（NotAllowedError）で確かめる。
+const autoRowTag = html.match(/<label id="entrance-autoseat-row"[^>]*>/)?.[0] || '';
+check('停止中に「再開したら自動で入店する」の行を用意する', Boolean(autoRowTag), autoRowTag);
+check(
+  '自動入店の行は既定で隠す（停止中だけ出す）',
+  /\bhidden\b/.test(autoRowTag) && !/\bflex\b/.test(autoRowTag),
+  autoRowTag
+);
+const autoToggleTag = html.match(/<button id="entrance-toggle-autoseat"[^>]*>/)?.[0] || '';
+check(
+  '自動入店のトグルは読み上げられる（role="switch" / aria-checked="false"）',
+  /role="switch"/.test(autoToggleTag) &&
+    /aria-checked="false"/.test(autoToggleTag) &&
+    /aria-label="再開したら自動で入店する"/.test(autoToggleTag),
+  autoToggleTag
+);
+check(
+  '自動入店のトグルはタップで音源をアンロックする（開店時の再生はタップ起点でない）',
+  /function toggleAutoSeat\(\) \{[\s\S]{0,240}audio\.unlock\(\);/.test(app),
+  (app.match(/function toggleAutoSeat\(\)[\s\S]{0,240}/) || [''])[0].replace(/\s+/g, ' ')
+);
+check(
+  '開店していればそのまま席へ通す（停止中・背面タブでは通さない）',
+  /function autoSeatIfOpen\(payload\) \{[\s\S]{0,420}if \(!isPlayable\(payload\)\) return false;[\s\S]{0,260}visibilityState !== 'visible'\) return false;[\s\S]{0,160}void seatNow\(\);/.test(
+    app
+  ),
+  (app.match(/function autoSeatIfOpen\(payload\)[\s\S]{0,700}/) || [''])[0].replace(/\s+/g, ' ')
+);
+check(
+  '自動入店で音を出せなければ席を立たせる（無音の席に通さない）',
+  /function checkAutoSeatAudio\(\) \{[\s\S]{0,320}if \(!audio\.playBlocked\) return;[\s\S]{0,320}leaveSeat\(\);/.test(app),
+  (app.match(/function checkAutoSeatAudio\(\)[\s\S]{0,700}/) || [''])[0].replace(/\s+/g, ' ')
+);
+check(
+  '自動入店を待っている間は 3 行目を差し替える（「席に着く」からと矛盾させない）',
+  /const options = \{ note: state\.autoSeat \? AUTO_SEAT_NOTE : '' \};/.test(app) &&
+    /const AUTO_SEAT_NOTE = '開店したら自動でお席へご案内します';/.test(app)
+);
+const engineSrc = fs
+  .readFileSync(new URL('../public/js/audio-engine.js', import.meta.url), 'utf8')
+  .replace(/\r\n/g, '\n');
+check(
+  '自動再生の制限（NotAllowedError）を音響エンジンが控える',
+  /get playBlocked\(\) \{/.test(engineSrc) && /err\.name === 'NotAllowedError'/.test(engineSrc)
 );
 
 if (failed) {

@@ -365,6 +365,12 @@
       };
 
       this._unlocked = false;
+      /**
+       * 直近の `play()` が**自動再生の制限**で拒まれたか（`NotAllowedError`）。
+       * タップ起点でない再生（停止からの自動入店）で音を出せたかを、app.js が
+       * これで確かめる。制限以外の失敗（404・中断）は「音が出せない」判定に使わない。
+       */
+      this._playBlocked = false;
       this._entranceDone = true;
       this._timers = { sfx: [], voice: [], entrance: [] };
       this._fades = new WeakMap();
@@ -469,7 +475,8 @@
 
         const started = audio.play();
         if (started && typeof started.then === 'function') {
-          started.then(restore).catch(() => {
+          started.then(restore).catch((err) => {
+            this._notePlayError(err);
             if (this._playTokens.get(audio) === token) audio.volume = previousVolume;
           });
         } else {
@@ -478,6 +485,36 @@
       });
     }
 
+
+    /**
+     * 直近の再生が**自動再生の制限**で止められたか（`NotAllowedError`）。
+     *
+     * タップ起点でない再生（停止からの自動入店）は、ブラウザに拒まれると
+     * 何も鳴らないまま「席に着いた」状態になり得る。app.js はこれを見て、
+     * 音が出せなかったときは入店前画面へ戻す（無音の席に通さない）。
+     */
+    get playBlocked() {
+      return this._playBlocked;
+    }
+
+    /**
+     * `play()` の結果を控える（制限で拒まれたか / 鳴り始めたか）。
+     * @param {Promise<void>|undefined} started `HTMLMediaElement.play()` の戻り値
+     */
+    _notePlay(started) {
+      if (!started || typeof started.then !== 'function') return;
+      started.then(
+        () => {
+          this._playBlocked = false;
+        },
+        (err) => this._notePlayError(err)
+      );
+    }
+
+    /** `play()` の失敗を控える（自動再生の制限だけを拾う） */
+    _notePlayError(err) {
+      if (err && err.name === 'NotAllowedError') this._playBlocked = true;
+    }
 
     /** 会話音声の ON / OFF */
     setVoiceEnabled(enabled) {
@@ -651,7 +688,7 @@
       if (this._dialogueAtEnd()) return; // 終端で鳴らし直すと先頭へ戻る（ループ）
       this.dialogue.volume = 0;
       const started = this.dialogue.play();
-      if (started && typeof started.catch === 'function') started.catch(() => {});
+      this._notePlay(started);
       this._fade(this.dialogue, this.voiceGain, 500);
     }
 
@@ -690,7 +727,7 @@
       if (wasPlaying) {
         this.ambience.volume = 0;
         const started = this.ambience.play();
-        if (started && typeof started.catch === 'function') started.catch(() => {});
+        this._notePlay(started);
         this._fade(this.ambience, this.ambienceGain, 800);
       }
     }
@@ -905,7 +942,7 @@
       if (this.ambience.paused) {
         this.ambience.volume = 0;
         const started = this.ambience.play();
-        if (started && typeof started.catch === 'function') started.catch(() => {});
+        this._notePlay(started);
       }
       this._fade(this.ambience, this.ambienceGain, fadeMs);
     }
@@ -919,7 +956,7 @@
       if (this.dialogue.paused) {
         this.dialogue.volume = 0;
         const started = this.dialogue.play();
-        if (started && typeof started.catch === 'function') started.catch(() => {});
+        this._notePlay(started);
       }
       this._fade(this.dialogue, this.voiceGain, fadeMs);
     }
@@ -951,7 +988,7 @@
       const distance = SFX_NEARBY_KEYS.has(name) ? SFX_NEARBY_GAIN : 1;
       audio.volume = clamp(this.sfxGain * (SFX_GAIN[name] || 1) * distance, 0, 1);
       const started = audio.play();
-      if (started && typeof started.catch === 'function') started.catch(() => {});
+      this._notePlay(started);
     }
 
     /**

@@ -45,6 +45,7 @@ kikimimi/
 │   ├── check_pwa.mjs             # PWA（manifest・アイコンの実在・SW の登録とキャッシュ範囲・_headers）＝npm run check:pwa
 │   ├── check_mute.mjs            # ミュート／解除（音量だけ 0・再生は止めない・消音中の見せ方）＝npm run check:mute
 │   ├── check_notice.mjs          # 準備中・停止中の告知（次に開く時刻・カウントダウン）＝npm run check:notice
+│   ├── check_autoseat.mjs        # 「再開したら自動で入店する」（トグル・自動再生の制限での席外し）＝npm run check:autoseat
 │   ├── check_scenario_quality.py # 読み辞書・季節語・sceneNote 類似度のセルフテスト＝npm run check:quality
 │   ├── audit_readings.py         # 読み辞書の点検（語数・未使用語・未固定の読み・--check-pins）と VOICEVOX ユーザー辞書の書き出し（誤読の検出は外部）
 │   ├── readings_fix.py           # 誤読の指摘（reading_issues）を承認 → 辞書へ反映＝npm run readings:fix
@@ -1143,6 +1144,7 @@ npm run check:audio          # メディアエラーからの復旧（位置復�
 npm run check:layout         # 字幕と「隣のテーブル」の位置・点灯の CSS（発話中だけ明滅）
 npm run check:mute           # ミュート／解除（音量だけ 0・再生は止めない）
 npm run check:notice         # 準備中・停止中の告知（次に開く時刻・カウントダウン）
+npm run check:autoseat       # 「再開したら自動で入店する」（トグル・自動再生の制限で席を立たせる）
 npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote の重複
 npm run check:stock          # 先読み（ストック）枠の選び方（既定 2 枠・休止枠は飛ばす・枠の明示時は動かさない）
 npm run check:usage          # Gemini の日次使用量（加算・90% で別モデルへ・認証と入力検証）＝CI でも実行
@@ -1789,6 +1791,16 @@ npx wrangler d1 execute kiki-mimi --remote --command "DELETE FROM system_configs
   `role="alert"` / `aria-live="assertive"`、表示中はボタン下の常設告知（`#entrance-notice`）を隠して
   同じ文を 2 か所に出さない。停止が明けるとアラートは `ただいま開店しました` に変わり（10 秒で自動的に消える）、
   「席に着く」で入店できる。
+- **「再開したら自動で入店する」（停止中のトグル・既定オフ）**: 告知の下のトグル
+  （`#entrance-autoseat-row` / `#entrance-toggle-autoseat`）をオンにすると、開店と同時に席へ通す
+  （入店演出のドアベルが開店の合図になる）。音はタップ起点でないと鳴らせない端末があるため、
+  **オンにしたタップの中で `audio.unlock()`** を呼び、開店時に実際に鳴らせたかは
+  `audio.playBlocked`（`NotAllowedError`）で確かめる。鳴らせなかったときは席を立たせて
+  「この端末では自動で音を出せませんでした。下の「席に着く」からお入りください」を出す
+  （字幕だけ進んで音の出ない席に通さない）。背面タブでは通さず、`visibilitychange` で拾い直す。
+  待っている間は告知の 3 行目を `開店したら自動でお席へご案内します` に差し替える。
+  トグルの状態は端末に保存しない（再読み込みでアンロックが失われるため）。`npm run check:autoseat`
+  （`?debug=1` のデバッグ・収録では出さず、勝手に入らない）
 - **告知の時刻を過ぎたら、リロードせずに入れる**: 告知に書いた時刻を過ぎても開店していないと、
   以前は店内アナウンス 1 行だけが残り、入るためにリロードが必要だった（2026-12-11 08:00 の枠。
   09:00 の枠から配信が戻ったが、08:00 に開いていた画面は準備中のまま）。いまは次の 3 か所で
@@ -1800,7 +1812,8 @@ npx wrangler d1 execute kiki-mimi --remote --command "DELETE FROM system_configs
 
   告知した時刻を過ぎても開店していないときは、2 行目を `まもなく開店します` ＋ 3 行目
   `この画面は自動で更新されます（お入りは「席に着く」から）` に切り替える（`notice-time.js` の
-  `resumePlan`）。リロードを促す文言は出さない。入店は本人の操作なので「自動で入店」とは書かない。
+  `resumePlan`）。リロードを促す文言は出さない。入店は本人の操作なので「自動で入店」とは書かない
+  （自動入店は入店前画面のトグルで明示的に選んだときだけ。そのときは 3 行目を差し替える）。
 - **停止中は環境音も止める**: 席を立つので `cafeAudio.leave()` で環境音・効果音・会話をすべてフェードアウトする（閉店中の店内にざわめきを残さない）。
 - **再開告知**: 準備中・停止中は 1 行目に店内アナウンス（`message` か既定の一文）、
   2 行目に **次に開く時刻**（例: `次の配信予定: 2026年12月7日 20時00分（あと 12 分）`。

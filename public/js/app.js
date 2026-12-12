@@ -352,6 +352,26 @@
   // 「開店しました」のアラートを出しておく時間（席に着けば消える）
   const ALERT_HIDE_MS = 10 * 1000;
 
+  // =========================================================
+  // 「再開したら自動で入店する」（停止中の入店前画面・既定オフ）
+  // ---------------------------------------------------------
+  // 停止の解除を待っている人に、開店と同時に席へ通す（入店演出のドアベルが
+  // 開店の合図になる）。ただし音はタップ起点でないと鳴らせない端末があるため、
+  // **トグルをオンにしたタップの中で `audio.unlock()` を呼ぶ**。開店時に実際に
+  // 音が出たかは `audio.playBlocked`（`NotAllowedError`）で確かめ、駄目なら
+  // 入店前画面へ戻して「席に着く」を押してもらう（無音の席に通さない）。
+  // トグルの状態は端末に保存しない（再読み込みでアンロックが失われるため、
+  // その都度オンにしてもらう）。
+  // =========================================================
+
+  /** 自動入店を待っている間の告知の 3 行目（「お入りは「席に着く」から」と矛盾させない） */
+  const AUTO_SEAT_NOTE = '開店したら自動でお席へご案内します';
+  /** 自動入店のあと、実際に音が出たかを確かめるまでの猶予（ドアの音は 0.0 秒） */
+  const AUTO_SEAT_AUDIO_CHECK_MS = 1200;
+  /** 自動で音を出せなかったときのアラート本文 */
+  const AUTO_SEAT_BLOCKED_MESSAGE =
+    'この端末では自動で音を出せませんでした。下の「席に着く」からお入りください。';
+
   // 会話音声が実際に置かれているかを確かめる猶予（audio-engine.js の
   // DIALOGUE_PROBE_TIMEOUT_MS と同じ考え方）。`status: 'live'` でも音声がまだ
   // 無い枠があり、そのまま始めると「音声が無いのに字幕だけ進む」。
@@ -393,6 +413,8 @@
     ambienceVolume: AMBIENCE_VOLUME_DEFAULT,
     // 音量スライダーの折りたたみ（既定は閉じておき、必要な人だけ開く）
     volumePanelOpen: false,
+    // 「再開したら自動で入店する」を選んだか（停止中の入店前画面のトグル。既定オフ）
+    autoSeat: false,
     // 全音声のミュート。字幕・会話の進行は止めない（ライブ配信とズレない）
     muted: false,
     currentIndex: 0,
@@ -516,6 +538,10 @@
 
   const entranceToggleVoice = document.getElementById('entrance-toggle-voice');
   const entranceToggleAmbience = document.getElementById('entrance-toggle-ambience');
+  // 停止中だけ出す「再開したら自動で入店する」（行ごと出し入れする）
+  const entranceAutoSeatRow = document.getElementById('entrance-autoseat-row');
+  const entranceToggleAutoSeat = document.getElementById('entrance-toggle-autoseat');
+  const entranceAutoSeatHint = document.getElementById('entrance-autoseat-hint');
   const seatedToggleVoice = document.getElementById('seated-toggle-voice');
   const seatedToggleAmbience = document.getElementById('seated-toggle-ambience');
 
@@ -680,6 +706,8 @@
     applyToggleVisual(seatedToggleVoice, state.voiceEnabled);
     applyToggleVisual(entranceToggleAmbience, state.ambienceEnabled);
     applyToggleVisual(seatedToggleAmbience, state.ambienceEnabled);
+    applyToggleVisual(entranceToggleAutoSeat, state.autoSeat);
+    updateAutoSeatHint();
 
     if (sliderVoice) {
       sliderVoice.value = String(state.voiceVolume);
@@ -753,6 +781,52 @@
   if (seatedToggleVoice) seatedToggleVoice.addEventListener('click', toggleVoice);
   if (entranceToggleAmbience) entranceToggleAmbience.addEventListener('click', toggleAmbience);
   if (seatedToggleAmbience) seatedToggleAmbience.addEventListener('click', toggleAmbience);
+
+  /**
+   * 「再開したら自動で入店する」の行を出す／隠す（停止中のときだけ出す）。
+   * 行は `hidden` と `flex` を入れ替える（既定は HTML 側で非表示）。
+   */
+  function updateAutoSeatRow(show) {
+    if (!entranceAutoSeatRow) return;
+    const visible = Boolean(show);
+    entranceAutoSeatRow.classList.toggle('hidden', !visible);
+    entranceAutoSeatRow.classList.toggle('flex', visible);
+  }
+
+  /** トグルの下の 1 行（オンにすると何が起きるか・待つときの注意） */
+  function updateAutoSeatHint() {
+    if (!entranceAutoSeatHint) return;
+    entranceAutoSeatHint.textContent = state.autoSeat
+      ? 'この画面を開いたままお待ちください'
+      : 'オンにすると、開店の合図と同時にお席へ';
+  }
+
+  /**
+   * 「再開したら自動で入店する」の切り替え。
+   *
+   * **このタップが自動再生の制限を解く操作**になるので、オンにした瞬間に
+   * `audio.unlock()` を呼ぶ（開店時の再生はタップ起点でないため、ここで
+   * 音源をアンロックしておかないと、iOS などで無音のまま席に着く）。
+   * 状態は端末に保存しない（再読み込みでアンロックが失われる）。
+   */
+  function toggleAutoSeat() {
+    state.autoSeat = !state.autoSeat;
+    if (state.autoSeat) {
+      audio.unlock();
+      debugLog('入店', '再開したら自動で入店する: オン（このタップで音源をアンロック）');
+    } else {
+      debugLog('入店', '再開したら自動で入店する: オフ');
+    }
+    syncAllControls();
+    // 告知の 3 行目（「お入りは「席に着く」から」⇔「自動でお席へご案内します」）を出し入れする
+    if (currentPayload && NOTICE_STATUSES.includes(currentPayload.status)) {
+      renderEntranceNotice(currentPayload);
+    }
+    // 告知が消えた直後（開店済み）にオンにした場合も、そのまま席へ通す
+    if (state.autoSeat) autoSeatIfOpen(currentPayload);
+  }
+
+  if (entranceToggleAutoSeat) entranceToggleAutoSeat.addEventListener('click', toggleAutoSeat);
 
   if (sliderVoice) {
     sliderVoice.addEventListener('input', (e) => {
@@ -952,8 +1026,10 @@
    * @param payload /api/current のレスポンス
    * @param plan resumePlan の結果（null なら 1 行目だけ）
    * @param variant 'stage'（着席中の字幕）| 'entrance'（入店前の小さな告知）
+   * @param options.note 3 行目を差し替える（「再開したら自動で入店する」を待っている間）。
+   *        空文字・未指定なら `plan.note` をそのまま使う。
    */
-  function noticeHtml(payload, plan, variant) {
+  function noticeHtml(payload, plan, variant, options) {
     const message = (payload && payload.message) || DEFAULT_OFFLINE_MESSAGE;
     const entrance = variant === 'entrance';
 
@@ -976,10 +1052,13 @@
       <${resumeTag} class="${resumeClass}" data-design-text-token="${entrance ? 'mono-sm' : 'label-md'}" data-resume-notice="true">
         ${escapeHtml(plan.label)}${countdown}
       </${resumeTag}>`;
-    const noteHtml = plan.note
+    // 3 行目は「自動入店を待っている間」だけ差し替える（お入りは本人の操作、と
+    // 書いたまま自動で席へ通すと食い違う）。
+    const noteText = options && typeof options.note === 'string' && options.note ? options.note : plan.note;
+    const noteHtml = noteText
       ? `
       <${resumeTag} class="${entrance ? 'block mt-1 font-body text-label-sm text-outline/70' : 'font-body text-label-sm text-outline/70 text-center mt-1'}" data-design-text-token="label-sm" data-resume-note="true">
-        ${escapeHtml(plan.note)}
+        ${escapeHtml(noteText)}
       </${resumeTag}>`
       : '';
 
@@ -1059,8 +1138,10 @@
   function renderNotice(el, payload, variant) {
     if (!el) return;
     const plan = noticeTime ? noticeTime.resumePlan(payload, nowMs()) : null;
+    // 自動入店を待っている間は、3 行目を「お入りは「席に着く」から」から差し替える
+    const options = { note: state.autoSeat ? AUTO_SEAT_NOTE : '' };
     el.dataset.hasContent = 'false';
-    el.innerHTML = noticeHtml(payload, plan, variant);
+    el.innerHTML = noticeHtml(payload, plan, variant, options);
     startNoticeCountdown(noticeCountdownAtMs(plan));
     scheduleNoticeRecheck(plan);
   }
@@ -1079,6 +1160,9 @@
   function renderEntranceNotice(payload) {
     if (!entranceNotice) return;
     const offline = Boolean(payload) && NOTICE_STATUSES.includes(payload.status);
+    // 「再開したら自動で入店する」は停止中だけ出す（開店後は「席に着く」の 1 手だけ。
+    // デバッグ・収録では勝手に入らないよう出さない）
+    updateAutoSeatRow(offline && !debug);
     if (!offline) {
       entranceNotice.textContent = '';
       entranceNotice.classList.add('hidden');
@@ -1088,6 +1172,8 @@
         hideEntranceAlert();
         stopNoticeRecheck();
       }
+      // 「再開したら自動で入店する」を選んだ人だけ、そのまま席へ通す
+      autoSeatIfOpen(payload);
       return;
     }
 
@@ -1111,8 +1197,56 @@
   // 停止したら席を立ってもらい、入ろうとしたときはアラートで断る（再開予定つき）。
   // =========================================================
 
+  // =========================================================
+  // 8.6.1 再開したら自動で入店する（停止中のトグル・既定オフ）
+  // ---------------------------------------------------------
+  // 開店を待っている人に、開店と同時に席へ通す。入店演出のドアベルが開店の
+  // 合図になり、待っていた人が「押し忘れて準備中の画面のまま」になることもない。
+  // ただし音はタップ起点でないと鳴らせない端末があるため、`toggleAutoSeat()` の
+  // タップで `audio.unlock()` を済ませておき、開店のときに実際に鳴らせたかを
+  // `audio.playBlocked` で確かめる（駄目なら席を立たせて「席に着く」を促す）。
+  // =========================================================
+
+  /**
+   * 開店していれば、待っている人をそのまま席へ通す。
+   * @returns {boolean} 入店を始めたか（停止中・未設定なら false）
+   */
+  function autoSeatIfOpen(payload) {
+    if (!state.autoSeat || state.seated) return false;
+    // デバッグ（`?debug=1`）は条件を決めて確かめる・収録する場なので、勝手に入らない
+    if (debug) return false;
+    if (!isPlayable(payload)) return false;
+    // 背面タブでは音を止める端末がある。見えているときにだけ通す
+    // （戻ってきたときは visibilitychange → refreshEntranceNoticeNow が拾う）
+    if (document.visibilityState && document.visibilityState !== 'visible') return false;
+
+    debugLog('入店', '告知が明けたので自動で入店します');
+    void seatNow();
+    // 音が出せたかを確かめる（ドアの音は 0.0 秒なので 1.2 秒見れば足りる）
+    setTimeout(checkAutoSeatAudio, AUTO_SEAT_AUDIO_CHECK_MS);
+    return true;
+  }
+
+  /**
+   * 自動入店のあと、実際に音が出たかを確かめる。
+   *
+   * 自動再生が止められていた（`NotAllowedError`）ときに、字幕だけ進んで音の
+   * 出ない席に残さない。席を立たせ、入店前画面で「席に着く」から入り直して
+   * もらう（トグルは自動でオフに戻す。次はタップ起点なので鳴る）。
+   */
+  function checkAutoSeatAudio() {
+    if (!state.seated || !state.autoSeat) return;
+    if (!audio.playBlocked) return;
+
+    state.autoSeat = false;
+    syncAllControls();
+    debugLog('入店', '自動入店で音を出せませんでした（自動再生の制限）。席を立たせます');
+    leaveSeat();
+    showEntranceAlert(currentPayload, 'opened', AUTO_SEAT_BLOCKED_MESSAGE);
+  }
+
   /** アラートに出す内容を組み立てる（告知と同じ文面を再利用する） */
-  function showEntranceAlert(payload, kind) {
+  function showEntranceAlert(payload, kind, openedBody) {
     if (!entranceAlert) return;
     stopAlertHideTimer();
 
@@ -1123,8 +1257,9 @@
 
     if (entranceAlertBody) {
       if (key === 'opened') {
-        // 開店: 時刻は出さず、入り方だけ伝える（10 秒で自動的に消す）
-        entranceAlertBody.textContent = 'どうぞお席へ。下の「席に着く」からお入りください。';
+        // 開店: 時刻は出さず、入り方だけ伝える（10 秒で自動的に消す）。
+        // 自動入店で音を出せなかったときは、その旨を本文で差し替える。
+        entranceAlertBody.textContent = openedBody || 'どうぞお席へ。下の「席に着く」からお入りください。';
         stopNoticeCountdown();
         stopNoticeRecheck();
         state.alertHideId = setTimeout(() => hideEntranceAlert(), ALERT_HIDE_MS);
@@ -2018,6 +2153,10 @@
     entranceRefresh = (async () => {
       try {
         await entranceTick();
+        // 見直しの結果、開店していたら「再開したら自動で入店する」を待っている人を
+        // そのまま席へ通す（状態が変わらず描き直しが走らない場合＝背面タブで
+        // 開店していた場合も、ここで拾い直す）
+        if (!state.seated) autoSeatIfOpen(currentPayload);
       } catch (err) {
         // 見直しの失敗で入店の操作を止めない（告知は次のポーリングで直る）
         console.warn('[kiki-mimi] 告知の見直しに失敗しました:', err && err.message ? err.message : err);
@@ -2214,6 +2353,8 @@
     if (prBanner) prBanner.classList.add('hidden');
     if (elEntrance) elEntrance.classList.add('hidden');
     if (elSeated) elSeated.classList.remove('hidden');
+    // 席に着いたら「再開したら自動で入店する」の行は用済み（入店前画面に戻ると再評価される）
+    updateAutoSeatRow(false);
 
     updateMuteButton();
     renderRoster(
@@ -2309,7 +2450,11 @@
   }
 
   function leaveSeat() {
+    // 「再開したら自動で入店する」は待っている間だけの約束。自分で席を立ったら解除する
+    // （開店済みのまま解除しないと、立った直後に自動で入り直してしまう）
+    state.autoSeat = false;
     returnToEntrance();
+    syncAllControls(); // トグルの見た目（オフ）を入店前画面に戻す
     debugLog('退席', '入店前画面へ戻りました');
     // 自分で席を立ったときはアラートを消す（止められたわけではない）
     hideEntranceAlert();
@@ -2489,6 +2634,15 @@
     const noticeShowing = NOTICE_STATUSES.includes(currentPayload.status);
     if (!noticeShowing && !isEntranceAlertVisible()) return;
     void refreshEntranceNoticeNow();
+  });
+
+  // 「再開したら自動で入店する」を待っている間は、タブに戻った時点でもう一度確かめる。
+  // 背面タブで開店していた場合、上の見直しは告知もアラートも出ていない（＝開店済みで
+  // 10 秒のアラートが消えた）と動かないため、待っている人を取りこぼさない。
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState && document.visibilityState !== 'visible') return;
+    if (!state.autoSeat || state.seated) return;
+    void Promise.resolve(refreshEntranceNoticeNow()).then(() => autoSeatIfOpen(currentPayload));
   });
 
   // =========================================================

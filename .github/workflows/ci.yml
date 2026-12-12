@@ -69,6 +69,9 @@ jobs:
       - name: 停止・準備中の告知（次に開く時刻・カウントダウン）のセルフテスト
         run: node scripts/check_notice.mjs
 
+      - name: 再開したら自動で入店する（トグル・自動再生の制限）のセルフテスト
+        run: node scripts/check_autoseat.mjs
+
       - name: 運用コンソール（テーマ予約・停止／再開予定）のセルフテスト
         run: node scripts/check_admin.mjs
 
