@@ -7,13 +7,19 @@
 `reading_issues` に入る。ここはその後半（人の承認 → 辞書 → 回帰テスト）だけを持つ。
 
   1. 一覧 … 未処理の指摘を slot / 行 / 語 / 期待読み / 実際に聞こえた読みで見る
-  2. 点検 … `--lint` が既にある指摘を機械検証する（`op=report` の `dryRun` に
-     投げ直して、辞書に入れてはいけないものを理由つきで洗い出す。書き込みなし）。
+  2. 点検 … `--lint` が既にある指摘を機械検証する。①サーバー（`op=report` の
+     `dryRun`）が辞書のキーとして成立するか ②参照辞書（SudachiPy / IPADic）で
+     `expected` が**語全体**の読みか（「嬉しい → ウレシ」の部分読み＝語の残りを
+     消す、「気まぐれ → フルマイ」＝別の語の読み、を落とす）。書き込みなし。
      `--reject-invalid` を付けると落ちた指摘をまとめて `rejected` にする
+     （現在の辞書に同じ読みがある語は通す。意図的な上書き「大掃除 → オオソオジ」は
+     `--approve` で戻してから `--apply --allow-word 大掃除` で入れる）
   3. 承認 … `--approve`（却下は `--reject`）。`--note` で理由を残せる
   4. 反映 … `--apply` が承認済みを `DEFAULT_READINGS`（コード）と D1
      `tts_readings` の両方へ入れ、`check_scenario_quality.py` を通してから
-     指摘を `applied` にする。回帰が落ちたら**元の辞書へ戻す**
+     指摘を `applied` にする。回帰が落ちたら**元の辞書へ戻す**。
+     `expected` の裏取りに合わない指摘があれば**何も書かずに中止**する
+     （`--force` で検証できた語だけ適用・`--allow-word WORD` で耳確認済みの語だけ通す）
 
 台本を作り直した枠の指摘は `scriptHash` が変わるので当てない（`stale` にする）。
 
@@ -26,6 +32,8 @@
   python scripts/readings_fix.py --reject 18 --note "語尾の訛りで誤読ではない"
   python scripts/readings_fix.py --apply --dry-run
   python scripts/readings_fix.py --apply
+  python scripts/readings_fix.py --apply --force          # 検証できた語だけ
+  python scripts/readings_fix.py --apply --allow-word 大掃除  # 耳で確認した語だけ例外
   python scripts/readings_fix.py --self-test
 """
 
@@ -35,6 +43,7 @@ import argparse
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -42,6 +51,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from generate import (  # noqa: E402  （scripts/ を import パスに足してから読む）
     REPO_ROOT,
+    ApiError,
     GenerateError,
     InternalApi,
     http_json,
@@ -52,6 +62,11 @@ from scenario_quality import (  # noqa: E402
     DEFAULT_READINGS,
     parse_readings,
     to_katakana,
+)
+from audit_readings import (  # noqa: E402
+    TokenReading,
+    make_reference,
+    normalize_reading,
 )
 
 SCENARIO_QUALITY_PATH = REPO_ROOT / "scripts" / "scenario_quality.py"
@@ -66,6 +81,9 @@ MAX_ISSUES = 500
 REVIEW_BATCH = 200
 LIST_LIMIT_DEFAULT = 50
 STATUSES = ("open", "approved", "rejected", "applied", "stale")
+#: 429（レート制限）の再試行間隔（秒）。`/internal/*` は 30 リクエスト / 5 分
+#: なので、`--lint` は 3 リクエストに抑えている。それでも連続実行で当たったとき用。
+RETRY_DELAYS = (5.0, 10.0, 20.0, 30.0)
 
 
 # =========================================================
@@ -74,10 +92,42 @@ STATUSES = ("open", "approved", "rejected", "applied", "stale")
 
 
 def api_get(api: InternalApi, endpoint: str, params: dict[str, object] | None = None) -> dict:
-    """`/internal/<endpoint>` を GET する（Bearer は InternalApi と同じもの）。"""
+    """`/internal/<endpoint>` を GET する（Bearer は InternalApi と同じもの）。
+
+    レート制限（429）だけは待って再試行する（書き込みはしない）。
+    """
     query = f"?{urlencode(params)}" if params else ""
     url = f"{api.base}/internal/{endpoint.lstrip('/')}{query}"
-    return http_json(url, headers={"authorization": f"Bearer {api.token}"}, timeout=60.0)
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            return http_json(url, headers={"authorization": f"Bearer {api.token}"}, timeout=60.0)
+        except ApiError as err:
+            if err.status != 429 or attempt >= len(RETRY_DELAYS):
+                raise
+            delay = RETRY_DELAYS[attempt]
+            print(
+                f"[WARN] API が混雑しています（429）。{delay:.0f} 秒後に再試行します",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
+def api_post(api: InternalApi, endpoint: str, payload: dict) -> dict:
+    """`InternalApi.post` の 429 リトライ付き（`--lint` の dryRun 用）。"""
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            return api.post(endpoint, payload)
+        except GenerateError as err:
+            if not str(err.code).endswith("_429") or attempt >= len(RETRY_DELAYS):
+                raise
+            delay = RETRY_DELAYS[attempt]
+            print(
+                f"[WARN] API が混雑しています（429）。{delay:.0f} 秒後に再試行します",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 def fetch_issues(
@@ -109,7 +159,7 @@ def review_issues(
     for start in range(0, len(ids), REVIEW_BATCH):
         chunk = ids[start : start + REVIEW_BATCH]
         updates = [{"id": int(item), "status": status, "note": note or ""} for item in chunk]
-        data = api.post("reading-issues", {"op": "review", "updates": updates})
+        data = api_post(api, "reading-issues", {"op": "review", "updates": updates})
         got = data.get("updated")
         if isinstance(got, list):
             updated.extend(item for item in got if isinstance(item, dict))
@@ -168,6 +218,133 @@ def merge_for_code(decisions: dict[str, str]) -> dict[str, str]:
     return {
         word: reading for word, reading in decisions.items() if DEFAULT_READINGS.get(word) != reading
     }
+
+
+# =========================================================
+# 参照辞書による `expected` の裏取り（辞書を汚さないための防波堤）
+# =========================================================
+
+#: `expected` が語全体の読みでない（別の読み。人が確認する候補）
+REASON_EXPECTED_NOT_READING = "expected_not_reading_of_word"
+#: `expected` が語全体の読みの**一部分**（辞書に入れると語の残りを消す）
+REASON_EXPECTED_PARTIAL = "expected_partial_reading"
+#: 語に含まれる仮名が `expected` に残っていない（別の語の読みを拾った疑い）
+REASON_EXPECTED_KANA = "expected_kana_mismatch"
+#: 参照辞書でも読みを組み立てられない（表記が語として取れない）
+REASON_WORD_UNVERIFIED = "unverified_word"
+
+_KANA_CHAR_RE = re.compile(r"[ぁ-んァ-ヶー]")
+
+
+def _kana_part(text: str) -> str:
+    """語に含まれる仮名だけをカタカナで取り出す（「お腹が空く」→ オナカガアク）。"""
+    return "".join(to_katakana(char) for char in str(text or "") if _KANA_CHAR_RE.match(char))
+
+
+def _is_subsequence(needle: str, haystack: str) -> bool:
+    """`needle` の文字が `haystack` に順番どおり現れるか。"""
+    iterator = iter(haystack)
+    return all(char in iterator for char in needle)
+
+
+def _joined_reading(tokens: list[TokenReading], start: int, end: int) -> str:
+    """`[start, end)` を隙間なく覆うトークンの読みを連結する（覆えなければ空）。"""
+    covered = [token for token in tokens if token.start < end and start < token.end]
+    covered.sort(key=lambda token: token.start)
+    if not covered or covered[0].start != start or covered[-1].end != end:
+        return ""
+    if any(left.end != right.start for left, right in zip(covered, covered[1:])):
+        return ""
+    if any(not token.reading for token in covered):
+        return ""  # 記号・英数字が混ざる語は読みを組み立てない
+    return "".join(token.reading for token in covered)
+
+
+def word_reading(word: str, reference: object, line_text: str = "") -> str:
+    """語**全体**の読みを参照辞書で組み立てる（行の中の出現を優先）。
+
+    `expected` が「嬉しい → ウレシ」「お腹が空く → オナカ」のような**部分読み**
+    だと、辞書へ入れたときに語の残りを消してしまう。ここでは行の中の同じ位置を
+    覆うトークン列（無ければ語だけの分割）を連結し、語全体の読みと比べられる
+    形にする。組み立てられなければ空（＝裏取り不能）。
+    """
+    if not word or reference is None:
+        return ""
+    analyze = getattr(reference, "analyze", None)
+    if analyze is None:
+        return ""
+    if line_text:
+        try:
+            tokens = analyze(line_text)
+        except Exception:  # 参照の失敗で検証を止めない
+            tokens = []
+        position = line_text.find(word)
+        while position >= 0:
+            reading = _joined_reading(tokens, position, position + len(word))
+            if reading:
+                return reading
+            position = line_text.find(word, position + 1)
+    try:
+        tokens = analyze(word)
+    except Exception:
+        return ""
+    if not tokens or "".join(token.surface for token in tokens) != word:
+        return ""
+    if any(not token.reading for token in tokens):
+        return ""
+    return "".join(token.reading for token in tokens)
+
+
+def verify_issue_reading(
+    issue: dict,
+    line_text: str,
+    reference: object,
+    pinned: dict[str, str] | None = None,
+) -> tuple[bool, str, str]:
+    """指摘の `expected` が語全体の読みかを検証する。
+
+    戻り値は `(ok, reason, reference_reading)`。`misread` 以外・`expected` なしは
+    サーバー側の規則に任せて通す（ここでは判定しない）。`pinned`（現在の辞書）に
+    同じ読みで入っている語は、参照辞書と違っても「変更なし」として通す
+    （`大掃除 → オオソオジ` のような意図的な上書きを再送しても弾かない）。
+    """
+    if str(issue.get("kind") or "") != "misread":
+        return True, "", ""
+    expected = str(issue.get("expected") or "").strip()
+    if not expected:
+        return True, "", ""
+    word = str(issue.get("word") or "").strip()
+    actual = normalize_reading(expected)
+    current = str((pinned or {}).get(word) or "").strip()
+    if current and normalize_reading(current) == actual:
+        return True, "", current
+    reference_reading = word_reading(word, reference, line_text)
+    if not reference_reading:
+        return False, REASON_WORD_UNVERIFIED, ""
+    full = normalize_reading(reference_reading)
+    if actual == full:
+        return True, "", reference_reading
+    # 語全体の読みの一部分（嬉しい→ウレシ・お腹が空く→オナカ）は、辞書に入れると
+    # 語の残りを消すので**絶対に当てない**（人が語の切り方から直す）。
+    if actual and actual in full and len(actual) < len(full):
+        return False, REASON_EXPECTED_PARTIAL, reference_reading
+    # 語に含まれる仮名が expected に残っていない＝別の語の読みを拾っている疑い
+    # （気まぐれ→フルマイ・待ち遠しい→ドウシ）。仮名を保つ意図的な上書き
+    # （大掃除→オオソオジ）はここでは落とさず、次の「別の読み」で扱う。
+    kana = normalize_reading(_kana_part(word))
+    if kana and not _is_subsequence(kana, actual):
+        return False, REASON_EXPECTED_KANA, reference_reading
+    # 参照辞書と別の読み（仮名は保つ）。大掃除→オオソオジ のような意図的な上書き
+    # かもしれないが、外部の推測をそのまま辞書へ入れる方が危険なので、機械では
+    # 通さない。人が耳で確認したら --approve で戻し、--apply --allow-word で通す。
+    return False, REASON_EXPECTED_NOT_READING, reference_reading
+
+
+# 注意: 検証は**語だけ**を参照辞書に掛ける（枠ごとに字幕を引かない）。
+# `/internal/*` は 30 リクエスト / 5 分の制限があり、枠の数だけ
+# `audit-manifest` を引くと `--lint` が 429 で止まるため。語全体の読みは
+# 語単体の分割でも組み立てられ、文脈で読みが変わる語（空いて＝スイテ など）は
+# 現在の辞書（`pinned`）に同じ読みがあるかで先に判定する。
 
 
 def patch_default_readings(text: str, additions: dict[str, str]) -> tuple[str, list[str]]:
@@ -309,22 +486,42 @@ def lint_existing(
     slot: str | None = None,
     limit: int = MAX_ISSUES,
     reject_invalid: bool = False,
+    use_reference: bool = True,
 ) -> int:
-    """既にある指摘をサーバーの検証（`dryRun`）に通し、落ちたものを洗い出す。
+    """既にある指摘を機械検証し、落ちたものを洗い出す。
 
-    判定はサーバー（`functions/_lib/reading-rules.ts`）が持つ。ここは
-    送り直して結果を集計するだけで、規則を二重に持たない。
+    1. サーバーの検証（`op=report` の `dryRun`）… 辞書のキーとして成立するか
+    2. 参照辞書（SudachiPy / IPADic）… `expected` が**語全体**の読みか
+       （「気まぐれ → フルマイ」「嬉しい → ウレシ」のような部分読み・別語の読みを落とす）。
+       現在の辞書（`DEFAULT_READINGS` ＋ D1 `tts_readings`）に同じ読みがある語は通す
+
     落ちたものを `--reject-invalid` で却下する（元に戻すときは `--approve`）。
+    参照辞書が無い環境では 1 だけを行う（`--no-reference` でも同じ）。
     """
     issues = fetch_issues(api, status=status, slot=slot, limit=limit)
     if not issues:
         print(f"[INFO] 点検する指摘はありません（status={status}）")
         return 0
 
+    reference = make_reference() if use_reference else None
+    if reference is None:
+        print(
+            "[WARN] 参照辞書（SudachiPy / IPADic）が無いため、`expected` の裏取りは"
+            "しません（pip install sudachipy sudachidict_core）"
+        )
+    pinned: dict[str, str] = {}
+    if reference is not None:
+        try:
+            pinned = {**DEFAULT_READINGS, **read_d1_readings(api)}
+        except GenerateError as err:
+            print(f"[WARN] 現在の辞書（D1 tts_readings）を読めません: {err.code}")
+            pinned = dict(DEFAULT_READINGS)
+
     rejected: list[dict] = []
     for start in range(0, len(issues), REVIEW_BATCH):
         chunk = issues[start : start + REVIEW_BATCH]
-        data = api.post(
+        data = api_post(
+            api,
             "reading-issues",
             {"op": "report", "dryRun": True, "issues": build_lint_payload(chunk)},
         )
@@ -344,6 +541,48 @@ def lint_existing(
             index = item.get("index")
             rejected.append(
                 {**item, "index": index + start if isinstance(index, int) else None}
+            )
+
+    # 参照辞書による裏取り（サーバーでは判定できない「語全体の読みか」）
+    if reference is not None:
+        already = {item.get("index") for item in rejected if isinstance(item.get("index"), int)}
+        unverified = 0
+        consistent = 0
+        for index, issue in enumerate(issues):
+            if index in already:
+                continue
+            ok, reason, reference_reading = verify_issue_reading(
+                issue, "", reference, pinned
+            )
+            if ok:
+                expected = normalize_reading(str(issue.get("expected") or ""))
+                if reference_reading and expected == normalize_reading(reference_reading):
+                    consistent += 1
+                continue
+            if reason == REASON_WORD_UNVERIFIED:
+                unverified += 1
+                print(
+                    f"[WARN] id={issue.get('id')} word={issue.get('word')} reason={reason}"
+                    "（参照辞書で語全体の読みを組み立てられません）"
+                )
+                continue
+            detail = f"expected={issue.get('expected')} / 参照={reference_reading}"
+            if reason == REASON_EXPECTED_PARTIAL:
+                detail += "（語全体の読みの一部分。辞書に入れると語の残りを消します）"
+            elif reason == REASON_EXPECTED_KANA:
+                detail += "（語の仮名が残っていません＝別の語の読み）"
+            else:
+                detail += "（参照辞書と別の読み。耳で確認したら --approve → --apply --allow-word）"
+            rejected.append({"index": index, "reason": reason, "detail": detail})
+        if unverified:
+            print(
+                f"[INFO] 裏取りできない語: {unverified} 件"
+                "（却下しません。人が確認してください）"
+            )
+        if consistent:
+            print(
+                f"[INFO] 参照辞書と一致（辞書の変更なし）: {consistent} 件"
+                "（ASR 側の誤認識なら `--reject` で却下）"
             )
 
     ids: list[int] = []
@@ -398,13 +637,22 @@ def apply_approved(
     no_code: bool = False,
     no_d1: bool = False,
     limit: int = MAX_ISSUES,
+    use_reference: bool = True,
+    allow_unverified: bool = False,
+    force: bool = False,
+    allow_words: list[str] | None = None,
 ) -> int:
     """承認済みの指摘を辞書へ反映する。
 
     1. 台本を作り直した枠（`scriptHash` 不一致）は `stale` にして除外
-    2. 語 → 読みに畳む（割れている語は当てない）
-    3. `DEFAULT_READINGS` へ追記 → `check_scenario_quality.py` → D1 `tts_readings`
-    4. 成功したら指摘を `applied` にする（回帰が落ちたら辞書を元へ戻す）
+    2. `expected` が語全体の読みかを参照辞書（SudachiPy / IPADic）で裏取りし、
+       合わない指摘があれば**何も書かずに中止**（`--force` で検証できた語だけ適用）
+    3. 語 → 読みに畳む（割れている語は当てない）
+    4. `DEFAULT_READINGS` へ追記 → `check_scenario_quality.py` → D1 `tts_readings`
+    5. 成功したら指摘を `applied` にする（回帰が落ちたら辞書を元へ戻す）
+
+    参照辞書が無い環境では `--allow-unverified` を付けたときだけ続行する
+    （「気まぐれ → フルマイ」のような誤登録を既定で防ぐため）。
     """
     issues = fetch_issues(api, status="approved", limit=limit)
     if not issues:
@@ -430,6 +678,72 @@ def apply_approved(
         print(f"[WARN] 台本を作り直した枠の指摘 {len(stale_ids)} 件は当てません（stale）")
         if not dry_run:
             review_issues(api, stale_ids, "stale", "台本を作り直したため（scriptHash 不一致）")
+
+    # 辞書を汚さないための裏取り（expected が語全体の読みか）
+    reference = make_reference() if use_reference else None
+    if reference is None:
+        if not allow_unverified:
+            print(
+                "[ERROR] 参照辞書（SudachiPy / IPADic）が無いため `expected` を"
+                "裏取りできません。`pip install sudachipy sudachidict_core` を入れるか、"
+                "検証なしで続行する `--allow-unverified` を付けてください",
+                file=sys.stderr,
+            )
+            return 1
+        print("[WARN] 参照辞書が無いため、`expected` の裏取りなしで続行します（--allow-unverified）")
+    else:
+        try:
+            pinned = {**DEFAULT_READINGS, **read_d1_readings(api)}
+        except GenerateError as err:
+            print(f"[WARN] 現在の辞書（D1 tts_readings）を読めません: {err.code}")
+            pinned = dict(DEFAULT_READINGS)
+        failures: list[tuple[dict, str, str]] = []
+        for item in live:
+            ok, reason, reference_reading = verify_issue_reading(
+                item, "", reference, pinned
+            )
+            if not ok:
+                failures.append((item, reason, reference_reading))
+        allowed = {str(word).strip() for word in (allow_words or []) if str(word).strip()}
+        blocking: list[tuple[dict, str, str]] = []
+        for failure in failures:
+            item, reason, reference_reading = failure
+            word = str(item.get("word") or "").strip()
+            # 部分読みは語の残りを消すので上書きできない。それ以外は --allow-word で
+            # 「耳で確認した」語だけ明示的に通せる（大掃除→オオソオジ のような意図的な
+            # 読みの上書きは参照辞書と一致しないため）。
+            if word in allowed and reason != REASON_EXPECTED_PARTIAL:
+                extra = f" 参照={reference_reading}" if reference_reading else ""
+                print(f"[WARN] --allow-word で許可: word={word}{extra}")
+                continue
+            blocking.append(failure)
+
+        if blocking:
+            bad_words = {str(item.get("word") or "").strip() for item, _, _ in blocking}
+            for item, reason, reference_reading in blocking:
+                extra = f" / 参照={reference_reading}" if reference_reading else ""
+                print(
+                    f"[ERROR] id={item.get('id')} word={item.get('word')}"
+                    f" expected={item.get('expected')} reason={reason}{extra}",
+                    file=sys.stderr,
+                )
+            if not force:
+                print(
+                    "[ERROR] `expected` が語全体の読みと一致しない指摘があります。"
+                    "`readings:fix -- --reject <id>` で却下するか expected を直してください"
+                    "（`--force` で検証できた語だけ適用）",
+                    file=sys.stderr,
+                )
+                return 1
+            live = [
+                item
+                for item in live
+                if str(item.get("word") or "").strip() not in bad_words
+            ]
+            print(
+                f"[WARN] --force: 検証できた語だけを適用します"
+                f"（除外 {len(blocking)} 件・{len(bad_words)} 語）"
+            )
 
     decisions, conflicts = group_readings(live)
     for word, readings in sorted(conflicts.items()):
@@ -550,6 +864,27 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--no-code", action="store_true", help="DEFAULT_READINGS を触らない")
     parser.add_argument("--no-d1", action="store_true", help="D1 tts_readings を触らない")
+    parser.add_argument(
+        "--no-reference",
+        action="store_true",
+        help="参照辞書（SudachiPy / IPADic）による expected の裏取りをしない",
+    )
+    parser.add_argument(
+        "--allow-unverified",
+        action="store_true",
+        help="--apply: 参照辞書が無い環境でも expected の裏取りなしで続行する",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="--apply: 裏取りできない指摘を除外し、検証できた語だけ適用する",
+    )
+    parser.add_argument(
+        "--allow-word",
+        action="append",
+        metavar="WORD",
+        help="--apply: 参照辞書と読みが違っても適用する語（耳で確認した語だけ・部分読みは不可）",
+    )
     parser.add_argument("--site-base-url", help="SITE_BASE_URL の上書き")
     return parser.parse_args(argv)
 
@@ -591,6 +926,7 @@ def main(argv: list[str] | None = None) -> int:
                 slot=args.slot,
                 limit=max(1, int(args.limit or MAX_ISSUES)),
                 reject_invalid=args.reject_invalid,
+                use_reference=not args.no_reference,
             )
         if args.approve:
             review_issues(api, args.approve, "approved", args.note)
@@ -602,7 +938,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[INFO] 却下しました: {', '.join(str(item) for item in args.reject)}")
             return 0
         return apply_approved(
-            api, dry_run=args.dry_run, no_code=args.no_code, no_d1=args.no_d1
+            api,
+            dry_run=args.dry_run,
+            no_code=args.no_code,
+            no_d1=args.no_d1,
+            use_reference=not args.no_reference,
+            allow_unverified=args.allow_unverified,
+            force=args.force,
+            allow_words=args.allow_word,
         )
     except GenerateError as err:
         print(f"[ERROR] {err.code} {err.detail}", file=sys.stderr)
@@ -730,6 +1073,116 @@ def self_test() -> int:
         "却下の note に理由と件数",
         rejection_note({"word_not_in_line": 4, "word_too_short": 1}),
         "機械検証で却下（word_not_in_line=4 word_too_short=1）",
+    )
+
+    # 参照辞書による expected の裏取り（SudachiPy なしで動く純粋関数）
+    class FakeReference:
+        """`word_reading` の検証用（表 → 分割を返すだけ）。"""
+
+        def __init__(self, table: dict[str, list[tuple[str, str]]]) -> None:
+            self.table = table
+
+        def analyze(self, text: str) -> list[TokenReading]:
+            parts = self.table.get(text)
+            if parts is None:
+                return []
+            tokens: list[TokenReading] = []
+            offset = 0
+            for surface, reading in parts:
+                tokens.append(
+                    TokenReading(surface, reading, offset, offset + len(surface))
+                )
+                offset += len(surface)
+            return tokens
+
+    fake = FakeReference(
+        {
+            "気まぐれ": [("気まぐれ", "キマグレ")],
+            "お腹が空く": [("お腹", "オナカ"), ("が", "ガ"), ("空く", "スク")],
+            "嬉しい": [("嬉しい", "ウレシイ")],
+            "焙煎": [("焙煎", "バイセン")],
+            "大掃除": [("大掃除", "ダイソオジ")],
+            "今日は行ってきます。": [
+                ("今日", "キョオ"),
+                ("は", "ハ"),
+                ("行っ", "イッ"),
+                ("て", "テ"),
+                ("き", "キ"),
+                ("ます", "マス"),
+                ("。", ""),
+            ],
+        }
+    )
+    check("word_reading 語全体", word_reading("気まぐれ", fake), "キマグレ")
+    check("word_reading 複合語は連結", word_reading("お腹が空く", fake), "オナカガスク")
+    check(
+        "word_reading 行の文脈を優先",
+        word_reading("行っ", fake, "今日は行ってきます。"),
+        "イッ",
+    )
+    check(
+        "verify 正しい読み",
+        verify_issue_reading(
+            {"kind": "misread", "word": "気まぐれ", "expected": "キマグレ"}, "", fake
+        ),
+        (True, "", "キマグレ"),
+    )
+    check(
+        "verify 別語の読み（気まぐれ→フルマイ）",
+        verify_issue_reading(
+            {"kind": "misread", "word": "気まぐれ", "expected": "フルマイ"}, "", fake
+        ),
+        (False, REASON_EXPECTED_KANA, "キマグレ"),
+    )
+    check(
+        "verify 部分読み（嬉しい→ウレシ）",
+        verify_issue_reading(
+            {"kind": "misread", "word": "嬉しい", "expected": "ウレシ"}, "", fake
+        ),
+        (False, REASON_EXPECTED_PARTIAL, "ウレシイ"),
+    )
+    check(
+        "verify 部分読み（お腹が空く→オナカ）",
+        verify_issue_reading(
+            {"kind": "misread", "word": "お腹が空く", "expected": "オナカ"}, "", fake
+        ),
+        (False, REASON_EXPECTED_PARTIAL, "オナカガスク"),
+    )
+    check(
+        "verify 意図的な上書きは機械では通さない（大掃除→オオソオジ）",
+        verify_issue_reading(
+            {"kind": "misread", "word": "大掃除", "expected": "オオソオジ"}, "", fake
+        ),
+        (False, REASON_EXPECTED_NOT_READING, "ダイソオジ"),
+    )
+    check(
+        "verify 既に辞書にある読みは通す（大掃除→オオソオジ）",
+        verify_issue_reading(
+            {"kind": "misread", "word": "大掃除", "expected": "オオソオジ"},
+            "",
+            fake,
+            {"大掃除": "オオソオジ"},
+        ),
+        (True, "", "オオソオジ"),
+    )
+    check(
+        "verify 複合語の全体読みは通す",
+        verify_issue_reading(
+            {"kind": "misread", "word": "お腹が空く", "expected": "オナカガスク"}, "", fake
+        ),
+        (True, "", "オナカガスク"),
+    )
+    check(
+        "verify misread 以外は判定しない",
+        verify_issue_reading({"kind": "skip", "word": "焙煎", "expected": ""}, "", fake),
+        (True, "", ""),
+    )
+    check(
+        "verify 組み立てられない語は unverified",
+        verify_issue_reading(
+            {"kind": "misread", "word": "焙煎", "expected": "バイセン"}, "", FakeReference({})
+        ),
+        (False, REASON_WORD_UNVERIFIED, ""),
     )
 
     if failed:

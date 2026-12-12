@@ -268,11 +268,17 @@ def dictionary_usage(texts: list[str], readings: dict[str, str]) -> dict:
 
 @dataclass(frozen=True)
 class TokenReading:
-    """SudachiPy が返した 1 語の読み。"""
+    """参照辞書（SudachiPy / IPADic）が返した 1 語の読み。
+
+    `reading` はカタカナへ寄せた読み（記号・カナ以外は空）。`pos` / `pos_detail`
+    は候補出し（`tokens()`）の品詞フィルタ用で、`analyze()` は素の分割を返す。
+    """
     surface: str
     reading: str
     start: int
     end: int
+    pos: str = ""
+    pos_detail: str = ""
 
 
 class SudachiReference:
@@ -290,10 +296,35 @@ class SudachiReference:
         self._tokenizer = engine.tokenizer() if hasattr(engine, "tokenizer") else engine.create()
         self._split_mode = tokenizer.Tokenizer.SplitMode.C
 
-    def tokens(self, text: str) -> list[TokenReading]:
+    def analyze(self, text: str) -> list[TokenReading]:
+        """**フィルタなし**で分割する（語全体の読みを組み立てる裏取り用）。
+
+        候補出しの `tokens()` と違い、カナ・1 文字語・助詞もそのまま返す。
+        「お腹が空く」の読みを「オナカガスク」と組み立て、`expected` が
+        部分読み（オナカ）でないことを検証できるようにするため。
+        """
         tokens: list[TokenReading] = []
         for morpheme in self._tokenizer.tokenize(text, self._split_mode):
-            surface = morpheme.surface()
+            reading = normalize_reading(morpheme.reading_form())
+            if not reading or not _KATAKANA_RE.match(reading):
+                reading = ""  # 記号・英数字は読みなし（語全体の組み立てで弾く）
+            pos = morpheme.part_of_speech() or ()
+            tokens.append(
+                TokenReading(
+                    surface=morpheme.surface(),
+                    reading=reading,
+                    start=morpheme.begin(),
+                    end=morpheme.end(),
+                    pos=str(pos[0]) if len(pos) > 0 else "",
+                    pos_detail=str(pos[1]) if len(pos) > 1 else "",
+                )
+            )
+        return tokens
+
+    def tokens(self, text: str) -> list[TokenReading]:
+        tokens: list[TokenReading] = []
+        for token in self.analyze(text):
+            surface = token.surface
             if not _KANJI_RE.search(surface):
                 continue  # 漢字を含まない語は対象外（カタカナ・英数字の揺れを避ける）
             if surface in SKIP_UNKNOWN_WORDS:
@@ -302,24 +333,13 @@ class SudachiReference:
             # 当てにならないため候補から外す。辞書に登録した語は別枠で監査する。
             if len(_KANJI_RE.findall(surface)) < 2 and len(surface) < 3:
                 continue
-            pos = morpheme.part_of_speech()
-            if not pos or pos[0] not in _CONTENT_POS:
+            if token.pos not in _CONTENT_POS:
                 continue
-            if len(pos) > 1 and pos[1] in _SKIP_POS_DETAIL:
+            if token.pos_detail in _SKIP_POS_DETAIL:
                 continue
-            reading = normalize_reading(morpheme.reading_form())
-            if not reading or not _KATAKANA_RE.match(reading):
-                continue
-            if len(reading) < 2:
+            if not token.reading or len(token.reading) < 2:
                 continue  # 1 文字の読みは誤爆しやすい
-            tokens.append(
-                TokenReading(
-                    surface=surface,
-                    reading=reading,
-                    start=morpheme.begin(),
-                    end=morpheme.end(),
-                )
-            )
+            tokens.append(token)
         return tokens
 
 
@@ -438,7 +458,8 @@ class IpadicReference:
         # IPADic の未知語など短い並び（読みが無い）は空にして候補から外す。
         return pos1, pos2, "", ""
 
-    def tokens(self, text: str) -> list[TokenReading]:
+    def analyze(self, text: str) -> list[TokenReading]:
+        """**フィルタなし**で分割する（語全体の読みを組み立てる裏取り用）。"""
         tokens: list[TokenReading] = []
         encoded = text.encode("utf-8")
         byte_pos = 0  # GenericTagger は位置ではなくバイト長しか返さない
@@ -456,6 +477,26 @@ class IpadicReference:
             byte_pos += node_length
             if not surface or begin < 0 or end <= begin:
                 continue
+            pos, pos_detail, kana, pron = self._fields(getattr(word, "feature", None))
+            reading = normalize_reading(kana or pron)
+            if not reading or not _KATAKANA_RE.match(reading):
+                reading = ""  # 記号・英数字は読みなし（語全体の組み立てで弾く）
+            tokens.append(
+                TokenReading(
+                    surface=surface,
+                    reading=reading,
+                    start=begin,
+                    end=end,
+                    pos=pos,
+                    pos_detail=pos_detail,
+                )
+            )
+        return tokens
+
+    def tokens(self, text: str) -> list[TokenReading]:
+        tokens: list[TokenReading] = []
+        for token in self.analyze(text):
+            surface = token.surface
             if not _KANJI_RE.search(surface):
                 continue  # 漢字を含まない語は対象外（カタカナ・英数字の揺れを避ける）
             if surface in SKIP_UNKNOWN_WORDS:
@@ -463,19 +504,13 @@ class IpadicReference:
             # 1 文字漢字（色・方・端など）は文脈で読みが変わるので候補から外す。
             if len(_KANJI_RE.findall(surface)) < 2 and len(surface) < 3:
                 continue
-            pos, pos_detail, kana, pron = self._fields(getattr(word, "feature", None))
-            if pos and pos not in _CONTENT_POS:
+            if token.pos and token.pos not in _CONTENT_POS:
                 continue
-            if pos_detail in _SKIP_POS_DETAIL:
+            if token.pos_detail in _SKIP_POS_DETAIL:
                 continue
-            reading = normalize_reading(kana or pron)
-            if not reading or not _KATAKANA_RE.match(reading):
+            if not token.reading or len(token.reading) < 2:
                 continue
-            if len(reading) < 2:
-                continue
-            tokens.append(
-                TokenReading(surface=surface, reading=reading, start=begin, end=end)
-            )
+            tokens.append(token)
         return tokens
 
 
@@ -502,6 +537,23 @@ class CompositeReference:
             for token in tokens:
                 if any(token.start < end and start < token.end for start, end in taken):
                     continue  # 先の参照が同じ範囲を持っている
+                taken.append((token.start, token.end))
+                merged.append(token)
+        merged.sort(key=lambda item: item.start)
+        return merged
+
+    def analyze(self, text: str) -> list[TokenReading]:
+        """**フィルタなし**の分割を、同じ位置は先の参照（SudachiPy）優先でまとめる。"""
+        merged: list[TokenReading] = []
+        taken: list[tuple[int, int]] = []
+        for reference in self.references:
+            try:
+                tokens = reference.analyze(text)  # type: ignore[attr-defined]
+            except Exception:  # 参照の失敗で検証全体を止めない
+                continue
+            for token in tokens:
+                if any(token.start < end and start < token.end for start, end in taken):
+                    continue
                 taken.append((token.start, token.end))
                 merged.append(token)
         merged.sort(key=lambda item: item.start)
