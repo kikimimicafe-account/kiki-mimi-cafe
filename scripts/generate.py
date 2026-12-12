@@ -97,10 +97,8 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     FAREWELL_LOOP_MAX_SAME,
     FAREWELL_LOOP_WINDOW_SEC,
     FAREWELL_TERMS,
-    MAX_CONSECUTIVE_PAUSES,
     MEAL_MIN_GAP_SEC,
     OUTSIDE_SCENE_TERMS,
-    PAUSE_LINES_PER_HOUR_MAX,
     REPEATED_TOPIC_TERMS,
     SCENE_NOTE_SIMILARITY_MAX,
     SEASON_PHRASE,
@@ -1666,6 +1664,9 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
         f"（1 分あたり {mid * 60 / span:.1f} 行・{span / max(mid, 1):.1f} 秒に 1 行）。",
         f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字（平均 {LINE_CHARS_TYPICAL} 文字・発話 2〜5 秒）。"
         "長い独白や説明台詞を作らず、短い掛け合いで進める。",
+        "- 1 語だけの相槌（「はい。」「うん。」「そう。」）は 1 往復に 1 行まで。"
+        f"短い行を続けず、相手の言葉を受けて {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字で返す"
+        "（別れの挨拶も 1 人 1 行だけ）。",
         "行数が足りないときは、8 秒以上あいた箇所へ短い相槌・問いかけ・つぶやきを 1〜2 行ずつ足す"
         "（行を長くして埋めない・同じ台詞の言い直しは禁止）。",
         f"- 行の間隔（1 行の頭から次の行の頭まで）は {PROMPT_INTERVAL_MIN_SEC:.0f}〜"
@@ -5051,40 +5052,26 @@ def coverage_hint(audit: dict, min_lines: int, duration: float) -> str:
 
 
 def clean_dialogue_lines(lines: list[dict], duration: float) -> list[dict]:
-    """括弧書きの演出・読み・笑いを落とし、「……」の連続を 3 行までに削る。
+    """括弧書きの演出・読み・笑いを落とし、「……」だけの行も落とす。
 
     LLM は `（ドアが開く）` のような演出や `積読（つんどく）` の読みを
     セリフ欄へ書き、TTS がそのまま読むことがある。字幕にも出したくないため、
     正規化の時点で両方から落とす（`synth_line` でも二重に落とす）。
-    「……」だけの行は話題の切り替えで 2〜3 行続けて使うので 1 行にはまとめない
-    （`MAX_CONSECUTIVE_PAUSES` 行を超えた分だけ落とす）。
+    **「……」だけの行は 2026-12-12 の v5 で廃止**した（間は `t` の間隔と効果音で
+    作る）。プロンプトで禁じても数行は混ざるので（実測 255 行中 2 行）、機械側で
+    落とす。行を消した分の間は `lay_out_timeline()` が配り直す。
     """
     cleaned: list[dict] = []
     for line in sorted(lines, key=lambda item: to_float(item.get("t"), 0.0)):
         text = strip_scene_annotations(line.get("text"))
         if not text:
             continue
+        if is_pause_text(text):
+            continue
         item = dict(line)
         item["text"] = text
         cleaned.append(item)
-
-    # 連続する「……」を 1 行へ。総数も 1 時間あたりの上限までに薄める。
-    max_pauses = max(3, int(round(PAUSE_LINES_PER_HOUR_MAX * max(1.0, duration) / 3600.0)))
-    out: list[dict] = []
-    pauses = 0
-    run = 0
-    for line in cleaned:
-        if is_pause_text(line.get("text")):
-            run += 1
-            if run > MAX_CONSECUTIVE_PAUSES:
-                continue
-            pauses += 1
-            if pauses > max_pauses:
-                continue
-        else:
-            run = 0
-        out.append(line)
-    return out
+    return cleaned
 
 
 def repair_sfx_fit(

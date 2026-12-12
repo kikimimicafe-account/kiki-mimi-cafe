@@ -643,20 +643,18 @@ def main() -> int:
     check("括弧書きの読みを落とす", cleaned[0]["text"], "積読ってやつですね。")
     # 「……」の連続は話題の切り替えで 2〜3 行使うため、1 行にまとめず 3 行まで残す
     # （`MAX_CONSECUTIVE_PAUSES`）。4 行以上は落とす。
-    check("括弧だけの行は落とす", len(cleaned), 3)
+    check("括弧だけの行は落とす", len(cleaned), 1)
+    # 「……」だけの行は v5（2026-12-12）で廃止。間は `t` の間隔と効果音で作るので、
+    # モデルが混ぜてきても機械側で落とす（`clean_dialogue_lines()`）。
+    check("「……」だけの行は落とす", [item["text"] for item in cleaned[1:]], [])
     check(
-        "「……」の連続は 3 行まで残す",
-        [item["text"] for item in cleaned[1:]],
-        ["……", "……"],
-    )
-    check(
-        "「……」が 4 行以上続いたら 3 行に削る",
+        "「……」だけの行が続いても残さない",
         len(
             clean_dialogue_lines(
                 [{"t": float(index * 5), "text": "……"} for index in range(6)], 3600.0
             )
         ),
-        3,
+        0,
     )
 
     # 17. 動作に合わない効果音を直す（差し替え／無音）
