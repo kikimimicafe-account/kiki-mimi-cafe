@@ -12,6 +12,7 @@ import sys
 from scenario_quality import (
     AMBIENCE_SFX,
     DEFAULT_READINGS,
+    LAST_LINE_MAX_RATIO,
     LINE_GAP_WARN_SEC,
     MEAL_MIN_GAP_SEC,
     apply_readings,
@@ -22,19 +23,27 @@ from scenario_quality import (
     cycle_findings,
     door_pair_findings,
     ensure_switch_pauses,
+    exit_door_findings,
     exit_linger_findings,
     exit_resume_findings,
+    exit_tail_trailing_findings,
+    farewell_cluster_findings,
     farewell_greeting_findings,
     farewell_loop_findings,
     farewell_resume_findings,
+    farewell_tail_term,
+    farewell_term,
+    group_blocks,
     group_segment_findings,
     group_swap_findings,
     is_pause_text,
     katakana_only_readings,
+    last_line_ratio_findings,
     long_gap_findings,
     meal_pacing_findings,
     merge_readings,
     monologue_findings,
+    motif_repeat_findings,
     most_similar_scene_note,
     narration_findings,
     natural_sfx_label,
@@ -865,9 +874,17 @@ check(
 )
 
 # 8e-2. 席の組の入れ替わり（唐突な交代）
+# 組は `group_blocks()` が「喋っている顔ぶれ」で切るため、塊は 4 行以上にする
+# （つなぎの一言だけの区間は組とみなさない）。
 swap_lines = [
-    {"t": 0.0, "present": ["a", "b"], "text": "今日は寒いね。"},
-    {"t": 300.0, "present": ["c", "d"], "text": "こんばんは。"},
+    {"t": 0.0, "present": ["a", "b"], "speaker_id": "a", "text": "今日は寒いね。"},
+    {"t": 20.0, "present": ["a", "b"], "speaker_id": "b", "text": "手が冷たいね。"},
+    {"t": 40.0, "present": ["a", "b"], "speaker_id": "a", "text": "コートを出そう。"},
+    {"t": 60.0, "present": ["a", "b"], "speaker_id": "b", "text": "そろそろ出そう。"},
+    {"t": 300.0, "present": ["c", "d"], "speaker_id": "c", "text": "こんばんは。"},
+    {"t": 320.0, "present": ["c", "d"], "speaker_id": "d", "text": "空いてますね。"},
+    {"t": 340.0, "present": ["c", "d"], "speaker_id": "c", "text": "窓際にしよう。"},
+    {"t": 360.0, "present": ["c", "d"], "speaker_id": "d", "text": "静かでいいね。"},
 ]
 swap_found = group_swap_findings(swap_lines, [])
 check(
@@ -888,21 +905,103 @@ check(
     1,
 )
 # 1 人が加わるだけなら椅子の音でよい
+join_lines = [
+    {"t": 0.0, "present": ["a"], "speaker_id": "a", "text": "こんばんは。"},
+    {"t": 20.0, "present": ["a"], "speaker_id": "a", "text": "窓際にしよう。"},
+    {"t": 40.0, "present": ["a"], "speaker_id": "a", "text": "静かでいい。"},
+    {"t": 60.0, "present": ["a"], "speaker_id": "a", "text": "本を読もう。"},
+    {"t": 120.0, "present": ["a", "b"], "speaker_id": "b", "text": "待った？"},
+    {"t": 140.0, "present": ["a", "b"], "speaker_id": "a", "text": "ちょうど今来た。"},
+    {"t": 160.0, "present": ["a", "b"], "speaker_id": "b", "text": "よかった。"},
+    {"t": 180.0, "present": ["a", "b"], "speaker_id": "a", "text": "座って。"},
+]
 check(
     "group_swap 途中参加は椅子で OK",
-    group_swap_findings(
-        [
-            {"t": 0.0, "present": ["a"], "text": "こんばんは。"},
-            {"t": 120.0, "present": ["a", "b"], "text": "待った？"},
-        ],
-        [{"t": 119.0, "sound": "chair_pull"}],
-    ),
+    group_swap_findings(join_lines, [{"t": 119.0, "sound": "chair_pull"}]),
     [],
 )
-# present が付かない旧台本は判定しない（誤検知を出さない）
+# `present` が無い台本（テキストから戻した台本）でも、喋るペアが変われば拾う。
+# 実測 2026-12-12 のデバッグ 2 本（021806 の 236.8 秒・022101 の 438.3 秒）は
+# この経路で `present` が落ちており、入れ替わりが見えていなかった。
+pair_lines = [
+    {"t": 0.0, "speaker_id": "a", "text": "今日は寒いね。"},
+    {"t": 20.0, "speaker_id": "b", "text": "手が冷たいね。"},
+    {"t": 40.0, "speaker_id": "a", "text": "コートを出そう。"},
+    {"t": 60.0, "speaker_id": "b", "text": "そろそろ出そう。"},
+    {"t": 300.0, "speaker_id": "c", "text": "こんばんは。"},
+    {"t": 320.0, "speaker_id": "d", "text": "空いてますね。"},
+    {"t": 340.0, "speaker_id": "c", "text": "窓際にしよう。"},
+    {"t": 360.0, "speaker_id": "d", "text": "静かでいいね。"},
+]
 check(
-    "group_swap 人数情報が無ければ判定しない",
+    "group_swap present が無くてもペアの変化で拾う",
+    [(item["t"], item["swap"]) for item in group_swap_findings(pair_lines, [])],
+    [(300.0, True)],
+)
+check(
+    "group_swap present が無くても合図の音があれば OK",
+    group_swap_findings(pair_lines, [{"t": 298.0, "sound": "door_bell"}]),
+    [],
+)
+# 1 行だけの台本は組を推定しない（誤検知を出さない）
+check(
+    "group_swap 1 行だけなら判定しない",
     group_swap_findings([{"t": 0.0, "text": "こんばんは。"}], []),
+    [],
+)
+# 8e-3. 組の区切り（`group_blocks`）
+check(
+    "group_blocks 顔ぶれが変わるところで切る",
+    [
+        (round(float(block["start"])), sorted(block["members"]))
+        for block in group_blocks(swap_lines)
+    ],
+    [(0, ["a", "b"]), (300, ["c", "d"])],
+)
+check(
+    "group_blocks 4 行未満の塊は組にしない",
+    group_blocks(swap_lines, min_rows=5),
+    [],
+)
+check(
+    "group_blocks 1 組だけなら 1 つ",
+    len(group_blocks(swap_lines[:4])),
+    1,
+)
+
+# 8e-4. 同じモチーフを別の組でもう一度やっていないか
+motif_lines = [
+    {"t": 0.0, "present": ["a", "b"], "speaker_id": "a", "text": "引き出しの整理をしたよ。"},
+    {"t": 20.0, "present": ["a", "b"], "speaker_id": "b", "text": "片付けると気持ちいいね。"},
+    {"t": 40.0, "present": ["a", "b"], "speaker_id": "a", "text": "小物も一軍だけ残した。"},
+    {"t": 60.0, "present": ["a", "b"], "speaker_id": "b", "text": "それは進んだね。"},
+    {"t": 600.0, "present": ["c", "d"], "speaker_id": "c", "text": "今日は片付けの話をしたよ。"},
+    {"t": 620.0, "present": ["c", "d"], "speaker_id": "d", "text": "整理は大事だよね。"},
+    {"t": 640.0, "present": ["c", "d"], "speaker_id": "c", "text": "引き出しも見直した。"},
+    {"t": 660.0, "present": ["c", "d"], "speaker_id": "d", "text": "うちもやろうかな。"},
+]
+check(
+    "motif 別の組で同じ話をやり直したら返す",
+    [(item["motif"], item["blocks"]) for item in motif_repeat_findings(motif_lines)],
+    [("片付け・整理", 2)],
+)
+# 1 つの組の中で繰り返すだけなら `topic_*` の担当（ここでは見ない）
+check(
+    "motif 同じ組の中の繰り返しは見ない",
+    motif_repeat_findings(motif_lines[:4]),
+    [],
+)
+check(
+    "motif 話題が違えば返さない",
+    motif_repeat_findings(
+        motif_lines[:4]
+        + [
+            {"t": 600.0, "present": ["c", "d"], "speaker_id": "c", "text": "看板の字体が変わったね。"},
+            {"t": 620.0, "present": ["c", "d"], "speaker_id": "d", "text": "フォントが丸くなった。"},
+            {"t": 640.0, "present": ["c", "d"], "speaker_id": "c", "text": "店構えも明るい。"},
+            {"t": 660.0, "present": ["c", "d"], "speaker_id": "d", "text": "入りやすそう。"},
+        ]
+    ),
     [],
 )
 
@@ -1917,6 +2016,210 @@ check(
     "premises 台詞は見ない（話題としての言及は許容）",
     premises_findings("店内の席で、本の話をしている二人。"),
     [],
+)
+
+# 12. 別れの挨拶の語彙（2026-12-11: 「さようなら」「お気をつけて」が語彙に無く、
+#     締めの挨拶が素通りしていた）
+check("farewell_term さようなら", farewell_term("さようなら、また来ますね。"), "さようなら")
+check("farewell_term 最長一致", farewell_term("おやすみなさい。"), "おやすみなさい")
+check("farewell_term では、また", farewell_term("では、また来週。"), "では、また")
+check("farewell_term 相槌は違う", farewell_term("うん、そうだね。"), "")
+check("farewell_term 記号だけの行", farewell_term("……。"), "")
+
+# 12b. 締めの窓でだけ別れの挨拶とみなす語（2026-12-11: 「ありがとうございました」
+#      「また明日」が語彙に無く、締めの挨拶が素通りしていた。枠の途中でつなぎに
+#      出る「それでは」は、締めの検査だけで数える）
+check(
+    "farewell_tail_term ありがとうございました",
+    farewell_tail_term("今日はありがとうございました。"),
+    "ありがとうございました",
+)
+check("farewell_tail_term また明日", farewell_tail_term("また明日、ここで。"), "また明日")
+check(
+    "farewell_tail_term お先に失礼を優先",
+    farewell_tail_term("お先に失礼します。"),
+    "お先に失礼",
+)
+check(
+    "farewell_tail_term それではは締めだけ",
+    [farewell_term("それでは、次の話題に。"), farewell_tail_term("それでは、次の話題に。")],
+    ["", "それでは"],
+)
+check("farewell_tail_term 相槌は違う", farewell_tail_term("うん、そうだね。"), "")
+
+# 13. 締めが「別れの挨拶の寄せ集め」になっていないか（同じ一文のループではない型）
+cluster_lines = [
+    {"t": 1600.0, "text": "今日は楽しかったね。"},
+    {"t": 1700.0, "text": "ごちそうさま。"},
+    {"t": 1710.0, "text": "ありがとう。"},
+    {"t": 1720.0, "text": "また来ます。"},
+    {"t": 1730.0, "text": "お気をつけて。"},
+    {"t": 1740.0, "text": "さようなら。"},
+    {"t": 1750.0, "text": "良いお年を。"},
+    {"t": 1760.0, "text": "失礼します。"},
+    {"t": 1770.0, "text": "お先に失礼します。"},
+    {"t": 1780.0, "text": "またね。"},
+]
+check(
+    "farewell_cluster 寄せ集めを warn",
+    [(item["lines"], item["terms"], item["level"]) for item in farewell_cluster_findings(cluster_lines)],
+    [(8, 8, "warn")],
+)
+natural_close = [
+    {"t": 1700.0, "text": "ごちそうさま。"},
+    {"t": 1720.0, "text": "ありがとう。"},
+    {"t": 1740.0, "text": "また来ます。"},
+    {"t": 1760.0, "text": "お気をつけて。"},
+    {"t": 1780.0, "text": "さようなら。"},
+]
+check(
+    "farewell_cluster 2 人の自然な締めは返さない",
+    farewell_cluster_findings(natural_close),
+    [],
+)
+check(
+    "farewell_cluster やや長い締めは notice",
+    [
+        item["level"]
+        for item in farewell_cluster_findings(
+            natural_close
+            + [{"t": 1790.0, "text": "失礼します。"}, {"t": 1795.0, "text": "では、また。"}]
+        )
+    ],
+    ["notice"],
+)
+
+# 14. 退店が「閉まる音」で終わっているか（入店のベルだけで終わらせない）
+exit_lines = [
+    {"t": 1700.0, "text": "今日は楽しかったね。"},
+    {"t": 1760.0, "text": "さようなら。"},
+]
+check(
+    "exit_door ベルのまま終わる",
+    [item["sound"] for item in exit_door_findings(exit_lines, [{"t": 1765.0, "sound": "door_bell"}], 1800.0)],
+    ["door_bell"],
+)
+check(
+    "exit_door 閉まる音があれば返さない",
+    exit_door_findings(
+        exit_lines,
+        [{"t": 1762.0, "sound": "door_open"}, {"t": 1765.0, "sound": "door_close"}],
+        1800.0,
+    ),
+    [],
+)
+check(
+    "exit_door 締めに別れの挨拶が無ければ見ない",
+    exit_door_findings(
+        [{"t": 1700.0, "text": "今日は楽しかったね。"}],
+        [{"t": 1765.0, "sound": "door_bell"}],
+        1800.0,
+    ),
+    [],
+)
+check("exit_door ドアの音が無ければ見ない", exit_door_findings(exit_lines, [], 1800.0), [])
+
+# 14b. 閉めたドアより後ろに残った台詞・効果音（2026-12-11: door_close 1743.8 秒の
+#      直後に台詞、そのあとに店内の環境音が残っていた）
+tail_lines = [
+    {"t": 1700.0, "text": "今日は楽しかったね。"},
+    {"t": 1741.0, "text": "また来ます。"},
+    {"t": 1744.1, "text": "ありがとうございました。"},
+]
+tail_se = [
+    {"t": 1741.5, "sound": "chair_pull"},
+    {"t": 1742.0, "sound": "footsteps"},
+    {"t": 1743.0, "sound": "door_open"},
+    {"t": 1743.8, "sound": "door_close"},
+    {"t": 1750.9, "sound": "cup_put"},
+]
+check(
+    "exit_tail 閉めたあとの台詞と効果音を返す",
+    exit_tail_trailing_findings(tail_lines, tail_se, 1800.0),
+    [{"door_t": 1743.8, "lines": 1, "se": 1, "first_t": 1744.1}],
+)
+check(
+    "exit_tail 閉めて終わっていれば返さない",
+    exit_tail_trailing_findings(tail_lines[:2], tail_se[:4], 1800.0),
+    [],
+)
+check(
+    "exit_tail ドアのあとに台詞だけでも返す",
+    [
+        {"lines": item["lines"], "se": item["se"], "first_t": item["first_t"]}
+        for item in exit_tail_trailing_findings(
+            tail_lines[:2],
+            [
+                {"t": 1739.0, "sound": "chair_pull"},
+                {"t": 1740.0, "sound": "door_open"},
+                {"t": 1740.5, "sound": "door_close"},
+            ],
+            1800.0,
+        )
+    ],
+    [{"lines": 1, "se": 0, "first_t": 1741.0}],
+)
+check("exit_tail ドアの音が無ければ見ない", exit_tail_trailing_findings(tail_lines, [], 1800.0), [])
+check(
+    "exit_tail 閉めたあとのベル（入れ替わり）は見ない",
+    exit_tail_trailing_findings(
+        tail_lines + [{"t": 1790.0, "text": "こんばんは。"}],
+        tail_se + [{"t": 1789.0, "sound": "door_bell"}],
+        1800.0,
+    ),
+    [],
+)
+check(
+    "exit_tail 閉まる音が無ければ見ない",
+    exit_tail_trailing_findings(
+        tail_lines,
+        [{"t": 1765.0, "sound": "door_bell"}],
+        1800.0,
+    ),
+    [],
+)
+
+# 15. 最後の台詞が枠の終わりに寄りすぎていないか（97% 以内）
+check(
+    "last_line 97% 超えは返す",
+    [item["max_ratio"] for item in last_line_ratio_findings([{"t": 1782.0, "text": "さようなら。"}], 1800.0)],
+    [LAST_LINE_MAX_RATIO],
+)
+check(
+    "last_line 97% 以内は返さない",
+    last_line_ratio_findings([{"t": 1740.0, "text": "さようなら。"}], 1800.0),
+    [],
+)
+check(
+    "last_line 短い枠は見ない",
+    last_line_ratio_findings([{"t": 290.0, "text": "さようなら。"}], 300.0),
+    [],
+)
+check(
+    "last_line 記号だけの行は数えない",
+    last_line_ratio_findings(
+        [{"t": 1700.0, "text": "さようなら。"}, {"t": 1799.0, "text": "……。"}],
+        1800.0,
+    ),
+    [],
+)
+# 1 時間枠は末尾の余韻を 54 秒で頭打ちにする（3% = 108 秒は締めが長すぎる）
+check(
+    "last_line 1 時間枠は 54 秒の余韻まで許す",
+    last_line_ratio_findings([{"t": 3540.0, "text": "さようなら。"}], 3600.0),
+    [],
+)
+check(
+    "last_line 1 時間枠でも寄りすぎは返す",
+    len(last_line_ratio_findings([{"t": 3560.0, "text": "さようなら。"}], 3600.0)),
+    1,
+)
+
+# 16. 語彙を足す前は「別の締めの言葉」を数えていなかった（回帰テスト）
+check(
+    "farewell_greeting 締めの寄せ集めを数える",
+    len(farewell_greeting_findings(cluster_lines, 1800.0)) > 0,
+    True,
 )
 
 if failed:

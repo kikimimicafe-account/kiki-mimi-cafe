@@ -403,8 +403,9 @@ export function buildDebugArgs(options = {}) {
     if (!promptPath) return { ok: false, error: 'prompt_path_missing', mode, args: [], files: [] };
     files.push({ path: promptPath, text: prompt.slice(0, MAX_DEBUG_PROMPT_CHARS) });
     args.push('--prompt-file', promptPath);
-    // 貼った本文だけで作るのが既定。行数・タイムコードの補足は画面で選んだときだけ足す
-    if (payload.withTimeline === true) args.push('--prompt-timeline');
+    // 本番と同じ補足（行数・タイムコード）は**既定で足す**（`--prompt-timeline` が既定）。
+    // 画面でチェックを外したときだけ `--no-prompt-timeline` を渡す。
+    if (payload.withTimeline !== true) args.push('--no-prompt-timeline');
   }
   return { ok: true, mode, args, files };
 }

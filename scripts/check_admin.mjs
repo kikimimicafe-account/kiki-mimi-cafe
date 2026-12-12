@@ -437,14 +437,15 @@ check(
   /name="plan-kind" value="script"/.test(html) && /id="plan-script-text"[^>]*maxlength="2000"/.test(html)
 );
 check(
-  'デバッグの尺は 1〜30 分・目標時間（再生タイマー）も 0〜30 分',
+  'デバッグの尺は 1〜30 分（既定 30 分 = 本番の枠と同じ）・目標時間（再生タイマー）も 0〜30 分',
   // 生成する台本の尺（`debug-scenario-minutes`）と、プレイヤーが着席から数える
   // 目標時間（`debug-duration`）は別物。配信が 30 分枠になったので、どちらも上限
-  // 30 分。`seek` も 30 分（1800 秒）まで。
-  /id="debug-scenario-minutes"[^>]*min="1"[^>]*max="30"/.test(html) &&
+  // 30 分。`seek` も 30 分（1800 秒）まで。生成の尺の既定は**本番の枠と同じ 30 分**
+  // （`scripts/debug_track.py` の `DEFAULT_MINUTES` = `SLOT_DURATION_SEC // 60`）。
+  /id="debug-scenario-minutes"[^>]*min="1"[^>]*max="30"[^>]*value="30"/.test(html) &&
     /id="debug-duration"[^>]*min="0"[^>]*max="30"/.test(html) &&
     /id="debug-seek"[^>]*min="0"[^>]*max="1800"/.test(html) &&
-    /debugNumber\(minutes, 15, 1, 30\)/.test(adminJs) &&
+    /debugNumber\(minutes, 30, 1, 30\)/.test(adminJs) &&
     /Math\.min\(1800, Math\.max\(1, Math\.round\(minutes \* 60\)\)\)/.test(debugOptions)
 );
 check(

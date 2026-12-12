@@ -5,7 +5,7 @@
 作ったものは R2 の `debug/{id}/track.json` と `debug/{id}/voice.mp3` に置かれ、
 プレイヤーは `?debug=1&track=<id>` でそれを読む（`/api/debug-track`）。
 
-    python scripts/debug_track.py scenario --minutes 15 [--members 2] [--theme "…"]
+    python scripts/debug_track.py scenario [--minutes 30] [--members 2] [--theme "…"]
         … Gemini で台本を作り、テキスト（`.tmp/debug/<日時>/scenario.txt`）に出す
     python scripts/debug_track.py voice --text-file .tmp/debug/<日時>/scenario.txt
         … テキストを読み、VOICEVOX で声を作って公開する（id を返す）
@@ -15,6 +15,32 @@
 台本の生成は必ず **`.env` の開発用キー**で走る（`GEMINI_API_KEY_DEV` → 無ければ
 `GEMINI_API_KEY`）。本番の GitHub Secret とは別のキーにしておくと、試行錯誤で
 本番の日次枠を削らない（`GEMINI_MODEL_DEV` でモデルだけ変えることもできる）。
+
+**本番と「同じ」であること（プロンプト・設定値の指定以外は触らない）。**
+台本も声も本番と同じ `scripts/generate.py` の関数を通す（別実装を作らない）。
+
+  - 設定の読み出し: 本番と同じ `/internal/next-slot-config`。`dryRun: true` なので
+    台帳（`broadcast_logs.attempts`）は動かない。`cast` / `config.basePrompt` /
+    `config.tts` / `config.readings` / `recent` / `topicHistory` は本番と同じ値が返る。
+  - モデル: `resolve_gemini_model()`（`GEMINI_MODEL_POOL` の巡回・`GEMINI_MODEL_FALLBACKS`・
+    日次上限の回避・`GEMINI_MODEL_RESOLVED`）をそのまま使う。
+  - 生成: `resolve_meta()` の中の本番工程をそのまま通す（`episode_plan()` の分割・
+    `fill_short_episodes()`・`autofix_proofread()`・会話量の作り直し・
+    `script_quality_blockers()` による締めの作り直し・`normalize_meta()` の修復一式・
+    `lay_out_timeline()`・`fill_ambience_gaps()`）。生成後の検査ログ
+    （`warn_scenario_quality()` / `is_thin_script()`）も本番と同じものを出す。
+  - 声: `prepare_audio()`（速度の自動調整つき）→ `retime_timeline()` →
+    `build_dialogue_wav()` → `encode_mp3()`。話者パラメータ（`voice_map()`）・
+    読みの上書き（`merge_readings()`）・ビットレート／チャンネル（`config.tts`）・
+    ゲインも本番と同じ。尺の決め方も本番と同じ `max(durationSec, 最後の音の終わり)`。
+  - 尺: 既定は**本番の枠と同じ 30 分**（`SLOT_DURATION_SEC`）。短く試すときだけ
+    `--minutes` で縮める（そのときは本番の 30 分枠とは分割・密度が変わる）。
+
+**本番と「違う」のは次の 3 つだけ**（どれも本番の状態を壊さないための分離）。
+
+  - キー: `.env` の `GEMINI_API_KEY_DEV`（無ければ `GEMINI_API_KEY`）を使う。
+  - `GEMINI_MODEL_DEV`: 設定してあるときだけモデルを差し替える（未設定なら本番と同じ解決）。
+  - 出力先: D1／`audio/{slot}.mp3` には書かず、`debug/{id}/` に置く（1 日で消える）。
 
 どちらも `--json-out <path>` を付けると結果を 1 枚の JSON に書く
 （運用コンソールのローカル中継 `scripts/admin_local.mjs` がこれを読む）。
@@ -57,7 +83,11 @@ REPO_ROOT = gen.REPO_ROOT
 WORK_ROOT = REPO_ROOT / ".tmp" / "debug"
 
 TEXT_VERSION = "kikimimi-debug-scenario-v1"
-DEFAULT_MINUTES = 15
+# 既定の尺は**本番の枠と同じ 30 分**（`generate.SLOT_DURATION_SEC`）。
+# 15 分にすると `episode_plan(900)` が 1 範囲・`episode_plan(1800)` が
+# 「本編 + ショート + 本編」の 3 範囲になり、分割・ヒント・行数の目安が別物になる
+# （＝本番と同じ耳で確かめられない）。短く試すときだけ `--minutes` で縮める。
+DEFAULT_MINUTES = int(gen.SLOT_DURATION_SEC // 60)
 # 30 分まで試せる（30 分枠の密度 = 250〜300 行・4〜10 秒間隔を耳で確かめるため）。
 # API 側の上限（`/internal/next-slot-config` の dryRun / `/internal/debug-track`）と揃える。
 MAX_MINUTES = 30
@@ -403,7 +433,10 @@ def run_scenario(args: argparse.Namespace) -> dict:
     if llm == "ollama":
         print(f"[INFO] llm=ollama url={gen.ollama_url()} model={model}（キーは不要）")
     else:
-        print(f"[INFO] gemini key={key_source} model={model}")
+        print(
+            f"[INFO] gemini key={key_source} model={model}"
+            "（プール・フォールバック・日次上限の回避は本番と同じ）"
+        )
     if prompt_text:
         print(f"[INFO] prompt=直置き（{len(prompt_text)} 文字・D1 の base_prompt は使わない）")
     config = fetch_debug_config(
@@ -414,11 +447,13 @@ def run_scenario(args: argparse.Namespace) -> dict:
         f" slot={config.get('slot')}"
     )
 
-    # 生成の引数は本番と同じ既定（--dry-run 相当）から作り、尺だけデバッグの値にする
+    # 生成の引数は本番と同じ既定（`python scripts/generate.py` と同じ）から作り、
+    # 尺だけは設定（`/internal/next-slot-config` の dryRun）に任せる。
+    # `--max-seconds` は渡さない（本番も未指定。`resolve_meta()` が config.durationSec を使う）。
     gen_args = gen.parse_args([])
     gen_args.slot = None
     gen_args.from_meta = None
-    gen_args.max_seconds = float(duration_sec)
+    gen_args.max_seconds = None
     gen_args.no_notify = True
     gen_args.no_complete = True
     gen_args.skip_upload = True
@@ -426,10 +461,11 @@ def run_scenario(args: argparse.Namespace) -> dict:
     gen_args.work_dir = None
     gen_args.meta_out = None
     gen_args.model = model
-    # 直置きのプロンプトは build_prompt がプレースホルダだけ差し込んで使う
+    # 直置きのプロンプトは build_prompt がプレースホルダだけ差し込んで使う。
+    # タイムコードの補足は本番と同じく既定で足す（`--no-prompt-timeline` で外せる）。
     gen_args.prompt = prompt_text
     gen_args.prompt_file = None
-    gen_args.prompt_timeline = bool(getattr(args, "prompt_timeline", False))
+    gen_args.prompt_timeline = bool(getattr(args, "prompt_timeline", True))
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     work = WORK_ROOT / stamp / "work"
@@ -442,6 +478,15 @@ def run_scenario(args: argparse.Namespace) -> dict:
     gen.start_gemini_budget()
     meta, source, _window = gen.resolve_meta(gen_args, config, work, api_key=api_key)
     gen.log_gemini_usage("debug")
+    # ここから先は本番（`generate.py` の main）と同じ検査を、同じ関数で出す。
+    # ログに残るのは件数だけ（セリフ本文は出さない）。
+    meta_duration = gen.to_float(meta.get("durationSec"), 0.0) or float(gen.SLOT_DURATION_SEC)
+    if gen.is_thin_script(len(meta.get("lines") or []), meta_duration):
+        print(
+            f"[WARN] status=thin lines={len(meta.get('lines') or [])}"
+            f"（目安 {gen.density_target(meta_duration)[0]} 行）"
+        )
+    gen.warn_scenario_quality(meta, config)
 
     text = format_scenario(meta, label=args.label or f"デバッグ {stamp}")
     scenario_path = WORK_ROOT / stamp / "scenario.txt"
@@ -536,6 +581,8 @@ def run_voice(args: argparse.Namespace) -> dict:
         slot=f"debug-{name}",
         workers=int(args.workers),
         duration=duration,
+        # 本番と同じ既定（`generate.py` は `speed_fix=not args.no_speed_fix` = True）。
+        # 実測が遅ければ speedScale を上げて TTS をやり直すところまで同じ。
         speed_fix=True,
         readings=readings,
     )
@@ -553,7 +600,9 @@ def run_voice(args: argparse.Namespace) -> dict:
     last_end = max(
         (offset + item.size / float(sample_rate) for offset, item in clips), default=0.0
     )
-    total_sec = min(duration, max(last_end + 1.0, 30.0))
+    # 本番（`generate.py` の main）と同じ: 枠の尺と最後の音の終わりの**長いほう**。
+    # 短く切ると、本番では鳴るはずの余韻（無音）がデバッグでだけ消える。
+    total_sec = max(duration, last_end)
 
     wav_path = work / "voice.wav"
     mp3_path = work / "voice.mp3"
@@ -639,7 +688,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     sub = parser.add_subparsers(dest="mode", required=True)
 
     scenario = sub.add_parser("scenario", help="Gemini で台本を作り、テキストに出す")
-    scenario.add_argument("--minutes", type=int, default=DEFAULT_MINUTES, help=f"尺（分・1〜{MAX_MINUTES}）")
+    scenario.add_argument(
+        "--minutes",
+        type=int,
+        default=DEFAULT_MINUTES,
+        help=f"尺（分・1〜{MAX_MINUTES}・既定 {DEFAULT_MINUTES} = 本番の枠と同じ）",
+    )
     scenario.add_argument("--members", type=int, choices=(2, 3, 4), help="登場させる人数（既定: 全員）")
     scenario.add_argument("--theme", help="お題（本番の slot_plans は触らない）")
     scenario.add_argument("--label", help="台本の名前（既定: デバッグ <日時>）")
@@ -651,8 +705,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     scenario.add_argument(
         "--prompt-timeline",
-        action="store_true",
-        help="直置きのプロンプトにも行数・タイムコードの指示を足す（既定は足さない）",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "直置きのプロンプトにも行数・タイムコードの指示を足す"
+            "（既定は本番と同じく足す。--no-prompt-timeline で外す）"
+        ),
     )
     scenario.add_argument(
         "--model", help=f"Gemini モデル（既定: {DEV_MODEL_ENV} → GEMINI_MODEL）"

@@ -60,6 +60,7 @@ from scenario_quality import (  # noqa: E402
     is_pause_text,
     long_gap_findings,
     monologue_findings,
+    motif_repeat_findings,
     narration_findings,
     outdoor_scene_findings,
     premises_findings,
@@ -910,6 +911,17 @@ def main() -> int:
             f"t={first['t']:.0f} で組が入れ替わっています（{kind} "
             f"+{int(first['added'])}/-{int(first['removed'])} 人・動作の音なし）。"
             "`present` を変える行の前後に入店（door_bell/door_open）か椅子（chair_pull）の音を置く"
+        )
+
+    # --- 組をまたいだ話題の使い回し -------------------------------------
+    # 1 つの組の中の繰り返し（上）とは別に、組が変わっても同じモチーフを
+    # やり直していないかを見る（片付け・道具の手入れ・靴・看板・スマホ・読書など）。
+    motifs = motif_repeat_findings(lint_lines)
+    if motifs:
+        first = motifs[0]
+        warnings.append(
+            f"同じ話題（{first['motif']}）が {int(first['blocks'])} 組で"
+            f" {int(first['lines'])} 行やり直されています。組が変わったら話題も変える"
         )
 
     # --- 使い回しの話題 -------------------------------------------------

@@ -2693,7 +2693,7 @@
 
   /** シナリオを生成して入力欄に出す（本番の台帳は書かない: dryRun） */
   async function generateDebugScenario() {
-    const minutes = ui.debugScenarioMinutes ? ui.debugScenarioMinutes.value : '15';
+    const minutes = ui.debugScenarioMinutes ? ui.debugScenarioMinutes.value : '30';
     const members = ui.debugScenarioMembers ? ui.debugScenarioMembers.value : 'all';
     const theme = ui.debugScenarioTheme ? ui.debugScenarioTheme.value.trim() : '';
     // 直置きのプロンプト（空なら D1 の base_prompt で作る）
@@ -2702,7 +2702,7 @@
     const data = await runLocalDebug(
       '/local/debug/scenario',
       {
-        minutes: debugNumber(minutes, 15, 1, 30),
+        minutes: debugNumber(minutes, 30, 1, 30),
         members: members === 'all' ? 0 : debugNumber(members, 0, 2, 4),
         theme: theme,
         prompt: prompt,
@@ -2858,7 +2858,8 @@
   if (ui.debugPromptClear) {
     ui.debugPromptClear.addEventListener('click', () => {
       if (ui.debugPrompt) ui.debugPrompt.value = '';
-      if (ui.debugPromptTimeline) ui.debugPromptTimeline.checked = false;
+      // 補足は本番と同じく既定で足す（消したあとも既定に戻す）
+      if (ui.debugPromptTimeline) ui.debugPromptTimeline.checked = true;
       updatePromptCount();
       setScenarioStatus('直置きのプロンプトを消しました（D1 の base_prompt で作ります）');
     });

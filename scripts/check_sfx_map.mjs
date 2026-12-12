@@ -329,6 +329,37 @@ if (seedSql === null) {
   }
 }
 
+// 実際に D1 へ流す base_prompt（seed/update_base_prompt.sql）の同じ一覧も突き合わせる。
+// 2026-12-12 まで、この版だけ 18 キーのままで「リスト外のキー（put_item cup_stir
+// bag_open …）は出力せず」と書かれていた。音源と `SFX_KEYS`・検証・字幕の表は
+// 27 キーに増えていたため、プロンプトだけが「使ってはいけない」と言い続けていた。
+const basePromptSql = readIfExists('seed/update_base_prompt.sql');
+const basePromptKeys = basePromptSql === null ? null : seedSfxKeys(basePromptSql);
+if (basePromptSql === null) {
+  ok('seed/update_base_prompt.sql は Git 管理外のためスキップ', 'D1 の base_prompt を更新する SQL');
+} else if (!basePromptKeys) {
+  ng(
+    'seed/update_base_prompt.sql の効果音キー一覧を読めない',
+    '「`se[].sound`）は次のキー」の行と、その次に並ぶキー一覧'
+  );
+} else {
+  if (same(sorted(basePromptKeys), sorted(tsKeys))) {
+    ok('プロンプト（update_base_prompt.sql）のキー一覧が SFX_KEYS と一致', `${basePromptKeys.length} キー`);
+  } else {
+    ng(
+      'プロンプトのキー一覧が SFX_KEYS とずれている',
+      `プロンプトのみ: ${basePromptKeys.filter((key) => !tsKeys.includes(key)).join(',') || 'なし'} / ` +
+        `SFX_KEYS のみ: ${tsKeys.filter((key) => !basePromptKeys.includes(key)).join(',') || 'なし'}`
+    );
+  }
+  if (/リスト外のキー/.test(basePromptSql)) {
+    ng(
+      'プロンプトが使用可能なキーを「リスト外」として禁止している',
+      '音源のあるキーは `SFX_KEYS` が正（`seed/update_base_prompt.sql` の効果音の行）'
+    );
+  }
+}
+
 // 廃止キーがプロンプト・検証・契約に残っていないこと（コメント中の言及は除く）
 const stale = [
   ['scripts/generate.py', generatePy],

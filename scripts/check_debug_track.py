@@ -7,6 +7,10 @@
   - 台本テキストの往復（`format_scenario` → `parse_scenario` で元に戻る）
   - 壊れたテキストは行番号つきで断る（`---` 無し・cast 無し・未知の話者・未知の効果音）
   - 尺の丸め（1〜30 分）と秒の丸め
+  - **本番と同じ既定**（プロンプト・設定値の指定以外は本番に合わせる）:
+    尺の既定 30 分＝`SLOT_DURATION_SEC`・タイムコードの補足は既定 ON
+    （`--no-prompt-timeline` で外す）・`max_seconds` を渡さない・声の尺は
+    `max(durationSec, 最後の音の終わり)`・生成後の検査ログも本番と同じ
   - 別系統の契約（D1 を書かない・`debug/` に置く・`/api/current` を読まない・
     プレイヤーは本番へ落とさない・ローカル中継だけが Python を起こす・R2 は 1 日で消す）
 
@@ -119,6 +123,105 @@ def main() -> int:
     check("負の秒は 0", debug_track._clamp_time(-5, 900), 0.0)
     check("尺より後の秒は尺へ", debug_track._clamp_time(9999, 900), 900.0)
     check("秒は小数 2 桁", debug_track._clamp_time(12.345, 900), 12.35)
+
+    # ---------------------------------------------------------
+    # 3.5 既定は本番の枠と同じ（プロンプト・設定値の指定以外は本番に合わせる）
+    # ---------------------------------------------------------
+    check("既定の尺は本番の枠と同じ", debug_track.DEFAULT_MINUTES, gen.SLOT_DURATION_SEC // 60)
+    check("既定の尺は 30 分", debug_track.DEFAULT_MINUTES, 30)
+    check("尺の上限も本番の枠と同じ", debug_track.MAX_MINUTES * 60, gen.SLOT_DURATION_SEC)
+    # 直置きでも本番と同じく行数・タイムコードの補足を足す（外すときだけ --no-prompt-timeline）
+    check(
+        "タイムコードの補足は既定で足す（本番と同じ）",
+        debug_track.parse_args(["scenario"]).prompt_timeline,
+        True,
+    )
+    check(
+        "--no-prompt-timeline で外せる",
+        debug_track.parse_args(["scenario", "--no-prompt-timeline"]).prompt_timeline,
+        False,
+    )
+    check(
+        "--prompt-timeline は既定と同じ（互換のため残す）",
+        debug_track.parse_args(["scenario", "--prompt-timeline"]).prompt_timeline,
+        True,
+    )
+
+    # ---------------------------------------------------------
+    # 3.6 台本づくりは本番と同じ引数で走る（ネットワークに出ない）
+    #     - 尺は「設定（dryRun の durationSec）」に任せる（`--max-seconds` を渡さない）
+    #     - 直置きの補足は既定 ON・`--no-prompt-timeline` で OFF
+    #     - 出力先の分離（D1・R2 の本番）だけが本番と違う
+    # ---------------------------------------------------------
+    captured: dict = {}
+
+    class FakeApi:
+        def post(self, name, payload, timeout=0.0):
+            captured["endpoint"] = name
+            captured["payload"] = payload
+            return {
+                "ok": True,
+                "dryRun": True,
+                "slot": "2026-12-11T13:00",
+                "durationSec": int(payload.get("durationSec") or 0),
+                "cast": ["a"],
+                "config": {"basePrompt": "D1 の本文", "tts": {}, "readings": None},
+                "recent": [],
+            }
+
+    fake_meta = {
+        "durationSec": 1800,
+        "sceneNote": "夕方の窓際で店員が話しています",
+        "cast": ["a"],
+        "attributes": {"a": "店員"},
+        "lines": [{"t": 10.0, "speaker_id": "a", "text": "やあ"}],
+        "se": [],
+    }
+
+    def fake_resolve(args, config, work, extra_hint="", api_key=None):
+        captured["args"] = args
+        captured["api_key"] = api_key
+        return fake_meta, "llm", None
+
+    saved = (
+        debug_track.open_api,
+        gen.resolve_meta,
+        debug_track.WORK_ROOT,
+        os.environ.get("GEMINI_API_KEY_DEV"),
+    )
+    try:
+        debug_track.open_api = lambda args: (FakeApi(), "https://prod.example", "tok")  # type: ignore[assignment]
+        gen.resolve_meta = fake_resolve  # type: ignore[assignment]
+        os.environ["GEMINI_API_KEY_DEV"] = "dev-key"
+        with tempfile.TemporaryDirectory() as tmp:
+            debug_track.WORK_ROOT = Path(tmp)
+            debug_track.run_scenario(debug_track.parse_args(["scenario"]))
+        args = captured["args"]
+        check("尺は本番と同じく未指定（設定に任せる）", args.max_seconds, None)
+        check("本番と同じ試行回数", args.llm_attempts, 2)
+        check("本番と同じ TTS の並列数", args.workers, 4)
+        check("直置きの補足は既定 ON", args.prompt_timeline, True)
+        check("本番の台帳は書かない（dryRun の読み出し）", captured["endpoint"], "next-slot-config")
+        check("dryRun で枠を消費しない", captured["payload"].get("dryRun"), True)
+        check("尺は既定 30 分を設定へ渡す", captured["payload"].get("durationSec"), 1800)
+        check("台本づくりは開発用キーで走る", captured["api_key"], "dev-key")
+        check("本番の R2・D1 へは書かない", (args.skip_upload, args.no_complete, args.no_notify), (True, True, True))
+        with tempfile.TemporaryDirectory() as tmp:
+            debug_track.WORK_ROOT = Path(tmp)
+            debug_track.run_scenario(
+                debug_track.parse_args(["scenario", "--no-prompt-timeline", "--minutes", "15"])
+            )
+        check("--no-prompt-timeline で補足を外す", captured["args"].prompt_timeline, False)
+        check("--minutes は設定の尺へ渡す", captured["payload"].get("durationSec"), 900)
+    finally:
+        (
+            debug_track.open_api,
+            gen.resolve_meta,
+            debug_track.WORK_ROOT,
+            dev_key,
+        ) = saved
+        if dev_key is None:
+            os.environ.pop("GEMINI_API_KEY_DEV", None)
 
     # ---------------------------------------------------------
     # 4. 直置きのプロンプトと開発用キー（.env）
@@ -281,6 +384,20 @@ def main() -> int:
         and "/local/debug/voice" in local
         and "debug_track.py" in local,
     )
+    # 本番と同じ工程を通す（デバッグ用の別実装を作らない）
+    debug_source = read("scripts/debug_track.py")
+    check_true(
+        "生成後の検査ログも本番と同じ（warn_scenario_quality）",
+        "gen.warn_scenario_quality(" in debug_source,
+    )
+    check_true(
+        "尺は本番と同じく未指定（枠の durationSec に従う）",
+        "gen_args.max_seconds = None" in debug_source,
+    )
+    check_true(
+        "声の尺は本番と同じ（枠の尺と最後の音の長いほう）",
+        "total_sec = max(duration, last_end)" in debug_source,
+    )
     check_true("debug/ は 1 日で消す", '("debug/", 1)' in lifecycle)
     check_true("README にデバッグの台本の説明がある", "デバッグの台本" in readme)
     # 直置きのプロンプトと「本番環境の流用」の切り替え（画面 → 中継 → Python）
@@ -299,6 +416,19 @@ def main() -> int:
     check_true(
         "ローカル中継は直置きをファイルで渡す（--prompt-file）",
         "buildDebugArgs" in local and "'--prompt-file'" in local,
+    )
+    check_true(
+        "補足は既定で足し、画面で外したときだけ --no-prompt-timeline",
+        "'--no-prompt-timeline'" in local and "payload.withTimeline !== true" in local,
+    )
+    check_true(
+        "コンソールの尺の初期値は本番の枠と同じ 30 分",
+        'id="debug-scenario-minutes" min="1" max="30" step="1" value="30"' in admin_html
+        and "debugNumber(minutes, 30, 1, 30)" in admin_js,
+    )
+    check_true(
+        "タイムコードの補足は画面でも既定 ON",
+        'id="debug-prompt-timeline" checked' in admin_html,
     )
     check_true(
         "開発用キーの名前だけを画面へ返す（値は返さない）",

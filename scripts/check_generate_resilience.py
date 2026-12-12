@@ -1144,6 +1144,44 @@ def main() -> int:
     # 無いときはこの節だけ飛ばす（本番 D1 へは `seed/update_base_prompt.sql` を手で流す）。
     seed_path = Path(__file__).resolve().parents[1] / "seed" / "update_base_prompt.sql"
     seed_sql = seed_path.read_text(encoding="utf-8") if seed_path.exists() else ""
+    if seed_path.exists():
+        # 改行は LF で保存する。CRLF のまま `wrangler d1 execute --file` すると
+        # `\r` が混ざった本文が D1 に入る（`read_text` は CRLF→LF に直すので、
+        # この自己テストが組む本文と 1 行あたり 1 文字ずつずれる。2026-12-12 に
+        # v7 を CRLF のまま流して 7764 → 7892 文字になった）。
+        for name in ("update_base_prompt.sql", "seed.sql"):
+            path = seed_path.parent / name
+            if path.exists():
+                check(
+                    f"seed/{name} は LF で保存する（CRLF 混入なし）",
+                    path.read_bytes().count(b"\r\n"),
+                    0,
+                )
+        # seed.sql（DB を作り直すときの初期データ）と update_base_prompt.sql（既存 DB の
+        # 更新用）は同じ本文でなければならない。片方だけ直すと、DB を作り直した環境だけ
+        # 古い規則で回る（2026-12-12 は seed.sql が 80 文字ぶん古く、本番 D1 もそちらと
+        # 同じ 7896 文字で、`枠の途中で door_open` 禁止・別れの挨拶の蒸し返し禁止・
+        # 30 分 12〜20 個の上限が本番だけ欠けていた）。
+        init_path = seed_path.parent / "seed.sql"
+        if init_path.exists():
+            update_value = re.search(
+                r"config_value = '(.*?)', updated_at = datetime\('now'\)", seed_sql, re.S
+            )
+            init_value = re.search(
+                r"\('base_prompt',\s*'(.*?)',\s*datetime\('now'\)\);",
+                init_path.read_text(encoding="utf-8"),
+                re.S,
+            )
+            same = (
+                bool(update_value and init_value)
+                and update_value.group(1) == init_value.group(1)
+            )
+            check("seed.sql と update_base_prompt.sql の base_prompt が同じ", same, True)
+            print(
+                "[INFO] base_prompt: update="
+                f"{len(update_value.group(1)) if update_value else 0} 文字 / init="
+                f"{len(init_value.group(1)) if init_value else 0} 文字"
+            )
     if not seed_sql:
         print(
             "[INFO] v4 seed prompt: seed/update_base_prompt.sql が無いためスキップ"
@@ -1189,6 +1227,15 @@ def main() -> int:
         check("v4 no old interval", "12〜20秒前後" in v4_prompt, False)
         check("v4 hint interval matches", "4〜10 秒前後" in v4_prompt, True)
         check("v4 no stale switch cap", "1 時間に 8 回まで" in v4_prompt, False)
+        # 締めの形（v7）: 実測 2026-12-11 は「最後のドア音が door_bell のまま」「別れの
+        # 挨拶が最後の 150 秒に 15 行・11 種類」「最後の台詞が 98.9%」。機械側の検査
+        # （`farewell_cluster_findings()` など）と同じ規則をプロンプトにも置く。
+        check("v7 door_close ends", "枠の最後のドア音は必ず `door_close`" in v4_prompt, True)
+        check("v7 door_bell is entrance", "`door_bell` は入店の音" in v4_prompt, True)
+        check("v7 farewell example sayonara", "さようなら" in v4_prompt, True)
+        check("v7 farewell example dayo", "お気をつけて" in v4_prompt, True)
+        check("v7 farewell per person", "**各人物につき1回ずつまで**" in v4_prompt, True)
+        check("v7 farewell cluster cap", "締めの最後の2分半に別れの挨拶を5行以上並べない" in v4_prompt, True)
         check("v4 switch cap 3", "「そういえば」「ところで」で始めるのだけに頼らない" in v4_prompt, True)
         check("v4 pause rows discouraged", "「……。」だけの行は書かない" in v4_prompt, True)
         check("v4 no outdoor talk allowed", "客が自分の行動として話すのは可" in v4_prompt, False)
@@ -1580,6 +1627,262 @@ def main() -> int:
     check("gemini-usage increments", "ON CONFLICT (usage_date, model) DO UPDATE" in usage_src, True)
     check("gemini-usage reads jst date", "jstDateKey" in usage_src, True)
     check("gemini-usage answers GET", "request.method === 'GET'" in usage_src, True)
+
+    # --- 退店ドアより後ろの残り（2026-12-11 のデバッグ: `door_close` の 0.3 秒後に台詞）
+    # 実測は `door_close` 1743.8 秒 →「ありがとうございました。」1744.1 秒 →
+    # 環境音 1750.9 / 1768.9 / 1786.9。閉めた後に台詞が残ると「閉めたのに喋って
+    # いる」ように聞こえ、そのあとの無言には気配が足されてしまう。
+    def exit_lines(rows) -> list[dict]:
+        return [
+            {"t": t, "speaker_id": "a", "text": text, "present": ["a"]}
+            for t, text in rows
+        ]
+
+    tail_case = exit_lines(
+        [(1700.0, "じゃあ、そろそろ行きますね。"), (1744.1, "ありがとうございました。")]
+    )
+    tail_se = [
+        {"t": 1743.8, "sound": "door_close"},
+        {"t": 1750.9, "sound": "cup_put"},
+        {"t": 1768.9, "sound": "page_turn"},
+    ]
+    kept, kept_se, dropped, door_added = generate.trim_after_exit_door(
+        tail_case, tail_se, 1800.0
+    )
+    check("exit tail drops the line after door_close", dropped, 1)
+    check("exit tail keeps the lines before the door", [line["t"] for line in kept], [1700.0])
+    check(
+        "exit tail drops the sounds after door_close",
+        [item["t"] for item in kept_se],
+        [1743.8],
+    )
+    check("exit tail keeps the existing door_close", door_added, 0)
+    # `fill_ambience_gaps()` は閉めたドアのあとに気配を置かない（逆転した枠でも）
+    filled, _filled_count, _short_left = generate.fill_ambience_gaps(
+        tail_case, [{"t": 1743.8, "sound": "door_close"}], 1800.0
+    )
+    check(
+        "ambience does not follow door_close",
+        [
+            item["t"]
+            for item in filled
+            if generate.to_float(item.get("t"), 0.0) > 1743.8
+        ],
+        [],
+    )
+    check(
+        "exit tail ignores slots without a tail door",
+        generate.trim_after_exit_door(
+            tail_case, [{"t": 60.0, "sound": "door_bell"}], 1800.0
+        )[2:],
+        (0, 0),
+    )
+    check(
+        "exit tail keeps a correct ending",
+        generate.trim_after_exit_door(
+            exit_lines([(1740.0, "失礼します。")]),
+            [{"t": 1743.0, "sound": "door_close"}],
+            1800.0,
+        )[2:],
+        (0, 0),
+    )
+    bell_kept, bell_se, bell_dropped, bell_added = generate.trim_after_exit_door(
+        exit_lines([(1700.0, "ごちそうさま。")]),
+        [{"t": 1765.0, "sound": "door_bell"}],
+        1800.0,
+    )
+    check(
+        "exit tail adds door_close when only a bell sounds",
+        (bell_dropped, bell_added),
+        (0, 1),
+    )
+    check(
+        "exit tail ends with door_close",
+        [str(item.get("sound")) for item in bell_se],
+        ["door_bell", "door_close"],
+    )
+    check("exit tail keeps the bell itself", len(bell_kept), 1)
+    # 台詞の途中で鳴っている閉まる音は、最後の台詞のあとへ打ち直す（二重に残さない）
+    moved_kept, moved_se, moved_dropped, moved_added = generate.trim_after_exit_door(
+        exit_lines([(1740.0, "今日はありがとうございました。")]),
+        [{"t": 1741.0, "sound": "door_close"}],
+        1800.0,
+    )
+    check(
+        "exit tail replaces a door_close inside the last line",
+        (moved_dropped, moved_added),
+        (0, 1),
+    )
+    check(
+        "exit tail leaves one door_close at the end",
+        [str(item.get("sound")) for item in moved_se],
+        ["door_close"],
+    )
+    check("exit tail closes after the last line", moved_se[-1]["t"] > 1741.0, True)
+    # ドアのあとに会話が続く枠は、行を消さずに閉まる音を最後へ打ち直す
+    many_kept, many_se, many_dropped, many_added = generate.trim_after_exit_door(
+        exit_lines(
+            [
+                (1740.0, "そろそろ出ましょうか。"),
+                (1742.0, "そうですね。"),
+                (1744.0, "また来ます。"),
+                (1746.0, "お気をつけて。"),
+            ]
+        ),
+        [{"t": 1739.0, "sound": "door_close"}],
+        1800.0,
+    )
+    check(
+        "exit tail keeps a conversation that continues after the door",
+        (many_dropped, len(many_kept)),
+        (0, 4),
+    )
+    check("exit tail moves the close after that conversation", many_added, 1)
+    check(
+        "exit tail leaves one door_close for that conversation",
+        [str(item.get("sound")) for item in many_se],
+        ["door_close"],
+    )
+    # 閉めたあとにベル＝別の組の入店。後ろの台詞は新しい客のものなので触らない
+    swap_kept, swap_se_kept, swap_dropped, swap_added = generate.trim_after_exit_door(
+        exit_lines([(1700.0, "また来ます。"), (1790.0, "こんばんは。")]),
+        [{"t": 1743.8, "sound": "door_close"}, {"t": 1789.0, "sound": "door_bell"}],
+        1800.0,
+    )
+    check(
+        "exit tail leaves an arrival after the close",
+        (swap_dropped, swap_added, len(swap_kept), len(swap_se_kept)),
+        (0, 0, 2, 2),
+    )
+    # 同じ別れの挨拶の言い直しは、締めの窓の中で 3 回目から落とす。語彙は
+    # `farewell_tail_term()` に揃えたので「また明日」も対象になる（2026-12-11）
+    loop_kept, loop_dropped = generate.trim_farewell_loop(
+        exit_lines(
+            [
+                (1700.0, "じゃあ、そろそろ。"),
+                (1710.0, "また明日。"),
+                (1720.0, "また明日。"),
+                (1730.0, "また明日。"),
+                (1740.0, "お気をつけて。"),
+            ]
+        ),
+        1800.0,
+    )
+    check("farewell loop drops the third repeat", loop_dropped, 1)
+    check("farewell loop keeps the first two", len(loop_kept), 4)
+    check(
+        "farewell loop leaves a different greeting",
+        str(loop_kept[-1]["text"]),
+        "お気をつけて。",
+    )
+    # 締めの崩れは作り直しの対象（再指示に 1 行足す。2026-12-11）。
+    # 1〜2 行の食い込みは `trim_after_exit_door()` が直すので作り直さない。
+    check(
+        "quality blockers leave a tail the trim can fix",
+        [
+            item
+            for item in generate.script_quality_blockers({"lines": tail_case, "se": tail_se}, 1800.0)
+            if "閉めたドア" in item
+        ],
+        [],
+    )
+    after_close = exit_lines(
+        [(1740.0, "そろそろ出ますか。"), (1750.0, "そうですね。"), (1760.0, "また来ます。")]
+    )
+    check(
+        "quality blockers flag a conversation after the close",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {"lines": after_close, "se": [{"t": 1739.0, "sound": "door_close"}]},
+                1800.0,
+            )
+            if "閉めたドア" in item
+        ],
+        ["閉めたドア（t=1739）のあとに台詞が 3 行続いている"],
+    )
+    check(
+        "quality blockers stay quiet for a correct ending",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {
+                    "lines": exit_lines([(1740.0, "失礼します。")]),
+                    "se": [{"t": 1743.0, "sound": "door_close"}],
+                },
+                1800.0,
+            )
+            if "閉めたドア" in item
+        ],
+        [],
+    )
+    check(
+        "quality retry hint mentions the closed door",
+        "閉めたドア（door_close）のあとには台詞も効果音も置かない" in generate.quality_retry_hint(["x"]),
+        True,
+    )
+    # 組（顔ぶれ）の入れ替わりに合図の音が無い／同じ話題を別の組でやり直す、も
+    # 作り直しの対象（2026-12-12。`present` が無い台本はペアの変化で推定する）。
+    handover_lines = [
+        {"t": 0.0, "speaker_id": "a", "text": "今日は寒いね。"},
+        {"t": 20.0, "speaker_id": "b", "text": "手が冷たいね。"},
+        {"t": 40.0, "speaker_id": "a", "text": "コートを出そう。"},
+        {"t": 60.0, "speaker_id": "b", "text": "そろそろ出そう。"},
+        {"t": 300.0, "speaker_id": "c", "text": "こんばんは。"},
+        {"t": 320.0, "speaker_id": "d", "text": "空いてますね。"},
+        {"t": 340.0, "speaker_id": "c", "text": "窓際にしよう。"},
+        {"t": 360.0, "speaker_id": "d", "text": "静かでいいね。"},
+    ]
+    check(
+        "quality blockers flag a handover without a cue",
+        [
+            item
+            for item in generate.script_quality_blockers({"lines": handover_lines, "se": []}, 1800.0)
+            if "合図の音が無い" in item
+        ],
+        ["t=300 で全員入れ替えがあるのに合図の音が無い"],
+    )
+    check(
+        "quality blockers accept a handover with a door bell",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {"lines": handover_lines, "se": [{"t": 298.0, "sound": "door_bell"}]},
+                1800.0,
+            )
+            if "合図の音が無い" in item
+        ],
+        [],
+    )
+    motif_lines = [
+        {"t": 0.0, "present": ["a", "b"], "speaker_id": "a", "text": "引き出しの整理をしたよ。"},
+        {"t": 20.0, "present": ["a", "b"], "speaker_id": "b", "text": "片付けると気持ちいいね。"},
+        {"t": 40.0, "present": ["a", "b"], "speaker_id": "a", "text": "小物も一軍だけ残した。"},
+        {"t": 60.0, "present": ["a", "b"], "speaker_id": "b", "text": "それは進んだね。"},
+        {"t": 600.0, "present": ["c", "d"], "speaker_id": "c", "text": "今日は片付けの話をしたよ。"},
+        {"t": 620.0, "present": ["c", "d"], "speaker_id": "d", "text": "整理は大事だよね。"},
+        {"t": 640.0, "present": ["c", "d"], "speaker_id": "c", "text": "引き出しも見直した。"},
+        {"t": 660.0, "present": ["c", "d"], "speaker_id": "d", "text": "うちもやろうかな。"},
+    ]
+    check(
+        "quality blockers flag a repeated motif",
+        [
+            item
+            for item in generate.script_quality_blockers({"lines": motif_lines, "se": []}, 1800.0)
+            if "同じ話題" in item
+        ],
+        ["同じ話題（片付け・整理）を 2 組で 6 行やり直している"],
+    )
+    check(
+        "quality retry hint mentions the handover cue",
+        "音の無いまま次の組の会話を始めない" in generate.quality_retry_hint(["x"]),
+        True,
+    )
+    check(
+        "quality retry hint mentions the motif rule",
+        "組が変わったら話題も変える" in generate.quality_retry_hint(["x"]),
+        True,
+    )
 
     if failed:
         print(f"結果: NG（{failed} 件）")

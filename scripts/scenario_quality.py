@@ -1497,7 +1497,94 @@ FAREWELL_TERMS: tuple[str, ...] = (
     "ごちそうさま",
     "じゃあ、行きますか",
     "立ちますか",
+    # 2026-12-11 追加。締めの一言なのに語彙に無く、別れの挨拶が素通りしていた
+    # （デバッグ 4 人枠は最後の 150 秒に別れの挨拶が 15 行並んでいた）。
+    # ここは `repair_exit_linger()` が**行を落とす**判断にも使うため、
+    # 日常会話に混ざる「では」「また」のような短い語は入れない（下の CLOSING 側）。
+    "さようなら",
+    "さよなら",
+    "お先に失礼",
+    "またの機会",
 )
+# 締めの一言（別れの挨拶そのもの）。`FAREWELL_TERMS` は「退店の予告（お会計・
+# 帰りましょう）」との兼用で、行を落とす判断にも使う。こちらは**締めかどうか**を
+# 見るためだけの語彙で、「では、また」「お気をつけて」のような言い回しを足す。
+# `farewell_term()` が 3 つの表をまとめて最長一致で返す。
+FAREWELL_CLOSING_TERMS: tuple[str, ...] = (
+    "さようなら",
+    "さよなら",
+    "お気をつけて",
+    "お先に失礼",
+    "お元気で",
+    "ごきげんよう",
+    "またの機会",
+    "良いお年を",
+    "良い年の瀬",
+    "良い年末",
+    "では、また",
+    "ではまた",
+    "じゃあ、また",
+    "じゃあね",
+    "また来てください",
+    "では。",
+)
+# 締めの窓（枠の最後 150〜180 秒）でだけ別れの挨拶とみなす語。`FAREWELL_CLOSING_TERMS`
+# は枠の**途中**の判定（偽の退店・挨拶の合計・`repair_exit_linger()`）にも使うため、
+# 「それでは」「お先に」のような会話のつなぎにも出る語はこちらへ分ける
+# （2026-12-11 のデバッグ 4 人枠は最後の 150 秒に「ありがとうございました」
+# 「また明日」を並べていたが、語彙に無く素通りしていた）。
+FAREWELL_TAIL_TERMS: tuple[str, ...] = (
+    "ありがとうございました",
+    "失礼いたします",
+    "お先に",
+    "また明日",
+    "またどこかで",
+    "それじゃあ",
+    "それでは",
+)
+
+
+def farewell_term(text: object) -> str:
+    """別れの挨拶とみなす語を返す（無ければ空文字）。
+
+    入れ子の挨拶（「おやすみなさい」⊃「おやすみ」、「お疲れさまでした」⊃
+    「お疲れさま」）を二重に数えないよう、**最長一致**を選ぶ。同じ長さなら行頭に
+    近い方（「さようなら、また来ますね」は「さようなら」）。表は
+    `FAREWELL_GREETINGS`（締めの挨拶）/ `FAREWELL_TERMS`（退店の予告）/
+    `FAREWELL_CLOSING_TERMS`（締めの言い回し）の 3 つをまとめて見る。
+    """
+    body = str(text or "")
+    if not body or is_pause_text(body):
+        return ""
+    best = ""
+    best_at = 0
+    for term in FAREWELL_GREETINGS + FAREWELL_TERMS + FAREWELL_CLOSING_TERMS:
+        at = body.find(term)
+        if at < 0:
+            continue
+        if not best or len(term) > len(best) or (len(term) == len(best) and at < best_at):
+            best, best_at = term, at
+    return best
+
+
+def farewell_tail_term(text: object) -> str:
+    """締めの窓（枠の最後）でだけ別れの挨拶とみなす語を返す（無ければ空文字）。
+
+    `farewell_term()` に `FAREWELL_TAIL_TERMS` を足した版。使うのは**枠の終盤しか
+    見ない検査**だけ（`farewell_cluster_findings()` / `exit_door_findings()` と
+    `generate.py` の `trim_farewell_loop()`）。「それでは」「お先に」は会話の
+    つなぎにも出るため、枠の途中を見る検査（`farewell_resume_findings()` /
+    `farewell_greeting_findings()` / `exit_linger_findings()`）には使わない
+    （「それじゃあ、次は…」を偽の退店と数えないため）。
+    """
+    body = str(text or "")
+    if not body or is_pause_text(body):
+        return ""
+    best = farewell_term(body)
+    for term in FAREWELL_TAIL_TERMS:
+        if term in body and len(term) > len(best):
+            best = term
+    return best
 
 
 def exit_resume_findings(
@@ -1866,23 +1953,128 @@ GROUP_SWAP_SFX_WINDOW_SEC = 30.0  # 交代の行の何秒前まで音を探す�
 GROUP_SWAP_SFX_GRACE_SEC = 10.0  # 交代の行の直後に鳴る音も許す
 ENTRY_SFX: tuple[str, ...] = ("door_bell", "door_open")
 CHANGE_SFX: tuple[str, ...] = ("door_bell", "door_open", "chair_pull", "footsteps")
+# 組（同時に喋っている顔ぶれ）の区切り。`present` があればその増減で切り、
+# 無ければ「同時に喋っている上位 2 人（ペア）」が変わるところで切る。
+# 実測 2026-12-12 のデバッグ 2 本（021806 / 022101）は、台本をテキストで保存する
+# 経路を通ると `present` が落ちるため、席を譲る・入店して顔ぶれが変わるところ
+# （021806 の 236.8 秒・022101 の 438.3 秒）を誰も見ていなかった。ペアの変化で
+# 推定すれば、本番 5 枠では誤検知 0・デバッグ 2 本では問題の箇所だけを拾える。
+GROUP_BLOCK_WINDOW_SEC = 90.0  # ペア判定に使う前後の幅（秒）
+GROUP_BLOCK_MIN_ROWS = 4  # これ未満の塊は「つなぎの一言」とみなして組にしない
+GROUP_BLOCK_MERGE_SEC = 300.0  # 同じ顔ぶれが戻ってきたら 1 つの組にまとめる
 
 
-def group_swap_findings(
-    lines: list[dict], se: list[dict], limit: int = 4
+def _speaker_pairs(rows: list[dict]) -> list[frozenset[str]]:
+    """行ごとに「同時に喋っている上位 2 人」を返す（`group_blocks()` の推定用）。"""
+    timestamps = [to_sec(line.get("t")) for line in rows]
+    out: list[frozenset[str]] = []
+    for at in timestamps:
+        counts: dict[str, int] = {}
+        for line, when in zip(rows, timestamps):
+            if at - GROUP_BLOCK_WINDOW_SEC <= when < at + GROUP_BLOCK_WINDOW_SEC:
+                name = str(line.get("speaker_id") or "")
+                if name:
+                    counts[name] = counts.get(name, 0) + 1
+        ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+        out.append(frozenset(name for name, _count in ranked[:2]))
+    return out
+
+
+def group_blocks(
+    lines: list[dict], min_rows: int = GROUP_BLOCK_MIN_ROWS
 ) -> list[dict[str, object]]:
-    """`present` が増減するのに動作の音が無い箇所を返す（唐突な入れ替わり）。
+    """台本を「組（同時に喋っている顔ぶれ）」の区間に分ける。
 
-    戻り値は `[{"t", "added", "removed", "swap", "sfx"}]`（早い順・`limit` 件まで）。
-    `added` / `removed` は増減した人数、`swap` は共通のメンバーが居ない全員入れ替え、
-    `sfx` は窓の中で見つかった音（無ければ空文字）。全員入れ替えのときは
-    椅子だけでは「別の組が来た」と分からないので入店の音（`ENTRY_SFX`）を要求する。
+    戻り値は `[{"start", "end", "members", "lines"}]`（早い順・`min_rows` 行以上の
+    区間だけ）。`lines[].present` があればその増減で切り、無ければ同時に喋って
+    いる上位 2 人（ペア）が変わるところで切る（`speaker_id` だけで推定するので、
+    テキストから戻した台本＝`present` の無い台本でも同じように組が見える）。
     """
     rows = sorted(
         (line for line in (lines or []) if isinstance(line, dict)),
         key=lambda item: to_sec(item.get("t")),
     )
-    if not rows:
+    if len(rows) < min_rows:
+        return []
+    has_present = any(
+        isinstance(line.get("present"), list) and line.get("present") for line in rows
+    )
+    blocks: list[dict[str, object]] = []
+    current: dict[str, object] | None = None
+    if has_present:
+        inherited: frozenset[str] = frozenset()
+        for line in rows:
+            present = line.get("present")
+            if isinstance(present, list):
+                value = frozenset(
+                    str(item) for item in present if isinstance(item, str) and item
+                )
+                if value:
+                    inherited = value
+            members = inherited
+            at = to_sec(line.get("t"))
+            if current is None or current["members"] != members:
+                current = {"start": at, "end": at, "members": members, "lines": []}
+                blocks.append(current)
+            current["end"] = at
+            rows_in: list = current["lines"]  # type: ignore[assignment]
+            rows_in.append(line)
+    else:
+        pairs = _speaker_pairs(rows)
+        previous: frozenset[str] | None = None
+        for line, pair in zip(rows, pairs):
+            at = to_sec(line.get("t"))
+            if current is None or pair != previous:
+                current = {"start": at, "end": at, "members": pair, "lines": []}
+                blocks.append(current)
+            current["end"] = at
+            rows_in = current["lines"]  # type: ignore[assignment]
+            rows_in.append(line)
+            previous = pair
+    kept: list[dict[str, object]] = []
+    for block in blocks:
+        block_rows = block["lines"]
+        if not isinstance(block_rows, list) or len(block_rows) < min_rows:
+            continue
+        if (
+            kept
+            and kept[-1]["members"] == block["members"]
+            and to_sec(block["start"]) - to_sec(kept[-1]["end"])
+            <= GROUP_BLOCK_MERGE_SEC
+        ):
+            # 同じペアが戻ってきただけ（間延び・言い直し）は 1 つの組にまとめる
+            kept[-1]["end"] = block["end"]
+            merged = kept[-1]["lines"]
+            if isinstance(merged, list):
+                merged.extend(block_rows)
+            continue
+        kept.append(
+            {
+                "start": block["start"],
+                "end": block["end"],
+                "members": block["members"],
+                "lines": list(block_rows),
+            }
+        )
+    return kept
+
+
+def group_swap_findings(
+    lines: list[dict], se: list[dict], limit: int = 4
+) -> list[dict[str, object]]:
+    """組（顔ぶれ）が入れ替わるのに合図の音が無い箇所を返す（唐突な入れ替わり）。
+
+    戻り値は `[{"t", "added", "removed", "swap", "sfx", "gap"}]`（早い順・`limit` 件
+    まで）。`added` / `removed` は増減した人数、`swap` は共通のメンバーが居ない
+    全員入れ替え、`sfx` は窓の中で見つかった音（無ければ空文字）、`gap` は前の組の
+    最後の台詞からの秒数。全員入れ替えのときは椅子だけでは「別の組が来た」と
+    分からないので入店の音（`ENTRY_SFX`）を要求する。
+
+    組は `group_blocks()` が決める。`present` が無い台本でも、喋っているペアが
+    入れ替わっていれば拾える（テキストから戻した台本の「席を譲る・入店」）。
+    """
+    blocks = group_blocks(lines)
+    if len(blocks) < 2:
         return []
     effects = [
         (to_sec(item.get("t")), str(item.get("sound") or ""))
@@ -1897,25 +2089,18 @@ def group_swap_findings(
         return ""
 
     found: list[dict[str, object]] = []
-    previous: set[str] | None = None
-    for line in rows:
-        present = line.get("present")
-        if not isinstance(present, list) or not present:
+    for previous, current in zip(blocks, blocks[1:]):
+        before = previous["members"]
+        after = current["members"]
+        if not isinstance(before, frozenset) or not isinstance(after, frozenset):
             continue
-        current = {str(item) for item in present if isinstance(item, str) and item}
-        if not current:
-            continue
-        if previous is None:
-            previous = current
-            continue
-        added = current - previous
-        removed = previous - current
-        # 全員入れ替え（前の組と共通のメンバーが居ない）は入店の音を要求する
-        swap = bool(added and removed and not (current & previous))
-        previous = current
+        added = after - before
+        removed = before - after
         if not added and not removed:
             continue
-        at = to_sec(line.get("t"))
+        # 全員入れ替え（前の組と共通のメンバーが居ない）は入店の音を要求する
+        swap = bool(added and removed and not (before & after))
+        at = to_sec(current["start"])
         names = ENTRY_SFX if swap else CHANGE_SFX
         hit = sounds_between(
             at - GROUP_SWAP_SFX_WINDOW_SEC, at + GROUP_SWAP_SFX_GRACE_SEC, names
@@ -1929,12 +2114,114 @@ def group_swap_findings(
                 "removed": len(removed),
                 "swap": swap,
                 "sfx": hit,
+                "gap": round(at - to_sec(previous["end"]), 1),
             }
         )
         if len(found) >= limit:
             break
     return found
 
+
+
+# ---------------------------------------------------------------
+# 同じモチーフ（話題の型）を別の組でもう一度やっていないか
+# ---------------------------------------------------------------
+# 実測 2026-12-12 のデバッグ 2 本は、1 枠の中で「片付け・引き出し・小物」「靴・歩幅」
+# 「看板の字体」「スマホの通知・充電」「積読・本」が、組が変わっても同じ形で
+# 再登場していた（021806 / 022101）。語の偏り（`topic_concentration`）は「同じ組が
+# 同じ語を続ける」ことしか見ないため、組をまたぐ再登場は素通りしていた。
+#
+# ここは語を「モチーフ」にまとめて数える。判定は**組ごと**に 3 行以上出た
+# モチーフが 2 組以上あるか（本番 5 枠では 0 件、デバッグ 2 本では 6 件）。
+# 組の分割は `group_blocks()`（`present` が無ければペアの変化で推定）。
+MOTIF_BUCKETS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "道具の手入れ",
+        (
+            "ペンケース",
+            "万年筆",
+            "手帳",
+            "付箋",
+            "文房具",
+            "筆箱",
+            "ボールペン",
+            "シャープペン",
+            "鉛筆",
+        ),
+    ),
+    ("靴・歩き方", ("靴", "歩幅", "歩き方", "靴擦れ", "ヒール", "スニーカー", "インソール")),
+    (
+        "片付け・整理",
+        (
+            "整理",
+            "片付",
+            "引き出し",
+            "小物",
+            "収納",
+            "一軍",
+            "断捨離",
+            "仕分け",
+        ),
+    ),
+    ("看板・店の外観", ("看板", "字体", "フォント", "ロゴ", "店構え", "のれん", "暖簾", "外観")),
+    ("スマホ・通知", ("スマホ", "スマートフォン", "通知", "充電", "バッテリー", "アプリ", "着信")),
+    ("読書・本", ("積読", "短編集", "読書", "本屋", "栞", "文庫", "新刊", "表紙")),
+    ("冬・イルミネーション", ("イルミネーション", "電飾", "夕暮れ", "冷え込", "街灯", "冬の寒さ")),
+    ("コート・服装", ("コート", "上着", "マフラー", "厚手", "重ね着", "ニット", "手袋")),
+    ("写真・アルバム", ("写真", "アルバム", "フィルム", "現像")),
+)
+MOTIF_MIN_LINES_PER_BLOCK = 3  # 1 つの組でこの行数以上出たら「その組の話題」
+MOTIF_MIN_BLOCKS = 2  # この組数以上で繰り返したら「同じ話をやり直している」
+
+
+def motif_repeat_findings(
+    lines: list[dict], limit: int = 4
+) -> list[dict[str, object]]:
+    """同じモチーフ（話題の型）が別の組でもう一度出ている箇所を返す。
+
+    戻り値は `[{"motif", "lines", "blocks", "first_t"}]`（組数の多い順・`limit` 件
+    まで）。`motif` は `MOTIF_BUCKETS` の見出し、`lines` は数えた行数の合計、
+    `blocks` は `MOTIF_MIN_LINES_PER_BLOCK` 行以上あった組の数、`first_t` は
+    最初に出た組の開始秒。1 つの組が同じ語を繰り返すだけなら
+    `topic_concentration()` / `topic_slot_findings()` の担当で、ここでは見ない。
+    """
+    blocks = group_blocks(lines)
+    if len(blocks) < MOTIF_MIN_BLOCKS:
+        return []
+    found: list[dict[str, object]] = []
+    for label, terms in MOTIF_BUCKETS:
+        used: list[tuple[int, int]] = []
+        for index, block in enumerate(blocks):
+            rows = block.get("lines")
+            if not isinstance(rows, list):
+                continue
+            hits = sum(
+                1
+                for line in rows
+                if isinstance(line, dict)
+                and any(term in str(line.get("text") or "") for term in terms)
+            )
+            if hits >= MOTIF_MIN_LINES_PER_BLOCK:
+                used.append((index, hits))
+        if len(used) < MOTIF_MIN_BLOCKS:
+            continue
+        first = blocks[used[0][0]]
+        found.append(
+            {
+                "motif": label,
+                "lines": sum(hits for _index, hits in used),
+                "blocks": len(used),
+                "first_t": round(to_sec(first.get("start")), 1),
+            }
+        )
+    found.sort(
+        key=lambda item: (
+            -int(item["blocks"]),  # type: ignore[arg-type]
+            -int(item["lines"]),  # type: ignore[arg-type]
+            str(item["motif"]),
+        )
+    )
+    return found[:limit]
 
 
 # 「同じグループが同じ話題を続けている」という指摘は、語の偏りとして現れる。
@@ -2358,8 +2645,10 @@ def farewell_greeting_findings(
     counts: dict[str, int] = {}
     total = 0
     for text in texts:
-        # 入れ子の挨拶（「おやすみなさい」⊃「おやすみ」）は長い方だけを数える
-        term = max((word for word in FAREWELL_GREETINGS if word in text), key=len, default="")
+        # 入れ子の挨拶（「おやすみなさい」⊃「おやすみ」）は長い方だけを数える。
+        # 2026-12-11: 締めの一言（`FAREWELL_CLOSING_TERMS`）も同じ表で数えるように
+        # した（「さようなら」「お気をつけて」が語彙に無く、締めの挨拶が素通りしていた）。
+        term = farewell_term(text)
         if not term:
             continue
         total += 1
@@ -2410,9 +2699,10 @@ def farewell_loop_findings(
         t = to_sec(line.get("t"))
         if t < start:
             continue
-        # 入れ子の挨拶（「おやすみなさい」⊃「おやすみ」）は長い方だけを数える
-        term = max((word for word in FAREWELL_GREETINGS if word in text), key=len, default="")
-        if not term and not any(word in text for word in FAREWELL_TERMS):
+        # 入れ子の挨拶（「おやすみなさい」⊃「おやすみ」）は長い方だけを数える。
+        # 2026-12-11: `trim_farewell_loop()` が落とす語彙と揃える（締めの窓だけを
+        # 見る検査なので、締め専用の `farewell_tail_term()` の語彙を使う）。
+        if not farewell_tail_term(text):
             continue
         greetings.append((t, normalize_line(text)))
     if len(greetings) < min_lines:
@@ -2428,6 +2718,261 @@ def farewell_loop_findings(
             "t": round(greetings[0][0], 1),
             "lines": len(greetings),
             "same": same,
+        }
+    ][:limit]
+
+
+# ---------------------------------------------------------------
+# 締めが「別れの挨拶の寄せ集め」になっていないか
+# ---------------------------------------------------------------
+# 実測（2026-12-11 のデバッグ 4 人枠）は最後の 150 秒に別れの挨拶が **15 行 /
+# 11 種類**並び、1 人 1 回の「またね」ではなく「締めの挨拶で尺を埋める」形になって
+# いた。`farewell_loop_findings()` は**同じ一文**の繰り返ししか拾えないため、
+# 「失礼します → 良い年の瀬を → さようなら → お気をつけて → では」のように
+# **毎回違う挨拶**を並べる型はすり抜ける（実測でも 4 行/3 種類＝しきい値未満で
+# 警告ゼロだった）。ここでは窓の中の**行数と種類**だけを見る。
+FAREWELL_CLUSTER_WINDOW_SEC = 150.0  # 別れの挨拶を数える窓（30 分枠なら最後の 2 分半）
+FAREWELL_CLUSTER_NOTICE_LINES = 6  # これ以上で「締めが長い」と知らせる
+FAREWELL_CLUSTER_NOTICE_TERMS = 4  # 種類もこれ以上（1 人 1 回ずつでは届かない量）
+FAREWELL_CLUSTER_WARN_LINES = 7  # ここからは作り直しの対象（level="warn"）
+FAREWELL_CLUSTER_WARN_TERMS = 5
+
+
+def farewell_cluster_findings(
+    lines: list[dict],
+    window_sec: float = FAREWELL_CLUSTER_WINDOW_SEC,
+    limit: int = 3,
+) -> list[dict[str, object]]:
+    """別れの挨拶が短い間に何行も並ぶ箇所を返す（`[{"t","lines","terms","same","level"}]`）。
+
+    `lines` は窓に入った挨拶の行数、`terms` は**異なる挨拶の種類**、`same` は同じ一文の
+    最大回数。`level` は `"notice"`（締めが長い）か `"warn"`（作り直す価値がある）。
+    本文は返さない（ログに会話を出さない方針）。
+
+    2 人が「ごちそうさま → ありがとう → また来ます → お気をつけて → さようなら」と
+    言う 5 行は自然なので、`notice` は 6 行/4 種類から、`warn` は 7 行/5 種類から。
+    """
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    hits: list[tuple[float, str, str]] = []
+    for line in rows:
+        # 締めの窓の検査なので、締め専用の語彙（`farewell_tail_term()`）で数える
+        term = farewell_tail_term(line.get("text"))
+        if not term:
+            continue
+        hits.append((to_sec(line.get("t")), term, normalize_line(line.get("text"))))
+    if not hits:
+        return []
+    found: list[dict[str, object]] = []
+    index = 0
+    while index < len(hits):
+        start = hits[index][0]
+        block = [item for item in hits[index:] if item[0] - start <= window_sec]
+        terms = {item[1] for item in block}
+        if len(block) < FAREWELL_CLUSTER_NOTICE_LINES or len(terms) < FAREWELL_CLUSTER_NOTICE_TERMS:
+            index += 1
+            continue
+        counts: dict[str, int] = {}
+        for item in block:
+            counts[item[2]] = counts.get(item[2], 0) + 1
+        level = (
+            "warn"
+            if len(block) >= FAREWELL_CLUSTER_WARN_LINES
+            and len(terms) >= FAREWELL_CLUSTER_WARN_TERMS
+            else "notice"
+        )
+        found.append(
+            {
+                "t": round(start, 1),
+                "lines": len(block),
+                "terms": len(terms),
+                "same": max(counts.values()),
+                "level": level,
+            }
+        )
+        # 同じ塊を重ねて数えない（窓の外へ出た行から次を探す）
+        index += len(block)
+    found.sort(key=lambda item: (-int(item["lines"]), float(item["t"])))
+    return found[:limit]
+
+
+# ---------------------------------------------------------------
+# 退店が「閉まる音」で終わっていない
+# ---------------------------------------------------------------
+# 実測（2026-12-11 のデバッグ 3 本）は、最後のドア音が `door_bell`（入店）のままで
+# `door_close` が一度も鳴らない枠が 2 本あった。別れの挨拶のあとにベルだけ鳴って
+# 終わると「ドアが閉まっていない」ように聞こえ、締めの実感も残らない。
+EXIT_DOOR_CLOSE_SFX = "door_close"
+EXIT_DOOR_BELL_SFX = "door_bell"
+EXIT_DOOR_FAMILY: tuple[str, ...] = ("door_bell", "door_open", "door_close")
+EXIT_DOOR_TAIL_SEC = 180.0  # 締めとみなす最後の何秒に別れの挨拶があるか
+
+
+def exit_door_findings(
+    lines: list[dict],
+    se: list[dict],
+    duration: float,
+    limit: int = 2,
+) -> list[dict[str, object]]:
+    """締めの別れの挨拶のあとに `door_close` が無い箇所を返す。
+
+    戻り値は `[{"t", "sound", "farewell_t"}]`。`t` / `sound` は最後のドア系の音
+    （`EXIT_DOOR_FAMILY`）、`farewell_t` は締めの最初の別れの挨拶の時刻。
+    ドアの音が 1 つも無い枠は返さない（音を置いていないだけなので別の検査の担当）。
+    """
+    span = max(1.0, to_sec(duration) or 3600.0)
+    start = span - max(0.0, EXIT_DOOR_TAIL_SEC)
+    farewell_times = sorted(
+        to_sec(line.get("t"))
+        for line in (lines or [])
+        if isinstance(line, dict)
+        and to_sec(line.get("t")) >= start
+        and farewell_tail_term(line.get("text"))
+    )
+    if not farewell_times:
+        return []
+    first_farewell = farewell_times[0]
+    doors = sorted(
+        (to_sec(item.get("t")), str(item.get("sound") or ""))
+        for item in (se or [])
+        if isinstance(item, dict) and str(item.get("sound") or "") in EXIT_DOOR_FAMILY
+    )
+    if not doors:
+        return []
+    # 別れの挨拶の直前（`EXIT_FAREWELL_WINDOW_SEC`）以降に閉まる音があるなら成立している
+    if any(
+        sound == EXIT_DOOR_CLOSE_SFX and at >= first_farewell - EXIT_FAREWELL_WINDOW_SEC
+        for at, sound in doors
+    ):
+        return []
+    at, sound = doors[-1]
+    return [
+        {
+            "t": round(at, 1),
+            "sound": sound,
+            "farewell_t": round(first_farewell, 1),
+        }
+    ][:limit]
+
+
+def exit_tail_trailing_findings(
+    lines: list[dict],
+    se: list[dict],
+    duration: float,
+    limit: int = 2,
+) -> list[dict[str, object]]:
+    """終盤で閉めたドアより**後ろ**に残った台詞・効果音を返す。
+
+    `exit_door_findings()` は「別れの挨拶のあとに閉まる音があるか」しか見ないため、
+    閉めた直後に台詞が続く枠（実測 2026-12-11: `door_close` 1743.8 秒 →
+    「ありがとうございました。」1744.1 秒 → 環境音 1750.9 / 1768.9 / 1786.9）は
+    そのまま通ってしまう。ここでは終盤（`EXIT_DOOR_TAIL_SEC`）の**最後の閉まる音**
+    を境に、後ろに残った台詞と効果音の件数を返す（`generate.py` の
+    `trim_after_exit_door()` が直す対象。閉まる音が終盤に無い枠（ベルだけ）は
+    別の検査（`exit_door_findings()`）の担当なので返さない。
+
+    閉めたあとに `door_bell`（入店）が続く枠は**別の組の入れ替わり**なので返さない
+    （後ろの台詞は新しい客のもの。`trim_after_exit_door()` も同じ条件で触らない）。
+
+    戻り値は `[{"door_t", "lines", "se", "first_t"}]`（本文は返さない）。
+    """
+    rows = [line for line in (lines or []) if isinstance(line, dict)]
+    span = max(1.0, to_sec(duration) or 3600.0)
+    start = span - max(0.0, EXIT_DOOR_TAIL_SEC)
+    doors = [
+        (to_sec(item.get("t")), str(item.get("sound") or ""))
+        for item in (se or [])
+        if isinstance(item, dict)
+        and str(item.get("sound") or "") in EXIT_DOOR_FAMILY
+        and to_sec(item.get("t")) >= start
+    ]
+    closes = [at for at, sound in doors if sound == EXIT_DOOR_CLOSE_SFX]
+    if not closes:
+        return []
+    closing = max(closes)
+    if any(sound == EXIT_DOOR_BELL_SFX and at > closing + 0.05 for at, sound in doors):
+        return []
+    trailing = [
+        to_sec(line.get("t")) for line in rows if to_sec(line.get("t")) >= closing - 0.05
+    ]
+    after = [
+        to_sec(item.get("t"))
+        for item in (se or [])
+        if isinstance(item, dict) and to_sec(item.get("t")) > closing + 0.05
+    ]
+    if not trailing and not after:
+        return []
+    return [
+        {
+            "door_t": round(closing, 1),
+            "lines": len(trailing),
+            "se": len(after),
+            "first_t": round(min(trailing + after), 1),
+        }
+    ][:limit]
+
+
+# ---------------------------------------------------------------
+# 最後の台詞が枠の終わりに寄りすぎていないか
+# ---------------------------------------------------------------
+# プロンプトは「最後の台詞は尺の 97% 以内」と指示しているが機械側の検証が無く、
+# 実測（2026-12-11 のデバッグ 3 本）はすべて 98.9〜99.0% だった。`generate.py` の
+# `lay_out_timeline()` も末尾に 1% しか残していなかったため、規則と実装が食い違って
+# いた（`LAYOUT_TAIL_RATIO` を 3% に揃えた）。
+LAST_LINE_MAX_RATIO = 0.97
+# `lay_out_timeline()` が末尾に残す余韻の上限。30 分枠の 3%（54 秒）を上限にして、
+# 1 時間枠でも末尾の無音が `TAIL_SILENCE_WARN_SEC`（60 秒）を超えないようにする。
+# 60 分枠では 3% = 108 秒になり、締めが 1 分半の無音になるため。
+LAST_LINE_TAIL_MAX_SEC = 54.0
+LAST_LINE_MIN_SPAN_SEC = 600.0  # 10 分未満の枠は比率が暴れるので見ない
+
+
+def last_line_allowed_ratio(duration: float) -> float:
+    """その尺で許される「最後の台詞の位置」（`lay_out_timeline()` の余韻と揃える）。
+
+    30 分枠は 97%（末尾 54 秒）。1 時間枠は 3% = 108 秒の余韻になって締めが
+    長すぎるので、余韻を `LAST_LINE_TAIL_MAX_SEC` で頭打ちにし、比率を緩める。
+    """
+    span = to_sec(duration)
+    if span <= 0:
+        return LAST_LINE_MAX_RATIO
+    tail = min(LAST_LINE_TAIL_MAX_SEC, span * (1.0 - LAST_LINE_MAX_RATIO))
+    return max(LAST_LINE_MAX_RATIO, min(1.0, 1.0 - tail / span))
+
+
+def last_line_ratio_findings(
+    lines: list[dict],
+    duration: float,
+    ratio: float | None = None,
+    limit: int = 1,
+) -> list[dict[str, object]]:
+    """最後の台詞が尺の `ratio` を超えた位置にあるか（`[{"t","ratio","max_ratio"}]`）。
+
+    `ratio` を渡さないときは `last_line_allowed_ratio()`（30 分枠は 0.97）。
+    「……」だけの行は数えない（末尾を記号で埋める型は `tail_pause_findings()` の担当）。
+    """
+    span = to_sec(duration)
+    if span < LAST_LINE_MIN_SPAN_SEC:
+        return []
+    allowed = last_line_allowed_ratio(span) if ratio is None else ratio
+    times = [
+        to_sec(line.get("t"))
+        for line in (lines or [])
+        if isinstance(line, dict) and not is_pause_text(line.get("text"))
+    ]
+    if not times:
+        return []
+    last = max(times)
+    got = last / span
+    if got <= allowed:
+        return []
+    return [
+        {
+            "t": round(last, 1),
+            "ratio": round(got, 4),
+            "max_ratio": round(allowed, 4),
         }
     ][:limit]
 
@@ -2800,12 +3345,7 @@ def cycle_findings(
 
 def _is_farewell_text(text: object) -> bool:
     """別れの挨拶・締めの言葉を含む行か（入れ子は長い方だけを数えるための補助）。"""
-    body = str(text or "")
-    if not body:
-        return False
-    if any(word in body for word in FAREWELL_GREETINGS):
-        return True
-    return any(word in body for word in FAREWELL_TERMS)
+    return bool(farewell_term(text))
 
 
 # ---------------------------------------------------------------

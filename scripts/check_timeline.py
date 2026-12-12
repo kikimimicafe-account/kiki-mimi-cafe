@@ -32,6 +32,7 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     LINE_GAP_TARGET_SEC,
     LINE_INTERVAL_MAX_SEC,
     LINE_INTERVAL_MIN_SEC,
+    LAST_LINE_MAX_RATIO,
     LONG_GAP_WARN_SEC,
     GAP_JITTER_SEC,
     GAP_SAMPLES_MIN,
@@ -67,6 +68,7 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     density_target,
     effective_chars,
     episode_hint,
+    ensure_exit_door_close,
     episode_plan,
     estimate_line_sec,
     estimate_speech_sec,
@@ -76,6 +78,7 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     fill_ambience_gaps,
     fill_short_episodes,
     is_phone_slot,
+    last_line_allowed_ratio,
     lay_out_timeline,
     merge_chunks,
     parse_short_scene,
@@ -245,7 +248,12 @@ def main() -> int:
     )
     check("1 行の長さを指定", f"1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字" in hint, True)
     check("行間の目標（平均 6.5 秒）", f"平均 {LINE_GAP_TARGET_SEC:.1f} 秒" in hint, True)
-    check("最後まで喋らせる", f"最後の行は {3600 - max(10, round(3600 * 0.02)):.0f}〜3600 秒に置く" in hint, True)
+    check(
+        "最後の行は余韻を残して置かせる",
+        f"最後の行は {3600 - max(10, round(3600 * (1.0 - LAST_LINE_MAX_RATIO))):.0f} 秒あたりに置く"
+        in hint,
+        True,
+    )
     check("「……」だけの行を書かせない", "「……」だけの行は書かない" in hint, True)
     check("同じ台詞の言い直しを禁じる", "同じ台詞を言い直して尺を埋めない" in hint, True)
     # 分割生成では「その範囲だけ」を作らせる
@@ -389,6 +397,25 @@ def main() -> int:
     laid, _se, worst = lay_out_timeline(bursty, [], 3600.0, voices)
     check("山を崩して無音を上限以内に", worst <= LONG_GAP_WARN_SEC, True)
     check("最後の行は枠の終わり近く", laid[-1]["t"] > 3500.0, True)
+    check(
+        "最後の行は枠の許容位置以内（余韻を残す）",
+        laid[-1]["t"] <= 3600.0 * last_line_allowed_ratio(3600.0),
+        True,
+    )
+    check(
+        "30 分枠は 97% 以内",
+        lay_out_timeline(
+            [
+                {"t": float(index * 5), "speaker_id": "a", "text": "あ" * 20}
+                for index in range(300)
+            ],
+            [],
+            1800.0,
+            voices,
+        )[0][-1]["t"]
+        <= 1800.0 * LAST_LINE_MAX_RATIO,
+        True,
+    )
     check("行の順序は保つ", [line["text"] for line in laid] == [line["text"] for line in bursty], True)
     check("先頭の行は 10 秒以内", laid[0]["t"] <= 10.0, True)
     # 本編 + ショートの並びに分けても、境目に無音の山は残らない
@@ -757,6 +784,57 @@ def main() -> int:
         0,
     )
 
+    # 19d. 締めが入店のベル（door_bell）だけで終わるとき、閉まる音を足す
+    door_tail = [
+        {"t": 1700.0, "text": "今日は楽しかったね。"},
+        {"t": 1760.0, "text": "さようなら。"},
+    ]
+    fixed_se, door_added = ensure_exit_door_close(
+        door_tail, [{"t": 1750.0, "sound": "door_bell"}], 1800.0
+    )
+    check("締めのベルに閉まる音を足す", door_added, 1)
+    check(
+        "足した閉まる音は最後の台詞のあと",
+        [item["sound"] for item in fixed_se],
+        ["door_bell", "door_close"],
+    )
+    check(
+        "足した閉まる音は台詞を言い終わってから",
+        fixed_se[-1]["t"] > 1760.0 + estimate_line_sec(door_tail[-1]),
+        True,
+    )
+    # すでに閉まる音がある枠は触らない
+    kept_se2, door_added2 = ensure_exit_door_close(
+        door_tail,
+        [{"t": 1762.0, "sound": "door_open"}, {"t": 1765.0, "sound": "door_close"}],
+        1800.0,
+    )
+    check(
+        "閉まる音があれば足さない",
+        (door_added2, [item["sound"] for item in kept_se2]),
+        (0, ["door_open", "door_close"]),
+    )
+    # 締めに別れの挨拶が無い枠（退店していない）は触らない
+    check(
+        "退店していない枠は足さない",
+        ensure_exit_door_close(
+            [{"t": 1700.0, "text": "今日は楽しかったね。"}],
+            [{"t": 1765.0, "sound": "door_bell"}],
+            1800.0,
+        )[1],
+        0,
+    )
+    # 入店のベルが締めに鳴っていても、閉まる音は足す（ベルの位置を避けて後ろへ）
+    bell_se, bell_added = ensure_exit_door_close(
+        door_tail, [{"t": 1763.0, "sound": "door_bell"}], 1800.0
+    )
+    check(
+        "締めのベルのあとにも閉まる音を足す",
+        (bell_added, [item["sound"] for item in bell_se]),
+        (1, ["door_bell", "door_close"]),
+    )
+    check("足した音はベルの位置を避ける", bell_se[-1]["t"] > 1763.0 + 1.5, True)
+
     # 20. 「ベルが鳴った」の直後に鳴っていたベルを、台詞の直前へ寄せる
     cue_se, cue_count = align_sfx_cues(
         [{"t": 50.0, "text": "あ、ベルが鳴ったね。"}],
@@ -839,6 +917,27 @@ def main() -> int:
     check("既存の効果音と重ならない", all(
         abs(item["t"] - 60.0) >= 3.0 for item in clash if is_ambience_se(item)
     ), True)
+
+    # 枠末の退店ドア（door_close）より後ろには気配を置かない
+    # （閉めたドアのあとに食器の音が続くと「出ていったのに誰かいる」ように聞こえる）
+    tail_lines = [
+        {"t": 0.0, "text": "いらっしゃいませ。", "speaker_id": "a"},
+        {"t": 6.0, "text": "こんにちは。", "speaker_id": "b"},
+        {"t": 80.0, "text": "さようなら。", "speaker_id": "b"},
+    ]
+    plain_tail, _plain_added, _plain_short = fill_ambience_gaps(tail_lines, [], 130.0)
+    check(
+        "退店ドアが無ければ末尾にも気配を置く",
+        any(item["t"] > 84.0 for item in plain_tail if is_ambience_se(item)),
+        True,
+    )
+    door_tail_se = [{"t": 86.0, "sound": "door_close", "label": "ドアの閉まる音"}]
+    with_door, _door_added, _door_short = fill_ambience_gaps(tail_lines, door_tail_se, 130.0)
+    check(
+        "退店ドアのあとに気配を置かない",
+        [item["t"] for item in with_door if is_ambience_se(item) and item["t"] >= 86.0],
+        [],
+    )
 
     # 23. 2 分以上あいた無言をショートエピソードで埋める（gemini は差し替える）
     #     生成し終わった台本を測って、空いている所にだけ「入店→会話→退店」を足す。

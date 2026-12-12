@@ -92,11 +92,17 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     EVERGREEN_TOPICS,
     EXIT_ANNOUNCE_TERMS,
     EXIT_LINGER_DROP_MAX,
+    EXIT_DOOR_CLOSE_SFX,
+    EXIT_DOOR_BELL_SFX,
+    EXIT_DOOR_FAMILY,
+    EXIT_DOOR_TAIL_SEC,
     EXIT_LINGER_WINDOW_SEC,
-    FAREWELL_GREETINGS,
+    FAREWELL_CLUSTER_WINDOW_SEC,
     FAREWELL_LOOP_MAX_SAME,
     FAREWELL_LOOP_WINDOW_SEC,
     FAREWELL_TERMS,
+    LAST_LINE_MAX_RATIO,
+    last_line_allowed_ratio,
     MEAL_MIN_GAP_SEC,
     OUTSIDE_SCENE_TERMS,
     REPEATED_TOPIC_TERMS,
@@ -112,19 +118,25 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     autofix_summary,
     brand_name_findings,
     cycle_findings,
+    exit_door_findings,
     exit_linger_findings,
     exit_resume_findings,
+    exit_tail_trailing_findings,
+    farewell_cluster_findings,
     farewell_greeting_findings,
     farewell_loop_findings,
     farewell_resume_findings,
+    farewell_tail_term,
     group_segment_findings,
     group_swap_findings,
     is_ambience_se,
     is_pause_text,
+    last_line_ratio_findings,
     long_gap_findings,
     meal_pacing_findings,
     merge_readings,
     monologue_findings,
+    motif_repeat_findings,
     most_similar_scene_note,
     natural_sfx_label,
     normalize_line,
@@ -1656,7 +1668,10 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
     low, high = density_target(span)
     mid = int(round((low + high) / 2))
     lead = max(3, min(15, int(round(span * 0.01))))
-    tail = max(10, int(round(span * 0.02)))
+    # 最後の行は範囲の終わりに寄せすぎない（枠全体では `LAST_LINE_MAX_RATIO` = 97%）。
+    # 「最後まで喋っている状態にする」と指示していたため、実測（2026-12-11 の
+    # デバッグ 3 本）はすべて 98.9〜99.0% で終わっていた。3% の余韻を残す。
+    tail = max(10, int(round(span * (1.0 - LAST_LINE_MAX_RATIO))))
     lines = [
         "【タイムコード（最重要）】",
         f"- lines[].t と se[].t は枠の先頭からの絶対秒。t は {start:.0f}〜{end:.0f} 秒に置く。",
@@ -1682,15 +1697,16 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
         "（無音を効果音で埋める。上限に達している枠は無言のままでよい）。",
         "- 「間」は「……」だけの行ではなく、`t` の間隔と効果音で作る。"
         "「……」だけの行は書かない（記号で行数を作らない）。",
-        f"- 最初の行は {start + lead:.0f} 秒前後、最後の行は {end - tail:.0f}〜{end:.0f} 秒に置く"
-        "（終わりまで喋っている状態にする）。",
+        f"- 最初の行は {start + lead:.0f} 秒前後、最後の行は {end - tail:.0f} 秒あたりに置く"
+        "（最後の一言が終わったあとは、退店の効果音と静かな余韻だけにする）。",
         "- 話題は 3〜5 分ごとに切り替えてよいが、切り替えでも長く黙らない。",
         "- 話が尽きたら、話題を引き延ばすのではなく小さな出来事（入店・注文・席移動・"
         "隣の席の物音・外の天気）を 1 つ挟んで別の話題へ移る。会話の往復（相手の返事・"
         "相槌）は必ず入れるが、同じ台詞を言い直して尺を埋めない。",
         "- se は枠全体に散らし、同じ効果音を続けて置かない（金属音の連打は耳につく）。",
-        "- 枠の終わりを記号や情景の呟きで終えない。最後まで会話を続け、退店するなら"
-        "その一言で締める。",
+        "- 枠の終わりを記号や情景の呟きで終えない。退店するなら「最後の一言 → "
+        "`chair_pull` → `footsteps` → `door_open` → `door_close`」の順で閉めて終える"
+        "（`door_bell` は入店の音。閉まる音で締める）。",
     ]
     if start > 0 or end < duration:
         lines.insert(
@@ -2685,6 +2701,16 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             "。`present` を変える行の前後に入店（door_bell/door_open）か椅子（chair_pull）の音を置く"
         )
 
+    # 同じモチーフ（話題の型）を別の組でもう一度やっていないか
+    motifs = motif_repeat_findings(lines)
+    if motifs:
+        first = motifs[0]
+        print(
+            f"[WARN] motif={first['motif']} lines={int(first['lines'])}"
+            f"（{int(first['blocks'])} 組で同じ話をやり直しています。"
+            f"t={to_float(first['first_t'], 0.0):.0f} から）。組が変わったら話題も変える"
+        )
+
     # 実在の企業・店・サービス名（商標・誹謗中傷を避ける。2026-12-08 にクックパッドが出た）
     brands = brand_name_findings(lines)
     if brands:
@@ -2720,6 +2746,48 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
         print(
             f"[WARN] farewell_loop={int(first['lines'])}（t={to_float(first.get('t'), 0.0):.0f} からの"
             f"締めで同じ挨拶 ×{int(first['same'])}）。締めの挨拶で尺を増やさない"
+        )
+
+    # 締めが「別れの挨拶の寄せ集め」になっていないか（毎回違う挨拶を並べる型）。
+    # 実測 2026-12-11 の 4 人枠は最後の 150 秒に 15 行 / 11 種類の挨拶が並んでいた。
+    clusters = farewell_cluster_findings(lines)
+    for item in clusters:
+        level = "WARN" if item.get("level") == "warn" else "INFO"
+        print(
+            f"[{level}] farewell_cluster={int(item['lines'])}行/{int(item['terms'])}種類"
+            f"（t={to_float(item.get('t'), 0.0):.0f} からの {FAREWELL_CLUSTER_WINDOW_SEC:.0f} 秒に"
+            f"別れの挨拶が集中。同じ一文は最大 ×{int(item['same'])}）"
+            "。1 人 1 回ずつで締め、挨拶を並べて尺を埋めない"
+        )
+
+    # 締めが入店のベル（door_bell）だけで終わっていないか（閉まる音が無い）
+    exit_doors = exit_door_findings(lines, meta.get("se") or [], duration)
+    if exit_doors:
+        first = exit_doors[0]
+        print(
+            f"[WARN] exit_door={first['sound']}（t={to_float(first.get('t'), 0.0):.0f} が最後の"
+            f"ドア音。別れの挨拶は t={to_float(first.get('farewell_t'), 0.0):.0f} から）"
+            "。退店は door_close で閉めて終える（ベルは入店の音）"
+        )
+
+    # 閉めたドアより後ろに台詞・効果音が残っていないか（`trim_after_exit_door()` の抜け）
+    tails = exit_tail_trailing_findings(lines, meta.get("se") or [], duration)
+    if tails:
+        first = tails[0]
+        print(
+            f"[WARN] exit_tail=line{int(first['lines'])}/se{int(first['se'])}"
+            f"（t={float(first['door_t']):.0f} のドアのあとに残っています）"
+            "。閉めたあとは台詞も効果音も置かない"
+        )
+
+    # 最後の台詞が枠の終わりに寄りすぎていないか（97% 以内に置く）
+    last_ratio = last_line_ratio_findings(lines, duration)
+    if last_ratio:
+        first = last_ratio[0]
+        print(
+            f"[WARN] last_line={float(first['ratio']) * 100:.1f}%"
+            f" > {LAST_LINE_MAX_RATIO * 100:.0f}%（最後の台詞が t="
+            f"{to_float(first.get('t'), 0.0):.0f}）。終わりに余韻を残す"
         )
 
     # 「帰ろう」と言ったのに退店せず会話が続く（帰りそうで帰らない）
@@ -4370,7 +4438,13 @@ def lay_out_timeline(
         return lines, se, 0.0
     span = float(duration)
     lead = min(10.0, span * 0.005)
-    tail = min(30.0, span * 0.01)
+    # 枠の末尾に残す余韻。最後の台詞は尺の 97% 以内（`LAST_LINE_MAX_RATIO`）に置く。
+    # 以前は 1%（30 分枠で 18 秒）だけ残していたため、実測は 99% で終わり、
+    # プロンプトの「97% 以内」と食い違っていた（2026-12-11 に 3% へ揃えた）。
+    # 1 時間枠では 3% = 108 秒になり締めが長すぎるので、`LAST_LINE_TAIL_MAX_SEC`
+    # （54 秒 = 30 分枠の 3%）で頭打ちにする。判定側の
+    # `last_line_allowed_ratio()` と同じ式を使う（規則と実装をずらさない）。
+    tail = span * (1.0 - last_line_allowed_ratio(span))
     # 推定誤差（実測との差 1 割）で末尾がはみ出さないよう 8% 長めに見る
     lengths = [estimate_line_sec(line, voices) * 1.08 for line in lines]
     budget = max(0.0, span - lead - tail - sum(lengths))
@@ -4477,6 +4551,25 @@ def fill_ambience_gaps(
     for index, (start, length) in enumerate(rows[:-1]):
         windows.append((start + length, rows[index + 1][0]))
     windows.append((rows[-1][0] + rows[-1][1], span - 1.0))
+    # 枠末の退店（`door_*`）より後ろには気配を置かない。閉めたドアのあとに食器の音が
+    # 続くと「出ていったのに誰かいる」ように聞こえる（プロンプトも枠末の余韻音は
+    # `door_*` より前と指定している）。最後の行のあとの区間だけを縮める。
+    door_times = [
+        to_float(item.get("t"), 0.0)
+        for item in base
+        if str(item.get("sound") or "") in EXIT_DOOR_FAMILY
+    ]
+    if door_times:
+        closing = max(door_times)
+        tail_start, tail_end = windows[-1]
+        # 最終台詞が `door_*` より**後ろ**に始まっている枠（＝閉めた直後に台詞が
+        # 残る逆転）も同じ扱いにする。ここを `tail_start <= closing` で見ると、
+        # 逆転した枠だけガードが外れ、閉めたドアのあとに気配が続く（実測
+        # 2026-12-11: `door_close` 1743.8 秒のあと 1750.9 / 1768.9 / 1786.9）。
+        # `closing < tail_start` のときは区間が空になり、下の
+        # `gap < AMBIENCE_GAP_MIN_SEC` で置かれない。
+        if closing < tail_end:
+            windows[-1] = (tail_start, min(tail_end, closing))
 
     busy = [to_float(item.get("t"), 0.0) for item in base]
     added: list[dict] = []
@@ -5353,6 +5446,11 @@ def trim_farewell_loop(lines: list[dict], duration: float) -> tuple[list[dict], 
     **同じ一文の `FAREWELL_LOOP_MAX_SAME` 回目まで**を残し、それ以降を落とす
     （別の挨拶・3 人が 1 回ずつ言う形は残す。`farewell_loop_findings()` と同じ窓）。
 
+    判定は `farewell_tail_term()`（締めの窓専用の語彙）に揃える。ここだけ
+    `FAREWELL_GREETINGS` / `FAREWELL_TERMS` の総当たりで見ていたため、
+    「お気をつけて」「じゃあね」「また明日」のように**検出はされるのに落とせない**
+    挨拶があり、同じ一文の 3 回目以降が残っていた（2026-12-11 の点検）。
+
     戻り値は (lines, 落とした行数)。
     """
     if not lines or duration <= 0:
@@ -5368,10 +5466,7 @@ def trim_farewell_loop(lines: list[dict], duration: float) -> tuple[list[dict], 
         if t < start or not text or is_pause_text(text):
             kept.append(line)
             continue
-        is_greeting = any(term in text for term in FAREWELL_GREETINGS) or any(
-            term in text for term in FAREWELL_TERMS
-        )
-        if not is_greeting:
+        if not farewell_tail_term(text):
             kept.append(line)
             continue
         bare = normalize_line(text)
@@ -5382,6 +5477,169 @@ def trim_farewell_loop(lines: list[dict], duration: float) -> tuple[list[dict], 
             continue
         kept.append(line)
     return kept, removed
+
+
+def ensure_exit_door_close(
+    lines: list[dict], se: list[dict], duration: float, voices: dict | None = None
+) -> tuple[list[dict], int]:
+    """締めにドアの閉まる音が無いとき、最後の台詞の後に 1 つ置く。
+
+    実測（2026-12-11 のデバッグ 3 本）は最後のドア音が `door_bell`（入店）のままで、
+    `door_close` が一度も鳴らない枠が 2 本あった。ベルだけでは「ドアが閉まっていない」
+    ように聞こえるため、別れの挨拶のあとに閉まる音を足して締める
+    （判定は `exit_door_findings()` と同じ。置く位置は最後の台詞を**言い終わった**
+    1 秒後。台詞の途中でドアが閉まると「閉めたのに喋っている」ように聞こえる）。
+
+    戻り値は (se, 足した数)。
+    """
+    if not lines or duration <= 0:
+        return se, 0
+    if not exit_door_findings(lines, se, duration):
+        return se, 0
+    span = max(1.0, to_float(duration, 0.0))
+    spoken = [
+        (to_float(line.get("t"), 0.0), line)
+        for line in lines
+        if isinstance(line, dict) and not is_pause_text(line.get("text"))
+    ]
+    if not spoken:
+        return se, 0
+    last_t, last_line = max(spoken, key=lambda row: row[0])
+    at = round(min(span - 0.5, last_t + estimate_line_sec(last_line, voices) + 1.0), 2)
+    # 既存の効果音と重ねない（同じ秒に鳴ると「音が固まった」と聞こえる）。
+    # 埋まっているときは 2 秒ずつ後ろへずらす（枠末の 1 秒手前まで）。
+    # ここで「近くにドア系があるから足さない」と判断すると、締めが `door_bell`
+    # （入店のベル）のまま終わる枠が直らない（実測 2026-12-11 の 3 本目）。
+    busy = [
+        to_float(item.get("t"), 0.0) for item in (se or []) if isinstance(item, dict)
+    ]
+    limit = max(1.0, span - 1.0)
+    while at <= limit and any(abs(at - other) < 1.5 for other in busy):
+        at = round(at + 2.0, 2)
+    if at > limit:
+        return se, 0
+    added = [item for item in (se or []) if isinstance(item, dict)]
+    added.append({"t": at, "sound": EXIT_DOOR_CLOSE_SFX})
+    added.sort(key=lambda item: to_float(item.get("t"), 0.0))
+    return added, 1
+
+
+# 閉めたドアのあとに残った台詞を落とす範囲と行数。これを超えて話が続く枠は、
+# 退店の位置そのものが違う（＝最後の台詞のあとへ閉まる音を打ち直す）ので落とさない。
+EXIT_TAIL_DROP_SEC = 120.0
+EXIT_TAIL_DROP_MAX = 2
+
+
+def trim_after_exit_door(
+    lines: list[dict], se: list[dict], duration: float, voices: dict | None = None
+) -> tuple[list[dict], list[dict], int, int]:
+    """終盤で閉めたドア（`door_*`）より**後ろ**に残った台詞・効果音を落とす。
+
+    実測（2026-12-11 のデバッグ）は `door_close`（1743.8 秒）の 0.3 秒後に
+    「ありがとうございました。」が 1 行残り、そのあとの無言へ環境音が 3 つ
+    （1750.9 / 1768.9 / 1786.9）入っていた。閉めた直後に台詞が続くと
+    「ドアを閉めたのに喋っている」ように聞こえ、`fill_ambience_gaps()` も
+    「最後の台詞のあとの余韻」とみなして気配を足してしまう。
+
+    `exit_door_findings()`（＝`ensure_exit_door_close()` の判定）は「閉まる音が
+    あるか」しか見ないため、位置が逆転していても通ってしまう。ここでは
+    `lay_out_timeline()` が時刻を確定させた**後**に、終盤（`EXIT_DOOR_TAIL_SEC`）
+    の最後の閉まる音より後ろの行と効果音を落とし、締めが閉まる音で終わって
+    いなければ `door_close` を足す（置き方は `ensure_exit_door_close()` と同じ）。
+    落とすのは閉めた直後の `EXIT_TAIL_DROP_MAX` 行まで。それ以上続く枠は
+    「退店の位置が違う」ので行を消さず、閉まる音を最後の台詞のあとへ打ち直す。
+    閉めたあとに `door_bell`（入店）が続く枠は別の組の入れ替わりなので触らない。
+
+    戻り値は (lines, se, 落とした台詞の数, 足したドア音の数)。
+    """
+    if not lines or duration <= 0:
+        return lines, se, 0, 0
+    span = max(1.0, to_float(duration, 0.0))
+    tail_start = span - EXIT_DOOR_TAIL_SEC
+    effects = [item for item in (se or []) if isinstance(item, dict)]
+    doors = [
+        (to_float(item.get("t"), 0.0), str(item.get("sound") or ""))
+        for item in effects
+        if str(item.get("sound") or "") in EXIT_DOOR_FAMILY
+        and to_float(item.get("t"), 0.0) >= tail_start
+    ]
+    if not doors:
+        # 終盤にドアの音が無い枠はここでは触らない（退店そのものが別の検査の担当）。
+        return lines, se, 0, 0
+    closes = [at for at, sound in doors if sound == EXIT_DOOR_CLOSE_SFX]
+    if not closes:
+        # 閉まる音が無い枠（ベルだけ）。`ensure_exit_door_close()` が先に足すはずだが、
+        # ここでも行を落とさずに閉まる音だけ足す（ドアの位置＝最後の台詞のあと）。
+        closing = max(at for at, _sound in doors)
+    elif any(sound == EXIT_DOOR_BELL_SFX and at > max(closes) + 0.05 for at, sound in doors):
+        # 閉めたあとにベル（入店）が続く枠は別の組の入れ替わり。後ろの台詞は新しい客の
+        # ものなので落とさない（`exit_tail_trailing_findings()` も同じ条件で見送る）。
+        return lines, se, 0, 0
+    else:
+        closing = max(closes)
+    # 1) 閉めた直後に残った台詞を落とす（直後〜`EXIT_TAIL_DROP_SEC` まで・
+    #    `EXIT_TAIL_DROP_MAX` 行まで）。それを超える行が続く枠は「退店の位置が
+    #    違う」ので消さず、下で閉まる音を最後の台詞のあとへ打ち直す。
+    #    閉まる音が無い枠（ベルだけ）は、後ろの台詞が入店した客のものなので落とさない。
+    trailing = (
+        [
+            line
+            for line in lines
+            if isinstance(line, dict)
+            and closing - 0.05
+            <= to_float(line.get("t"), 0.0)
+            <= closing + EXIT_TAIL_DROP_SEC
+        ]
+        if closes
+        else []
+    )
+    dropped = len(trailing) if len(trailing) <= EXIT_TAIL_DROP_MAX else 0
+    kept_lines = lines
+    if dropped:
+        kept_lines = [line for line in lines if not any(line is item for item in trailing)]
+    # 2) 閉めた後に鳴る効果音（隙間を埋めた気配・余分なドア）を落とす。
+    kept_se = [
+        item for item in effects if to_float(item.get("t"), 0.0) <= closing + 0.05
+    ]
+    # 3) 締めが閉まる音で終わっているか（`door_bell` だけで終わる枠・閉まる音が
+    #    最終台詞より前にある枠の両方をここで拾う）。
+    spoken = [
+        (to_float(line.get("t"), 0.0), line)
+        for line in kept_lines
+        if isinstance(line, dict) and not is_pause_text(line.get("text"))
+    ]
+    last_end = closing
+    if spoken:
+        last_t, last_line = max(spoken, key=lambda row: row[0])
+        last_end = max(last_end, last_t + estimate_line_sec(last_line, voices))
+    # 台詞の途中〜前に鳴っている閉まる音は位置が違う（「閉めたのに喋っている」）。
+    # 落としてから、最後の台詞のあとに打ち直す。
+    kept_se = [
+        item
+        for item in kept_se
+        if not (
+            str(item.get("sound") or "") == EXIT_DOOR_CLOSE_SFX
+            and to_float(item.get("t"), 0.0) < last_end - 0.05
+        )
+    ]
+    added = 0
+    if not any(
+        str(item.get("sound") or "") == EXIT_DOOR_CLOSE_SFX
+        and to_float(item.get("t"), 0.0) >= last_end - 0.05
+        for item in kept_se
+    ):
+        limit = max(1.0, span - 1.0)
+        at = round(min(limit, last_end + 1.0), 2)
+        busy = [to_float(item.get("t"), 0.0) for item in kept_se]
+        while at <= limit and any(abs(at - other) < 1.5 for other in busy):
+            at = round(at + 2.0, 2)
+        if at <= limit:
+            kept_se.append({"t": at, "sound": EXIT_DOOR_CLOSE_SFX})
+            kept_se.sort(key=lambda item: to_float(item.get("t"), 0.0))
+            added = 1
+    if not dropped and not added:
+        return lines, se, 0, 0
+    return kept_lines, kept_se, dropped, added
 
 
 def align_sfx_cues(
@@ -5670,6 +5928,10 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
     se, cue_moves = align_sfx_cues(lines, se, duration)
     # 枠の終盤・末尾の「……。」だけの行を落とす（残り時間を記号で埋めない）
     lines, tail_pauses = trim_tail_pauses(lines, duration)
+    # 締めが入店のベル（door_bell）だけで終わっているとき、閉まる音を足して締める
+    se, exit_door_added = ensure_exit_door_close(
+        lines, se, duration, voice_map(config)
+    )
     if (
         sfx_fixed
         or sfx_silent
@@ -5678,13 +5940,15 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
         or farewell_loop_dropped
         or cue_moves
         or tail_pauses
+        or exit_door_added
         or labels_fixed
     ):
         print(
             f"[INFO] scenario repair sfx_fit={sfx_fixed} sfx_silent={sfx_silent} "
             f"exit_flow={repaired_exit} exit_linger={linger_dropped} "
             f"farewell_loop={farewell_loop_dropped} sfx_cue={cue_moves} "
-            f"tail_pause={tail_pauses} sfx_label={labels_fixed}"
+            f"tail_pause={tail_pauses} exit_door={exit_door_added} "
+            f"sfx_label={labels_fixed}"
         )
 
     lines, se, spread_scale = spread_timeline(lines, se, duration)
@@ -5718,6 +5982,18 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
         print(
             f"[WARN] 2 分以上の隙間が {short_gaps} か所あります lines={len(lines)} "
             "（環境音だけでは持たない。ショートエピソードの差し込み対象）"
+        )
+
+    # 閉めたドアのあとに残った台詞・効果音を落とす（時刻が確定した後＝ここが最後）。
+    # `exit_door_findings()` は「閉まる音があるか」しか見ないため、位置が逆転した
+    # 枠はここで直す。行の時刻は動かさない（並べ直すと全体がずれる）。
+    lines, se, tail_dropped, tail_door = trim_after_exit_door(
+        lines, se, duration, voice_map(config)
+    )
+    if tail_dropped or tail_door:
+        print(
+            f"[INFO] 退店のドアより後ろを整えました dropped={tail_dropped} "
+            f"door_close={tail_door}"
         )
 
     scene_note = raw.get("sceneNote")
@@ -5810,6 +6086,90 @@ def is_better_candidate(
 ) -> bool:
     """検証を通った meta のうち、行数→発話量の順で厚い方を選ぶ。"""
     return best is None or (count, coverage) > (best[1], best[2])
+
+
+def script_quality_blockers(meta: dict, duration: float) -> list[str]:
+    """作り直す価値のある「締め・組の運びの崩れ」を集める（セリフ本文は含めない）。
+
+    `resolve_meta()` の試行ループで **1 回だけ**作り直す判断に使う。行数・発話量
+    （`is_meta_dense()`）は「無音だらけ」を防ぐ検査だが、こちらは**台本の作り**だけを
+    見る（挨拶の寄せ集め・偽の退店・周期ループ・音の無い組の入れ替わり・同じ話題の
+    やり直し）。ドアの閉まる音は `ensure_exit_door_close()` が機械的に足すので、
+    ここには入れない。
+    """
+    lines = [line for line in (meta.get("lines") or []) if isinstance(line, dict)]
+    se = [item for item in (meta.get("se") or []) if isinstance(item, dict)]
+    if not lines or duration <= 0:
+        return []
+    blockers: list[str] = []
+    clusters = [
+        item for item in farewell_cluster_findings(lines) if item.get("level") == "warn"
+    ]
+    if clusters:
+        first = clusters[0]
+        blockers.append(
+            f"締めの {FAREWELL_CLUSTER_WINDOW_SEC:.0f} 秒に別れの挨拶が"
+            f" {int(first['lines'])} 行（{int(first['terms'])} 種類）並んでいる"
+        )
+    if farewell_resume_findings(lines, se):
+        blockers.append("別れの挨拶のあとに同じ組が会話を再開している")
+    if exit_resume_findings(lines, se, duration):
+        blockers.append("退店したあとに会話が再開している")
+    if exit_linger_findings(lines, se, duration):
+        blockers.append("「帰ろう」と言ったのに退店していない")
+    if cycle_findings(lines):
+        blockers.append("同じ数行の並びが周期で回っている")
+    # 組（顔ぶれ）が入れ替わるのに合図の音が無い＝聞き手に「誰が座っているか」が
+    # 分からない。`present` が無い台本も喋っているペアの変化で見る（`group_blocks()`）。
+    swaps = group_swap_findings(lines, se)
+    if swaps:
+        first = swaps[0]
+        what = "全員入れ替え" if first.get("swap") else "顔ぶれの増減"
+        blockers.append(
+            f"t={float(first['t']):.0f} で{what}があるのに合図の音が無い"
+        )
+    # 同じモチーフ（片付け・靴・看板・スマホ・読書など）を別の組でもう一度やっている
+    motifs = motif_repeat_findings(lines)
+    if motifs:
+        first = motifs[0]
+        blockers.append(
+            f"同じ話題（{first['motif']}）を {int(first['blocks'])} 組で"
+            f" {int(first['lines'])} 行やり直している"
+        )
+    tails = exit_tail_trailing_findings(lines, se, duration)
+    # 1〜2 行の食い込みは `trim_after_exit_door()` が無料で直す（作り直しは無駄）。
+    # 3 行以上続く枠は「退店の位置そのものが違う」ので、締めの形として指示し直す。
+    if tails and int(tails[0]["lines"]) > EXIT_TAIL_DROP_MAX:
+        first = tails[0]
+        blockers.append(
+            f"閉めたドア（t={float(first['door_t']):.0f}）のあとに台詞が"
+            f" {int(first['lines'])} 行続いている"
+        )
+    return blockers
+
+
+def quality_retry_hint(blockers: list[str]) -> str:
+    """台本の崩れを作り直すための指示（セリフ本文を含まない）。"""
+    listed = "".join(f"- {item}\n" for item in blockers)
+    return (
+        "\n\n【再指示（前回の出力は締め・組の運びが崩れています）】\n"
+        f"{listed}"
+        "- 別れの挨拶は 1 人 1 回ずつ。締めの 2 分半で挨拶を 5 行以上並べない"
+        "（「ごちそうさま」「ありがとう」「また来ます」「お気をつけて」「さようなら」程度で終える）。\n"
+        "- 一度「帰ろう」「お会計」と言ったら、そのまま退店まで運ぶ。"
+        "退店のあとに同じ組の会話を再開しない（別の客は可）。\n"
+        "- 退店は door_open → footsteps → door_close の順で閉めて終える"
+        "（door_bell は入店の音。締めをベルだけで終えない）。\n"
+        "- 閉めたドア（door_close）のあとには台詞も効果音も置かない。"
+        "最後の台詞は chair_pull より前に置く。\n"
+        "- 最後の台詞は尺の 97% 以内に置き、残りは効果音と無音で余韻にする。\n"
+        "- 顔ぶれが変わるとき（入店・席を譲る・合流）は、必ず合図の音を置く"
+        "（入店は door_bell → footsteps → chair_pull、席の移動は chair_pull → footsteps）。"
+        "音の無いまま次の組の会話を始めない。\n"
+        "- 組が変わったら話題も変える。同じモチーフ（片付け・道具の手入れ・靴・看板・"
+        "スマホ・読書・冬の寒さなど）を別の組でもう一度やらない。\n"
+        "- 行数を増やすのは新しい話題・小さな出来事で行う。挨拶の言い直しで埋めない。\n"
+    )
 
 
 def validate_meta_file(
@@ -6563,6 +6923,9 @@ def resolve_meta(
     last_error: GenerateError | None = None
     attempts = max(1, args.llm_attempts)
     dense_hint = extra_hint
+    base_hint = extra_hint
+    # 締めの崩れ（別れの挨拶の寄せ集め等）で作り直すのは 1 枠 1 回まで
+    quality_retried = False
     # 検証は通ったが行数・会話量が足りない meta。次の試行が契約エラーで落ちても、
     # 「無音の枠」よりは「薄いが成立している枠」を配信する（D1 の 11:00 失敗対策）。
     best_valid: tuple[dict, int, float] | None = None
@@ -6630,6 +6993,23 @@ def resolve_meta(
             )
         if is_better_candidate(best_valid, count, est_coverage):
             best_valid = (meta, count, est_coverage)
+        # 行数が足りていても「締めが崩れている」枠は聞き苦しい（別れの挨拶の
+        # 寄せ集め・退店後の再開・周期ループ）。1 回だけ指示を足して作り直す。
+        # Gemini の無料枠が残り少ないときは作り直さない（`gemini_quota_tight()`）。
+        blockers = [] if quality_retried else script_quality_blockers(meta, duration)
+        if (
+            blockers
+            and attempt < attempts
+            and (llm_backend_is_ollama() or not gemini_quota_tight())
+        ):
+            quality_retried = True
+            print(
+                f"[WARN] stage=ending 締めに崩れがあります（{' / '.join(blockers)}）。"
+                f"作り直します（{attempt}/{attempts} 回目）"
+            )
+            dense_hint = base_hint + quality_retry_hint(blockers)
+            time.sleep(3 * attempt)
+            continue
         if is_meta_dense(count, est_coverage, min_lines):
             return meta, generated_source, topic_window
         short_by: list[str] = []
