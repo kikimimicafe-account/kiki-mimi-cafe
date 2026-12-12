@@ -46,6 +46,7 @@ CREATE INDEX IF NOT EXISTS idx_characters_active ON characters (is_active, sort_
 -- システム設定（秘匿）
 --   base_prompt / style_rules / ng_words / topic_seeds（旧 seasonal_topics）/ tts_settings / ambience_key
 --   tts_readings（VOICEVOX の読みの上書き JSON）/ solo_mode（'phone' 既定・'off' で1人枠なし）
+--   topic_history（直近の本題の JSON 配列。生成側が書き戻し、次枠の種の再出演を防ぐ）
 --   運用スイッチ: maintenance_mode（'true' で配信停止）/ maintenance_message（休止中の一文）
 --                 maintenance_until（解除予定 ISO8601 UTC。過ぎれば自動で通常配信へ戻る）
 --     → コード修正なしで D1 の UPDATE 1 行だけ切り替えられる（docs/OVERVIEW.md §7.4）。

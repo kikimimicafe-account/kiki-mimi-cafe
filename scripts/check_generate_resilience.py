@@ -34,6 +34,7 @@ AI を使わない決定的な処理だけにした。ここでは次の契約�
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -1191,15 +1192,16 @@ def main() -> int:
         check("v4 switch cap 3", "「そういえば」「ところで」で始めるのだけに頼らない" in v4_prompt, True)
         check("v4 pause rows discouraged", "「……。」だけの行は書かない" in v4_prompt, True)
         check("v4 no outdoor talk allowed", "客が自分の行動として話すのは可" in v4_prompt, False)
-        # 本文の「台詞の量は、1800秒（30分）で250〜300行…」は尺に合わせて書き換わる
-        # （20 分のデバッグ枠で 30 分ぶんの物量を要求しない）。
+        # 本文の「台詞の量は、1800秒（30分）あたり250〜300行…」は尺に合わせて行ごと
+        # 書き換わる（20 分のデバッグ枠で 30 分ぶんの物量を要求しない）。
         check(
             "v4 density scaled to span",
-            f"1200秒（20分）で{generate.density_target(1200.0)[0]}〜{generate.density_target(1200.0)[1]}行"
+            f"{int(1200)}秒（20分）あたり"
+            f"{generate.density_target(1200.0)[0]}〜{generate.density_target(1200.0)[1]}行を目安にする"
             in v4_prompt,
             True,
         )
-        check("v4 no fixed 30min density", "1800秒（30分）で250〜300行" in v4_prompt, False)
+        check("v4 no fixed 30min density", "1800秒（30分）あたり250〜300行" in v4_prompt, False)
         check("v4 no fixed rate examples", "1200秒で約170〜200行" in v4_prompt, False)
 
         # 30 分枠（デバッグの上限 1800 秒 = `scripts/debug_track.py --minutes 30`）でも
@@ -1211,7 +1213,7 @@ def main() -> int:
         check("v4 30min no placeholder", generate.unresolved_placeholders(v4_half), [])
         check("v4 30min caps duration", "（最大1800）" in v4_half, True)
         check("v4 30min no stale cap", "（最大1200）" in v4_half, False)
-        check("v4 30min keeps rate rule", "1800秒（30分）で250〜300行" in v4_half, True)
+        check("v4 30min keeps rate rule", "1800秒（30分）あたり250〜300行" in v4_half, True)
         check(
             "v4 30min per-range floors",
             sum(
@@ -1221,6 +1223,62 @@ def main() -> int:
             >= generate.density_target(1800.0)[0],
             True,
         )
+
+    # ---------------------------------------------------------------------
+    # 本題の履歴（topic_history）の読み書き（2026-12-12）。履歴を書き戻さないと
+    # `pick_for_slot()` の id 除外が空振りし、同じ種が短い間隔で繰り返される
+    # （実測: 19 枠で同じ種が 4 回）。
+    # ---------------------------------------------------------------------
+    history_config = dict(template_config)
+    history_config["slot"] = "2026-12-12T14:00"
+    history_config["timeOfDay"] = "daytime"
+    history_config["season"] = {"label": "冬", "month": 12, "note": "", "key": "winter"}
+    history_config["recent"] = [{"slot": "2026-12-12T13:00", "sceneNote": "傘を忘れた話"}]
+    fallback = generate.recent_topic_history(history_config)
+    check("history fallback sceneNote", [row["text"] for row in fallback], ["傘を忘れた話"])
+    check("history fallback has no id", fallback[0]["id"], "")
+
+    stored = [
+        {"slot": "2026-12-12T13:00", "id": "book_half_read", "text": "読みかけの本", "domain": "book"}
+    ]
+    history_config["topicHistory"] = json.dumps(stored, ensure_ascii=False)
+    loaded = generate.recent_topic_history(history_config)
+    check("history prefers stored id", loaded[0]["id"], "book_half_read")
+    picks = generate.topic_picks(history_config, 1800.0)
+    check("history excludes stored seed", [p for p in picks if p["id"] == "book_half_read"], [])
+
+    # 生成成功後の書き戻し（system-config へ JSON を 1 回だけ送る）
+    write_config = dict(history_config)
+    write_config.pop("topicHistory", None)
+    write_api = FakeApi()
+    check("history write ok", generate.remember_topic_picks(write_api, write_config, 1800.0), True)
+    check("history write endpoint", write_api.posts[0][0], "system-config")
+    sent = json.loads(write_api.posts[0][1]["updates"]["topic_history"])
+    check("history write entries", len(sent), len(generate.topic_picks(write_config, 1800.0)))
+    check("history write slot", sent[0]["slot"], "2026-12-12T14:00")
+    check("history write has id", bool(sent[0]["id"]), True)
+    check("history write keeps domain", sent[0]["domain"], generate.topic_picks(write_config, 1800.0)[0]["domain"])
+
+    # 同じ枠を作り直しても履歴を増やさない（置き換え）
+    write_config["topicHistory"] = write_api.posts[0][1]["updates"]["topic_history"]
+    again = generate.remember_topic_picks(write_api, write_config, 1800.0)
+    check("history write idempotent", again, True)
+    check(
+        "history write no duplicates",
+        len(json.loads(write_api.posts[1][1]["updates"]["topic_history"])),
+        len(sent),
+    )
+
+    # 送信に失敗しても枠は止めない（False を返すだけ）
+    class FailingApi:
+        def post(self, endpoint: str, payload: dict, timeout: float = 60.0) -> dict:
+            raise generate.GenerateError("internal_500", "boom")
+
+    check(
+        "history write failure is soft",
+        generate.remember_topic_picks(FailingApi(), write_config, 1800.0),
+        False,
+    )
 
     generate.reset_gemini_usage()
     generate.reset_gemini_pool_cursor()

@@ -9,6 +9,8 @@
  *   maintenance_message = '...'    プレイヤー・入店前画面に出す一文
  *   maintenance_until   = ISO8601  解除予定。過ぎれば自動で復旧する（止めっぱなし防止）
  *   generation_paused   = 'true'   台本の自動生成だけを止める（配信はそのまま）
+ *   topic_history       = JSON     直近の本題（種の id）。生成側が書き戻し、
+ *                                  次の枠の `pick_for_slot()` のクールダウンに使う
  *
  * 秘匿キー（base_prompt / ng_words 等）は allowlist に無いので**書き換えできない**。
  * 値に null（または空文字）を渡すとそのキーを削除する（＝既定へ戻す）。
@@ -31,6 +33,9 @@ const ALLOWED_KEYS: readonly string[] = [
   ...MAINTENANCE_KEYS,
   ...GENERATION_KEYS,
   'tts_readings',
+  // 生成側（scripts/generate.py）が生成成功後に書き戻す本題の履歴。
+  // 読み出し（GET）は next-slot-config が使うため、ここでも許可する。
+  'topic_history',
 ];
 
 /** 一度に更新できるキーの上限 */
@@ -46,6 +51,17 @@ const READING_KANA_RE = /^[ァ-ヶーヴ・]+$/;
 
 /** maintenance_message の最大長（normalizeMessage の 120 文字より少し広く取る） */
 const MAX_MESSAGE_LEN = 200;
+
+/** 本題の履歴の上限（`scripts/pick_topic.py` の `HISTORY_LIMIT` = 24 件と揃える） */
+const MAX_TOPIC_HISTORY = 24;
+/** 履歴 JSON の最大長。24 件 × 種の文面（60 文字程度）でも余裕がある大きさ */
+const MAX_TOPIC_HISTORY_JSON_LEN = 8 * 1024;
+/** 種の id（`topic_seeds.json` の id。英小文字・数字・_ のみ） */
+const TOPIC_ID_RE = /^[a-z0-9_]{1,40}$/;
+/** 枠（2026-12-12T14:00）。`_lib/time.ts` の slot 形式と同じ */
+const TOPIC_SLOT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
+const MAX_TOPIC_TEXT_LEN = 200;
+const MAX_TOPIC_DOMAIN_LEN = 40;
 
 /** maintenance_until の最大先取り（誤操作で数年先にしないための保険） */
 const MAX_UNTIL_DAYS = 31;
@@ -152,6 +168,7 @@ async function read(env: Env, request: Request): Promise<Response> {
  */
 function normalizeValue(key: string, raw: unknown, nowMs: number): string | null | false {
   if (key === 'tts_readings') return normalizeReadings(raw);
+  if (key === 'topic_history') return normalizeTopicHistory(raw);
   if (raw === undefined || raw === null) return null;
   const text =
     typeof raw === 'boolean'
@@ -233,6 +250,54 @@ function normalizeReadings(raw: unknown): string | null | false {
   const text = JSON.stringify(readings);
   if (text.length > MAX_READINGS_JSON_LEN) return false;
   return text;
+}
+
+/* ---------------------------------------------------------
+ * 本題の履歴（topic_history）の正規化
+ * ---------------------------------------------------------
+ * `scripts/generate.py` が生成成功後に `pick_topic.append_history()` の結果を
+ * そのまま送ってくる。次の枠の `pick_for_slot()` がここを読んで「同じ種を
+ * 24 グループのあいだ選ばない」を判定するため、**形が崩れたまま保存すると
+ * クールダウンが静かに効かなくなる**。1 件でも不正なら全体を拒否する。
+ * ------------------------------------------------------- */
+
+function normalizeTopicHistory(raw: unknown): string | null | false {
+  if (raw === undefined || raw === null || raw === '') return null;
+  let data: unknown = raw;
+  if (typeof raw === 'string') {
+    const text = raw.trim();
+    if (!text) return null;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      return false;
+    }
+  }
+  if (!Array.isArray(data)) return false;
+  if (data.length > MAX_TOPIC_HISTORY) return false;
+
+  const entries: Array<{ slot: string; id: string; text: string; domain: string }> = [];
+  for (const item of data) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    const row = item as Record<string, unknown>;
+    const slot = String(row.slot ?? '').trim();
+    const id = String(row.id ?? '').trim();
+    const text = String(row.text ?? '').trim();
+    const domain = String(row.domain ?? '').trim();
+    if (slot && !TOPIC_SLOT_RE.test(slot)) return false;
+    if (id && !TOPIC_ID_RE.test(id)) return false;
+    // id も text も無い行は履歴として意味が無い（重複判定に使えない）
+    if (!id && !text) return false;
+    if (text.length > MAX_TOPIC_TEXT_LEN) return false;
+    if (domain.length > MAX_TOPIC_DOMAIN_LEN) return false;
+    entries.push({ slot, id, text, domain });
+  }
+  // 空配列は「履歴なし」と同じなのでキーごと消す（既定へ戻す）
+  if (!entries.length) return null;
+
+  const json = JSON.stringify(entries);
+  if (json.length > MAX_TOPIC_HISTORY_JSON_LEN) return false;
+  return json;
 }
 
 /** ひらがなをカタカナへ（`scenario_quality.to_katakana` と同じ範囲） */

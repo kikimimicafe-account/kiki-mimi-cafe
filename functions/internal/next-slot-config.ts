@@ -336,6 +336,10 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       dryRun,
       // 直近 12 枠の sceneNote（新しい順）。生成側は重複回避にだけ使う。
       recent,
+      // 直近の本題の履歴（system_configs.topic_history の JSON 配列・新しい順）。
+      // 生成側は種の id で「同じ本題を続けて出さない」を判定する（pick_topic）。
+      // まだ無い環境・壊れた値でも生成は止めない（null を返し、生成側が空履歴で進む）。
+      topicHistory: configMap.get('topic_history') ?? null,
       sponsor: sponsor
         ? { mp3Key: sponsor.r2_mp3_key, jsonKey: sponsor.r2_json_key, prLabel: sponsor.pr_label }
         : null,

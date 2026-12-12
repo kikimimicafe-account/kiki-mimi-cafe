@@ -149,8 +149,10 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
 # {avoid_terms}）。日付・明るさの誤認と話題の使い回しを、生成前の事実で防ぐ。
 # どちらも標準ライブラリだけで動く純粋関数（ネットワーク・D1 不要）。
 from pick_topic import (  # noqa: E402  (scripts/ を sys.path に足した後に読み込む)
+    append_history,
     avoid_terms_text,
     groups_for_duration,
+    parse_history,
     pick_for_slot,
     topic_card,
 )
@@ -2933,11 +2935,20 @@ def slot_moment(config: dict) -> datetime.datetime | None:
 
 
 def recent_topic_history(config: dict) -> list[dict]:
-    """直近の枠（API の `recent[].sceneNote`）を `{avoid_terms}` 用の履歴にする。
+    """直近の本題の履歴（`{avoid_terms}` と種のクールダウン用）。
 
-    D1 の `topic_history`（pick_topic の履歴）がまだ無い環境でも、
-    直近で書いた場面と同じ切り口を繰り返さないための材料になる。
+    `/internal/next-slot-config` が返す `topicHistory`（D1
+    `system_configs.topic_history` の JSON 配列）を最優先で使う。ここには
+    **種の id** が入っているので、`pick_for_slot()` の「直近 24 グループと
+    同じ種は選ばない」が効く。以前は直近の `sceneNote` だけを渡していたため
+    id が空で除外が空振りし、同じ種が 19 枠で 4 回出ていた（2026-12-12 実測）。
+
+    履歴がまだ無い環境では、従来どおり `recent[].sceneNote` を材料にする
+    （`{avoid_terms}` の文面は作れるが、id の重複除外は効かない）。
     """
+    stored = parse_history(config.get("topicHistory"))
+    if stored:
+        return stored
     rows: list[dict] = []
     recent = config.get("recent")
     if not isinstance(recent, list):
@@ -3010,6 +3021,34 @@ def topic_card_text(config: dict, span_sec: float = 0.0, request_topic: str = ""
 def avoid_terms_for(config: dict) -> str:
     """`{avoid_terms}`（定番ネタ＋直近の使い回し。店の基本語彙は避けさせない）。"""
     return avoid_terms_text(recent_topic_history(config))
+
+
+def remember_topic_picks(api: "InternalApi", config: dict, span_sec: float = 0.0) -> bool:
+    """この枠で使った本題を D1（`system_configs.topic_history`）へ書き戻す。
+
+    書き戻さないと次枠の `pick_for_slot()` は履歴が空のままで、同じ種が短い間隔で
+    繰り返される（2026-12-12 の 19 枠で同じ種が 4 回）。履歴は「次枠の偏りを
+    減らす」ための材料なので、失敗しても枠は止めない（配信の前提ではない）。
+    """
+    slot = str(config.get("slot") or "").strip()
+    picks = topic_picks(config, span_sec)
+    if not slot or not picks:
+        return False
+    merged = append_history(config.get("topicHistory"), slot, picks)
+    try:
+        api.post(
+            "system-config",
+            {"updates": {"topic_history": json.dumps(merged, ensure_ascii=False)}},
+            timeout=30.0,
+        )
+    except GenerateError as err:
+        print(
+            f"[WARN] slot={slot} stage=topic_history status=failed code={err.code}",
+            file=sys.stderr,
+        )
+        return False
+    print(f"[INFO] slot={slot} stage=topic_history entries={len(merged)}")
+    return True
 
 
 def fill_template_placeholders(
@@ -3093,6 +3132,17 @@ def align_span_numbers(prompt: str, span_sec: float) -> str:
     out = out.replace(
         "（1200秒で約170〜200行、3600秒で約500〜600行の割合）",
         f"（{span_int}秒で約{low}〜{high}行の割合）",
+    )
+    # v6 は「台詞の量は、1800秒（30分）あたり250〜300行を目安にする（1200秒で約170〜200行、
+    # 3600秒で約500〜600行換算）。」と 30 分基準・「あたり」表記で書く（上の `1800秒で…行`
+    # の置換にも当たらない）。20 分のデバッグ枠・60 分の復元で物量の指示がぶれないよう、
+    # **行ごと**尺から逆算した値へ置き換える（数字の出どころは `density_target`）。
+    out = re.sub(
+        r"^- 台詞の量は、\d+秒（\d+分）あたり\d+〜\d+行を目安にする（[^）]*）。$",
+        f"- 台詞の量は、{span_int}秒（{max(1, int(round(span / 60)))}分）あたり"
+        f"{low}〜{high}行を目安にする。",
+        out,
+        flags=re.MULTILINE,
     )
     return out
 
@@ -7104,6 +7154,16 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 timeout=60.0,
             )
+
+        # 次の枠の話題が偏らないよう、この枠で使った本題を履歴へ書き戻す
+        # （次回 `/internal/next-slot-config` の `topicHistory` として渡り、
+        #   `pick_for_slot()` が同じ種を 24 グループのあいだ避ける）。
+        remember_topic_picks(
+            api,
+            config,
+            to_float(args.max_seconds, 0.0)
+            or to_float(config.get("durationSec"), SLOT_DURATION_SEC),
+        )
 
         if not args.keep_work:
             shutil.rmtree(work, ignore_errors=True)
