@@ -202,10 +202,21 @@
     return { label: '準備中', tone: '' };
   }
 
-  /** 自動生成の状態を 1 行で（いまの状態カードと停止カードの両方に出す） */
+  /**
+   * 自動生成の状態を 1 行で（いまの状態カードと停止カードの両方に出す）。
+   *
+   *   - paused             人が「自動生成を止める」を押している（期限なし）
+   *   - blocked && !paused クォータ枯渇の自動停止（generation_hold_until の期限内）
+   *   - それ以外           稼働中
+   */
   function describeGeneration(generation) {
-    if (generation && generation.paused === true) {
-      return '停止中（新しい台本を作りません。配信と停止はそのまま）';
+    const gen = generation || {};
+    if (gen.paused === true) {
+      return '停止中（新しい台本を作りません。公開と配信はそのまま）';
+    }
+    if (gen.blocked === true) {
+      const until = gen.holdLabel ? ` ${gen.holdLabel} まで` : '';
+      return `停止中（クォータ枯渇のため${until}。解除予定を過ぎると自動で再開します）`;
     }
     return '稼働中（毎時 10 分・40 分に、1 時間先まで＝2 枠先まで用意します）';
   }
@@ -242,7 +253,8 @@
 
   /**
    * 自動生成の停止ペイロード（mode: 'on' | 'off'）。
-   * 配信（停止・休止）とは独立した切り替えで、`maintenance` とは別の action を送る。
+   * 公開の停止（`maintenance`）とは独立した切り替えで、`maintenance` とは別の action を送る。
+   * `off` はクォータ枯渇の自動停止（generation_hold_until）も消す。
    */
   function buildGenerationPayload(mode) {
     if (mode !== 'on' && mode !== 'off') return { ok: false, error: 'invalid_mode' };
@@ -1134,7 +1146,10 @@
 
   /** 自動生成の 2 ボタンは、いまの状態に合わせて片方だけ押せるようにする */
   function syncGenerationButtons() {
-    const paused = Boolean(state.data && state.data.generation && state.data.generation.paused);
+    const generation = (state.data && state.data.generation) || {};
+    // 「止まっている」＝手動の停止 or クォータ枯渇の自動停止（期限つき）。
+    // 自動停止でも「再開する」を押せる（待たずに戻したいとき用）。
+    const paused = generation.blocked === true || generation.paused === true;
     if (ui.generationPause) ui.generationPause.disabled = state.busy || paused;
     if (ui.generationResume) ui.generationResume.disabled = state.busy || !paused;
   }
@@ -1428,7 +1443,7 @@
 
     const maintenance = data.maintenance || {};
     ui.statusNote.textContent = maintenance.active
-      ? `解除予定: ${maintenance.untilLabel || 'なし（手動で解除するまで）'}`
+      ? `再開予定: ${maintenance.untilLabel || '未定（解除するまで止まります）'}`
       : '';
 
     const current = (data.slots || [])[0] || null;
@@ -1436,7 +1451,7 @@
       ? `${current.label}（${describeSlot(current, data.nowMs)}）`
       : '—';
     ui.maintenanceView.textContent = maintenance.active
-      ? `停止中（${maintenance.untilLabel ? `${maintenance.untilLabel} に再開予定` : '無期限'}）`
+      ? `停止中（${maintenance.untilLabel ? `${maintenance.untilLabel} に再開予定` : '再開予定: 未定'}）`
       : '稼働中';
     const generationText = describeGeneration(data.generation);
     ui.generationView.textContent = generationText;
@@ -1573,7 +1588,7 @@
     const mode = ui.untilMode.value;
     if (mode === 'none') {
       ui.untilNote.textContent =
-        '解除予定を出しません（解除するまで止まったままです）。お客様の画面には再開時刻が「分かり次第」と出ます。';
+        '再開予定は「未定」にします（解除するまで止まったままです。止めている間も台本と音声は作り続けます）。お客様の画面には「再開予定は未定です」と出ます。';
       return;
     }
     if (mode === 'slot') {

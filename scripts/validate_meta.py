@@ -71,11 +71,13 @@ from scenario_quality import (  # noqa: E402
     season_term_count,
     sfx_fit_finding,
     sfx_label_findings,
+    solo_address_findings,
     switch_pause_findings,
     tail_pause_findings,
     topic_concentration,
     topic_slot_findings,
     topic_switch_findings,
+    tokugaki_findings,
 )
 
 DEFAULT_DURATION_SEC = 1800
@@ -873,6 +875,25 @@ def main() -> int:
             f"情景の描写（地の文）がセリフに混ざっています（{detail}）。"
             "情景は sceneNote にだけ書き、セリフは誰かが口にした言葉にする"
         )
+
+    # --- セリフに混ざるト書き（動作の説明）--------------------------------
+    tokugakis = tokugaki_findings(lint_lines)
+    if tokugakis:
+        detail = ", ".join(f"t={item['t']:.0f}:{item['tail']}" for item in tokugakis[:3])
+        warnings.append(
+            f"動作の説明（ト書き）がセリフに混ざっています（{detail}）。"
+            "動作は書かず、話者が口にした言葉だけを並べる"
+        )
+
+    # --- 1 人枠なのに居ない相手へ呼びかけている----------------------------
+    if len(meta.get("cast") or []) <= 1:
+        solos = solo_address_findings(lint_lines)
+        if solos:
+            detail = ", ".join(f"t={item['t']:.0f}:{item['term']}" for item in solos[:3])
+            warnings.append(
+                f"出演が 1 人の枠で居ない相手へ呼びかけています（{detail}）。"
+                "独り言なら相手の返事も書かない（呼びかけ・相槌を混ぜない）"
+            )
 
     # --- 身体接触（音のしない動作は字幕だけで浮く）------------------------
     contacts = contact_findings(lint_lines)

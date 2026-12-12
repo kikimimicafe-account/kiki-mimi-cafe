@@ -30,10 +30,15 @@ export const MAINTENANCE_KEYS = [
 
 /**
  * 自動生成の停止で読むキー（/api/current・next-slot-config・system-config で共通）。
- * メンテナンス（全枠停止）とは別のフラグで、**配信は止めずに台本の生成だけ**を止める。
- * Gemini のポリシー違反・障害などで「新しい台本を作らない」ときに使う。
+ * メンテナンス（公開ページの停止）とは**完全に別**のフラグで、配信も公開も止めずに
+ * 台本の生成だけを止める。Gemini のポリシー違反・障害などで「新しい台本を作らない」
+ * ときに使う。
+ *
+ *   generation_paused      = 'true'      人が止める（期限なし。直ったら人が戻す）
+ *   generation_hold_until  = ISO8601    クォータ枯渇で自動停止したときの解除予定。
+ *                                        過ぎれば自動で生成を再開する（止めっぱなし防止）
  */
-export const GENERATION_KEYS = ['generation_paused'] as const;
+export const GENERATION_KEYS = ['generation_paused', 'generation_hold_until'] as const;
 
 export interface MaintenanceState {
   active: boolean;
@@ -43,8 +48,15 @@ export interface MaintenanceState {
 }
 
 export interface GenerationState {
-  /** true = 台本の自動生成を止めている（配信・メンテナンスのフラグとは無関係） */
+  /** true = 人が「自動生成を止める」を押している（期限なし） */
   paused: boolean;
+  /** クォータ枯渇の自動停止の解除予定（ISO8601 UTC）。手動停止・未設定は null */
+  holdUntil: string | null;
+  /**
+   * いま生成を止めているか（`paused` または `holdUntil` が未来）。
+   * 生成バッチ・next-slot-config はこの値だけを見る（公開停止とは無関係）。
+   */
+  blocked: boolean;
 }
 
 /** maintenance_mode の真とみなす値（大文字小文字は無視） */
@@ -116,12 +128,20 @@ export async function readMaintenance(env: Env): Promise<MaintenanceState> {
 /**
  * 自動生成の停止フラグを読む。未設定・読み取り失敗は「止めていない」（fail-open）。
  *
- * メンテナンス（maintenance_mode）と違い**期限は持たない**。Gemini 側が直ったか
- * どうかは人が判断するため、解除は管理画面（または /internal/system-config）で行う。
+ * 公開ページの停止（`maintenance_mode`）とは**無関係**。生成バッチはこの値だけで
+ * スキップを決める（停止中も台本と音声を用意しておける）。
+ * `generation_paused` は期限を持たない（直ったら人が戻す）。クォータ枯渇の自動停止は
+ * `generation_hold_until` に解除予定を書き、過ぎれば自動で生成へ戻る。
  */
-export function parseGeneration(configs: Map<string, string>): GenerationState {
+export function parseGeneration(
+  configs: Map<string, string>,
+  nowMs: number = Date.now()
+): GenerationState {
   const flag = (configs.get('generation_paused') ?? '').trim().toLowerCase();
-  return { paused: TRUTHY.includes(flag) };
+  const holdUntil = normalizeUntil(configs.get('generation_hold_until'));
+  const holdActive = holdUntil !== null && Date.parse(holdUntil) > nowMs;
+  const paused = TRUTHY.includes(flag);
+  return { paused, holdUntil, blocked: paused || holdActive };
 }
 
 /** system_configs から直接「自動生成の停止」を読む */

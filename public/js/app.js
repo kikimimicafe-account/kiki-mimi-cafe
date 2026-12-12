@@ -1021,7 +1021,8 @@
    * 1 行目: 店内アナウンス / 2 行目: 次に開く時刻＋残り時間 / 3 行目: 補足。
    *
    * 2 行目は `notice-time.js` の resumePlan（resumeLabel → maintenanceUntil →
-   * nextSlot の順）で決める。「準備中」だけだと、いつ戻ればよいか分からない。
+   * 未定（停止中で解除予定なし）→ nextSlot の順）で決める。「準備中」だけだと、
+   * いつ戻ればよいか分からない。
    *
    * @param payload /api/current のレスポンス
    * @param plan resumePlan の結果（null なら 1 行目だけ）

@@ -53,10 +53,20 @@ INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VAL
   ('solo_mode',        'phone', datetime('now')),
   -- 環境音。空なら既定の cafe-ambience、'rain-ambience.mp3' で雨音に切り替え（任意）
   ('ambience_key',     '', datetime('now')),
-  -- 配信の緊急停止スイッチ（'true' で /api/current が maintenance を返し、生成バッチも止まる）
-  -- maintenance_until（ISO8601 UTC）を入れるとその時刻を過ぎた時点で自動復旧する（任意）
+  -- 公開ページの停止スイッチ（'true' で /api/current が maintenance を返す。**生成は止まらない**）
+  -- maintenance_until（ISO8601 UTC）を入れるとその時刻を過ぎた時点で自動復旧する。
+  -- 未定にするときは maintenance_until を入れない（客の画面に「再開予定は未定です」が出る）
   ('maintenance_mode',    'false', datetime('now')),
   ('maintenance_message', '* 本日は店内の調整のため、隣の席はお休みしています *', datetime('now'));
+
+-- ------------------------------------------------------------
+-- 2b. 生成（台本づくり）の停止スイッチ（公開停止とは独立。必要なときだけ）
+-- ------------------------------------------------------------
+-- generation_paused='true' で台本の自動生成だけ止める（公開・配信はそのまま）。
+-- generation_hold_until（ISO8601 UTC）はクォータ枯渇の自動停止の期限で、過ぎれば自動復旧。
+-- INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES
+--   ('generation_paused',    'true', datetime('now')),
+--   ('generation_hold_until', '2026-12-13T08:15:00Z', datetime('now'));
 
 -- ------------------------------------------------------------
 -- 3. 案件枠（必要なときだけ。音声は人間が確認した固定 MP3 を R2 に置く）

@@ -66,6 +66,8 @@ from scenario_quality import (  # noqa: E402
     merge_readings,
     parse_readings,
     repeated_line_findings,
+    solo_address_findings,
+    tokugaki_findings,
     topic_switch_findings,
 )
 
@@ -209,6 +211,10 @@ def build_structure_block(
         repeats = repeated_line_findings(lines, limit=1)
         greetings = farewell_greeting_findings(lines, duration, limit=1)
         switches = topic_switch_findings(lines, duration, limit=1)
+        tokugakis = tokugaki_findings(lines, limit=99)
+        cast_ids = [str(cid) for cid in (script.get("castIds") or []) if cid]
+        # 出演が 1 人と分かっている枠だけ（castIds が無い台本は判定しない）
+        solos = solo_address_findings(lines, limit=99) if len(cast_ids) == 1 else []
         # 20〜120 秒は生成側が店内の気配で埋める。2 分以上だけを「無言」として数える。
         gaps = long_gap_findings(lines, SHORT_EPISODE_GAP_SEC, limit=99)
         flags: list[str] = []
@@ -224,6 +230,12 @@ def build_structure_block(
             flags.append(f"{switches[0]['term']}×{int(switches[0]['lines'])}")
         if gaps:
             flags.append(f"無言{float(gaps[0]['gap_sec']):.0f}秒×{len(gaps)}")
+        if tokugakis:
+            # 誰の発言か分からない動作の説明。本文は短く 1 つだけ添える。
+            flags.append(f"ト書き×{len(tokugakis)}「…{tokugakis[0]['tail']}」")
+        if solos:
+            # 1 人枠なのに居ない相手へ呼びかけている（「先輩」「君」など）。
+            flags.append(f"呼びかけ×{len(solos)}（{solos[0]['term']}）")
         if not flags:
             continue
         rows.append({"slot": slot, "pauses": pauses, "flags": flags})
@@ -233,9 +245,12 @@ def build_structure_block(
         "slots": [str(row["slot"]) for row in rows],
         "pauses": sum(int(row["pauses"]) for row in rows),
     }
-    head = ["## 構成の見張り（同じ台詞の繰り返し・無言・定型句）", ""]
+    head = ["## 構成の見張り（同じ台詞の繰り返し・無言・定型句・ト書き）", ""]
     if not rows:
-        head.append("- 該当なし（同じ台詞の繰り返し・長い無言・定型句の多用は見つかりませんでした）")
+        head.append(
+            "- 該当なし（同じ台詞の繰り返し・長い無言・定型句の多用・ト書きは"
+            "見つかりませんでした）"
+        )
         return "\n".join(head), summary
     for row in rows:
         head.append(
@@ -245,7 +260,7 @@ def build_structure_block(
     head.append("")
     head.append(
         f"合計: {len(rows)} 枠。同じ台詞を並べて尺を埋めていないか、"
-        "無言が長すぎないかを確認してください"
+        "無言が長すぎないか、動作の説明がセリフに混ざっていないかを確認してください"
     )
     return "\n".join(head), summary
 
@@ -762,6 +777,37 @@ def self_test() -> int:
     check("構成の見張り: 同じ一文を拾う", "同一文×18" in watch_text, True)
     check("構成の見張り: 挨拶を拾う", "お疲れ様×18" in watch_text, True)
     check("構成の見張り: 該当枠の数", watch_summary["flagged"], 1)
+    # ト書き（動作の説明）がセリフに混ざる枠
+    tokugaki_script = {
+        "slot": "2026-12-06T20:00",
+        "durationSec": 3600.0,
+        "lines": [
+            {"t": 10.0, "speaker_id": "a", "text": "今夜は冷えますね。"},
+            {"t": 20.0, "speaker_id": "a", "text": "カップを丁寧に受け皿へと戻す。"},
+            {"t": 30.0, "speaker_id": "a", "text": "伝票を端に寄せる。"},
+        ],
+    }
+    tokugaki_text, tokugaki_summary = build_structure_block(
+        ["2026-12-06T20:00"], {"2026-12-06T20:00": tokugaki_script}
+    )
+    check("構成の見張り: ト書きを拾う", "ト書き×2" in tokugaki_text, True)
+    check("構成の見張り: ト書きの枠を数える", tokugaki_summary["flagged"], 1)
+    # 1 人枠なのに居ない相手へ呼びかけている枠
+    solo_script = {
+        "slot": "2026-12-06T02:30",
+        "durationSec": 1800.0,
+        "castIds": ["young_man"],
+        "lines": [
+            {"t": 10.0, "speaker_id": "a", "text": "夜が明けるのは早いな。"},
+            {"t": 20.0, "speaker_id": "a", "text": "ねえ、先輩はどうしてる？"},
+            {"t": 30.0, "speaker_id": "a", "text": "先輩の言う通りだな。"},
+        ],
+    }
+    solo_text, solo_summary = build_structure_block(
+        ["2026-12-06T02:30"], {"2026-12-06T02:30": solo_script}
+    )
+    check("構成の見張り: 呼びかけを拾う", "呼びかけ×2" in solo_text, True)
+    check("構成の見張り: 呼びかけの枠を数える", solo_summary["flagged"], 1)
     clean_text, clean_summary = build_structure_block(
         ["2026-12-06T23:00"], {"2026-12-06T23:00": sample}
     )

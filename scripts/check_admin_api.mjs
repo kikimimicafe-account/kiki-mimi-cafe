@@ -8,7 +8,8 @@
  *
  *   - Bearer 認証・メソッド制限・no-store
  *   - 停止（解除予定つき）→ 解除 → メッセージは残す
- *   - 自動生成の停止（generation）→ 再開（キーを消す・配信の停止は変えない）
+ *   - 自動生成の停止（generation）→ 再開（キーを消す・公開の停止は変えない）
+ *   - クォータ枯渇の自動停止（generation_hold_until）: 期限内は止まり、過ぎれば解除扱い
  *   - 再開予定の検証（過去・解除予定なしは 400）
  *   - 枠のテーマ予約／休止／取消（過去の枠・31 日より先は 400）
  *   - アーカイブ（過去の台本）: GET ?archive=<日数> の一覧と GET ?script=<枠> の本文
@@ -273,6 +274,36 @@ const genOff = await call('POST', { action: 'generation', mode: 'off' });
 check('自動生成の再開は 200', genOff.status === 200);
 check('キーを消して既定へ戻す', store.configs.get('generation_paused') === undefined);
 check('状態に反映される（再開）', genOff.json.generation.paused === false);
+check('解除予定（holdUntil）も空', genOff.json.generation.holdUntil === null);
+check('止まっていない（blocked=false）', genOff.json.generation.blocked === false);
+
+/* --- 4c. クォータ枯渇の自動停止（generation_hold_until） --- */
+// 生成バッチが日次クォータを使い切ったときの状態を直接つくる
+// （generate.py は generation_hold_until だけを書く。generation_paused は人が押すキー）。
+const holdIso = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+store.configs.set('generation_hold_until', holdIso);
+const held = await call('GET');
+check('期限つきの自動停止でも「止まっている」', held.json.generation.blocked === true);
+check('自動停止は paused（人の停止）とは区別する', held.json.generation.paused === false);
+check('解除予定（holdUntil）を返す', held.json.generation.holdUntil === holdIso, held.json.generation.holdUntil);
+check(
+  '解除予定の表示用ラベル（holdLabel）を返す',
+  typeof held.json.generation.holdLabel === 'string' && held.json.generation.holdLabel !== '',
+  held.json.generation.holdLabel
+);
+
+// 期限を過ぎたら「もう明けた」とみなす（止めっぱなし防止）。holdUntil は記録として残る。
+store.configs.set('generation_hold_until', new Date(Date.now() - 60 * 1000).toISOString());
+const holdExpired = await call('GET');
+check('期限を過ぎた自動停止は解除扱い', holdExpired.json.generation.blocked === false);
+check('期限切れでも holdUntil は読める（記録として）', typeof holdExpired.json.generation.holdUntil === 'string');
+store.configs.delete('generation_hold_until');
+
+// 人が「再開する」を押したら、期限つきの自動停止も一緒に消える（待つ理由が無い）。
+store.configs.set('generation_hold_until', holdIso);
+const clearHold = await call('POST', { action: 'generation', mode: 'off' });
+check('再開で期限つきの自動停止も消える', store.configs.get('generation_hold_until') === undefined);
+check('状態も再開になる', clearHold.json.generation.blocked === false);
 
 /* --- 5. 再開予定の検証 --- */
 check(

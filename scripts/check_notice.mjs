@@ -8,7 +8,9 @@
  * ここでは次を固定する。
  *   - public/js/notice-time.js の時刻表記・resumePlan が JST 固定で正しい
  *     （端末 TZ に依存しない）
- *   - 告知の優先順位（resumeLabel → maintenanceUntil → nextSlot）
+ *   - 告知の優先順位（resumeLabel → maintenanceUntil → 未定 → nextSlot）
+ *     ※ 公開を止めている間も生成は続くので、解除予定が無いときは用意済みの枠を
+ *       「再開時刻」として出さない（決めていない再開を約束しない）
  *   - 画面（index.html / app.js）が生成待ち（pending）も告知に含める
  *   - 停止中は席に着かせない（締め出し＋アラート。入店前画面は停止中だけ 15 秒ごとに見直す）
  *   - 消音中の帯が字幕の上に重なり、枠（高さ）を動かさない
@@ -133,18 +135,23 @@ eq(
 );
 eq('音声がまだ無い（live）も残り時間を出さない', unreadyLive && unreadyLive.atIsUpperBound, true);
 
-const manual = N.resumePlan({ status: 'maintenance' }, nowPending);
-eq('手動停止は「分かり次第」と伝える', manual && manual.label, '再開日時は分かり次第、この画面でお知らせします');
-eq('手動停止はカウントダウンを出さない', manual && manual.atMs, 0);
+// 公開の停止で解除予定（maintenance_until）が無い＝再開予定は未定。
+// 生成は止めていないので「用意済みの枠」はあるが、その時刻を再開時刻として
+// 出すと決めていない再開を約束してしまう（API も resumeLabel を返さない）。
+const UNDECIDED_LABEL = '再開予定は未定です（決まり次第この画面でお知らせします）';
+const manual = N.resumePlan({ status: 'maintenance', nextSlot: slot, message: null }, nowPending);
+eq('公開停止（解除予定なし）は「未定」と伝える', manual && manual.label, UNDECIDED_LABEL);
+eq('「未定」はカウントダウンを出さない', manual && manual.atMs, 0);
+eq('「未定」は自動更新を案内する（リロード不要）', manual && manual.note, 'この画面は自動で更新されます');
 
 const expiredUntil = N.resumePlan(
   { status: 'maintenance', maintenanceUntil: '2026-12-07T09:00:00Z', nextSlot: slot },
   nowPending
 );
 eq(
-  '解除予定が過ぎていれば次の枠へ落とす',
+  '解除予定が過ぎていても、用意済みの枠を「再開時刻」にしない（未定）',
   expiredUntil && expiredUntil.label,
-  '次の配信予定: 2026年12月7日 19時00分'
+  UNDECIDED_LABEL
 );
 
 const pastSlot = N.resumePlan({ status: 'pending', nextSlot: slot }, slotStart + 60 * 1000);
@@ -173,9 +180,9 @@ eq('時刻を過ぎた枠休止も「まもなく」', pastPaused && pastPaused.
 const pastLive = N.resumePlan({ status: 'live', nextSlot: slot, message: null }, slotStart + 60 * 1000);
 eq('時刻を過ぎた音声待ち（live）も「まもなく」', pastLive && pastLive.label, 'まもなく開店します');
 eq(
-  '手動停止は「まもなく」に丸めない（再開の目処が立っていない）',
+  '公開停止は「まもなく」に丸めない（再開予定が未定なら未定のまま）',
   N.resumePlan({ status: 'maintenance' }, slotStart + 60 * 1000).label,
-  '再開日時は分かり次第、この画面でお知らせします'
+  UNDECIDED_LABEL
 );
 eq('payload が無ければ null', N.resumePlan(null, nowPending), null);
 

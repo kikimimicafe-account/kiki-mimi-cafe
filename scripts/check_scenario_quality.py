@@ -60,9 +60,11 @@ from scenario_quality import (
     sfx_cue,
     sfx_fit_finding,
     sfx_label_findings,
+    solo_address_findings,
     switch_pause_findings,
     switch_term_in_head,
     tail_pause_findings,
+    tokugaki_findings,
     topic_concentration,
     topic_slot_findings,
     topic_switch_findings,
@@ -1204,7 +1206,7 @@ check(
     long_gap_findings([{"t": index * 6.0, "text": "静かですね。"} for index in range(600)]),
     [],
 )
-# 上限は `GAP_SEC_MAX`（30 秒）に合わせてある（セリフ同士は 4〜10 秒・最大 12 秒が目安）
+# 上限は `GAP_SEC_MAX`（30 秒）に合わせてある（セリフ同士は 3〜8 秒・最大 10 秒が目安）
 check(
     "long_gap 30 秒超は拾う",
     len(long_gap_findings([{"t": index * 40.0, "text": "静かですね。"} for index in range(60)])),
@@ -1422,6 +1424,55 @@ check(
 check(
     "narration 一人称の感想は拾わない",
     narration_findings([{"t": 2.0, "text": "私の番が近づいてくる。"}]),
+    [],
+)
+
+# 15b. ト書き（動作の説明）がセリフに混ざる
+tokugaki_rows = tokugaki_findings(
+    [
+        {"t": 10.0, "text": "今夜は冷えますね。"},
+        {"t": 20.0, "text": "カップを丁寧に受け皿へと戻す。"},
+        {"t": 30.0, "text": "伝票を端に寄せる。"},
+        {"t": 40.0, "text": "そろそろ行きましょうか。"},
+    ]
+)
+check("tokugaki 動作の説明を拾う（t）", [row["t"] for row in tokugaki_rows], [20.0, 30.0])
+check("tokugaki 抜粋は 6 文字まで", [len(str(row["tail"])) for row in tokugaki_rows], [6, 6])
+check(
+    "tokugaki 終助詞付きの会話は拾わない",
+    tokugaki_findings([{"t": 1.0, "text": "カップを戻すね。"}]),
+    [],
+)
+check(
+    "tokugaki 口語（助詞の無い動作）は拾わない",
+    tokugaki_findings([{"t": 2.0, "text": "コーヒー注ぐ。"}]),
+    [],
+)
+check(
+    "tokugaki 「〜てしまう」の会話は拾わない",
+    tokugaki_findings([{"t": 3.0, "text": "机の上がもので埋まってしまう。"}]),
+    [],
+)
+
+# 15c. 1 人枠で「居ない相手」に話しかける
+solo_rows = solo_address_findings(
+    [
+        {"t": 10.0, "text": "夜が明けるのは早いな。"},
+        {"t": 20.0, "text": "ねえ、先輩はそういう時どうしてるの？"},
+        {"t": 30.0, "text": "先輩のアドバイスのおかげだな。"},
+        {"t": 40.0, "text": "田中さん、ありがとう。"},
+        {"t": 50.0, "text": "お客さんが少ないな。"},
+    ]
+)
+check("solo_address 呼びかけを拾う（t）", [row["t"] for row in solo_rows], [20.0, 30.0, 40.0])
+check(
+    "solo_address 三人称は拾わない",
+    solo_address_findings([{"t": 1.0, "text": "お客さんが少ないな。"}]),
+    [],
+)
+check(
+    "solo_address 「ねえ」以外の間投詞は拾わない",
+    solo_address_findings([{"t": 2.0, "text": "ふう、少し休もう。"}]),
     [],
 )
 

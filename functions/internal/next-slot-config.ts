@@ -10,12 +10,15 @@
  * 何度呼んでも枠を消費しない。尺（durationSec）・人数（members）・お題（theme）
  * だけをデバッグ側の指定で差し替えて返す（本番の枠は 30 分・抽選のまま）。
  *
- * 生成しない枠（`skipGeneration: true`）は 4 種類。呼び出し側は
+ * 生成しない枠（`skipGeneration: true`）は 3 種類。呼び出し側は
  * status / plan.kind を見て complete-slot を呼ぶかどうかを変える。
- *   - maintenance       … system_configs.maintenance_mode = 'true'（全枠停止）
- *   - generation_paused … system_configs.generation_paused = 'true'（台本の自動生成だけ停止）
+ *   - generation_paused … system_configs の生成停止（手動 paused / 自動 hold の期限内）
  *   - paused            … slot_plans.kind = 'rest'（その枠だけ休止）
  *   - sponsor           … sponsor_schedules（固定 MP3 を確定するだけ）
+ *
+ * 公開ページの停止（maintenance_mode）は**生成を止めない**。止めている間も
+ * 台本と音声を用意しておき、解除したらすぐ開けられるようにする
+ * （生成を止めるのは generation_paused / generation_hold_until だけ）。
  * ========================================================= */
 
 import { isAuthorized } from '../_lib/auth';
@@ -24,7 +27,6 @@ import {
   DEFAULT_REST_MESSAGE,
   normalizeMessage,
   readGeneration,
-  readMaintenance,
 } from '../_lib/config';
 import {
   errorResponse,
@@ -72,7 +74,7 @@ interface NextSlotRequest {
  * デバッグの尺の上限（30 分 = 本番の枠と同じ長さ）。
  *
  * 20 分（1200 秒）にしていたのは TTS と転送の時間を抑えるため。30 分まで広げたのは
- * 「30 分枠の密度（`density_target(1800)` = 250〜300 行・4〜10 秒間隔）を耳で確かめる」
+ * 「30 分枠の密度（`density_target(1800)` = 290〜330 行・4〜8 秒間隔）を耳で確かめる」
  * ためで、本番の枠も 30 分（`SLOT_DURATION_MS`）になったので上限＝本番と同じ。
  */
 const DEBUG_MAX_DURATION_SEC = 1800;
@@ -124,42 +126,20 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
   let slotStart = slotStartMs(slot);
 
   try {
-    // 0) メンテナンス中は原則「記録も生成もしない」で即返す（attempts を汚さない）。
-    //    ただし maintenance_until があり、この枠が解除時刻に重なる／以降にある場合は
-    //    「再開の準備」として生成を許可する（そうしないと再開後の枠が無く、
-    //    プレイヤーに「19時00分より営業を再開いたします」を出せない）。
-    const maintenance = await readMaintenance(env);
-    // デバッグ（dryRun）は停止中でも台本を作れる（D1 には書かない）
-    if (maintenance.active && !dryRun) {
-      const untilMs = maintenance.until ? Date.parse(maintenance.until) : Number.NaN;
-      const resumable = Number.isFinite(untilMs) && slotEndMs(slot) > untilMs;
-      if (!resumable) {
-        return noStoreJson({
-          ok: true,
-          slot,
-          status: 'maintenance',
-          skipGeneration: true,
-          maintenance: true,
-          message: maintenance.message,
-          // 自動停止（クォータ枯渇など）の解除予定。手動停止なら null。
-          maintenanceUntil: maintenance.until,
-        });
-      }
-    }
-
-    // 0.5) 自動生成の停止（管理画面の「自動生成を止める」）。
-    //      Gemini のポリシー違反・障害などで「新しい台本を作らない」ときの切り替え。
-    //      配信（/api/current）の状態は変えない。attempts も汚さない。
-    //      Gemini を呼ばない復元（--rebuild）とデバッグ（dryRun）は止めない。
+    // 0) 生成を止めるのは「自動生成の停止」だけ（公開ページの停止とは独立）。
+    //    手動の generation_paused は期限なし、クォータ枯渇の自動停止は
+    //    generation_hold_until の期限つき。どちらも配信・公開の状態は変えない。
+    //    Gemini を呼ばない復元（--rebuild）とデバッグ（dryRun）は止めない。
     const generation = await readGeneration(env);
-    if (generation.paused && !dryRun) {
+    if (generation.blocked && !dryRun) {
       return noStoreJson({
         ok: true,
         slot,
         status: 'generation_paused',
         skipGeneration: true,
-        maintenance: false,
         generationPaused: true,
+        // 自動停止（クォータ枯渇）の解除予定。手動停止なら null。
+        generationHoldUntil: generation.holdUntil,
       });
     }
 
@@ -221,7 +201,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
         slot,
         status: 'paused',
         skipGeneration: true,
-        maintenance: false,
+        generationPaused: false,
         message: normalizeMessage(plan.message, DEFAULT_REST_MESSAGE),
         plan: serializePlan(plan),
       });
@@ -327,7 +307,6 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       stockDepth,
       skipGeneration: isSponsor,
       isSponsor,
-      maintenance: false,
       // ここへ来る時点で「自動生成の停止」は解除されている（上で早期 return 済み）
       generationPaused: false,
       // 枠プラン（テーマ／台本）。休止は上で早期 return 済みなのでここでは null か theme/script。
@@ -593,7 +572,7 @@ function buildMetaContract(
     '属性名は人物の性別・年齢層と矛盾させない（男性キャラに「女子高生」「主婦」、女性キャラに「男子学生」「お父さん」を付けない）。',
     '人数は固定しない。全員を必ず登場させなくてよく、途中参加・途中退席も可。`lines[].present` に、その行の時点で席に居る cast の id を入れ、人数が変わった最初の行だけ更新する（最大 4 名）。',
     '舞台は店内の同じ席。客が店を出た後の外の描写・歩きながらの会話は書かない。全員退店は枠の最後の 1 回だけ。15 分ごとの場面転換で店を出させない。退店した組を同じ枠で再入店させない（出て行った組がまた会話を始めると「退店したのに話している」になる）。',
-    `lines[].t / se[].t は枠内の絶対秒（0〜${Math.round(Number(durationSec))}）。1 行は 15〜30 文字。会話の間隔（1 行の頭から次の行の頭まで）は 4〜10 秒（平均 6.5 秒）を目安に、4〜12 秒の範囲でテンポよくばらつかせる（1 行の発話が 2〜5 秒あるので、無言は 2〜5 秒）。12 秒を超える無言は作らない。6 秒以上空くときは、se の総数上限を超えない範囲で間に効果音を 1 つ置く。`,
+    `lines[].t / se[].t は枠内の絶対秒（0〜${Math.round(Number(durationSec))}）。1 行は 15〜30 文字。会話の間隔（1 行の頭から次の行の頭まで）は 3〜8 秒（平均 5.8 秒）を目安に、3〜10 秒の範囲でテンポよくばらつかせる（1 行の発話が 2〜5 秒あるので、無言は 1〜4 秒）。10 秒を超える無言は作らない。6 秒以上空くときは、se の総数上限を超えない範囲で間に効果音を 1 つ置く。`,
     'speaker_id は characters.id（属性スラッグ）。字幕に出るのは attributes の値（無ければ characters.display_name）。',
     'sound は soundKeys のいずれか。未定義キーは無音スキップで字幕だけ出る。coffee_brew は「ミル → エスプレッソ」の合成キー（マスターが淹れている背景）。',
     seCountNote(durationSec),

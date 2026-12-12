@@ -1827,6 +1827,180 @@ def narration_findings(lines: list[dict], limit: int = 4) -> list[dict[str, obje
 
 
 # ---------------------------------------------------------------
+# ト書き（動作の説明がセリフとして並ぶ）
+# ---------------------------------------------------------------
+# `narration_findings()` は「情景動詞で終わる行」だけを見る。2026-12-13T23:30 は
+# 「カップを丁寧に受け皿へと戻す。」「伝票を端に寄せる。」のような**動作の説明**が
+# セリフとして並び、誰が話しているのか分からない行が混ざっていた（話者は 1 人で
+# 109 行続いた）。ここでは「動作動詞で終わり、問いかけ・終助詞の無い行」を拾う。
+# 口語（「コーヒー注ぐ。」）を巻き込まないよう、目的語・主語の助詞（を／が）を
+# 含む行だけを対象にする。
+TOKUGAKI_TAILS: tuple[str, ...] = (
+    "戻す。",
+    "戻した。",
+    "置く。",
+    "置いた。",
+    "寄せる。",
+    "寄せた。",
+    "重ねる。",
+    "重ねた。",
+    "広げる。",
+    "広げた。",
+    "丸める。",
+    "丸めた。",
+    "外す。",
+    "外した。",
+    "渡す。",
+    "渡した。",
+    "手渡す。",
+    "手渡した。",
+    "受け取る。",
+    "受け取った。",
+    "取り出す。",
+    "取り出した。",
+    "書き込む。",
+    "書き込んだ。",
+    "差し出す。",
+    "差し出した。",
+    "拭く。",
+    "拭いた。",
+    "片付ける。",
+    "片づける。",
+    "片付けた。",
+    "しまう。",
+    "しまった。",
+    "立てる。",
+    "立てた。",
+    "開ける。",
+    "開けた。",
+    "閉める。",
+    "閉めた。",
+    "運ぶ。",
+    "運んだ。",
+    "手に取る。",
+    "手に取った。",
+    "見つめる。",
+    "見つめた。",
+    "うなずく。",
+    "うなずいた。",
+    "頷く。",
+    "頷いた。",
+    "微笑む。",
+    "微笑んだ。",
+    "息をつく。",
+    "息を吐く。",
+    "伸びをする。",
+    "歩き出す。",
+    "歩き出した。",
+    "立ち上がる。",
+    "立ち上がった。",
+    "席を立つ。",
+    "席を立った。",
+    "傾ける。",
+    "傾けた。",
+    "混ぜる。",
+    "混ぜた。",
+    "注ぐ。",
+    "注いだ。",
+    "書き留める。",
+    "めくる。",
+    "めくった。",
+    "たたむ。",
+    "たたんだ。",
+    "整える。",
+    "整えた。",
+    "顔を上げる。",
+    "顔を上げた。",
+    "腕を組む。",
+    "腕を組んだ。",
+    "首をかしげる。",
+    "首を振る。",
+    "首を振った。",
+    "肩をすくめる。",
+)
+TOKUGAKI_MAX_LEN = 40
+# 「〜てしまう。」は口語でも普通に出る（「気づくと机の上が埋まってしまう。」）ので、
+# 動作の説明とはみなさない。
+TOKUGAKI_SPEECH_TAILS: tuple[str, ...] = (
+    "てしまう。",
+    "でしまう。",
+    "ちゃう。",
+    "じゃう。",
+)
+
+
+def tokugaki_findings(lines: list[dict], limit: int = 4) -> list[dict[str, object]]:
+    """動作の説明（ト書き）がセリフとして混ざっていないか。
+
+    戻り値は `[{"t", "tail"}]`（早い順・`limit` 件まで）。本文は末尾 6 文字まで
+    だけを持たせる（ログに会話を出さない方針）。
+    """
+    found: list[dict[str, object]] = []
+    for line in sorted(
+        (item for item in (lines or []) if isinstance(item, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    ):
+        text = str(line.get("text") or "").strip()
+        if not text or is_pause_text(text):
+            continue
+        if len(text) > TOKUGAKI_MAX_LEN:
+            continue
+        if _SPOKEN_TAIL_RE.search(text) or "？" in text or "?" in text:
+            continue
+        if text.endswith(TOKUGAKI_SPEECH_TAILS):
+            continue
+        if not text.endswith(TOKUGAKI_TAILS):
+            continue
+        if "を" not in text and "が" not in text:
+            continue
+        found.append({"t": round(to_sec(line.get("t")), 1), "tail": text[-6:]})
+        if len(found) >= limit:
+            break
+    return found
+
+
+# ---------------------------------------------------------------
+# 1 人枠で「居ない相手」に話しかける
+# ---------------------------------------------------------------
+# 出演が 1 人の枠は独り言（モノローグ）だが、モデルは相手役を想像して
+# 「ねえ、先輩はそういう時ってどうしてるの？」「先輩のアドバイスのおかげだな」と
+# **居ない相手**に話しかけ、さらに自分でその返事をする（2026-12-13T02:30）。
+# 呼びかけの形（先輩・君・あなた・お前・名前＋さん・「ねえ、」）だけを拾う。
+# 「お客さんが少ない」のような三人称は拾わない（「さん」は読点・句点・行末の
+# 直後に限る）。
+SOLO_ADDRESS_RE = re.compile(
+    r"(先輩|せんぱい|後輩|君|きみ|あなた|お前|おまえ|そっち)"
+    r"(?=[、。！？!?]|は|の|も|に|と|$)"
+    r"|[^\s]{1,4}さん(?=[、。！？!?]|$)"
+    r"|(?:^|[。！!？?、])ねえ、"
+)
+
+
+def solo_address_findings(lines: list[dict], limit: int = 4) -> list[dict[str, object]]:
+    """1 人枠のセリフが「居ない相手」に向いていないか。
+
+    戻り値は `[{"t", "term"}]`（早い順・`limit` 件まで）。本文は持ち出さない。
+    呼びかけの語だけを返す（ログに会話を出さない方針）。
+    """
+    found: list[dict[str, object]] = []
+    for line in sorted(
+        (item for item in (lines or []) if isinstance(item, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    ):
+        text = str(line.get("text") or "").strip()
+        if not text or is_pause_text(text):
+            continue
+        hit = SOLO_ADDRESS_RE.search(text)
+        if not hit:
+            continue
+        term = hit.group(1) or (hit.group(0).strip("。！!？?、") or "ねえ")
+        found.append({"t": round(to_sec(line.get("t")), 1), "term": term})
+        if len(found) >= limit:
+            break
+    return found
+
+
+# ---------------------------------------------------------------
 # 身体接触（男性同士でも「べたべた」して見える）
 # ---------------------------------------------------------------
 # 実測（2026-12-07 の試聴）は、退店前のやり取りが丁寧すぎ、肩を叩く・手を取る
@@ -2482,8 +2656,8 @@ def starts_with_topic_term(text: object) -> bool:
 
 # 行間（無言）の上限。generate.py の `GAP_SEC_MAX` と同じ 30 秒
 # （`lay_out_timeline()` が役割ごとに配る間の上限。実測 10:00 枠は 39 行が約 94 秒
-# 間隔で 1 時間の半分以上が無音だった。2026-12-12 にセリフ同士の間隔は 4〜10 秒
-# （最大 12 秒）になったが、ここは「放送が止まった」水準だけを拾う 30 秒のまま）。
+# 間隔で 1 時間の半分以上が無音だった。2026-12-13 にセリフ同士の間隔は 3〜8 秒
+# （最大 10 秒）になったが、ここは「放送が止まった」水準だけを拾う 30 秒のまま）。
 LINE_GAP_WARN_SEC = 30.0
 # これ以上の無言は環境音では持たない（ショートエピソードを入れる）。
 # 20〜120 秒は generate.py が隙間へ店内の気配（role: ambience）を置いて埋める。
@@ -2742,8 +2916,9 @@ def farewell_cluster_findings(
     lines: list[dict],
     window_sec: float = FAREWELL_CLUSTER_WINDOW_SEC,
     limit: int = 3,
+    duration: float | None = None,
 ) -> list[dict[str, object]]:
-    """別れの挨拶が短い間に何行も並ぶ箇所を返す（`[{"t","lines","terms","same","level"}]`）。
+    """別れの挨拶が短い間に何行も並ぶ箇所を返す（`[{"t","end_t","lines","terms","same","level","scope"}]`）。
 
     `lines` は窓に入った挨拶の行数、`terms` は**異なる挨拶の種類**、`same` は同じ一文の
     最大回数。`level` は `"notice"`（締めが長い）か `"warn"`（作り直す価値がある）。
@@ -2751,6 +2926,12 @@ def farewell_cluster_findings(
 
     2 人が「ごちそうさま → ありがとう → また来ます → お気をつけて → さようなら」と
     言う 5 行は自然なので、`notice` は 6 行/4 種類から、`warn` は 7 行/5 種類から。
+
+    `scope` は塊の位置。`duration` を渡すと、枠の最後の 1 窓を `"tail"`（本当の締め）、
+    それより前を `"mid"`（枠の途中の偽の退店）として返す。`duration` を渡さない
+    呼び出し（旧来の「締めの検査」）は `"tail"` のままにして、メッセージを変えない。
+    2026-12-13 の 12 枠では、21:30 / 22:00 / 22:30 / 01:00 / 01:30 が**中盤**で
+    8〜17 行の別れ挨拶ラリーを作り、そのあと通常会話へ戻っていた（`scope="mid"`）。
     """
     rows = sorted(
         (line for line in (lines or []) if isinstance(line, dict)),
@@ -2765,6 +2946,7 @@ def farewell_cluster_findings(
         hits.append((to_sec(line.get("t")), term, normalize_line(line.get("text"))))
     if not hits:
         return []
+    span = to_sec(duration) if duration else 0.0
     found: list[dict[str, object]] = []
     index = 0
     while index < len(hits):
@@ -2783,13 +2965,20 @@ def farewell_cluster_findings(
             and len(terms) >= FAREWELL_CLUSTER_WARN_TERMS
             else "notice"
         )
+        # 枠の最後の 1 窓だけを「本当の締め」とみなす。duration を渡さない旧来の
+        # 呼び出しは、これまでどおり締めの検査として扱う（メッセージを変えない）。
+        scope = "tail"
+        if span > 0 and start < span - max(0.0, to_sec(window_sec)):
+            scope = "mid"
         found.append(
             {
                 "t": round(start, 1),
+                "end_t": round(block[-1][0], 1),
                 "lines": len(block),
                 "terms": len(terms),
                 "same": max(counts.values()),
                 "level": level,
+                "scope": scope,
             }
         )
         # 同じ塊を重ねて数えない（窓の外へ出た行から次を探す）

@@ -8,16 +8,22 @@
  * status:
  *   live        … 配信中（audioUrl / events あり）
  *   pending     … 生成前の枠（プレイヤーは 60 秒ごとに再取得）
- *   maintenance … 全枠停止（system_configs.maintenance_mode = 'true'）
+ *   maintenance … 公開ページの停止（system_configs.maintenance_mode = 'true'）。
+ *                 生成は裏で続く（台本と音声は用意される）
  *   paused      … その枠だけ休止（slot_plans.kind = 'rest'）
  * maintenance / paused は audioUrl を返さず、message に店内アナウンスを入れる。
  * 再開の目処が立っている（＝再開後の枠の台本と音声が用意済み）ときは
  * resumeAt（枠）と resumeLabel（「2026年12月6日 19時00分より営業を再開いたします」）
  * を返す。フロントはこれをアナウンスの 2 行目に出す。
+ * ただし**解除予定（maintenance_until）が無いときは resumeLabel を返さない**。
+ * 公開を止めていても生成は続く（台本と音声は裏で用意される）ので、用意済みの枠を
+ * そのまま「再開時刻」として出すと、決めていない再開を約束してしまう。
+ * そのときフロントは「再開予定は未定です」と出す。
  *
- * generationPaused は「台本の自動生成を止めている」（system_configs.generation_paused）。
- * **配信の状態（status）は変えない**。生成バッチが VOICEVOX を起動する前に
- * 「いまは作らない」を判断するためだけに返す（プレイヤーは参照しない）。
+ * generationPaused は「台本の自動生成を止めている」（system_configs.generation_paused /
+ * generation_hold_until）。**配信の状態（status）は変えない**。生成バッチが VOICEVOX を
+ * 起動する前に「いまは作らない」を判断するためだけに返す（プレイヤーは参照しない）。
+ * 公開ページの停止（maintenance_mode）は生成の可否に影響しない。
  * ========================================================= */
 
 import {
@@ -77,9 +83,12 @@ interface CurrentSnapshot {
   ambienceKey: string | null;
   maintenance: boolean;
   maintenanceMessage: string | null;
-  /** 自動停止の解除予定（ISO8601 UTC）。手動停止・未設定は null */
+  /** 公開の再開予定（ISO8601 UTC）。手動停止・未設定は null＝再開予定は未定 */
   maintenanceUntil: string | null;
-  /** 台本の自動生成を止めている（system_configs.generation_paused） */
+  /**
+   * 台本の自動生成を止めている（generation_paused または generation_hold_until の期限内）。
+   * 公開ページの停止（maintenance）とは独立。
+   */
   generationPaused: boolean;
 }
 
@@ -134,10 +143,14 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   const credits = uniqueCredits(characters);
 
   // ---------------------------------------------------------
-  // 1) メンテナンス（全枠停止）: 音声もイベントも返さない
+  // 1) 公開ページの停止: 音声もイベントも返さない（生成は裏で続けている）
   // ---------------------------------------------------------
   if (maintenance) {
-    const resume = await resolveResume(env, slot, nowMs, maintenanceUntil);
+    // 解除予定（maintenance_until）が無い＝再開予定は未定。生成は裏で続いているので
+    // 「用意済みの枠」を再開時刻として出すと、決めていない再開を約束してしまう。
+    const resume = maintenanceUntil
+      ? await resolveResume(env, slot, nowMs, maintenanceUntil)
+      : null;
     return offlineResponse(
       'maintenance',
       slot,
@@ -295,6 +308,7 @@ function offlineResponse(
  *
  * 台本・音声が無い枠は「再開」できないため対象にしない（準備中とだけ出す）。
  * 読み取り失敗はアナウンスを壊さないよう null（＝目処なし）に倒す。
+ * 停止（maintenance）で解除予定が無いときは呼ばない（＝未定。呼び出し側で判断）。
  */
 async function resolveResume(
   env: Env,
@@ -392,7 +406,7 @@ async function readSnapshot(env: Env, slot: string): Promise<CurrentSnapshot> {
     maintenance: maintenanceState.active,
     maintenanceMessage: maintenanceState.message,
     maintenanceUntil: maintenanceState.until,
-    generationPaused: generationState.paused,
+    generationPaused: generationState.blocked,
   };
 }
 

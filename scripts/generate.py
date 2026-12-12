@@ -4,9 +4,11 @@
 
 契約（docs/OVERVIEW.md §7.1）:
   1. POST /internal/next-slot-config   設定・キャスト・秘匿プロンプトを取得
-     ※ maintenance_mode='true'（全枠停止）/ generation_paused='true'
-        （台本の自動生成だけ停止）/ slot_plans.kind='rest'（枠休止）/
+     ※ generation_paused='true' / generation_hold_until の期限内（台本の自動生成だけ停止）/
+        slot_plans.kind='rest'（枠休止）/
         案件枠はここで終了する（Gemini・VOICEVOX・R2 を一切使わない）
+     ※ 公開ページの停止（maintenance_mode）は**生成を止めない**。止めている間も
+        台本と音声を用意しておき、解除したらすぐ開けられるようにする
   2. Gemini（または --from-meta）      台本 JSON（meta）を生成
      ※ slot_plans.kind='theme' は base_prompt に「お題」を差し込んで自由に喋らせる
        'script' は台本テキストを一字一句守らせる（source も theme / script で残す）
@@ -25,8 +27,11 @@
 
 クォータ枯渇時の自動停止（クォータ検証を兼ねる）:
   - Gemini が 429（日次クォータ）を返したら POST /internal/system-config で
-    maintenance_mode='true' + maintenance_until を書き、サイトを「臨時休業」にする
+    maintenance_mode='true' + maintenance_until + generation_hold_until を書き、
+    サイトを「臨時休業」にしつつ生成も解除予定まで止める
     （毎分のレート制限では停止しない。次の枠で自然回復するため）
+    ※ 公開の停止と生成の停止は別のキー。解除予定を過ぎれば生成は自動で戻り、
+      公開は maintenance_until を過ぎれば /api/current が通常配信へ戻す
   - 停止・生成の記録は Discord Webhook へ送る（DISCORD_WEBHOOK_ALERT /
     DISCORD_WEBHOOK_SCENARIO。未設定なら何もしない）
 
@@ -100,6 +105,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     FAREWELL_CLUSTER_WINDOW_SEC,
     FAREWELL_LOOP_MAX_SAME,
     FAREWELL_LOOP_WINDOW_SEC,
+    FAREWELL_RESUME_MIN_LEN,
     FAREWELL_TERMS,
     LAST_LINE_MAX_RATIO,
     last_line_allowed_ratio,
@@ -127,6 +133,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     farewell_loop_findings,
     farewell_resume_findings,
     farewell_tail_term,
+    farewell_term,
     group_segment_findings,
     group_swap_findings,
     is_ambience_se,
@@ -148,12 +155,14 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     season_term_count,
     sfx_fit_finding,
     sfx_fit_label,
+    solo_address_findings,
     strip_scene_annotations,
     switch_pause_findings,
     tail_pause_findings,
     topic_concentration,
     topic_slot_findings,
     topic_switch_findings,
+    tokugaki_findings,
     trim_tail_pauses,
 )
 
@@ -223,15 +232,16 @@ COVERAGE_MIN_RATIO = 0.08
 # 2026-12-10: 行数を増やしたい（30 分枠で 90〜150 行）との要望を受け、間隔を
 # 12〜20 秒へ詰めた。1 行の長さと役割ごとの間の比率は変えず、秒数だけ 0.75 倍。
 # 2026-12-12: 「まだ行数が少ない」との要望を受け、もう一段詰めた。
-# **行の頭から次の頭まで 4〜10 秒（平均 6.5 秒）・1 行 15〜30 文字**で、30 分枠 250〜300 行
-# （20 分 170〜200 行・60 分 500〜600 行）。1 行を短くして往復を増やす方向で
-# 行数を稼ぐ（長い独白で尺を埋めない）。間の長さは行数だけで決まる
+# 2026-12-13: さらに「行数が足りない」との要望を受け、**行の頭から次の頭まで
+# 4〜8 秒（平均 5.8 秒）・1 行 15〜30 文字**で、30 分枠 290〜330 行
+# （20 分 194〜220 行・60 分 580〜660 行）へ詰めた。1 行を短くして往復を増やす
+# 方向で行数を稼ぐ（長い独白で尺を埋めない）。間の長さは行数だけで決まる
 # （lay_out_timeline が枠いっぱいに配分する）ため、調整は行数側で行う。
 LINE_CHARS_MIN = 15
 LINE_CHARS_MAX = 30
 LINE_CHARS_TYPICAL = (LINE_CHARS_MIN + LINE_CHARS_MAX) // 2  # 22 文字（間の見積もりの基準）
-# 目標にする「1 行あたりの秒数」（発話＋無言の平均）。1800 秒 ÷ 6.5 ≒ 277 行。
-LINE_GAP_TARGET_SEC = 6.5
+# 目標にする「1 行あたりの秒数」（発話＋無言の平均）。1800 秒 ÷ 5.8 ≒ 310 行。
+LINE_GAP_TARGET_SEC = 5.8
 # 生成された t は「だいたいこの辺」で、実際には短い間隔も混ざる。
 # 枠に収まらない（行が多すぎる）ときだけ、並べ直しでここまで詰める。
 LINE_GAP_MIN_SEC = 1.8
@@ -244,16 +254,18 @@ LINE_GAP_MIN_SEC = 1.8
 # 2026-12 のプロンプト改訂で間隔が 15〜25 秒になったため、役割の比率は
 # そのままに秒数だけを約 5 倍へ広げた（相槌は短く・考え込みは長く）。
 # 2026-12-12 に 4〜10 秒（平均 6 秒）へ詰めたので、さらに約 0.25 倍にした
-# （1 行 15〜30 文字＝発話 2〜5 秒 ＋ 無言 平均 3 秒）。役割ごとの差は残し、
-# 全体として「2〜12 秒の範囲でテンポよくばらつく」に収める。
-GAP_SEC_BACKCHANNEL = (0.9, 1.8)  # 「うん」「たしかに」などの短い返し
-GAP_SEC_NORMAL = (2.0, 4.0)  # 普通の受け答え
-GAP_SEC_THINKING = (4.5, 7.5)  # 考え込んでから／言い直し・ブレス
-GAP_SEC_TOPIC_SWITCH = (3.5, 6.0)  # 「そういえば」など話題の切り替え
-GAP_SEC_SAME_SPEAKER = 1.6  # 同じ人の続き（独り言は詰める）
-GAP_SEC_PHONE = (4.5, 7.0)  # 電話の相手が話している想定（相手の声は無い）
-GAP_SEC_PAUSE_EDGE = (1.5, 2.5)  # 「……」だけの行の前後（無音を二重に積まない）
-GAP_JITTER_SEC = 0.5  # 役割が同じでも毎回同じ秒数にしない（±0.5 秒）
+# （1 行 15〜30 文字＝発話 2〜5 秒 ＋ 無言 平均 3 秒）。2026-12-13 に
+# 30 分 290〜330 行（平均 5.8 秒/行）へ詰めたので、考え込み・電話・話題転換を
+# 中心にさらに約 0.85 倍した（無言の平均 2.3 秒・行間 5.8 秒）。
+# 役割ごとの差は残し、全体として「2〜10 秒の範囲でテンポよくばらつく」に収める。
+GAP_SEC_BACKCHANNEL = (0.8, 1.6)  # 「うん」「たしかに」などの短い返し
+GAP_SEC_NORMAL = (1.8, 3.8)  # 普通の受け答え
+GAP_SEC_THINKING = (4.0, 6.5)  # 考え込んでから／言い直し・ブレス
+GAP_SEC_TOPIC_SWITCH = (3.5, 5.5)  # 「そういえば」など話題の切り替え
+GAP_SEC_SAME_SPEAKER = 1.4  # 同じ人の続き（独り言は詰める）
+GAP_SEC_PHONE = (4.0, 6.0)  # 電話の相手が話している想定（相手の声は無い）
+GAP_SEC_PAUSE_EDGE = (1.4, 2.2)  # 「……」だけの行の前後（無音を二重に積まない）
+GAP_JITTER_SEC = 0.4  # 役割が同じでも毎回同じ秒数にしない（±0.4 秒）
 GAP_SEC_MAX = 30.0  # これ以上の間は「放送が止まった」に聞こえる
 GAP_BACKCHANNEL_CHARS_MAX = 12  # これより長い行は相槌とみなさない
 # 間のばらつきがこれ未満なら「一定すぎる」と警告する（実測 0.05〜0.21 が該当）
@@ -303,21 +315,37 @@ TOPIC_SWITCH_PREFIXES = (
     "ちなみに",
     "それはそうと",
 )
-# 行の間隔（1 行の頭から次の行の頭まで）。2026-12-12 のプロンプト改訂に
-# 合わせ、**4〜10 秒（平均 6.5 秒）**を指示する。1 行 15〜30 文字（発話 2〜5 秒）＋
-# 無言 2〜5 秒で、30 分枠 250〜300 行（1 行あたり平均 6.5 秒）。
+# 行の間隔（1 行の頭から次の行の頭まで）。2026-12-13 のプロンプト改訂に
+# 合わせ、**3〜8 秒（平均 5.8 秒）**を指示する。1 行 15〜30 文字（発話 2〜5 秒）＋
+# 無言 1〜4 秒で、30 分枠 290〜330 行（1 行あたり平均 5.8 秒）。
 # 下限を割った枠は lay_out_timeline() が間を広げ、上限を超えた枠は詰める。
-LINE_INTERVAL_MAX_SEC = 7.2  # これより疎だと行数が足りない（30 分枠で 250 行が下限）
-LINE_INTERVAL_MIN_SEC = 6.0  # これより密だと速舌に聞こえる（30 分枠で 300 行が上限）
-# プロンプト（v5）と API の `metaContract.notes` が指示する「生成の狙い」。
+LINE_INTERVAL_MAX_SEC = 6.21  # これより疎だと行数が足りない（30 分枠で 290 行が下限）
+LINE_INTERVAL_MIN_SEC = 5.45  # これより密だと速舌に聞こえる（30 分枠で 330 行が上限）
+# プロンプト（v5 以降）と API の `metaContract.notes` が指示する「生成の狙い」。
 # 上の 2 つは「1 行あたりの平均」の許容幅（density_target の下限・上限）で、
-# こちらは 1 行ずつの間隔のばらつき幅（4〜12 秒）を持つ。**無言ではなく
+# こちらは 1 行ずつの間隔のばらつき幅（3〜10 秒）を持つ。**無言ではなく
 # 発話開始から次の発話開始まで**の秒数（1 行の発話 2〜5 秒を含む）。
-PROMPT_INTERVAL_MIN_SEC = 4.0
-PROMPT_INTERVAL_MAX_SEC = 10.0
-PROMPT_INTERVAL_HARD_MAX_SEC = 12.0
+PROMPT_INTERVAL_MIN_SEC = 3.0
+PROMPT_INTERVAL_MAX_SEC = 8.0
+PROMPT_INTERVAL_HARD_MAX_SEC = 10.0
 # これ以上空く行間には効果音を 1 つ置かせる（無言を音で埋める）。
 PROMPT_SFX_GAP_SEC = 6.0
+# 範囲（本編・ショート）ごとの行数を頼むときの上乗せ。実測 2026-12-13
+# （gemini-3.1-flash-lite・30 分枠）は「126 行以上」と頼んで 108〜109 行、
+# 間隔の中央値 8.35 秒（指示 5.8 秒）だった。下限をそのまま渡すと 2 割ほど
+# 足りないので、範囲の指示だけ 1.2 倍で頼む（枠全体の目安は変えない）。
+CHUNK_QUOTA_SCALE = 1.2
+# それでも足りないときの「追記」（`top_up_script()`）。全体を作り直すと流れが
+# 変わってしまうので、無言の長い区間を名指しして**追加の行だけ**を書かせる。
+# 1 回の追記で頼む行数の上限と、追記の回数（Gemini の呼び出しを 2 回まで）。
+TOP_UP_ROUNDS = 6
+TOP_UP_LINES_MAX = 100
+# 追記も「頼んだ分の 6〜7 割」しか返らない（実測: 71 行を頼んで 18 + 16 行）。
+# 足りない行数の 1.5 倍を頼む（上限 `TOP_UP_LINES_MAX`）。
+TOP_UP_ASK_RATIO = 2.0
+# 範囲の行数が下限を割っても、6 割以上あれば作り直さない（作り直しは効かず、
+# 追記のぶんの呼び出しを食う。実測 2026-12-13: 77 行 → 作り直しで 37 行）。
+CHUNK_RETRY_RATIO = 0.6
 # 「配信はするが、ほぼ無音」の線引き。行数が目安（`density_target` の下限）の
 # この割合を下回ったら、通知とログで「薄い」と明示する。
 # 2026-12-07 の夜間、117 行・28 行の枠が「生成完了」とだけ通知されて配信された
@@ -326,9 +354,20 @@ PROMPT_SFX_GAP_SEC = 6.0
 THIN_SCRIPT_RATIO = 0.5
 # 「詰まりすぎ（＝出力トークンの浪費）」の線引き。行数が目安（`density_target` の
 # 上限）のこの割合を超えたらログで知らせる。2026-12-09T19:00 の枠は旧 base_prompt の
-# まま 616 行（5〜7 秒間隔）で生成され、目標 180〜300 行の 2 倍以上の出力トークンを
-# 使っていた（配信も「隣の席の会話」より速舌になる）。生成は止めない。
+# まま 616 行（5〜7 秒間隔）で生成され、当時の目標 180〜300 行の 2 倍以上の出力
+# トークンを使っていた（配信も「隣の席の会話」より速舌になる）。いまの目安
+# 580〜660 行なら範囲内。生成は止めない。
 DENSE_SCRIPT_RATIO = 1.25
+# 作り直し（`script_quality_blockers()`）に回す「薄い・独白・繰り返し」の線引き。
+# `is_meta_dense()` は**生成の成否**を見るが、こちらは 1 回だけ作り直す判断に使う。
+# 2026-12-13 の 12 枠: 21:00 は 27 行に対して SFX 26（ほぼ無音）、02:30 は 144 行
+# あるのに全部 1 人、23:30 は 1 人で 109 行続いた。行数だけでは拾えないため、
+# 効果音の数と独白の長さでも見る。
+SE_FLOOD_MIN_COUNT = 20  # これ以上あるうえで台詞と同数以上なら「音で尺を埋めた」
+QUALITY_RETRY_REPEAT_COUNT = 6  # 同じ一文がこれ以上なら作り直す（3〜5 回は自然）
+QUALITY_RETRY_MONOLOGUE_LINES = 12  # 同じ話者がこれ以上続いたら独白とみなす
+# 出演が 1 人の枠で sceneNote が「二人」になっていないかを見る語
+PAIR_SCENE_TERMS = ("二人", "２人", "2人", "ふたり", "2 人")
 # 1 つの会話に同時に居る人数の上限（UI の「隣のテーブル」も 4 名まで）
 MAX_PRESENT = 4
 # これを超える無言は「詰め直す」うえで警告する（プロンプトも 35〜40 秒以上の間延びを禁じる）
@@ -745,10 +784,12 @@ def next_quota_reset_iso(now: float | None = None) -> str:
 
 
 def auto_stop_maintenance(api: "InternalApi", slot: str, until: str) -> bool:
-    """クォータ枯渇時に全枠停止（臨時休業）へ切り替える。
+    """クォータ枯渇時に「公開の停止」と「生成の停止」をまとめて切り替える。
 
-    `maintenance_until` を過ぎれば /api/current 側が自動で通常配信へ戻すため、
-    止めっぱなしにはならない（手動で解除する場合は maintenance_until を消す）。
+    公開（maintenance_*）と生成（generation_hold_until）は別のキーなので、両方書く。
+    `maintenance_until` / `generation_hold_until` を過ぎれば /api/current と
+    next-slot-config がそれぞれ自動で通常へ戻すため、止めっぱなしにはならない
+    （手動で解除する場合は管理画面の「再開する」で両方消える）。
     """
     try:
         api.post(
@@ -758,6 +799,7 @@ def auto_stop_maintenance(api: "InternalApi", slot: str, until: str) -> bool:
                     "maintenance_mode": "true",
                     "maintenance_message": AUTO_STOP_MESSAGE,
                     "maintenance_until": until,
+                    "generation_hold_until": until,
                 }
             },
             timeout=30.0,
@@ -1637,21 +1679,45 @@ SYSTEM_HINTS = "出力は JSON オブジェクト1つだけ。前後に説明文
 def density_target(duration: float) -> tuple[int, int]:
     """枠の長さから、確保したい行数（下限・上限）を出す。
 
-    「何秒に 1 行か」から逆算する（30 分枠で 250〜300 行・60 分枠で 500〜600 行）。
+    「何秒に 1 行か」から逆算する（30 分枠で 290〜330 行・60 分枠で 580〜660 行）。
     以前は 1.3 行/分（60 分で 78 行）だったが、実測では 133 行でも
     「11 行喋って 4〜5 分黙る」山になり、体感は無言の連続だった。
     行数がそのまま会話の密度になるので、行ではなく秒で指定する
     （2026-12 のプロンプト改訂で 15〜25 秒 → 2026-12-10 に 12〜20 秒
-    ＝180〜300 行 → 2026-12-12 に **4〜10 秒（平均 6 秒）＝250〜300 行**。
-    30 分枠の下限 250 行が 7.2 秒/行、上限 300 行が 6.0 秒/行）。
+    ＝180〜300 行 → 2026-12-12 に 4〜10 秒＝250〜300 行 → 2026-12-13 に
+    **4〜8 秒（平均 5.8 秒）＝290〜330 行**。30 分枠の下限 290 行が 6.21 秒/行、
+    上限 330 行が 5.45 秒/行。下限は切り上げ・上限は切り捨てなので、
+    どちらも「その行数以上／以下」の意味を保つ）。
     """
     duration = max(60.0, float(duration))
     low = max(4, int(math.ceil(duration / LINE_INTERVAL_MAX_SEC)))
-    high = max(low + 10, int(round(duration / LINE_INTERVAL_MIN_SEC)))
+    high = max(low + 10, int(duration / LINE_INTERVAL_MIN_SEC))
     return low, high
 
 
-def timeline_hint(duration: float, start: float = 0.0, end: float | None = None) -> str:
+def density_quota(duration: float, scale: float = 1.0) -> tuple[int, int]:
+    """`density_target()` に「頼む量の補正」を掛けた行数（範囲ごとの指示用）。
+
+    実測 2026-12-13（gemini-3.1-flash-lite・30 分枠）: 範囲 780 秒に「126 行以上
+    （目標 137 行）」と頼むと 108〜109 行しか返らず、作り直しても 108 行だった。
+    間隔の中央値も 8.35 秒（指示は 5.8 秒）で、**下限をそのまま頼むと 2 割ほど
+    足りない**。そこで範囲の指示だけ `CHUNK_QUOTA_SCALE` 倍に上乗せして頼む
+    （下限は切り上げ・上限は切り捨て。枠全体の目安 `density_target()` は変えない）。
+    """
+    low, high = density_target(duration)
+    if not scale or scale == 1.0:
+        return low, high
+    scaled_low = max(4, int(math.ceil(low * scale)))
+    scaled_high = max(scaled_low + 10, int(math.floor(high * scale)))
+    return scaled_low, scaled_high
+
+
+def timeline_hint(
+    duration: float,
+    start: float = 0.0,
+    end: float | None = None,
+    quota_scale: float = 1.0,
+) -> str:
     """`t` の置き方の指示（「喋る→数分黙る」山を作らせない）。
 
     実測: gemini-3.5-flash-lite は 1 時間枠に対して
@@ -1665,7 +1731,7 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
     start = max(0.0, min(float(start), duration))
     end = duration if end is None else max(start + 60.0, min(float(end), duration))
     span = max(60.0, end - start)
-    low, high = density_target(span)
+    low, high = density_quota(span, quota_scale)
     mid = int(round((low + high) / 2))
     lead = max(3, min(15, int(round(span * 0.01))))
     # 最後の行は範囲の終わりに寄せすぎない（枠全体では `LAST_LINE_MAX_RATIO` = 97%）。
@@ -1684,11 +1750,11 @@ def timeline_hint(duration: float, start: float = 0.0, end: float | None = None)
         "- 1 語だけの相槌（「はい。」「うん。」「そう。」）は 1 往復に 1 行まで。"
         f"短い行を続けず、相手の言葉を受けて {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字で返す"
         "（別れの挨拶も 1 人 1 行だけ）。",
-        "行数が足りないときは、8 秒以上あいた箇所へ短い相槌・問いかけ・つぶやきを 1〜2 行ずつ足す"
+        "行数が足りないときは、6 秒以上あいた箇所へ短い相槌・問いかけ・つぶやきを 1〜2 行ずつ足す"
         "（行を長くして埋めない・同じ台詞の言い直しは禁止）。",
         f"- 行の間隔（1 行の頭から次の行の頭まで）は {PROMPT_INTERVAL_MIN_SEC:.0f}〜"
         f"{PROMPT_INTERVAL_MAX_SEC:.0f} 秒前後（平均 {LINE_GAP_TARGET_SEC:.1f} 秒）。"
-        "1 行の発話が 2〜5 秒あるので、**無言は 2〜5 秒**になる。"
+        "1 行の発話が 2〜5 秒あるので、**無言は 1〜4 秒**になる。"
         f"{PROMPT_INTERVAL_HARD_MAX_SEC:.0f} 秒を超える無言を作らない。"
         f"{PROMPT_INTERVAL_MIN_SEC:.0f}〜{PROMPT_INTERVAL_HARD_MAX_SEC:.0f} 秒の範囲で"
         "テンポよくばらつかせる（同じ秒数を続けない）。",
@@ -1841,11 +1907,24 @@ def episode_hint(
             "- 席を立たない・退店しない（door_open / door_close を置かない）。店の外へ出ない。",
         ]
     else:
+        # 実測 2026-12-13: 「この範囲の終わりで会話を締めない」だけでは、最後の
+        # 範囲が 27 行しか返らなかった（退店・挨拶を書かないと明示すると 118 行）。
+        # 締めの指示は base_prompt 側にもあるため、範囲の指示で**上書き**する。
+        close_line = (
+            "- この範囲が枠の最後。**退店と締めは最後の 90 秒だけ**。それまでは退店"
+            "（door_open / door_close / footsteps）・会計・別れの挨拶（「またね」「お疲れ様」"
+            "「ごちそうさま」「ありがとう」「また来ます」）・「最後に」「そろそろ帰ろう」を"
+            "書かない（最後まで普通の会話を続ける）。最後に一度だけ退店して余韻で締める。"
+            if is_last
+            else "- この範囲は枠の**途中**。退店（door_open / door_close / footsteps）・会計・"
+            "別れの挨拶（「またね」「お疲れ様」「ごちそうさま」「ありがとう」「また来ます」）・"
+            "「最後に」「そろそろ帰ろう」は書かない（枠の最後の範囲だけ）。"
+        )
         head += [
             "- 同じ店・同じ席・同じ会話の続きとして書く（毎回あいさつから始め直さない）。",
             "- 話題は前の範囲から自然につなぎ、新しい小話を 2〜3 本入れる。",
-            "- この範囲の終わりで会話を締めない（「それでは」「お疲れ様」「またね」で区切らない）。"
-            "締めは枠の最後の 1 回だけ。",
+            close_line,
+            "- 範囲の頭から終わりまで会話を途切れさせない（最後の行まで普通の会話を続ける）。",
             "- 退店（door_open / door_close）は枠の最後の 1 回だけ。途中で全員を店の外へ出さない。"
             "出て行った組を次の範囲で席に戻さない（戻すと「退店したのに話している」になる）。",
             "- ショートエピソードを挟んだ前後でも、席も話題も続いたまま戻る（挟まった小話は忘れてよい）。",
@@ -1860,10 +1939,6 @@ def episode_hint(
         head.append(f"  {previous_tail}")
     if kind == "major" and index <= 1 and start <= 0.01:
         head.append("- この範囲が枠の冒頭。店内の空気が伝わる短い情景から始める。")
-    if is_last:
-        head.append(
-            "- この範囲が枠の最後。終わりまで会話を続け、最後に一度だけ退店して余韻で締める。"
-        )
     return "\n".join(head)
 
 
@@ -1951,6 +2026,231 @@ def merge_chunks(parts: list[dict], windows: list[tuple]) -> dict:
     }
 
 
+def _line_text_key(text: object) -> str:
+    """行の重複を見るための正規化（句読点・空白・記号の差を無視する）。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    return re.sub(r"[\s、。,.!?！？…「」『』（）()\-—―~〜]", "", raw)
+
+
+def sparse_gaps(
+    lines: list[dict], duration: float, min_gap: float = PROMPT_INTERVAL_MAX_SEC
+) -> list[tuple[float, float]]:
+    """台詞が無い「内側の」区間（先頭より前・最後の行より後は除く）を広い順に返す。
+
+    追記（`top_up_script()`）で行を入れてよい場所を渡すためのもの。冒頭の余白と
+    締めの余韻（最後の行より後）は、わざと空けているので対象にしない。
+    """
+    times = sorted(
+        to_float(item.get("t"), 0.0) for item in lines if isinstance(item, dict)
+    )
+    if len(times) < 2:
+        return []
+    gaps: list[tuple[float, float]] = []
+    for before, after in zip(times, times[1:]):
+        if after - before >= max(1.0, float(min_gap)):
+            gaps.append((round(before, 1), round(after, 1)))
+    gaps.sort(key=lambda pair: pair[1] - pair[0], reverse=True)
+    return gaps
+
+
+def top_up_prompt(
+    meta: dict,
+    duration: float,
+    count: int,
+    min_lines: int,
+    max_lines: int,
+    want: int,
+    gaps: list[tuple[float, float]],
+) -> str:
+    """行数が足りない台本へ「追加の行だけ」を書かせる指示（既存の行は触らせない）。"""
+    lines = [item for item in (meta.get("lines") or []) if isinstance(item, dict)]
+    lines.sort(key=lambda item: to_float(item.get("t"), 0.0))
+    cast = [str(item) for item in (meta.get("cast") or []) if isinstance(item, str)]
+    attributes = meta.get("attributes") if isinstance(meta.get("attributes"), dict) else {}
+    tail = [
+        f"[{to_float(item.get('t'), 0.0):.0f}] {item.get('speaker_id')}: "
+        f"{str(item.get('text') or '').strip()}"
+        for item in lines[-4:]
+        if str(item.get("text") or "").strip()
+    ]
+    head = [
+        "深夜のカフェの会話台本を書いている。いまの台本は行数が足りない。",
+        "**追加する行だけ**を JSON で返す（既存の行は書き換えない・言い直さない）。",
+        "",
+        "【いまの状態】",
+        f"- {duration:.0f} 秒の枠に {count} 行（目安 {min_lines}〜{max_lines} 行）。"
+        f"あと {want} 行ほど足す。",
+        f"- 出演: {', '.join(cast) if cast else '（下の台詞と同じ話者）'}",
+    ]
+    if attributes:
+        head.append(
+            "- 人物: "
+            + " / ".join(
+                f"{speaker_id}={str(label).strip()}"
+                for speaker_id, label in attributes.items()
+                if str(label).strip()
+            )
+        )
+    scene = str(meta.get("sceneNote") or "").strip()
+    if scene:
+        head.append(f"- 場面: {scene}")
+    if tail:
+        head.append("- 直前の行（この続きとして自然につなぐ）: " + " / ".join(tail))
+    head += ["", "【入れてよい場所（この区間の中の絶対秒だけ）】"]
+    for start, end in gaps[:8]:
+        head.append(f"- {start:.0f}〜{end:.0f} 秒（{end - start:.0f} 秒あいている）")
+    if not gaps:
+        head.append("- 無い（既存の行の合間へ 6〜8 秒おきに薄く入れる）")
+    head += [
+        "",
+        "【書き方】",
+        "- 返す形式: {\"lines\":[{\"t\":秒,\"speaker_id\":\"...\",\"text\":\"...\"}]}"
+        "（se・sceneNote は返さない）。",
+        f"- 返す行数: **{want} 行**（{want} 行に満たない場合は、書けるだけ返す）。",
+        f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字。",
+        "- 上の区間を全部使う（1 つの区間だけに固めない。区間ごとに 8〜10 行ずつ）。",
+        "- 1 行ごとに会話を進める（新しい小さな出来事・問いかけ・相手の返事・話題の切り替え）。",
+        "- 数を埋めるための相槌の連続・天気や気温の観察だけの行は書かない"
+        "（同じ観察・同じ言い回しを 2 回書かない。台本に既にある話題を蒸し返さない）。",
+        "- 追加する行は**次の話題へ進める**ものにする（注文・持ち物・予定・店内の変化・"
+        "相手の近況など。すでに出た天気・寒さ・静かさの話をもう一度しない）。",
+        "- 二人以上の掛け合いにする（同じ人が続けて話さない）。",
+        "- 別れの挨拶・退店・締めの言葉は書かない（枠の最後で 1 回だけ）。",
+        "- 「……」だけの行は書かない。同じ台詞の言い直しで行数を増やさない。",
+        f"- t は上の区間の中へ {PROMPT_INTERVAL_MIN_SEC:.0f}〜"
+        f"{PROMPT_INTERVAL_MAX_SEC:.0f} 秒おきに置く"
+        "（区間の外・既存の行の 3 秒以内には置かない）。",
+    ]
+    return "\n".join(head)
+
+
+def merge_top_up(
+    meta: dict,
+    extra: dict,
+    duration: float,
+    max_lines: int,
+    gaps: list[tuple[float, float]] | None = None,
+) -> tuple[dict, int]:
+    """追記ぶんの行だけを既存の台本へ足す（足した行数を返す）。
+
+    既存の行は書き換えない。話者が cast に無い行・空の行・「……」だけの行・
+    既存と同じ台詞・範囲外の `t` は捨てる（追記で崩れやすいところだけ見る）。
+    無言の区間（`gaps`）を渡すと、区間の外や既存の行に重なる `t` は**区間の中へ
+    寄せる**（2 回目以降の追記が「時刻が重なった」だけで捨てられるのを防ぐ）。
+    """
+    merged = dict(meta)
+    lines = [dict(item) for item in (meta.get("lines") or []) if isinstance(item, dict)]
+    cast = [str(item) for item in (meta.get("cast") or []) if isinstance(item, str)]
+    seen = {_line_text_key(item.get("text")) for item in lines}
+    times = [to_float(item.get("t"), 0.0) for item in lines]
+    room = max(0, int(max_lines) - len(lines))
+    windows = [
+        (max(1.0, start + 2.0), min(duration - 1.0, end - 2.0))
+        for start, end in (gaps or [])
+        if end - start >= 8.0
+    ]
+
+    def slot_for(when: float) -> float:
+        """`when` を無言の区間の中の空いている秒へ寄せる（寄せられなければ -1）。"""
+        if not windows:
+            return when if all(abs(when - other) >= 3.0 for other in times) else -1.0
+        ordered = sorted(windows, key=lambda pair: abs(when - (pair[0] + pair[1]) / 2))
+        for start, end in ordered:
+            candidate = min(max(when, start), end)
+            while candidate <= end:
+                if all(abs(candidate - other) >= 3.0 for other in times):
+                    return candidate
+                candidate += 3.0
+        return -1.0
+
+    added: list[dict] = []
+    for item in extra.get("lines") or []:
+        if room <= 0:
+            break
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        key = _line_text_key(text)
+        speaker_id = str(item.get("speaker_id") or "").strip()
+        when = to_float(item.get("t"), -1.0)
+        if not key or key in seen or len(text) > LINE_CHARS_MAX + 10:
+            continue
+        if set(key) <= {"…"}:
+            continue
+        if cast and speaker_id not in cast:
+            continue
+        if when < 1.0 or when > duration - 1.0:
+            continue
+        slot = slot_for(when)
+        if slot < 0.0 or slot < 1.0 or slot > duration - 1.0:
+            continue
+        added.append(
+            {
+                "t": round(slot, 2),
+                "speaker_id": speaker_id or (cast[0] if cast else ""),
+                "text": text,
+            }
+        )
+        seen.add(key)
+        times.append(slot)
+        room -= 1
+    merged["lines"] = sorted(lines + added, key=lambda item: to_float(item.get("t"), 0.0))
+    return merged, len(added)
+
+
+def top_up_script(
+    meta: dict,
+    duration: float,
+    min_lines: int,
+    max_lines: int,
+    model: str,
+    api_key: str,
+    rounds: int = TOP_UP_ROUNDS,
+) -> dict:
+    """行数が足りない台本へ、追加の行だけを `rounds` 回まで書き足す。
+
+    実測 2026-12-13: 範囲の最後（閉店の流れを含む 13 分）は「152 行」と頼んでも
+    37〜77 行しか返らない。作り直しでも直らないため、**台本全体の無言が長い区間**を
+    名指しして追加行だけを書かせる（既存の流れは保つ）。1 回の応答は依頼の
+    3 割ほどなので、足りなくなるまで繰り返す（呼び出しの天井で止まる）。
+    """
+    for _round in range(max(0, int(rounds))):
+        lines = [item for item in (meta.get("lines") or []) if isinstance(item, dict)]
+        count = len(lines)
+        if count >= min_lines:
+            break
+        if gemini_slot_budget_exhausted():
+            print(
+                "[WARN] 行数の追記はしません"
+                f"（この枠の呼び出しが上限 {gemini_slot_max_calls()} 回に達しました）"
+            )
+            break
+        gaps = sparse_gaps(lines, duration)
+        want = min(
+            TOP_UP_LINES_MAX,
+            max(1, int(round((int(min_lines) - count) * TOP_UP_ASK_RATIO))),
+        )
+        prompt = top_up_prompt(meta, duration, count, min_lines, max_lines, want, gaps)
+        try:
+            extra, model = call_gemini_any(prompt, model, api_key)
+        except GenerateError as err:
+            if err.code in LLM_ABORT_CODES:
+                raise
+            print(f"[WARN] 行数の追記に失敗（{err.code}）。{count} 行のまま続けます")
+            break
+        meta, added = merge_top_up(meta, extra, duration, max_lines, gaps)
+        returned = len([item for item in (extra.get("lines") or []) if isinstance(item, dict)])
+        print(
+            f"[INFO] gemini 追記 lines={count}→{count + added}"
+            f"（追加 {added} 行 / 応答 {returned} 行・依頼 {want} 行）"
+        )
+        if added <= 0:
+            break
+    return meta
+
+
 def generate_raw_meta(
     prompt: str,
     model: str,
@@ -2024,7 +2324,7 @@ def generate_raw_meta(
         part_prompt = (
             prompt
             + "\n\n"
-            + timeline_hint(duration, start, end)
+            + timeline_hint(duration, start, end, quota_scale=CHUNK_QUOTA_SCALE)
             + "\n\n"
             + hint_for(offset, previous_tail, previous_kind)
             + extra_hint
@@ -2044,27 +2344,36 @@ def generate_raw_meta(
 
         # 範囲ごとの行数が足りないまま merge すると、全体では「ほぼ無音」になる。
         # 全体を作り直す前に、その範囲だけ 1 回だけ増やし直す（Gemini 呼び出しを節約）。
+        # 頼む行数は `CHUNK_QUOTA_SCALE` 倍（モデルが下限より 2 割ほど少なく返すため）。
         floor, _ceiling = density_target(end - start)
+        ask_floor, ask_ceiling = density_quota(end - start, CHUNK_QUOTA_SCALE)
         count = len([item for item in (raw.get("lines") or []) if isinstance(item, dict)])
-        if count > _ceiling:
+        print(
+            f"[INFO] gemini {label} lines={count}/{ask_floor}"
+            f"（目安 {floor}〜{_ceiling} 行）"
+        )
+        if count > ask_ceiling:
             # 詰まりすぎ＝出力トークンの浪費（目安の 1.25 倍超）。作り直しはしない
             # （行を削ると話が飛ぶ）。D1 の base_prompt が旧版のまま／プロンプトの
             # 行数指定が効いていない疑いをログに残す。
             print(
                 f"[WARN] gemini {label} lines={count} は目安の上限 {_ceiling} を超過"
-                f"（{PROMPT_INTERVAL_MIN_SEC:.0f}〜{PROMPT_INTERVAL_MAX_SEC:.0f} 秒間隔より密。"
-                "base_prompt の行数指定を確認）"
+                f"（範囲の指示 {ask_ceiling} 行も超過。{PROMPT_INTERVAL_MIN_SEC:.0f}〜"
+                f"{PROMPT_INTERVAL_MAX_SEC:.0f} 秒間隔より密。base_prompt の行数指定を確認）"
             )
-        if count < floor:
+        if count < floor * CHUNK_RETRY_RATIO:
+            # 下限を大きく割ったときだけ作り直す（6 割以上ある範囲は追記で補う。
+            # 目安ちょうどの範囲に余計な呼び出しをしない）。
+            # ただし頼む行数は上乗せした `ask_floor`（モデルは下限より 2 割ほど少なく返す）。
             span_sec = max(60.0, end - start)
             retry_prompt = (
                 part_prompt
                 + "\n\n【この範囲の行数が不足】\n"
                 + f"- 前回は {count} 行（1 分あたり {count * 60 / span_sec:.1f} 行）でした。"
-                + f"{floor} 行以上（目標 {int(round((floor + _ceiling) / 2))} 行・"
-                + f"1 分あたり {floor * 60 / span_sec:.1f} 行以上）に増やす。\n"
+                + f"{ask_floor} 行以上（目標 {int(round((ask_floor + ask_ceiling) / 2))} 行・"
+                + f"1 分あたり {ask_floor * 60 / span_sec:.1f} 行以上）に増やす。\n"
                 + f"- t は {start:.0f}〜{end:.0f} 秒の範囲に置き、cast / attributes は変えない。\n"
-                + f"- 数分の無言を作らない（行の間隔は {PROMPT_INTERVAL_MIN_SEC:.0f}〜{PROMPT_INTERVAL_MAX_SEC:.0f} 秒前後・無言は 2〜5 秒）。\n"
+                + f"- 数分の無言を作らない（行の間隔は {PROMPT_INTERVAL_MIN_SEC:.0f}〜{PROMPT_INTERVAL_MAX_SEC:.0f} 秒前後・無言は 1〜4 秒）。\n"
                 + "- 増やすのは新しい行。8 秒以上あいた箇所へ短い相槌・問いかけ・つぶやきを"
                 + "1〜2 行ずつ足す（小さな出来事を挟む・別の話題へ移る・相手に問いかける）。\n"
                 + "- 行を長くして埋めない。同じ台詞や別れの挨拶を言い直して行数を増やさない。\n"
@@ -2095,8 +2404,8 @@ def generate_raw_meta(
                         f"（{err.code}）。前回の {count} 行を使います"
                     )
                 print(
-                    f"[INFO] gemini {label} lines={count}/{floor}"
-                    f"（再生成: {'不足のまま' if count < floor else '解消'}）"
+                    f"[INFO] gemini {label} 再生成 lines={count}/{ask_floor}"
+                    f"（{'不足のまま' if count < floor else '下限は解消'}）"
                 )
         parts.append(raw)
         previous_tail = chunk_tail(raw)
@@ -2374,7 +2683,7 @@ def eavesdrop_hint() -> str:
             "- 聞き手が「意識を向ければ会話、逸らせば生活音」を行き来できるよう、"
             f"声を張らず、行の間隔（1 行の頭から次の行の頭まで）を {PROMPT_INTERVAL_MIN_SEC:.0f}〜"
             f"{PROMPT_INTERVAL_MAX_SEC:.0f} 秒前後（最大 {PROMPT_INTERVAL_HARD_MAX_SEC:.0f} 秒）"
-            "に保ち、一定の間隔にしない（発話 2〜5 秒を引いた無言は 2〜5 秒）。",
+            "に保ち、一定の間隔にしない（発話 2〜5 秒を引いた無言は 1〜4 秒）。",
             "- 話題は時間帯・人物・切り口で散らす。同じ話題の蒸し返しをしない。"
             "（例: 頼んだ飲み物 → 選んだ理由／好みの違い／相手とのズレ）",
         ]
@@ -3189,7 +3498,7 @@ def align_span_numbers(prompt: str, span_sec: float) -> str:
         "全体で600行前後（600〜679行）を目標に",
         f"全体で{low}行前後（{low}〜{high}行）を目標に",
     )
-    # v5 は「台詞の量は、1800秒（30分）で250〜300行（…）」と 30 分基準で書く。
+    # v5 は「台詞の量は、1800秒（30分）で290〜330行（…）」と 30 分基準で書く。
     # 尺が違うときは、その rate 表記も実際の尺（`timeline_hint()` と同じ数字）へ。
     base_low, base_high = density_target(1800.0)
     out = re.sub(
@@ -3197,12 +3506,15 @@ def align_span_numbers(prompt: str, span_sec: float) -> str:
         f"{span_int}秒（{max(1, int(round(span / 60)))}分）で{low}〜{high}行",
         out,
     )
-    out = out.replace(
-        "（1200秒で約170〜200行、3600秒で約500〜600行の割合）",
+    # v5 の例示「（1200秒で約170〜200行、3600秒で約500〜600行の割合）」は
+    # 数字を固定せずに置き換える（目安を変えたときに取りこぼさない）。
+    out = re.sub(
+        r"（\d+秒で約\d+〜\d+行、\d+秒で約\d+〜\d+行(?:の割合|換算)）",
         f"（{span_int}秒で約{low}〜{high}行の割合）",
+        out,
     )
-    # v6 は「台詞の量は、1800秒（30分）あたり250〜300行を目安にする（1200秒で約170〜200行、
-    # 3600秒で約500〜600行換算）。」と 30 分基準・「あたり」表記で書く（上の `1800秒で…行`
+    # v6 は「台詞の量は、1800秒（30分）あたり290〜330行を目安にする（1200秒で約195〜220行、
+    # 3600秒で約580〜660行換算）。」と 30 分基準・「あたり」表記で書く（上の `1800秒で…行`
     # の置換にも当たらない）。20 分のデバッグ枠・60 分の復元で物量の指示がぶれないよう、
     # **行ごと**尺から逆算した値へ置き換える（数字の出どころは `density_target`）。
     out = re.sub(
@@ -3244,9 +3556,9 @@ def build_prompt(
         raise GenerateError("missing_config", "base_prompt が D1 にありません")
     if not custom_base and not template_mode_prompt(base):
         # 旧 base_prompt のまま動かすと、行数・間隔・話題・属性の指定がコード側の
-        # 追記と食い違い、狙いの密度（250〜300 行 / 4〜10 秒間隔）にならない。
+        # 追記と食い違い、狙いの密度（290〜330 行 / 4〜8 秒間隔）にならない。
         # 2026-12-09T19:00 は旧プロンプトのまま 616 行で生成された（当時の目安
-        # 180〜300 行の 2 倍以上。いまの目安 500〜600 行なら範囲内）。
+        # 180〜300 行の 2 倍以上。いまの目安 580〜660 行なら範囲内）。
         print(
             "[WARN] base_prompt が旧テンプレートです（{cast_blocks} などの差し込み口なし）。"
             "seed/update_base_prompt.sql を D1 へ適用してください"
@@ -5438,6 +5750,183 @@ def repair_exit_linger(
     return kept, removed
 
 
+# 枠の**途中**の「別れの挨拶ラリー → 通常会話」を落とす条件。
+# 2026-12-13 の 12 枠では 21:30（11:52〜23:17）/ 22:00 / 22:30 / 01:00 / 01:30 が
+# 8〜17 行の別れ挨拶を中盤で繰り返し、そのあと「そういえば…」で会話を再開していた
+# （＝退店していないのに退店の挨拶をした「偽の退店」）。締めの検査
+# （`farewell_cluster_findings` の scope="tail"）では拾えない位置なので、
+# ここで機械的に落としてから並べ直す（`lay_out_timeline()` が間を配り直す）。
+MID_FAREWELL_MAX_SEC = 600.0  # 1 か所のラリーとして見る最大の長さ（10 分）
+MID_FAREWELL_LEAD_SEC = 45.0  # 検出した開始より手前もラリーに含める（言い出しの 1 行目）
+MID_FAREWELL_TALK_RUN = 3  # 通常会話が戻ったとみなす、続けて出る行数
+MID_FAREWELL_ACK_SEC = 60.0  # 別れの挨拶からこの秒数以内の相槌もラリー側とみなす
+MID_FAREWELL_DOOR_GUARD_SEC = 120.0  # ラリーの近くにドア音があれば本物の退店
+MID_FAREWELL_MAX_PASSES = 3  # 1 度で取り切れない入れ子のラリーを繰り返し落とす
+# 中盤のラリーでも「別れの挨拶」として落とす語。`FAREWELL_TAIL_TERMS`（締め専用）の
+# うち、会話のつなぎにも出る「それでは」「それじゃあ」「お先に」は外す。
+# 2026-12-13T00:00 の 29 行は「ありがとうございました」「また明日」だけで出来ていて、
+# `farewell_term()` では 1 行も拾えず、検査（ブロッカー）だけが鳴っていた。
+MID_FAREWELL_EXTRA_TERMS: tuple[str, ...] = (
+    "ありがとうございました",
+    "失礼いたします",
+    "また明日",
+    "またどこかで",
+)
+# 挨拶の一言として落とす上限の長さ（「ありがとうございました、助かりました」の
+# ような通常会話の行は残す）。
+MID_FAREWELL_EXTRA_MAX_LEN = 30
+
+
+def mid_farewell_term(text: object) -> str:
+    """中盤のラリーで「別れの挨拶」とみなす語を返す（無ければ空文字）。
+
+    `farewell_term()` に `MID_FAREWELL_EXTRA_TERMS` を足した版。ただし足した語は
+    **短い一言の行だけ**に効かせる（通常会話の「ありがとうございました」を
+    巻き込まない）。
+    """
+    body = str(text or "")
+    term = farewell_term(body)
+    if term:
+        return term
+    if not body or is_pause_text(body):
+        return ""
+    if len(normalize_line(body)) > MID_FAREWELL_EXTRA_MAX_LEN:
+        return ""
+    for extra in MID_FAREWELL_EXTRA_TERMS:
+        if extra in body:
+            return extra
+    return ""
+
+
+def mid_farewell_guarded(at: float, doors: list[float]) -> bool:
+    """中盤ラリーの窓がドア音（本物の入れ替わり）に近すぎないか。
+
+    `mid_farewell_drop_rows()` と `script_quality_blockers()` で**同じ範囲**を見る。
+    片方だけが守ると「機械では落とせないのに毎回作り直させる」空振りになる
+    （実測 2026-12-13T00:00 は圧縮 0 行・ブロッカー 1 件で試行を使い切った）。
+    """
+    start = max(0.0, to_float(at, 0.0) - MID_FAREWELL_LEAD_SEC)
+    return any(
+        start - 10.0 <= door <= start + MID_FAREWELL_DOOR_GUARD_SEC for door in doors
+    )
+
+
+
+def mid_farewell_drop_rows(
+    rows: list[dict], se: list[dict], span: float
+) -> set[int]:
+    """中盤の別れラリーとして落とす行の位置を返す（1 巡ぶん）。"""
+    # (start, stop, open_ended) の窓。open_ended の窓だけドア音で除外する。
+    windows: list[tuple[float, float, bool]] = []
+    for finding in farewell_resume_findings(rows, se, limit=10):
+        start = max(0.0, to_float(finding.get("t"), 0.0) - MID_FAREWELL_LEAD_SEC)
+        after = to_float(finding.get("after"), 0.0)
+        stop = after if after > start else start + MID_FAREWELL_MAX_SEC
+        windows.append((start, min(span, stop), False))
+    for finding in farewell_cluster_findings(rows, limit=10, duration=span):
+        if finding.get("scope") != "mid" or finding.get("level") != "warn":
+            continue
+        start = max(0.0, to_float(finding.get("t"), 0.0) - MID_FAREWELL_LEAD_SEC)
+        windows.append((start, min(span, start + MID_FAREWELL_MAX_SEC), True))
+    if not windows:
+        return set()
+
+    doors = [
+        to_float(item.get("t"), 0.0)
+        for item in (se or [])
+        if isinstance(item, dict) and item.get("sound") in EXIT_DOOR_FAMILY
+    ]
+    drop: set[int] = set()
+    for start, stop, open_ended in windows:
+        if stop <= start:
+            continue
+        # すぐ近くにドア音がある塊＝本物の入退店。落とすと「無言で消えた」になる。
+        if open_ended and mid_farewell_guarded(start + MID_FAREWELL_LEAD_SEC, doors):
+            continue
+        last_farewell = start - MID_FAREWELL_ACK_SEC - 1.0
+        talk_run = 0
+        for index, line in enumerate(rows):
+            t = to_float(line.get("t"), 0.0)
+            if t < start:
+                continue
+            if t > stop:
+                break
+            text = str(line.get("text") or "")
+            if text and mid_farewell_term(text):
+                last_farewell = t
+                talk_run = 0
+                drop.add(index)
+                continue
+            recent = t - last_farewell <= MID_FAREWELL_ACK_SEC
+            if text and is_pause_text(text):
+                if recent:
+                    drop.add(index)
+                continue
+            if recent and len(normalize_line(text)) < FAREWELL_RESUME_MIN_LEN:
+                talk_run = 0
+                drop.add(index)
+                continue
+            talk_run += 1
+            # 窓の手前（クラスタ検出より前）の通常会話では閉じない。1 行でも
+            # 別れの挨拶を落としたあとに会話が戻ったら閉じる。
+            if (
+                open_ended
+                and talk_run >= MID_FAREWELL_TALK_RUN
+                and last_farewell >= start
+            ):
+                break
+    return drop
+
+
+def compress_mid_farewell_rallies(
+    lines: list[dict], se: list[dict], duration: float
+) -> tuple[list[dict], int]:
+    """枠の途中の「別れの挨拶ラリー → 通常会話」を落とす。
+
+    中盤で「お疲れ様 → お気をつけて → 失礼します → またね → おやすみなさい」を
+    往復し、そのあと話題に戻る枠は、聞き手には**退店したのに席に戻ってきた**ように
+    聞こえる（`farewell_resume_findings()` が同じ形を警告する）。プロンプトでも
+    「退き方が出たら同じ枠内で会話を再開しない」としているが、生成は 2026-12-13 も
+    再発したため、リトライに頼らず機械的に落とす。
+
+    対象は次の窓だけ（締めの挨拶は残す）:
+      - `farewell_resume_findings()` の「別れ → 会話再開」の窓（`after` まで）
+      - `farewell_cluster_findings(scope="mid", level="warn")` の窓（1 人枠も含む）
+
+    窓の中では、別れの挨拶と、別れから `MID_FAREWELL_ACK_SEC` 以内の短い相槌
+    （「うん」「はい」「では」）を落とす。会話再開の位置が分かっている窓はそこで
+    終わり、分からない窓（挨拶の塊だけ）は通常会話が `MID_FAREWELL_TALK_RUN` 行
+    続いた時点で閉じる。近くにドア音がある塊は「本物の入れ替わり」なので触らない
+    （`group_swap` の担当。会話再開が確認できている窓には掛けない）。
+
+    1 巡では取り切れないことがある（落とした後で次の塊が「最初の別れ」になり、
+    `FAREWELL_RESUME_MERGE_SEC` でまとめられていた塊が分かれる）。最大
+    `MID_FAREWELL_MAX_PASSES` 巡まで繰り返す（落とす行が無くなれば止まる）。
+
+    戻り値は (lines, 落とした行数)。行の `t` はここでは詰めない
+    （`normalize_meta()` の後段 `lay_out_timeline()` が全体を配り直す）。
+    """
+    if not lines or duration <= 0:
+        return lines, 0
+    span = max(1.0, to_float(duration, 0.0))
+    kept = sorted(
+        (line for line in lines if isinstance(line, dict)),
+        key=lambda item: to_float(item.get("t"), 0.0),
+    )
+    if len(kept) < MID_FAREWELL_TALK_RUN:
+        return lines, 0
+    removed = 0
+    for _ in range(MID_FAREWELL_MAX_PASSES):
+        drop = mid_farewell_drop_rows(kept, se, span)
+        if not drop:
+            break
+        kept = [line for index, line in enumerate(kept) if index not in drop]
+        removed += len(drop)
+    if not removed or not kept:
+        return lines, 0
+    return kept, removed
+
+
 def trim_farewell_loop(lines: list[dict], duration: float) -> tuple[list[dict], int]:
     """枠の終わりで同じ別れの挨拶を言い直している行を落とす。
 
@@ -5920,6 +6409,9 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
     # 廃止したため。間は `t` の間隔と効果音で作る）。
     se, sfx_fixed, sfx_silent = repair_sfx_fit(lines, se, duration)
     lines, se, repaired_exit = repair_exit_flow(lines, se, duration)
+    # 枠の**途中**の「別れの挨拶ラリー → 通常会話」を落とす（偽の退店）。
+    # 2026-12-13 の 12 枠で 21:30 / 22:00 / 22:30 / 01:00 / 01:30 が再発した箇所。
+    lines, mid_farewell_dropped = compress_mid_farewell_rallies(lines, se, duration)
     # 「帰ろう」と言ったのに退店せず会話が続く予告を落とす
     # （2026-12-08 の第 5 回試聴: 帰りそうな雰囲気になったのに会話に戻る）。
     lines, linger_dropped = repair_exit_linger(lines, se, duration)
@@ -5936,6 +6428,7 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
         sfx_fixed
         or sfx_silent
         or repaired_exit
+        or mid_farewell_dropped
         or linger_dropped
         or farewell_loop_dropped
         or cue_moves
@@ -5945,7 +6438,8 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
     ):
         print(
             f"[INFO] scenario repair sfx_fit={sfx_fixed} sfx_silent={sfx_silent} "
-            f"exit_flow={repaired_exit} exit_linger={linger_dropped} "
+            f"exit_flow={repaired_exit} mid_farewell={mid_farewell_dropped} "
+            f"exit_linger={linger_dropped} "
             f"farewell_loop={farewell_loop_dropped} sfx_cue={cue_moves} "
             f"tail_pause={tail_pauses} exit_door={exit_door_added} "
             f"sfx_label={labels_fixed}"
@@ -6045,8 +6539,9 @@ def is_thin_script(count: object, duration: float) -> bool:
     """行数が目安（`density_target` の下限）の `THIN_SCRIPT_RATIO` 未満か。
 
     「ほぼ無音の枠」を通知・ログで明示するための判定（配信は止めない）。
-    30 分枠なら目安 90 行・しきい値 45 行。2026-12-07 の夜間に配信された
-    117 行・28 行のうち、今の目安では 28 行が該当する。
+    30 分枠なら目安 290 行・しきい値 145 行（2026-12-13 に 4〜8 秒/行へ詰めた
+    ため。それ以前の目安 250 行・しきい値 125 行ではない）。2026-12-13 の 21:00
+    （27 行）や、中盤の別れラリーを落としたあとの 22:00（110 行）が該当する。
     件数が読めないときは False（誤検知しない）。
     """
     try:
@@ -6066,7 +6561,7 @@ def is_script_too_dense(count: object, duration: float) -> bool:
     「詰まりすぎ」は 2 つの意味で損をする:
       - 出力トークン（= 費用の 8 割）を目安の 1.25 倍以上使う
       - 行間が 4 秒を切って、「隣の席の会話」ではなく速舌に聞こえる
-    プロンプト側で 4〜10 秒間隔（30 分枠 250〜300 行）を指定しているので、
+    プロンプト側で 4〜8 秒間隔（30 分枠 290〜330 行）を指定しているので、
     超えたら**ログで知らせる**（生成は止めない。行を機械的に削ると話が飛ぶ）。
     件数が読めないときは False。
     """
@@ -6088,6 +6583,19 @@ def is_better_candidate(
     return best is None or (count, coverage) > (best[1], best[2])
 
 
+def scene_note_names_pair(note: str) -> bool:
+    """sceneNote が「2 人で話している」前提になっているか。
+
+    出演が 1 人の枠で「二人で…」と書かれていると、モデルは相手役の返事まで
+    同じ話者に割り当てる（2026-12-13T02:30 の実測）。`meta["cast"]` と
+    `sceneNote` の食い違いだけを見る軽い検査（本文は返さない）。
+    """
+    text = str(note or "")
+    if not text:
+        return False
+    return any(term in text for term in PAIR_SCENE_TERMS)
+
+
 def script_quality_blockers(meta: dict, duration: float) -> list[str]:
     """作り直す価値のある「締め・組の運びの崩れ」を集める（セリフ本文は含めない）。
 
@@ -6102,14 +6610,44 @@ def script_quality_blockers(meta: dict, duration: float) -> list[str]:
     if not lines or duration <= 0:
         return []
     blockers: list[str] = []
-    clusters = [
-        item for item in farewell_cluster_findings(lines) if item.get("level") == "warn"
+    # 中盤のラリーは `compress_mid_farewell_rallies()` が機械的に落とすが、
+    # 落としきれない（会話が戻らない・ドア音が近い）ときは作り直す。
+    door_ts = [
+        to_float(item.get("t"), 0.0)
+        for item in se
+        if item.get("sound") in EXIT_DOOR_FAMILY
     ]
-    if clusters:
-        first = clusters[0]
+
+    def near_door(at: float) -> bool:
+        # `mid_farewell_drop_rows()` と同じ範囲で見る（片方だけが守ると、
+        # 機械では落とせない塊で毎回作り直しになる）。
+        return mid_farewell_guarded(at, door_ts)
+
+    clusters = farewell_cluster_findings(lines, limit=5, duration=duration)
+    tails = [
+        item
+        for item in clusters
+        if item.get("level") == "warn" and item.get("scope") == "tail"
+    ]
+    if tails:
+        first = tails[0]
         blockers.append(
             f"締めの {FAREWELL_CLUSTER_WINDOW_SEC:.0f} 秒に別れの挨拶が"
             f" {int(first['lines'])} 行（{int(first['terms'])} 種類）並んでいる"
+        )
+    mids = [
+        item
+        for item in clusters
+        if item.get("level") == "warn"
+        and item.get("scope") == "mid"
+        and not near_door(to_float(item.get("t"), 0.0))
+    ]
+    if mids:
+        first = mids[0]
+        blockers.append(
+            f"枠の途中（t={to_float(first['t'], 0.0):.0f}）で別れの挨拶が"
+            f" {int(first['lines'])} 行（{int(first['terms'])} 種類）並んでいる"
+            "（退店していないのに別れている）"
         )
     if farewell_resume_findings(lines, se):
         blockers.append("別れの挨拶のあとに同じ組が会話を再開している")
@@ -6119,6 +6657,50 @@ def script_quality_blockers(meta: dict, duration: float) -> list[str]:
         blockers.append("「帰ろう」と言ったのに退店していない")
     if cycle_findings(lines):
         blockers.append("同じ数行の並びが周期で回っている")
+    # 同じ一文の繰り返しは `cycle_findings()` が拾えない形（周期が揃わない）もある。
+    # 実測 2026-12-12T21:30 は「失礼します」等が 34 回で、周期検出は空だった。
+    # 3 回程度は自然なので、6 回以上だけを作り直しの対象にする。
+    repeats = repeated_line_findings(lines, limit=1)
+    if repeats and int(repeats[0].get("count") or 0) >= QUALITY_RETRY_REPEAT_COUNT:
+        blockers.append(f"同じ一文を {int(repeats[0]['count'])} 回繰り返している")
+    # 2 人以上の枠で同じ人が長く喋り続ける＝会話が独白になっている
+    # （実測 2026-12-12T23:30 は 1 人で 109 行続き、地の文のような行が並んだ）。
+    monologues = monologue_findings(
+        lines, max_lines=QUALITY_RETRY_MONOLOGUE_LINES, max_sec=120.0, limit=1
+    )
+    if monologues:
+        blockers.append(
+            f"同じ話者が {int(monologues[0]['lines'])} 行続けている（会話が独白になっている）"
+        )
+    # 動作の説明（ト書き）がセリフとして並ぶ＝誰が話しているのか分からない
+    # （実測 2026-12-12T23:30 は「〜皿へと戻す。」「〜と歩き出す。」）。
+    # 1 行は言い直しで直るので、2 行以上を作り直しの対象にする。
+    tokugakis = tokugaki_findings(lines, limit=2)
+    if len(tokugakis) >= 2:
+        blockers.append(f"動作の説明（ト書き）がセリフに {len(tokugakis)} 行混ざっている")
+    # 1 人枠なのに sceneNote が「二人」の会話になっている（相手の返事を同じ話者に
+    # 割り当てる原因。実測 2026-12-13T02:30 は出演 1 人で「先輩は〜」「片付け？」）。
+    if len(meta.get("cast") or []) == 1 and scene_note_names_pair(str(meta.get("sceneNote") or "")):
+        blockers.append("出演が 1 人なのに sceneNote が「二人」の会話になっている")
+    # 1 人枠なのに「居ない相手」へ話しかけ、自分でその返事をしている
+    # （実測 2026-12-13T02:30 の「ねえ、先輩は〜」「片付け？」/ 00:00 の「君も〜」）。
+    if len(meta.get("cast") or []) == 1:
+        solos = solo_address_findings(lines, limit=2)
+        if len(solos) >= 2:
+            blockers.append(
+                f"出演が 1 人なのに居ない相手へ呼びかけている（{solos[0]['term']} など）"
+            )
+    # 効果音が台詞と同じくらいある＝台詞を書かずに音で尺を埋めている
+    # （実測 2026-12-13T21:00 は 27 行 / SFX 26。聞こえ方はほぼ無音）。
+    if len(se) >= SE_FLOOD_MIN_COUNT and len(se) * 2 >= len(lines):
+        blockers.append(
+            f"効果音が {len(se)} 個で台詞 {len(lines)} 行と同数（音で尺を埋めている）"
+        )
+    # 行数が目安の半分未満＝ほぼ無音の枠。TTS の時間を使う前に 1 度だけ厚くする
+    # （実測 2026-12-13T21:00 は 27 行。30 分枠の目安は 290 行）。
+    if is_thin_script(len(lines), duration):
+        floor, _ceiling = density_target(duration)
+        blockers.append(f"行数が {len(lines)} 行で目安 {floor} 行の半分未満（ほぼ無音）")
     # 組（顔ぶれ）が入れ替わるのに合図の音が無い＝聞き手に「誰が座っているか」が
     # 分からない。`present` が無い台本も喋っているペアの変化で見る（`group_blocks()`）。
     swaps = group_swap_findings(lines, se)
@@ -6148,6 +6730,20 @@ def script_quality_blockers(meta: dict, duration: float) -> list[str]:
     return blockers
 
 
+def quality_rebuild_affordable(episode_count: int) -> bool:
+    """締めの崩れを「全体の作り直し」で直す余力が残っているか。
+
+    実測 2026-12-13（30 分・3 範囲・追記 5 回）: 追記で 297 行まで戻したあとに
+    `stage=ending` で作り直すと、5〜7 回の呼び出しを使って 247 行まで減り、追記の
+    残りも使い切った（採用されたのは 1 回目の 297 行で、作り直しは丸ごと無駄）。
+    作り直しは「範囲ごとの生成 + 再生成」で範囲の数 × 2 回ほど使うため、
+    **追記 2 回ぶんの余裕を残した**回数があるときだけ行う。
+    """
+    if llm_backend_is_ollama():
+        return True
+    return gemini_slot_budget_left() >= max(1, int(episode_count)) * 2 + 2
+
+
 def quality_retry_hint(blockers: list[str]) -> str:
     """台本の崩れを作り直すための指示（セリフ本文を含まない）。"""
     listed = "".join(f"- {item}\n" for item in blockers)
@@ -6156,6 +6752,17 @@ def quality_retry_hint(blockers: list[str]) -> str:
         f"{listed}"
         "- 別れの挨拶は 1 人 1 回ずつ。締めの 2 分半で挨拶を 5 行以上並べない"
         "（「ごちそうさま」「ありがとう」「また来ます」「お気をつけて」「さようなら」程度で終える）。\n"
+        "- 別れの挨拶は枠の最後に 1 回だけ。「お疲れ様」「失礼します」「おやすみなさい」"
+        "「またね」を中盤で言わない（言ったあとに会話を続けると、退店して戻ってきたように聞こえる）。\n"
+        "- 1 人だけの枠は相手の声を書かない。sceneNote も「一人」で書き、"
+        "相手の返事（「〜？」「そうだね」）を同じ話者の行に割り当てず、独白と間で運ぶ。"
+        "「ねえ、先輩」「君も」「あなたは」のような居ない相手への呼びかけも書かない。\n"
+        "- 動作の説明（「カップを丁寧に受け皿へと戻す。」「伝票を端に寄せる。」"
+        "「〜と歩き出す。」など）はセリフにしない。動作は効果音と `t` の間隔で伝え、"
+        "セリフは話者が口にした言葉だけにする。\n"
+        "- 効果音で尺を埋めない。SE は台詞の半分以下（30 分枠で 20 個まで）、"
+        "台詞の無い区間を 20〜60 秒に 1 つ置く程度にする。\n"
+        "- 同じ一文を 3 回以上繰り返さない。行数を増やすときは新しい話題・小さな出来事で増やす。\n"
         "- 一度「帰ろう」「お会計」と言ったら、そのまま退店まで運ぶ。"
         "退店のあとに同じ組の会話を再開しない（別の客は可）。\n"
         "- 退店は door_open → footsteps → door_close の順で閉めて終える"
@@ -6934,7 +7541,10 @@ def resolve_meta(
             attempt > 1
             and best_valid is not None
             and not getattr(args, "force_retry", False)
-            and gemini_quota_tight()
+            and (
+                gemini_quota_tight()
+                or gemini_slot_budget_left() < len(episode_list) + 1
+            )
         ):
             # 枠が残り少ない／全部作り直すと枠を超えそうなときは、1 回目の台本で進める。
             # （作り直しは 6 範囲ぶん＝10 回前後の呼び出しを追加で使うため）
@@ -6963,6 +7573,17 @@ def resolve_meta(
             meta, autofix_fixed = autofix_proofread(meta, args)
             if autofix_fixed:
                 meta = write_and_validate(meta)
+            # 修復（別れの挨拶の寄せ集めの整理など）で行数が減る。生成の直後に追記すると
+            # その整理で削られるため、**整形のあと**に足りない行を追記で埋める
+            # （実測 2026-12-13: 追記で 290 行 → 整形で 209 行）。
+            lines_now = len([item for item in (meta.get("lines") or []) if isinstance(item, dict)])
+            if lines_now < min_lines:
+                print(f"[INFO] 行数の追記へ（lines={lines_now}/{min_lines}）")
+                topped = top_up_script(
+                    meta, duration, min_lines, _max_lines, model, api_key
+                )
+                if len(topped.get("lines") or []) != lines_now:
+                    meta = write_and_validate(topped)
             # この枠の Gemini 呼び出し回数（ログから無料枠の消費を逆算できるようにする）
             print(f"[INFO] gemini slot {log_gemini_slot_budget('script')}")
         except GenerateError as err:
@@ -6997,19 +7618,37 @@ def resolve_meta(
         # 寄せ集め・退店後の再開・周期ループ）。1 回だけ指示を足して作り直す。
         # Gemini の無料枠が残り少ないときは作り直さない（`gemini_quota_tight()`）。
         blockers = [] if quality_retried else script_quality_blockers(meta, duration)
+        if blockers and count < min_lines:
+            # 行数が足りない枠は、まず行数を増やす（全体の作り直しは 3〜6 回の
+            # 呼び出しを使うわりに行数が増えない。追記のほうが 1 回で 60 行前後）。
+            print(
+                "[INFO] 行数が足りないため、締めの作り直しより行数の追記を優先します"
+                f"（{' / '.join(blockers)}）"
+            )
         if (
             blockers
+            and count >= min_lines
             and attempt < attempts
             and (llm_backend_is_ollama() or not gemini_quota_tight())
         ):
-            quality_retried = True
-            print(
-                f"[WARN] stage=ending 締めに崩れがあります（{' / '.join(blockers)}）。"
-                f"作り直します（{attempt}/{attempts} 回目）"
-            )
-            dense_hint = base_hint + quality_retry_hint(blockers)
-            time.sleep(3 * attempt)
-            continue
+            if not quality_rebuild_affordable(len(episode_list)):
+                # 作り直しは範囲の数だけ呼び出しを使う。追記で行数を戻したあとに
+                # 作り直すと、行数も減って追記の残りも無くなる（実測 297 → 247）。
+                # 締めの崩れはログに残して、いまの台本で進める。
+                print(
+                    "[WARN] stage=ending 締めの崩れは残りますが、"
+                    "この枠の呼び出しの残りが少ないため作り直しません"
+                    f"（残り {gemini_slot_budget_left()} 回 / {' / '.join(blockers)}）"
+                )
+            else:
+                quality_retried = True
+                print(
+                    f"[WARN] stage=ending 締めに崩れがあります（{' / '.join(blockers)}）。"
+                    f"作り直します（{attempt}/{attempts} 回目）"
+                )
+                dense_hint = base_hint + quality_retry_hint(blockers)
+                time.sleep(3 * attempt)
+                continue
         if is_meta_dense(count, est_coverage, min_lines):
             return meta, generated_source, topic_window
         short_by: list[str] = []
@@ -7030,7 +7669,7 @@ def resolve_meta(
             f"{min_lines} 行以上に増やすこと。\n"
             f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字。相槌・ため息・独り言・情景のつぶやきも 1 行として数える。\n"
             f"- 行の間隔（1 行の頭から次の行の頭まで）は {PROMPT_INTERVAL_MIN_SEC:.0f}〜{PROMPT_INTERVAL_MAX_SEC:.0f} 秒前後"
-            f"（無言は 2〜5 秒）。{PROMPT_INTERVAL_HARD_MAX_SEC:.0f} 秒を超える無言を作らない"
+            f"（無言は 1〜4 秒）。{PROMPT_INTERVAL_HARD_MAX_SEC:.0f} 秒を超える無言を作らない"
             "（数分の無言は「放送が止まった」ように聞こえる）。\n"
             "- 増やすのは新しい行（小さな出来事を挟む・別の話題へ移る・相手に問いかける）。"
             "同じ台詞や別れの挨拶を言い直して行数を増やさない。\n"
@@ -7282,14 +7921,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[INFO] slot={slot} status=skip already_generated")
             return 0
 
-        # メンテナンス（maintenance_mode='true'）: 生成も API 消費もしない
-        if config.get("maintenance") or str(config.get("status") or "") == "maintenance":
-            print(f"[INFO] slot={slot} status=skip maintenance")
-            return 0
-
-        # 自動生成の停止（管理画面の「自動生成を止める」= system_configs.generation_paused）。
-        # Gemini のポリシー違反・障害などで台本を作らない間の切り替え。配信はそのまま。
+        # 自動生成の停止（管理画面の「自動生成を止める」= system_configs.generation_paused、
+        # またはクォータ枯渇の自動停止 = generation_hold_until の期限内）。
+        # Gemini のポリシー違反・障害などで台本を作らない間の切り替え。公開・配信はそのまま。
         # ここへ来るのは next-slot-config を直接叩いた場合（ワークフローは手前でスキップする）。
+        # ※ 公開ページの停止（maintenance_mode）では止めない。止めている間も用意しておく。
         if config.get("generationPaused") or str(config.get("status") or "") == "generation_paused":
             print(f"[INFO] slot={slot} status=skip generation_paused")
             return 0

@@ -13,8 +13,9 @@
  *     maintenance  … 中断オン（mode='on'）／解除（mode='off'）／
  *                    再開予定だけ更新（mode='schedule'）
  *     generation   … 台本の自動生成を止める（mode='on'）／再開する（mode='off'）
- *                    配信（停止・休止）とは独立。Gemini のポリシー違反・障害で
+ *                    配信・公開の停止とは独立。Gemini のポリシー違反・障害で
  *                    「新しい台本を作らない」ときに使う（system_configs.generation_paused）
+ *                    再開はクォータ枯渇の自動停止（generation_hold_until）も一緒に消す
  *     plan         … 枠にテーマ（kind='theme'）／一字一句の台本（kind='script'）／
  *                    休止（kind='rest'）を予約（同じ枠へ登録し直すと上書き）
  *     cancel-plan  … 予約を取り消す（slot_plans.is_active = 0）
@@ -22,7 +23,7 @@
  *                    （D1 の slot_scripts / slot_audio / broadcast_logs と R2 の
  *                     audio・meta を消す。次の毎時 10 分の生成が同じ予約から作り直す）
  *
- * 書き込み先は `system_configs`（停止の 3 キー＋自動生成の 1 キー）と `slot_plans`、
+ * 書き込み先は `system_configs`（停止の 2 キー＋自動生成の 2 キー）と `slot_plans`、
  * それに **discard-script の削除だけ**（slot_scripts / slot_audio / broadcast_logs）。
  * 台本の本文を書き換える操作は無い（音声と字幕がずれるため。直すときは消して作り直す）。
  * 秘匿プロンプト（base_prompt 等）には触れない（キーは固定で外から選べない）。
@@ -253,9 +254,16 @@ export interface AdminState {
     until: string | null;
     untilLabel: string | null;
   };
-  /** 台本の自動生成（配信・停止とは独立。system_configs.generation_paused） */
+  /** 台本の自動生成（公開の停止とは独立。system_configs.generation_paused / generation_hold_until） */
   generation: {
+    /** 人が「自動生成を止める」を押している（期限なし） */
     paused: boolean;
+    /** クォータ枯渇の自動停止の解除予定（ISO8601 UTC）。無ければ null */
+    holdUntil: string | null;
+    /** holdUntil の表示用（JST）。無ければ null */
+    holdLabel: string | null;
+    /** いま生成を止めている（paused または holdUntil が未来） */
+    blocked: boolean;
     mode: 'on' | 'off';
   };
   defaults: { maintenanceMessage: string; restMessage: string };
@@ -448,6 +456,9 @@ async function buildState(env: Env): Promise<AdminState> {
     },
     generation: {
       paused: generation.paused,
+      holdUntil: generation.holdUntil,
+      holdLabel: generation.holdUntil ? jstDateTimeLabel(Date.parse(generation.holdUntil)) : null,
+      blocked: generation.blocked,
       mode: generation.paused ? 'on' : 'off',
     },
     defaults: {
@@ -580,8 +591,10 @@ interface GenerationPlan {
  * 入力の検証と system_configs への更新内容づくり。
  *
  * `on` は `generation_paused='true'` を書き、`off` はキーを消す（＝既定の「生成する」）。
- * メンテナンス（maintenance_mode）とは独立していて、**配信は止めない**。
- * 期限（自動解除）は持たない: Gemini 側の復旧は人が判断するため。
+ * 公開ページの停止（maintenance_mode）とは独立していて、**配信も公開も止めない**。
+ * 手動の `on` に期限は持たせない（Gemini 側の復旧は人が判断する）。
+ * `off` はクォータ枯渇の自動停止（generation_hold_until）も一緒に消す
+ * （「人が再開した」なら待つ理由が無いため）。
  */
 function normalizeGeneration(body: AdminRequest): GenerationPlan | { ok: false; code: string } {
   const rawMode = typeof body.mode === 'string' ? body.mode.trim() : '';
@@ -590,7 +603,12 @@ function normalizeGeneration(body: AdminRequest): GenerationPlan | { ok: false; 
   }
   const mode = rawMode as GenerationMode;
   const updates: Array<[string, string | null]> =
-    mode === 'on' ? [['generation_paused', 'true']] : [['generation_paused', null]];
+    mode === 'on'
+      ? [['generation_paused', 'true']]
+      : [
+          ['generation_paused', null],
+          ['generation_hold_until', null],
+        ];
   return { ok: true, mode, updates };
 }
 
@@ -851,8 +869,10 @@ function stateWarnings(state: AdminState, applied: Record<string, unknown>): str
     if (entry.startMs - state.nowMs < SLOT_DURATION_MS && !entry.ready) {
       warnings.push('1 時間以内に始まる枠です。生成は毎時 10 分なので、間に合わないことがあります');
     }
-    if (state.maintenance.active) {
-      warnings.push('停止中です。解除後、再開に使う枠として生成されます');
+    if (state.generation.blocked) {
+      warnings.push('自動生成を止めています。再開するまで、この枠の音声は用意されません');
+    } else if (state.maintenance.active) {
+      warnings.push('公開は停止中ですが、生成は続けています。解除すればこの枠をそのまま使えます');
     }
     return warnings;
   }
@@ -876,10 +896,10 @@ function stateWarnings(state: AdminState, applied: Record<string, unknown>): str
     if (entry.startMs - state.nowMs < SLOT_DURATION_MS) {
       warnings.push('1 時間以内に始まる枠です。生成は毎時 10 分なので、間に合わないことがあります');
     }
-    if (state.generation.paused) {
+    if (state.generation.blocked) {
       warnings.push('自動生成を止めています。再開するまで、この枠は音声がありません（客には「準備中」が出ます）');
     } else if (state.maintenance.active) {
-      warnings.push('停止中です。解除後に生成されるので、解除のタイミングによっては間に合わないことがあります');
+      warnings.push('公開は停止中ですが、生成は続けています（解除すればこの枠をそのまま使えます）');
     }
     return warnings;
   }
@@ -887,18 +907,19 @@ function stateWarnings(state: AdminState, applied: Record<string, unknown>): str
   if (action === 'generation') {
     if (state.generation.paused) {
       warnings.push(
-        '自動生成を止めました。この間に始まる枠は音声が用意されず、客には「準備中」が出ます（止めるなら停止（メンテナンス）も併用してください）'
+        '自動生成を止めました。止めている間は台本と音声が作られません（客には「準備中」が出ます）。公開ページの停止（停止／メンテナンス）とは別のスイッチです'
       );
-      if (state.maintenance.active) {
-        warnings.push('停止（メンテナンス）中です。解除すると、止めている間の枠は音声がありません');
-      }
+    } else if (state.generation.blocked) {
+      warnings.push(
+        `自動生成はクォータ枯渇のため ${state.generation.holdLabel ?? ''} まで止まります（解除予定を過ぎると自動で再開します）`
+      );
     } else {
       warnings.push('自動生成を再開しました。次の毎時 10 分の生成から反映されます');
     }
     return warnings;
   }
 
-  if (action === 'maintenance' && state.generation.paused) {
+  if (action === 'maintenance' && state.generation.blocked) {
     warnings.push('自動生成も止めています。解除しても、止めている間の枠は音声がありません');
   }
 

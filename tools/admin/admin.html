@@ -387,8 +387,8 @@
       <div class="tabpanel" id="panel-ops" role="tabpanel" aria-labelledby="tab-ops" hidden>
       <!-- 4. 停止（メンテナンス） -->
       <section class="card" id="maintenance-card" aria-labelledby="maintenance-heading">
-        <h2 id="maintenance-heading">停止（メンテナンス）</h2>
-        <p class="lead">止めると再生中の客は席を立たされ、入店前画面に「お席のご案内を中断しました」＋下の一文＋再開予定が出ます。解除すると「ただいま開店しました」に変わり、押せば入店できます（自動では戻しません）。</p>
+        <h2 id="maintenance-heading">停止（公開ページの停止）</h2>
+        <p class="lead">公開ページを止めます。止めると再生中の客は席を立たされ、入店前画面に「お席のご案内を中断しました」＋下の一文＋再開予定が出ます。解除すると「ただいま開店しました」に変わり、押せば入店できます（自動では戻しません）。<strong>止めている間も台本と音声は作り続けます</strong>（下の「シナリオの自動生成」とは別のスイッチです）。</p>
         <form id="maintenance-form" class="grid">
           <label class="field">
             <span>店内アナウンス（空にすると既定文）</span>
@@ -398,7 +398,7 @@
             <label class="field">
               <span>再開予定</span>
               <select id="maintenance-until-mode">
-                <option value="none">設定しない（手動で解除するまで）</option>
+                <option value="none">未定（決まり次第お知らせします）</option>
                 <option value="slot">枠の頭に合わせる（おすすめ）</option>
                 <option value="custom">日時を指定する</option>
               </select>
@@ -419,13 +419,13 @@
             <button type="submit" data-maintenance-mode="off">解除する</button>
           </div>
         </form>
-        <p class="hint">解除予定を過ぎると、配信は自動で通常に戻ります（フラグの戻し忘れ防止）。再開の枠は、その音声が用意できていれば枠の頭から、間に合わなければ次の用意済みの枠から開きます。</p>
+        <p class="hint">解除予定（再開予定）を過ぎると、公開は自動で通常に戻ります（フラグの戻し忘れ防止）。再開の枠は、その音声が用意できていれば枠の頭から、間に合わなければ次の用意済みの枠から開きます。再開予定が「未定」なら、解除するまで止まったままです（生成は続くので、解除すればその時点で用意済みの枠から開きます）。</p>
 
-        <!-- 4b. 台本（シナリオ）の自動生成だけを止める（配信・停止とは独立） -->
+        <!-- 4b. 台本（シナリオ）の自動生成だけを止める（公開・配信とは独立） -->
         <div class="subsection" id="generation-block">
           <h3>シナリオの自動生成</h3>
           <p class="lead">
-            Gemini が止まったとき（ポリシー違反・障害・クォータ）に、<strong>台本の自動生成だけ</strong>を止めます。配信と停止はそのままなので、いま流れている枠は続きます（作り置きは 2 枠先＝1 時間先までなので、止めた直後の 30 分〜1 時間は用意済みの枠が流れ、それが尽きると「準備中」になります）。毎時 10 分・40 分のバッチは VOICEVOX を起動する前にスキップします。
+            Gemini が止まったとき（ポリシー違反・障害・クォータ）に、<strong>台本の自動生成だけ</strong>を止めます。公開と配信はそのままなので、いま流れている枠は続きます（作り置きは 2 枠先＝1 時間先までなので、止めた直後の 30 分〜1 時間は用意済みの枠が流れ、それが尽きると「準備中」になります）。毎時 10 分・40 分のバッチは VOICEVOX を起動する前にスキップします。<strong>上の「停止（公開ページの停止）」とは別のスイッチ</strong>で、公開を止めているだけなら生成は続きます。
           </p>
           <p class="hint" id="generation-view">—</p>
           <div class="actions">
@@ -433,7 +433,7 @@
             <button type="button" id="generation-resume" disabled>自動生成を再開する</button>
           </div>
           <p class="hint">
-            復元（rebuild）とデバッグタブの台本づくりは止めません（Gemini を使わない／手元で試すため）。止めっぱなし防止の期限は無いので、直ったら「自動生成を再開する」を押してください。
+            復元（rebuild）とデバッグタブの台本づくりは止めません（Gemini を使わない／手元で試すため）。手動で止めた場合は期限が無いので、直ったら「自動生成を再開する」を押してください（クォータ枯渇の自動停止は解除予定があり、過ぎれば自動で戻ります）。
           </p>
         </div>
       </section>

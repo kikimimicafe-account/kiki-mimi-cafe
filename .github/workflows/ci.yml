@@ -208,20 +208,25 @@ jobs:
       - name: シナリオレポート（日次取得）のセルフテスト
         run: python scripts/scenario_report.py --self-test
 
-      - name: 再開準備のスキップ判定セルフテスト
+      - name: 生成のスキップ判定セルフテスト
         run: |
           python - <<'PY'
           import json, subprocess, sys
 
+          # 生成を止めるのは「自動生成の停止」だけ。公開ページの停止（status: maintenance）と
+          # 解除予定（maintenanceUntil）は生成の可否に影響しない。
           cases = [
               ({"status": "live"}, "generate"),
               ({"status": "live", "generationPaused": True}, "skip"),
               ({"status": "live", "generationPaused": False}, "generate"),
               ({"status": "maintenance", "generationPaused": True, "maintenanceUntil": "2026-12-06T10:00:00.000Z", "nextSlot": "2026-12-06T19:00"}, "skip"),
-              ({"status": "maintenance", "maintenanceUntil": None, "nextSlot": "2026-12-06T19:00"}, "skip"),
+              # 公開だけ停止（再開予定なし＝未定）。生成は続ける
+              ({"status": "maintenance", "maintenanceUntil": None, "nextSlot": "2026-12-06T19:00"}, "generate"),
+              # 公開だけ停止（再開予定あり）。解除予定の前後によらず生成は続ける
               ({"status": "maintenance", "maintenanceUntil": "2026-12-06T10:00:00.000Z", "nextSlot": "2026-12-06T19:00"}, "generate"),
-              ({"status": "maintenance", "maintenanceUntil": "2026-12-06T10:00:00.000Z", "nextSlot": "2026-12-06T18:00"}, "skip"),
               ({"status": "maintenance", "maintenanceUntil": "2026-12-06T23:15:00.000Z", "nextSlot": "2026-12-07T08:00"}, "generate"),
+              # 生成の自動停止（クォータ枯渇）は公開の状態によらずスキップ
+              ({"status": "maintenance", "generationPaused": True}, "skip"),
           ]
           for payload, expected in cases:
               result = subprocess.run(
@@ -231,7 +236,7 @@ jobs:
                   text=True,
               )
               out = result.stdout.strip()
-              print(payload.get("status"), payload.get("maintenanceUntil"), "->", out)
+              print(payload.get("status"), payload.get("generationPaused"), "->", out)
               if out != expected:
                   sys.exit(f"unexpected decision: {out} (expected {expected})")
           PY

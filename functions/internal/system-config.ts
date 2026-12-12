@@ -5,10 +5,12 @@
  * system_configs の「運用キー」だけを書き換える。
  *
  * 主な用途はクォータ枯渇時の自動停止:
- *   maintenance_mode    = 'true'   全枠停止（/api/current が status: "maintenance"）
+ *   maintenance_mode    = 'true'   公開ページを停止（/api/current が status: "maintenance"）。
+ *                                  **生成は止めない**（止めている間も台本と音声を用意する）
  *   maintenance_message = '...'    プレイヤー・入店前画面に出す一文
- *   maintenance_until   = ISO8601  解除予定。過ぎれば自動で復旧する（止めっぱなし防止）
- *   generation_paused   = 'true'   台本の自動生成だけを止める（配信はそのまま）
+ *   maintenance_until   = ISO8601  再開予定。過ぎれば自動で復旧する（止めっぱなし防止）
+ *   generation_paused   = 'true'   台本の自動生成を止める（公開・配信はそのまま）
+ *   generation_hold_until = ISO8601 クォータ枯渇の自動停止の解除予定。過ぎれば自動で生成を再開
  *   topic_history       = JSON     直近の本題（種の id）。生成側が書き戻し、
  *                                  次の枠の `pick_for_slot()` のクールダウンに使う
  *
@@ -190,7 +192,7 @@ function normalizeValue(key: string, raw: unknown, nowMs: number): string | null
       if (FALSE_TOKENS.includes(flag)) return 'false';
       return false;
     }
-    // 台本の自動生成を止める（配信は止めない）。maintenance_mode と同じ真偽値だけを受ける。
+    // 台本の自動生成を止める（公開・配信は止めない）。maintenance_mode と同じ真偽値だけを受ける。
     case 'generation_paused': {
       const flag = value.toLowerCase();
       if (TRUE_TOKENS.includes(flag)) return 'true';
@@ -199,7 +201,9 @@ function normalizeValue(key: string, raw: unknown, nowMs: number): string | null
     }
     case 'maintenance_message':
       return value.slice(0, MAX_MESSAGE_LEN);
-    case 'maintenance_until': {
+    // 再開予定（公開の解除予定 / 生成の自動停止の解除予定）は同じ形で受ける
+    case 'maintenance_until':
+    case 'generation_hold_until': {
       const ms = Date.parse(value);
       if (!Number.isFinite(ms)) return false;
       if (ms - nowMs > MAX_UNTIL_DAYS * 24 * 60 * 60 * 1000) return false;
