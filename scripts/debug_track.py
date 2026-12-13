@@ -45,6 +45,10 @@
 どちらも `--json-out <path>` を付けると結果を 1 枚の JSON に書く
 （運用コンソールのローカル中継 `scripts/admin_local.mjs` がこれを読む）。
 
+`scenario` は台本テキストのほかに、**整形後の meta** を `.tmp/debug/latest.meta.json` に
+残す（テキストは `present`＝同時に居る顔ぶれを書かないため、組の入れ替わりの検査は
+meta でしか本番と同じにならない。`.tmp/audit31.py latest.meta.json` で監査する）。
+
 テキスト形式（`scenario` の出力＝`voice` の入力。手で直してよい）:
 
     # kikimimi-debug-scenario v1
@@ -88,7 +92,7 @@ TEXT_VERSION = "kikimimi-debug-scenario-v1"
 # 「本編 + ショート + 本編」の 3 範囲になり、分割・ヒント・行数の目安が別物になる
 # （＝本番と同じ耳で確かめられない）。短く試すときだけ `--minutes` で縮める。
 DEFAULT_MINUTES = int(gen.SLOT_DURATION_SEC // 60)
-# 30 分まで試せる（30 分枠の密度 = 310〜340 行・4〜8 秒間隔を耳で確かめるため）。
+# 30 分まで試せる（30 分枠の目安 = 310〜340 行（検査）／1 行 5〜9 秒（平均 7.5 秒）を耳で確かめるため）。
 # API 側の上限（`/internal/next-slot-config` の dryRun / `/internal/debug-track`）と揃える。
 MAX_MINUTES = 30
 MIN_DURATION_SEC = 60
@@ -493,6 +497,15 @@ def run_scenario(args: argparse.Namespace) -> dict:
     scenario_path.write_text(text, encoding="utf-8")
     # 直近の 1 本は固定名でも置く（手で `voice --text-file` するときに楽）
     (WORK_ROOT / "latest.txt").write_text(text, encoding="utf-8")
+    # 整形後の meta も固定名で残す。テキストは `present`（同時に居る顔ぶれ）を
+    # 落とすため、テキストだけを読むと `group_swap_findings()` は**ペアの推定**に
+    # なり、4 人が入れ替わり立ち替わり話す枠では 1 人の出入りを「全員入れ替え」と
+    # 数えてしまう（実測 2026-12-13 の smoke-33: テキスト監査 group_swap=2 の
+    # うち、推定で別の組になった 871.4〜1433.6 にも office_man が 2 行ある）。
+    # 監査はこちらの `present` を見る（`.tmp/audit31.py latest.meta.json`）。
+    (WORK_ROOT / "latest.meta.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
     if not args.keep_work:
         # 台本の中間ファイル（meta.json）は残さない（テキストがあれば足りる）
         for leftover in (work / "meta.json",):

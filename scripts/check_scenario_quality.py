@@ -17,6 +17,7 @@ from scenario_quality import (
     MEAL_MIN_GAP_SEC,
     apply_readings,
     align_scene_note_cast,
+    align_scene_note_premises,
     autofix_lines,
     autofix_text,
     bgm_topic_findings,
@@ -24,6 +25,7 @@ from scenario_quality import (
     contact_findings,
     cycle_findings,
     door_pair_findings,
+    ensure_group_swap_cues,
     ensure_switch_pauses,
     exit_door_findings,
     exit_linger_findings,
@@ -954,6 +956,53 @@ check(
     group_swap_findings([{"t": 0.0, "text": "こんばんは。"}], []),
     [],
 )
+# 8e-2b. 合図の無い全員入れ替えへの入店の音の差し込み（決定的な修復）
+# 実測 2026-12-13 の 30 分デバッグ smoke-32 は、範囲の指示で本編の組を名指し
+# してもショートの範囲が入店の合図を置かず `group_swap=2`（t=456.9 / 1095.4）。
+fixed_se, fixed_count = ensure_group_swap_cues(swap_lines, [], 600.0)
+check("group_swap 修復は入店の音を 1 つ足す", (fixed_count, len(fixed_se)), (1, 1))
+check(
+    "group_swap 修復は入店のベル",
+    [item.get("sound") for item in fixed_se],
+    ["door_bell"],
+)
+check("group_swap 修復で警告が消える", group_swap_findings(swap_lines, fixed_se), [])
+check(
+    "group_swap 修復は新しい組の直前",
+    round(float(fixed_se[0]["t"]), 1) if fixed_se else None,
+    298.5,
+)
+# 2 回かけても増えない（`--from-meta` の作り直しで二重にならない）
+check(
+    "group_swap 修復は二度かけても増えない",
+    ensure_group_swap_cues(swap_lines, fixed_se, 600.0),
+    (fixed_se, 0),
+)
+# 1 人が加わるだけ（椅子で足りる）は入店のベルを足さない
+check(
+    "group_swap 修復は途中参加に足さない",
+    ensure_group_swap_cues(join_lines, [], 600.0)[1],
+    0,
+)
+# 既存の音と重なるときは前へずらす（同じ秒に鳴らさない）
+busy_se = [{"t": 298.5, "sound": "cup_put"}, {"t": 297.0, "sound": "cup_stir"}]
+shifted_se, shifted_count = ensure_group_swap_cues(swap_lines, busy_se, 600.0)
+check("group_swap 修復は重ならない位置へずらす", shifted_count, 1)
+check(
+    "group_swap 修復は既存の音から 1.5 秒以上離す",
+    [
+        round(float(item["t"]), 1)
+        for item in shifted_se
+        if str(item.get("sound") or "") == "door_bell"
+    ],
+    [295.5],
+)
+# 枠の外（尺より後ろ）には置かない（`duration` を渡したときの防御）
+check(
+    "group_swap 修復は尺の外に置かない",
+    ensure_group_swap_cues(swap_lines, [], 10.0)[1],
+    0,
+)
 # 8e-3. 組の区切り（`group_blocks`）
 check(
     "group_blocks 顔ぶれが変わるところで切る",
@@ -1597,7 +1646,7 @@ check(
 switch_plain = [
     {"t": 0.0, "text": "今日は寒いね。"},
     {"t": 6.0, "text": "手袋してきた。"},
-    {"t": 12.0, "text": "そういえば、昨日さ。"},
+    {"t": 11.9, "text": "そういえば、昨日さ。"},
 ]
 check(
     "switch_pause 間の無い話題転換を拾う",
@@ -1609,7 +1658,7 @@ check(
 switch_ellipsis = [
     {"t": 0.0, "text": "今日は寒いね。"},
     {"t": 6.0, "text": "手袋してきた。"},
-    {"t": 12.0, "text": "……そういえば、さっきね。"},
+    {"t": 11.9, "text": "……そういえば、さっきね。"},
 ]
 check(
     "switch_pause 「……」から始まる切り替えも拾う",
@@ -1639,17 +1688,44 @@ check(
 switch_group = [
     {"t": 0.0, "text": "寒いね。", "present": ["young_man", "young_woman"]},
     {"t": 6.0, "text": "ね。", "present": ["young_man", "young_woman"]},
-    {"t": 12.0, "text": "お待たせしました。", "present": ["office_lady", "student"]},
+    {"t": 11.9, "text": "お待たせしました。", "present": ["office_lady", "student"]},
 ]
 check(
     "switch_pause 組の入れ替えも拾う",
     [(item["kind"], item["t"]) for item in switch_pause_findings(switch_group)],
-    [("group", 12.0)],
+    [("group", 11.9)],
 )
 check(
     "switch_pause 効果音があれば代用できる",
     switch_pause_findings(switch_group, [{"t": 9.0, "sound": "door_bell"}]),
     [],
+)
+# 2026-12-13 の smoke-33: t=453.3 の話題の切り替えは直前の行（t=439.3）から
+# 14.0 秒あいていた＝聞き手には間がある。記号の行だけを数えると空振りする。
+# 2026-12-13 の smoke-34: t=248 は直前の行から 5.9 秒で、README の「6〜10 秒
+# あける」に 0.1 秒足りない（こちらは警告が正しい＝境界は 6 秒）。
+switch_silent = [
+    {"t": 0.0, "text": "今日は寒いね。"},
+    {"t": 6.0, "text": "手袋してきた。"},
+    {"t": 20.0, "text": "……そういえば、大掃除の話。"},
+]
+check(
+    "switch_pause 6 秒以上の無言は間として認める",
+    switch_pause_findings(switch_silent),
+    [],
+)
+check(
+    "switch_pause 5.9 秒の無言ではまだ警告する",
+    len(
+        switch_pause_findings(
+            [
+                {"t": 0.0, "text": "今日は寒いね。"},
+                {"t": 6.0, "text": "手袋してきた。"},
+                {"t": 11.9, "text": "そういえば、大掃除の話。"},
+            ]
+        )
+    ),
+    1,
 )
 # 自動修復: 間の無い切り替えに「……。」を差し込む（前の行の話者・人数を引き継ぐ）
 fixed_lines, fixed_count = ensure_switch_pauses(switch_group)
@@ -2070,6 +2146,63 @@ check(
     "premises 台詞は見ない（話題としての言及は許容）",
     premises_findings("店内の席で、本の話をしている二人。"),
     [],
+)
+# 2026-12-13 の smoke-33/34 は、どちらも舞台が「カフェの席」なのに sceneNote の
+# **話題**として出た場所の語（「電車の遅れ」「帰り道の記憶」）で警告していた。
+check(
+    "premises sceneNote の話題としての言及は許容",
+    premises_findings("年の瀬の夕暮れ、カフェの席で幼い頃の帰り道の記憶を語り合う二人。"),
+    [],
+)
+check(
+    "premises sceneNote の話題（電車の遅れ）も許容",
+    premises_findings("夕方のカフェで、電車の遅れをどう伝えるかについて話し合っています。"),
+    [],
+)
+check(
+    "premises 舞台としての「駅前」は残す",
+    [
+        (item["where"], item["term"])
+        for item in premises_findings("駅前のベンチで、冬の夜を眺めている二人。")
+    ],
+    [("sceneNote", "駅前")],
+)
+# 2026-12-13 の smoke-36 は sceneNote が「自宅の古い家電を買い替えるか迷う二人の
+# 会話」で `[WARN] premises=1`。作り直しは枠まるごとなので、人数（`align_scene_note_cast`）
+# と同じく語だけ直す（舞台をカフェの席へ）。
+check(
+    "premises 舞台の語をカフェへ直す",
+    align_scene_note_premises("年の瀬を控えた朝、自宅の古い家電を買い替えるか迷う二人の会話。"),
+    ("年の瀬を控えた朝、カフェの席で、古い家電を買い替えるか迷う二人の会話。", "自宅"),
+)
+check(
+    "premises 直したあとは警告しない",
+    premises_findings(
+        align_scene_note_premises(
+            "年の瀬を控えた朝、自宅の古い家電を買い替えるか迷う二人の会話。"
+        )[0]
+    ),
+    [],
+)
+check(
+    "premises 助詞ごと落として文をつなぐ",
+    align_scene_note_premises("駅前で待ち合わせをしている二人。"),
+    ("カフェの席で、待ち合わせをしている二人。", "駅前"),
+)
+check(
+    "premises 文末の舞台は「。」を残す",
+    align_scene_note_premises("早朝の自宅。"),
+    ("早朝のカフェの席。", "自宅"),
+)
+check(
+    "premises 店内の sceneNote は触らない",
+    align_scene_note_premises("夕方のカフェの窓際で、豆を挽く音を聞いている二人。"),
+    ("夕方のカフェの窓際で、豆を挽く音を聞いている二人。", ""),
+)
+check(
+    "premises 話題としての言及は直さない",
+    align_scene_note_premises("カフェの席で、帰り道の記憶を語り合う二人。"),
+    ("カフェの席で、帰り道の記憶を語り合う二人。", ""),
 )
 
 # 12. 別れの挨拶の語彙（2026-12-11: 「さようなら」「お気をつけて」が語彙に無く、

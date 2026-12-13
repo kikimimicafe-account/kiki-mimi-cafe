@@ -216,10 +216,13 @@ def main() -> int:
         generate.density_quota(900.0, generate.CHUNK_QUOTA_SCALE),
         (186, 204),
     )
+    # 2026-12-13: 増やし直しは「行数を名指しして詰めさせる」のをやめ、同じ話題の
+    # 中で往復を増やさせる（行数の数字を追わせると話題を撒く）。
     check(
-        "chunk retry asks 上乗せした行数",
+        "chunk retry asks the pace floor",
         any(
-            "【この範囲の行数が不足】" in prompt and "186 行以上" in prompt
+            "【この範囲の行数が不足】" in prompt
+            and f"{generate.pacing_target(900.0)[0]} 行前後" in prompt
             for prompt in calls
         ),
         True,
@@ -261,6 +264,71 @@ def main() -> int:
         "chunk failure retry prompt",
         sum(1 for prompt in calls if "【JSON の再指示】" in prompt),
         1,
+    )
+
+    # 本編の「組」を次の本編の範囲へ名指しで渡す（2026-12-13: 範囲ごとに組を選び直すと
+    # 境目で入店の音の無いまま別の組が喋り出す。実測 smoke-31 の `[WARN] group_swap=1`）
+    check(
+        "組はよく喋る順に 2 人",
+        generate.chunk_speakers(
+            {
+                "lines": [
+                    {"speaker_id": "a", "text": "1"},
+                    {"speaker_id": "b", "text": "2"},
+                    {"speaker_id": "a", "text": "3"},
+                    {"speaker_id": "c", "text": "4"},
+                ]
+            }
+        ),
+        ["a", "b"],
+    )
+    check("chunk_speakers は 1 人でもそのまま返す", generate.chunk_speakers({"lines": [{"speaker_id": "a"}]}), ["a"])
+    original_call = generate.call_gemini
+    calls = []
+    generate.reset_gemini_usage()
+
+    def pair_call(prompt: str, model: str, api_key: str, retries: int = 3) -> dict:
+        calls.append(prompt)
+        return {
+            "sceneNote": "夜のカフェ",
+            "cast": ["calm_woman", "young_man"],
+            "attributes": {"calm_woman": "落ち着いた女性", "young_man": "静かな男性"},
+            "lines": [
+                {
+                    "t": index * 6.0,
+                    "speaker_id": "calm_woman" if index % 2 else "young_man",
+                    "text": "今日は冷えますね、そうですね。",
+                }
+                for index in range(150)
+            ],
+            "se": [],
+        }
+
+    try:
+        generate.call_gemini = pair_call  # type: ignore[assignment]
+        # 本番と同じ並び（本編 + ショート + 本編…）で呼ぶ。既定は等分割でショートが無い。
+        generate.generate_raw_meta(
+            "prompt", "model", "key", 3600, plan=generate.episode_plan(3600.0)
+        )
+    finally:
+        generate.call_gemini = original_call  # type: ignore[assignment]
+    check(
+        "本編の組を次の本編へ渡す",
+        any("この範囲の組（本編の席）" in prompt for prompt in calls[1:]),
+        True,
+    )
+    check(
+        "渡す組は直前の本編の話者",
+        any("本編の席）: **young_man, calm_woman**" in prompt for prompt in calls[2:]),
+        True,
+    )
+    check(
+        "ショートは本編の組を避ける",
+        any(
+            "前の本編で話していた young_man, calm_woman は使わない" in prompt
+            for prompt in calls[1:]
+        ),
+        True,
     )
 
     # 行数が足りない台本は、無言の長い区間へ「追加の行だけ」を足す（既存は触らない）
@@ -306,7 +374,121 @@ def main() -> int:
     )
     check("追記は t を区間へ寄せる", (snapped_added, snapped["lines"][2]["t"]), (1, 11.0))
 
-    # 追記の呼び出し（`top_up_script`）は足りないときだけ 1 回走る
+    # 区間の前後に居ない人物を追記が持ち込んだら捨てる（合図の音の無い組の交代）。
+    # 実測 2026-12-13 の 30 分デバッグ: 21 分続いた 2 人の会話の区間へ
+    # plain_woman / office_man の組が入り、`group_swap=1`（t=1269）になった。
+    trio = {
+        "sceneNote": "夜のカフェ",
+        "cast": ["young_man", "calm_woman", "plain_woman"],
+        "lines": [
+            {"t": 0.0, "speaker_id": "young_man", "text": "こんばんは。"},
+            {"t": 6.0, "speaker_id": "calm_woman", "text": "いらっしゃい。"},
+            {"t": 60.0, "speaker_id": "young_man", "text": "静かですね。"},
+        ],
+        "se": [],
+    }
+    kept, kept_added = generate.merge_top_up(
+        trio,
+        {
+            "lines": [
+                {"t": 20.0, "speaker_id": "plain_woman", "text": "お腹、もう限界かな。"},
+                {"t": 30.0, "speaker_id": "calm_woman", "text": "静かな夜ですね。"},
+            ]
+        },
+        120.0,
+        10,
+    )
+    check("追記は区間の前後に居ない人物を捨てる", kept_added, 1)
+    check(
+        "追記は区間の前後に居る人物を残す",
+        [item["speaker_id"] for item in kept["lines"]],
+        ["young_man", "calm_woman", "calm_woman", "young_man"],
+    )
+
+    # 追記は `lay_out_timeline()` の**あと**に走る。切り替えの直前に置くと 6 秒の
+    # 間が潰れる（実測 2026-12-13 の smoke-35: t=546.5 の 5.5 秒前・t=1178.7 の
+    # 3.7 秒前に入り `[WARN] switch_pause=2`）。切り替えの手前へ寄せる。
+    switch_base = {
+        "sceneNote": "夜のカフェ",
+        "cast": ["young_man", "calm_woman"],
+        "lines": [
+            {"t": 0.0, "speaker_id": "young_man", "text": "こんばんは。"},
+            {"t": 30.0, "speaker_id": "calm_woman", "text": "いらっしゃい。"},
+            {
+                "t": 40.0,
+                "speaker_id": "young_man",
+                "text": "……そういえば、冬の話なんだけど。",
+            },
+            {"t": 60.0, "speaker_id": "calm_woman", "text": "静かですね。"},
+        ],
+        "se": [],
+    }
+    guarded, guarded_added = generate.merge_top_up(
+        switch_base,
+        {"lines": [{"t": 36.0, "speaker_id": "calm_woman", "text": "冷えますね。"}]},
+        120.0,
+        10,
+    )
+    check("追記は切り替えの直前でも捨てない", guarded_added, 1)
+    check(
+        "追記は切り替えの 6 秒前へ寄せる",
+        [item["t"] for item in guarded["lines"]],
+        [0.0, 30.0, 33.95, 40.0, 60.0],
+    )
+    switch_only, switch_only_added = generate.merge_top_up(
+        {
+            "sceneNote": "夜のカフェ",
+            "cast": ["young_man", "calm_woman"],
+            "lines": [
+                {"t": 0.0, "speaker_id": "young_man", "text": "こんばんは。"},
+                {"t": 10.0, "speaker_id": "calm_woman", "text": "いらっしゃい。"},
+                {"t": 60.0, "speaker_id": "young_man", "text": "静かですね。"},
+            ],
+            "se": [],
+        },
+        {
+            "lines": [
+                {
+                    "t": 14.0,
+                    "speaker_id": "calm_woman",
+                    "text": "そういえば、昨日の話なんだけど。",
+                }
+            ]
+        },
+        120.0,
+        10,
+    )
+    check("追記の行が切り替えなら 6 秒あける", switch_only_added, 1)
+    check(
+        "追記の切り替えは直前の行から 6 秒",
+        switch_only["lines"][2]["t"],
+        16.05,
+    )
+    # 寄せ先が既存の行に近すぎるときは足さない（間を潰すくらいなら行数を諦める）
+    tight, tight_added = generate.merge_top_up(
+        {
+            "sceneNote": "夜のカフェ",
+            "cast": ["young_man", "calm_woman"],
+            "lines": [
+                {"t": 0.0, "speaker_id": "young_man", "text": "こんばんは。"},
+                {"t": 10.0, "speaker_id": "calm_woman", "text": "いらっしゃい。"},
+                {
+                    "t": 16.0,
+                    "speaker_id": "young_man",
+                    "text": "そういえば、大掃除の話なんだけど。",
+                },
+                {"t": 60.0, "speaker_id": "calm_woman", "text": "静かですね。"},
+            ],
+            "se": [],
+        },
+        {"lines": [{"t": 13.0, "speaker_id": "calm_woman", "text": "冷えますね。"}]},
+        120.0,
+        10,
+    )
+    check("追記は寄せ先が無ければ足さない", tight_added, 0)
+    check("追記を足さないときは台本を変えない", len(tight["lines"]), 4)
+
+
     original_any = generate.call_gemini_any
     top_up_calls: list[str] = []
 
@@ -315,7 +497,8 @@ def main() -> int:
         return (
             {
                 "lines": [
-                    {"t": 12.0 + index * 6, "speaker_id": "calm_woman",
+                    {"t": 12.0 + index * 6,
+                     "speaker_id": "calm_woman" if index % 2 == 0 else "young_man",
                      "text": f"追加の相槌 {index} です。"}
                     for index in range(10)
                 ]
@@ -339,10 +522,287 @@ def main() -> int:
         True,
     )
     check(
-        "追記の指示は次の話題へ進めさせる",
-        "台本に既にある話題を蒸し返さない" in top_up_calls[0],
+        "追記の指示は話題を変えさせない",
+        "話題は変えない" in top_up_calls[0]
+        and "別の話題へ移らない" in top_up_calls[0],
         True,
     )
+    check(
+        "追記の指示は区間の前後の台詞を渡す",
+        "前は calm_woman「いらっしゃい。」" in top_up_calls[0]
+        and "次は young_man「静かですね。」" in top_up_calls[0],
+        True,
+    )
+    check(
+        "追記の指示は新しい人物を出さない",
+        "新しい人物を出さない" in top_up_calls[0],
+        True,
+    )
+
+    # 埋められる間隔が無ければ追記しない（「既存の行の合間へ薄く入れる」しかない
+    # 状態で続けると、3 秒おきに別の話題が割り込み、閉めたドアの後ろにも 1 行入る。
+    # 実測 2026-12-14 の 06:30 は 1〜2 行おきに話題が入れ替わった）。
+    dense = {
+        "sceneNote": "夜のカフェ",
+        "cast": ["young_man", "calm_woman"],
+        "lines": [
+            {
+                "t": index * 4.0,
+                "speaker_id": "young_man" if index % 2 else "calm_woman",
+                "text": f"{index} 行目の会話を続けます。",
+            }
+            for index in range(30)
+        ],
+        "se": [],
+    }
+    dense_calls: list[str] = []
+
+    def fake_dense(prompt: str, model: str, api_key: str, retries: int = 3):
+        dense_calls.append(prompt)
+        return {"lines": []}, "model"
+
+    try:
+        generate.call_gemini_any = fake_dense  # type: ignore[assignment]
+        generate.top_up_script(dense, 120.0, 40, 50, "model", "key", rounds=3)
+    finally:
+        generate.call_gemini_any = original_any  # type: ignore[assignment]
+    check("埋める間隔が無ければ追記を呼ばない", len(dense_calls), 0)
+
+    # 追記の窓は、間の行が少ない隣どうしをまとめる（区間ごとに 1〜2 行ずつ別々の
+    # 話題が入るのを防ぐ）。先頭より前・最後の行より後は返さない。
+    spaced = {
+        "sceneNote": "夜のカフェ",
+        "cast": ["young_man", "calm_woman"],
+        "lines": [
+            {"t": 0.0, "speaker_id": "young_man", "text": "こんばんは。"},
+            {"t": 20.0, "speaker_id": "calm_woman", "text": "いらっしゃい。"},
+            {"t": 40.0, "speaker_id": "young_man", "text": "静かですね。"},
+            {"t": 60.0, "speaker_id": "calm_woman", "text": "そうですね。"},
+            {"t": 200.0, "speaker_id": "young_man", "text": "また来ます。"},
+        ],
+        "se": [],
+    }
+    check(
+        "追記の窓は近い隙間をまとめる",
+        generate.sparse_gaps(spaced["lines"], 240.0, merge_lines=2),
+        [(0.0, 200.0)],
+    )
+    check(
+        "まとめなければ従来どおり細かく返す",
+        generate.sparse_gaps(spaced["lines"], 240.0),
+        [(60.0, 200.0), (0.0, 20.0), (20.0, 40.0), (40.0, 60.0)],
+    )
+
+    # 閉めたドアの後ろには追記しない（`trim_after_exit_door()` は追記より前に走る）。
+    closed = {
+        "sceneNote": "夜のカフェ",
+        "cast": ["young_man", "calm_woman"],
+        "lines": [
+            {"t": 0.0, "speaker_id": "young_man", "text": "こんばんは。"},
+            {"t": 60.0, "speaker_id": "calm_woman", "text": "静かですね。"},
+        ],
+        "se": [{"t": 64.0, "sound": "door_close"}],
+    }
+    door_topped, door_added = generate.merge_top_up(
+        closed,
+        {"lines": [{"t": 66.0, "speaker_id": "young_man", "text": "豆の香りがしますね。"}]},
+        120.0,
+        10,
+        [(60.0, 120.0)],
+    )
+    check("追記は閉めたドアのあとに足さない", door_added, 0)
+    check("足さないときは台本を変えない", len(door_topped["lines"]), 2)
+
+    # 追記で同じ話者が続きすぎたら捨てる（1 人だけの独白を作らない）。
+    run_base = {
+        "sceneNote": "夜のカフェ",
+        "cast": ["young_man", "calm_woman"],
+        "lines": [
+            {"t": 0.0, "speaker_id": "young_man", "text": "こんばんは。"},
+            {"t": 6.0, "speaker_id": "young_man", "text": "今日は冷えますね。"},
+            {"t": 12.0, "speaker_id": "young_man", "text": "コーヒーをください。"},
+            {"t": 90.0, "speaker_id": "calm_woman", "text": "はい、どうぞ。"},
+        ],
+        "se": [],
+    }
+    run_topped, run_added = generate.merge_top_up(
+        run_base,
+        {
+            "lines": [
+                {"t": 20.0, "speaker_id": "young_man", "text": "豆の産地はどこですか。"},
+                {"t": 26.0, "speaker_id": "young_man", "text": "香りがいいですね。"},
+            ]
+        },
+        120.0,
+        10,
+        [(12.0, 90.0)],
+    )
+    check("追記は同じ話者の連続を 4 行までにする", run_added, 1)
+    check("追記の連続を切ったあとも行は消さない", len(run_topped["lines"]), 5)
+
+    # 1 人枠の追記は「二人以上の掛け合い」を求めない（居ない相手の返事を書かせる）。
+    solo_meta = {
+        "sceneNote": "夜のカフェ",
+        "cast": ["calm_woman"],
+        "attributes": {"calm_woman": "落ち着いた女性"},
+        "lines": [
+            {"t": 0.0, "speaker_id": "calm_woman", "text": "静かな夜ですね。"},
+            {"t": 60.0, "speaker_id": "calm_woman", "text": "そろそろ帰ります。"},
+        ],
+        "se": [],
+    }
+    solo_prompt = generate.top_up_prompt(solo_meta, 120.0, 2, 20, 30, 6, [(0.0, 60.0)])
+    check(
+        "1 人枠の追記は相手の返事を禁じる",
+        "相手の返事・相槌・問い返しを書かない" in solo_prompt,
+        True,
+    )
+    check(
+        "1 人枠の追記は掛け合いを求めない",
+        "二人以上の掛け合いにする" in solo_prompt,
+        False,
+    )
+
+    # 独白（同じ話者の長い連続）は決定的に削る（作り直しの余力が無い枠でも直す）。
+    # 物差しは `monologue_findings()` と同じ（8 行超かつ 90 秒以上）。
+    mono_lines = [
+        {"t": float(index * 5), "speaker_id": "young_man", "text": f"独白の {index} 行目です。"}
+        for index in range(30)
+    ] + [{"t": 150.0, "speaker_id": "calm_woman", "text": "そうですね。"}]
+    mono_kept, mono_dropped = generate.trim_monologue_runs(mono_lines)
+    check("90 秒を超えた独白は削る", mono_dropped, 12)
+    check(
+        "独白を削っても連続の頭は残す",
+        [line["t"] for line in mono_kept[:2]],
+        [0.0, 5.0],
+    )
+    short_run = [
+        {"t": float(index * 5), "speaker_id": "young_man", "text": f"早口の {index} 行目です。"}
+        for index in range(9)
+    ] + [{"t": 60.0, "speaker_id": "calm_woman", "text": "そうですね。"}]
+    check("短い連続は削らない", generate.trim_monologue_runs(short_run)[1], 0)
+    solo_mono = [
+        {"t": float(index * 5), "speaker_id": "calm_woman", "text": f"呟き {index} 行目です。"}
+        for index in range(20)
+    ]
+    check("1 人枠は独白を削らない", generate.trim_monologue_runs(solo_mono)[1], 0)
+
+    # 整形は、追記のあとに残った「閉めたドアの後ろの台詞」も落とす。
+    tail_meta = {
+        "sceneNote": "夜のカフェ",
+        "cast": ["young_man", "calm_woman"],
+        "lines": [
+            {"t": 0.0, "speaker_id": "young_man", "text": "今日は寒いですね。"},
+            {"t": 1700.0, "speaker_id": "calm_woman", "text": "コーヒーがおいしいです。"},
+            {"t": 1744.0, "speaker_id": "young_man", "text": "豆の香りがしますね。"},
+        ],
+        "se": [{"t": 1743.0, "sound": "door_close"}],
+    }
+    tail_fixed, tail_count = generate.reapply_line_repairs(tail_meta, 1800.0)
+    check(
+        "整形は閉めたドアの後ろの台詞を落とす",
+        [line["t"] for line in tail_fixed["lines"]],
+        [0.0, 1700.0],
+    )
+    check("整形は落とした行数を返す", tail_count, 1)
+
+    # 追記の目標は「整形で削られるぶん」を見越して上に取る（`top_up_goal()`）。
+    # smoke-37 は 207 行まで追記したあと整形で 197 行になり、目標 200 を割ったまま
+    # 全体の作り直しへ進んで 102 行まで落ちた。
+    check("追記の目標は余裕を足す", generate.top_up_goal(200, 240), 212)
+    check("追記の目標は上限で頭打ち", generate.top_up_goal(30, 32), 32)
+    check(
+        "追記の目標は下限を割らない",
+        generate.top_up_goal(4, 14) >= 4,
+        True,
+    )
+
+    original_top_up = generate.top_up_script
+    fill_calls: list[int] = []
+    fill_goals: list[int] = []
+    fill_grow = [30]
+    validated: list[int] = []
+
+    def fake_fill_top_up(
+        meta_: dict,
+        duration: float,
+        min_lines: int,
+        max_lines: int,
+        model: str,
+        api_key: str,
+        rounds: int = generate.TOP_UP_ROUNDS,
+    ) -> dict:
+        fill_goals.append(int(min_lines))
+        grow = fill_grow[0]
+        fill_calls.append(grow)
+        out = dict(meta_)
+        out["lines"] = list(meta_.get("lines") or []) + [
+            {
+                "t": round(1200.0 + index * 5, 2),
+                "speaker_id": "calm_woman" if index % 2 == 0 else "young_man",
+                "text": f"追加で、{index} 番目の話をしておきます。",
+            }
+            for index in range(grow)
+        ]
+        return out
+
+    def tall_meta(count: int, duration: float = 1800.0) -> dict:
+        step = duration / (count + 1)
+        return {
+            "sceneNote": "夕方のカフェ",
+            "cast": ["young_man", "calm_woman"],
+            "lines": [
+                {
+                    "t": round(step * (index + 1), 2),
+                    "speaker_id": "young_man" if index % 2 == 0 else "calm_woman",
+                    "text": f"今日の話の続きで、{index} 番目の返事をしておきます。",
+                }
+                for index in range(count)
+            ],
+            "se": [],
+        }
+
+    def fake_validate(meta_: dict) -> dict:
+        validated.append(1)
+        return meta_
+
+    try:
+        generate.top_up_script = fake_fill_top_up  # type: ignore[assignment]
+        # 1) 追記で目標に届いたら 1 周で止める
+        thick, added_lines = generate.fill_line_gaps(
+            tall_meta(190), 1800.0, 200, 240, "model", "key", validate=fake_validate
+        )
+        check("追記の目標は整形ぶんを上乗せ", fill_goals[0], 212)
+        check("追記で届いたら 1 周で止める", len(fill_calls), 1)
+        check("追記で足した行数を返す", added_lines, 30)
+        check("追記のあとは保存・検証する", len(validated), 1)
+        check("追記で厚くなった台本を返す", len(thick["lines"]), 220)
+        # 2) 届かなければ 2 周目を回す（`TOP_UP_PASSES`）
+        fill_calls.clear()
+        fill_goals.clear()
+        validated.clear()
+        fill_grow[0] = 4
+        generate.fill_line_gaps(
+            tall_meta(190), 1800.0, 200, 240, "model", "key", validate=fake_validate
+        )
+        check("届かないときは 2 周目を回す", len(fill_calls), 2)
+        check("2 周目の目標も同じ", fill_goals[-1], 212)
+        # 3) もう十分に厚ければ追記を呼ばない（整形だけ通す）
+        fill_calls.clear()
+        fill_grow[0] = 30
+        generate.fill_line_gaps(tall_meta(240), 1800.0, 200, 240, "model", "key")
+        check("厚い台本は追記を呼ばない", len(fill_calls), 0)
+        # 4) 呼び出しの確保枠が無ければ 2 周目は回さない
+        fill_calls.clear()
+        os.environ["GEMINI_SLOT_MAX_CALLS"] = "1"
+        generate.reset_gemini_usage()
+        generate.touch_gemini_model("gemini-3.5-flash-lite")
+        generate.fill_line_gaps(tall_meta(190), 1800.0, 200, 240, "model", "key")
+        check("確保枠が無ければ 2 周目を回さない", len(fill_calls), 1)
+    finally:
+        generate.top_up_script = original_top_up  # type: ignore[assignment]
+        os.environ.pop("GEMINI_SLOT_MAX_CALLS", None)
+        generate.reset_gemini_usage()
 
     # 途中で切れた JSON は call_gemini 内でやり直す（1 回目で諦めない）
     original_http = generate.http_json
@@ -1176,8 +1636,8 @@ def main() -> int:
     check("template aligns duration", '"durationSec": 1200' in template_prompt, True)
     check("template aligns span", "0〜1200 の絶対秒" in template_prompt, True)
     check("template drops 60min rows", "600行前後" in template_prompt, False)
-    low1200, _high1200 = generate.density_target(1200)
-    check("template row target from span", f"全体で{low1200}行前後" in template_prompt, True)
+    pace1200 = generate.pacing_target(1200.0)
+    check("template row target from span", f"全体で{pace1200[0]}行前後" in template_prompt, True)
     check("template no duplicate cast block", template_prompt.count("【登場人物】"), 0)
     check("template no duplicate contract", template_prompt.count("【出力する JSON の形"), 0)
     check("template no duplicate sfx keys", template_prompt.count("【効果音キー"), 0)
@@ -1230,6 +1690,157 @@ def main() -> int:
         True,
     )
     check("cue not in text", "小声で" in str(cue_lines[0].get("text") if cue_lines else ""), False)
+
+    # 組（顔ぶれ）が全員入れ替わるのに合図の音が無い台本は、入店のベルを機械的に
+    # 足す（`ensure_group_swap_cues()`。2026-12-13 の smoke-32 は範囲の指示で組を
+    # 名指ししてもショートが合図を置かず、t=456.9 / 1095.4 に音が無いままだった）。
+    swap_config = dict(template_config)
+    swap_config["durationSec"] = 320
+    swap_config["cast"] = [
+        {"id": "office_man", "gender": "male", "ageGroup": "thirties", "name": "会社員の男性"},
+        {"id": "calm_woman", "gender": "female", "ageGroup": "thirties", "name": "落ち着いた女性"},
+        {"id": "young_man", "gender": "male", "ageGroup": "twenties", "name": "若い男性"},
+        {"id": "plain_woman", "gender": "female", "ageGroup": "twenties", "name": "素朴な女性"},
+    ]
+    swap_pairs = (
+        ("office_man", "calm_woman"),
+        ("young_man", "plain_woman"),
+    )
+    swap_texts = (
+        (
+            "今日は少し寒いですね。",
+            "手袋を忘れてしまいました。",
+            "駅前に新しい店ができたそうです。",
+            "帰りに寄ってみましょうか。",
+            "温かい飲み物を頼みましょう。",
+            "窓際の席が空いていますね。",
+            "ここは静かで落ち着きます。",
+            "本を少し読みます。",
+        ),
+        (
+            "この席、空いていますか。",
+            "どうぞ、座ってください。",
+            "冬の窓際は落ち着きますね。",
+            "外はもう暗いですね。",
+            "温かいお茶を飲みましょう。",
+            "このあたりは静かでいいですね。",
+            "明日は早いので助かります。",
+            "ゆっくりしましょう。",
+        ),
+    )
+    swap_raw_lines: list[dict] = []
+    swap_at = 10.0
+    for index, (pair, texts) in enumerate(zip(swap_pairs, swap_texts)):
+        if index:
+            swap_at += 30.0
+        for offset, text in enumerate(texts):
+            swap_raw_lines.append(
+                {
+                    "t": round(swap_at, 2),
+                    "speaker_id": pair[offset % 2],
+                    "present": list(pair),
+                    "text": text,
+                }
+            )
+            swap_at += 18.0
+    swap_meta = generate.normalize_meta(
+        {
+            "cast": [member["id"] for member in swap_config["cast"]],
+            "attributes": {member["id"]: member["name"] for member in swap_config["cast"]},
+            "lines": swap_raw_lines,
+            "se": [],
+        },
+        swap_config,
+        320.0,
+    )
+    swap_se = [item for item in (swap_meta.get("se") or []) if isinstance(item, dict)]
+    swap_lines = [item for item in (swap_meta.get("lines") or []) if isinstance(item, dict)]
+    group_change_t = next(
+        (
+            float(line.get("t") or 0.0)
+            for line in swap_lines
+            if line.get("speaker_id") == "young_man"
+        ),
+        0.0,
+    )
+    check(
+        "組の入れ替わりに入店のベルが入る",
+        any(
+            str(item.get("sound") or "") == "door_bell"
+            and group_change_t - 15.0 <= float(item.get("t") or 0.0) <= group_change_t + 1.0
+            for item in swap_se
+        ),
+        True,
+    )
+
+    # 舞台が店の外（自宅・駅前）の sceneNote は、人数（`align_scene_note_cast()`）と
+    # 同じく語だけ直す（作り直しは枠まるごと。実測 2026-12-13 の smoke-36 は
+    # 「自宅の古い家電を買い替えるか迷う二人の会話」で `[WARN] premises=1`）。
+    note_config = {
+        "cast": [
+            {"id": "young_man", "name": "若い男性"},
+            {"id": "plain_woman", "name": "普通の女性"},
+        ],
+        "durationSec": 300.0,
+    }
+    note_meta = generate.normalize_meta(
+        {
+            "sceneNote": "年の瀬を控えた朝、自宅の古い家電を買い替えるか迷う二人の会話。",
+            "cast": ["young_man", "plain_woman"],
+            "attributes": {"young_man": "若い男性", "plain_woman": "普通の女性"},
+            "lines": [
+                {
+                    "t": 5.0,
+                    "speaker_id": "young_man",
+                    "present": ["young_man", "plain_woman"],
+                    "text": "今朝は冷えますね。温かいのをください。",
+                },
+                {
+                    "t": 12.0,
+                    "speaker_id": "plain_woman",
+                    "present": ["young_man", "plain_woman"],
+                    "text": "はい、すぐに淹れますね。",
+                },
+                {
+                    "t": 42.0,
+                    "speaker_id": "young_man",
+                    "present": ["young_man", "plain_woman"],
+                    "text": "冷蔵庫の買い替えを考えているんです。",
+                },
+                {
+                    "t": 51.0,
+                    "speaker_id": "plain_woman",
+                    "present": ["young_man", "plain_woman"],
+                    "text": "年の瀬は、家電も動きますからね。",
+                },
+                {
+                    "t": 90.0,
+                    "speaker_id": "young_man",
+                    "present": ["young_man", "plain_woman"],
+                    "text": "店員さんも、そう言っていました。",
+                },
+                {
+                    "t": 98.0,
+                    "speaker_id": "plain_woman",
+                    "present": ["young_man", "plain_woman"],
+                    "text": "ゆっくり選ぶのがいいですよ。",
+                },
+            ],
+            "se": [],
+        },
+        note_config,
+        300.0,
+    )
+    check(
+        "sceneNote の舞台をカフェへ直す",
+        note_meta.get("sceneNote"),
+        "年の瀬を控えた朝、カフェの席で、古い家電を買い替えるか迷う二人の会話。",
+    )
+    check(
+        "直した sceneNote は premises の警告を消す",
+        generate.premises_findings(note_meta.get("sceneNote")),
+        [],
+    )
 
     # 旧テンプレート（現行 D1・1858 字）は今までどおり: コード側の追記が入る
     old_config = dict(template_config)
@@ -1332,12 +1943,14 @@ def main() -> int:
         check("v4 avoid keeps cafe words", "店の基本語彙は避けなくてよい" in v4_prompt, True)
         check("v4 caps duration", "（最大1200）" in v4_prompt, True)
         check("v4 no duplicate cast", v4_prompt.count("【登場人物】"), 0)
-        check("v4 interval 3-8", "3〜8秒前後" in v4_prompt, True)
-        # コード側の追記が古い数字を残すと、テンプレートの 3〜8 秒と食い違う
-        # （同じプロンプトに 3〜8 秒・12〜20 秒が並んでいた）。
+        check("v4 interval 5-9", "5〜9秒前後" in v4_prompt, True)
+        # コード側の追記が古い数字を残すと、テンプレートの 5〜9 秒と食い違う
+        # （同じプロンプトに 3〜8 秒・12〜20 秒が並んでいた）。テンプレート本文の
+        # 間隔も `align_span_numbers()` がコードの定数（5〜9 秒・平均 7.5 秒）へ揃える。
         check("v4 no stale interval", "15〜25 秒前後" in v4_prompt, False)
         check("v4 no old interval", "12〜20秒前後" in v4_prompt, False)
-        check("v4 hint interval matches", "3〜8 秒前後" in v4_prompt, True)
+        check("v4 no stale 3-8 interval", "3〜8秒前後" in v4_prompt, False)
+        check("v4 hint interval matches", "5〜9 秒前後" in v4_prompt, True)
         check("v4 no stale switch cap", "1 時間に 8 回まで" in v4_prompt, False)
         # 締めの形（v7）: 実測 2026-12-11 は「最後のドア音が door_bell のまま」「別れの
         # 挨拶が最後の 150 秒に 15 行・11 種類」「最後の台詞が 98.9%」。機械側の検査
@@ -1360,12 +1973,12 @@ def main() -> int:
         check("v4 pause rows discouraged", "「……。」だけの行は書かない" in v4_prompt, True)
         check("v4 no outdoor talk allowed", "客が自分の行動として話すのは可" in v4_prompt, False)
         # 本文の「台詞の量は、1800秒（30分）あたり310〜340行…」は尺に合わせて行ごと
-        # 書き換わる（20 分のデバッグ枠で 30 分ぶんの物量を要求しない）。
+        # 書き換わる（20 分のデバッグ枠で 30 分ぶんの物量を要求しない）。書き換え後は
+        # 行数を名指しせず、自然なペース（1 行 5〜9 秒）の目安として添える。
+        pace_v4 = generate.pacing_target(1200.0)
         check(
             "v4 density scaled to span",
-            f"{int(1200)}秒（20分）あたり"
-            f"{generate.density_target(1200.0)[0]}〜{generate.density_target(1200.0)[1]}行を目安にする"
-            in v4_prompt,
+            f"{int(1200)} 秒なら {pace_v4[0]}〜{pace_v4[1]} 行が自然" in v4_prompt,
             True,
         )
         check("v4 no fixed 30min density", "1800秒（30分）あたり310〜340行" in v4_prompt, False)
@@ -1373,14 +1986,18 @@ def main() -> int:
 
         # 30 分枠（デバッグの上限 1800 秒 = `scripts/debug_track.py --minutes 30`）でも
         # 同じ組み立てが通る（`{duration_sec}` が 1800 になり、「（最大3600）」も 1800 へ）。
-        # 行数の下限は本文ではなく**範囲ごと**の `timeline_hint()` が持つ（`episode_plan(1800)`
-        # は 3 範囲に分かれ、合計は `density_target(1800)` = 310〜340 行）。
-        # 本文は 30 分（1800 秒）で 310〜340 行を指図する（4〜8 秒に 1 行）。
+        # 本文の行数目安は尺から逆算した「自然なペース」（1 行 5〜9 秒・30 分 200〜240 行）
+        # に置き換わり、検査用の `density_target(1800)` = 310〜340 行とは別物になる。
         v4_half = generate.build_prompt(v4_config, duration=1800.0)
         check("v4 30min no placeholder", generate.unresolved_placeholders(v4_half), [])
         check("v4 30min caps duration", "（最大1800）" in v4_half, True)
         check("v4 30min no stale cap", "（最大1200）" in v4_half, False)
-        check("v4 30min keeps rate rule", "1800秒（30分）あたり310〜340行" in v4_half, True)
+        pace_half = generate.pacing_target(1800.0)
+        check(
+            "v4 30min keeps rate rule",
+            f"1800 秒なら {pace_half[0]}〜{pace_half[1]} 行が自然" in v4_half,
+            True,
+        )
         check(
             "v4 30min per-range floors",
             sum(
@@ -1549,6 +2166,9 @@ def main() -> int:
     os.environ.pop("GEMINI_SLOT_MAX_CALLS", None)
     generate.reset_gemini_usage()
     check("slot cap default", generate.gemini_slot_max_calls(), generate.DEFAULT_GEMINI_SLOT_MAX_CALLS)
+    # 既定値は README / OVERVIEW の表（`20`）と揃える。48 枠/日 × 20 = 960 で
+    # 1 モデル 2 本ぶんの 1000 RPD に収まる上限（24 にすると最悪 1152 で超える）。
+    check("slot cap default is 20", generate.DEFAULT_GEMINI_SLOT_MAX_CALLS, 20)
     check("slot budget fresh", generate.gemini_slot_budget_left(), generate.DEFAULT_GEMINI_SLOT_MAX_CALLS)
     generate.touch_gemini_model("gemini-3.5-flash-lite")
     check("slot budget after 1 call", generate.gemini_slot_budget_left(), generate.DEFAULT_GEMINI_SLOT_MAX_CALLS - 1)
@@ -1572,6 +2192,22 @@ def main() -> int:
             generate.touch_gemini_model("gemini-3.5-flash-lite")
         check("締めの作り直しは残りが少ないと止める", generate.quality_rebuild_affordable(3), False)
         check("締めの作り直しは範囲が少なければ許す", generate.quality_rebuild_affordable(1), True)
+        # 作り直しのあとに追記の確保枠（`TOP_UP_RESERVE_CALLS` 回）を残せないなら
+        # 作り直さない（smoke-37: 作り直しで 197 → 102 行になり追記も打ち切られた）
+        reserve_cap = 3 * 2 + generate.TOP_UP_RESERVE_CALLS
+        os.environ["GEMINI_SLOT_MAX_CALLS"] = str(reserve_cap)
+        generate.reset_gemini_usage()
+        check(
+            "作り直しは追記の確保枠を残す",
+            generate.quality_rebuild_affordable(3),
+            True,
+        )
+        generate.touch_gemini_model("gemini-3.5-flash-lite")
+        check(
+            "確保枠を割るなら作り直さない",
+            generate.quality_rebuild_affordable(3),
+            False,
+        )
     finally:
         generate.llm_backend_is_ollama = original_backend_call  # type: ignore[assignment]
         os.environ.pop("GEMINI_SLOT_MAX_CALLS", None)
@@ -1793,6 +2429,29 @@ def main() -> int:
         [1743.8],
     )
     check("exit tail keeps the existing door_close", door_added, 0)
+    # 台詞はドアの前で終わっているが、**ドアのあとに効果音だけ**残る枠
+    # （実測 2026-12-13 の 5 分デバッグ: door_close 292.0 秒の 0.6 秒後に chair_pull）。
+    # 行を落とさず閉まる音も足さないため、以前は早期 return で `se` を捨てて
+    # `[WARN] exit_tail=line0/se1` が残った。se の掃除だけでも返すことを固定する。
+    se_only_lines = exit_lines([(280.0, "じゃあ、またね。")])
+    se_only_se = [
+        {"t": 292.0, "sound": "door_close"},
+        {"t": 292.6, "sound": "chair_pull"},
+    ]
+    se_only_kept, se_only_kept_se, se_only_dropped, se_only_added = (
+        generate.trim_after_exit_door(se_only_lines, se_only_se, 300.0)
+    )
+    check(
+        "exit tail drops sounds after the door without dropping lines",
+        (se_only_dropped, se_only_added),
+        (0, 0),
+    )
+    check(
+        "exit tail keeps only the door_close in that case",
+        [str(item.get("sound")) for item in se_only_kept_se],
+        ["door_close"],
+    )
+    check("exit tail keeps the last line in that case", len(se_only_kept), 1)
     # `fill_ambience_gaps()` は閉めたドアのあとに気配を置かない（逆転した枠でも）
     filled, _filled_count, _short_left = generate.fill_ambience_gaps(
         tail_case, [{"t": 1743.8, "sound": "door_close"}], 1800.0

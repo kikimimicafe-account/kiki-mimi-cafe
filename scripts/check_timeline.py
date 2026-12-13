@@ -57,6 +57,7 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     SPEECH_RATE_TARGET_CPS,
     SPEED_SCALE_MAX,
     SPEED_STEP_MAX,
+    SWITCH_PAUSE_MIN_GAP_SEC,
     TAIL_SILENCE_WARN_SEC,
     align_sfx_cues,
     apply_present_timeline,
@@ -84,6 +85,7 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     last_line_allowed_ratio,
     lay_out_timeline,
     merge_chunks,
+    pacing_target,
     parse_short_scene,
     pick_short_speakers,
     plan_hint,
@@ -154,8 +156,8 @@ def main() -> int:
     check("効果音も件数に数える", moved, 1)
     check("セリフは動かさない", out_lines[0]["t"], 0.0)
 
-    # 6. 行数密度（「平均して何秒に 1 行か」から逆算。プロンプトの 4〜8 秒間隔）
-    #    1 行 15〜30 文字＝発話 2〜5 秒＋無言 1〜4 秒 ≒ 5.5 秒/行。
+    # 6. 行数密度（「平均して何秒に 1 行か」から逆算。プロンプトの 5〜9 秒間隔）
+    #    1 行 15〜30 文字＝発話 2〜5 秒＋無言 1〜6 秒 ≒ 7.5 秒/行。
     check("密度（60 分）は 620〜680 行", density_target(3600.0), (620, 680))
     check("密度（10 分）", density_target(600.0), (104, 114))
     check("密度の下限 < 上限", density_target(3600.0)[0] < density_target(3600.0)[1], True)
@@ -167,7 +169,15 @@ def main() -> int:
         3.0 <= LINE_INTERVAL_MAX_SEC - short_speech <= 10.0,
         True,
     )
-    check("行間の目標は 5.5 秒（平均 5.5 秒に 1 行）", LINE_GAP_TARGET_SEC, 5.5)
+    check("行間の目標は 7.5 秒（平均 7.5 秒に 1 行）", LINE_GAP_TARGET_SEC, 7.5)
+    # 自然なペース（1 行 5〜9 秒）の行数。プロンプトで名指しする数字はこちら。
+    check("自然なペース（30 分）は 200〜240 行", pacing_target(1800.0), (200, 240))
+    check("自然なペース（15 分）は 100〜120 行", pacing_target(900.0), (100, 120))
+    check(
+        "自然なペースは密度の目安より少ない",
+        pacing_target(1800.0)[1] < density_target(1800.0)[0],
+        True,
+    )
 
     # 7. 発話量の数え方（句読点・記号・空白は数えない）
     check("effective_chars", effective_chars("……ここ、静かでいいですね。"), 10)
@@ -245,17 +255,23 @@ def main() -> int:
     hint = timeline_hint(3600.0)
     check("会話を途切れさせない指示", "会話はずっと続いているように置く" in hint, True)
     check("行間の無音の上限を秒数で指定", "10 秒を超える無言を作らない" in hint, True)
+    # 2026-12-13: 行数の下限を名指しすると、モデルが行数を合わせるために短い相槌と
+    # 話題の種を撒く（実測 20261212-214546: 話題の島 92%）。間隔から逆算した目安だけを添える。
     check(
-        "行数の下限（60 分 -> 580 行以上）",
-        f"行数は必ず {density_target(3600.0)[0]} 行以上" in hint,
+        "行数の下限を名指ししない（60 分）",
+        "行数は必ず" in hint,
+        False,
+    )
+    check(
+        "自然なペースの行数を添える（60 分 -> 400〜480 行）",
+        f"{pacing_target(3600.0)[0]}〜{pacing_target(3600.0)[1]} 行が自然" in hint,
         True,
     )
     check("1 行の長さを指定", f"1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字" in hint, True)
-    check("行間の目標（平均 5.5 秒）", f"平均 {LINE_GAP_TARGET_SEC:.1f} 秒" in hint, True)
+    check("行間の目標（平均 7.5 秒）", f"平均 {LINE_GAP_TARGET_SEC:.1f} 秒" in hint, True)
     check(
         "最後の行は余韻を残して置かせる",
-        f"最後の行は {3600 - max(10, round(3600 * (1.0 - LAST_LINE_MAX_RATIO))):.0f} 秒あたりに置く"
-        in hint,
+        f"最後の行は {3600 - 45:.0f}〜{3600 - 10:.0f} 秒あたりに置く" in hint,
         True,
     )
     check("「……」だけの行を書かせない", "「……」だけの行は書かない" in hint, True)
@@ -265,8 +281,9 @@ def main() -> int:
     check("範囲を絶対秒で指定", "t は 900〜1800 秒に置く" in part, True)
     check("範囲外は作らせない", "この範囲の外は作らない" in part, True)
     check(
-        "範囲ぶんの行数（15 分 -> 125 行以上）",
-        f"行数は必ず {density_target(900.0)[0]} 行以上" in part,
+        "範囲ぶんの行数（15 分 -> 自然なペースを添える）",
+        f"{pacing_target(900.0)[0]}〜{pacing_target(900.0)[1]} 行が自然" in part
+        and "行数は必ず" not in part,
         True,
     )
 
@@ -362,15 +379,22 @@ def main() -> int:
     check("30 分の範囲は枠を隙間なく覆う", (half_plan[0][0], half_plan[-1][1]), (0.0, 1800.0))
     check("30 分の行数（310〜340 行）", density_target(1800.0), (310, 340))
     half_hint = timeline_hint(1800.0)
-    check("30 分の行数の下限を秒数で指定", "行数は必ず 310 行以上" in half_hint, True)
-    check("30 分は目標の行数を名指し", "**目標 325 行**" in half_hint, True)
-    check("30 分は 5.5 秒に 1 行が目標", "5.5 秒に 1 行" in half_hint, True)
-    # 範囲ごとの指示は「モデルが下限より 2 割ほど少なく返す」ぶんを上乗せする
-    # （実測 2026-12-13: 780 秒で 126 行を頼んで 108〜109 行・間隔の中央値 8.35 秒）。
-    check("範囲の行数は 1.0 倍なら従来どおり", density_quota(780.0), (135, 147))
-    check("範囲の上限は 1.2 倍で上乗せ", density_quota(780.0, 1.2), (162, 176))
-    check("範囲の指示は上乗せした行数を書く", "162 行以上・176 行まで" in timeline_hint(1800, 0, 780, 1.2), True)
-    check("枠全体の指示は上乗せしない", "310 行以上・340 行まで" in half_hint, True)
+    # 2026-12-13: 行数の下限（「必ず N 行以上」）は撤回した。数字を名指しすると
+    # モデルが行数を合わせるために短い相槌と話題の種を撒き、話題の島を作る。
+    check("30 分の行数は下限を名指ししない", "行数は必ず" in half_hint, False)
+    check("30 分は行数を間隔の結果として書く", "行数はこの間隔の**結果**" in half_hint, True)
+    check("30 分は自然なペースの行数を添える", "200〜240 行が自然" in half_hint, True)
+    check("30 分は 5〜9 秒に 1 行が目標", "5〜9 秒前後（平均 7.5 秒）" in half_hint, True)
+    # 範囲ごとの指示も同じ（行数を名指しせず、間隔を守らせる）。
+    check("範囲の指示は自然なペースの行数を添える", "87〜104 行が自然" in timeline_hint(1800, 0, 780), True)
+    check(
+        "範囲の指示は上乗せした行数を書かない",
+        "162 行以上" in timeline_hint(1800, 0, 780, 1.2),
+        False,
+    )
+    check("枠全体の指示も行数の下限を書かない", "310 行以上" in half_hint, False)
+    # `density_quota()` は密度側の目安として残す（プロンプトでは行数を名指ししない）。
+    check("密度の上乗せは density_quota が持つ", density_quota(780.0, 1.2), (162, 176))
     check("ショート 0 本も作れる", {segment[2] for segment in episode_plan(3600.0, "x", 0)}, {"major"})
     check(
         "範囲ごとの行数の下限の合計が枠と釣り合う",
@@ -402,20 +426,77 @@ def main() -> int:
         and "「そろそろ帰ろう」は書かない" in major_hint,
         True,
     )
-    check("本編の指示（直前の範囲の最後を渡す）", "「じゃあ、それで」" in major_hint, True)
+    check("本編の指示（直前の本編の最後を渡す）", "「じゃあ、それで」" in major_hint, True)
     # 「30 分で話題が次々変わる」対策（v10）。範囲の指示で本題を 1 つに絞らせる
     check("本編の指示（本題は1つ）", "**本題を 1 つ**" in major_hint, True)
     check("本編の指示（切り替えは範囲内1回）", "範囲内で 1 回まで" in major_hint, True)
-    check("本編の指示（古い小話の本数を残さない）", "新しい小話" in major_hint, False)
+    # 「そういえば」で別の話題を始めさせない（実測 smoke-31 の switch_pause=4 /
+    # topic_switch=… per_hour=10.0 は、すべて「そういえば」始まりの転換だった）
+    check("本編の指示（そういえばで話題を始めない）", "「そういえば」「話は変わるけど」で**別の話題を始めない**" in major_hint, True)
+    check("本編の指示（古い小話の本数を残さない）", "15 分ごとの新しい小話 2〜3 本" in major_hint, False)
     # 「15 分ごとに新しい小話 2〜3 本」は話題の総ざらいを促していた（v10 で撤回）
     evergreen = evergreen_hint("daytime", "2026-12-12T14:00")
     check("時期を問わない種（本題と脱線）", "本題（と脱線）" in evergreen, True)
     check("時期を問わない種（古い本数を残さない）", "15 分ごとの新しい小話" in evergreen, False)
+    # 1 人が何十行も語る独白を作らせない（実測 2026-12-14 の 07:00 は 1 人で 92 行）。
+    check("本編の指示（独白にしない）", "独白にしない" in major_hint, True)
+    check("ショートの指示（掛け合いにする）", "掛け合いにする" in short_hint, True)
+    solo_hint = episode_hint(
+        "major",
+        2,
+        2,
+        900.0,
+        1800.0,
+        segments_total=2,
+        position=2,
+        main_cast=["calm_woman"],
+    )
+    check(
+        "1 人枠の指示（相手の返事を書かない）",
+        "相手の返事・相槌を自分の行に書かない" in solo_hint,
+        True,
+    )
+    check("1 人枠の指示（独白を区切る）", "独白は短く区切り" in solo_hint, True)
     last_hint = episode_hint(
         "major", 4, 4, 2850.0, 3600.0, segments_total=6, position=6, is_last=True
     )
     check("最後の範囲は退店で締める", "最後に一度だけ退店" in last_hint, True)
     check("最後の範囲は閉店を最後の 90 秒へ寄せる", "**退店と締めは最後の 90 秒だけ**" in last_hint, True)
+    # 本編の組を範囲へ固定する（2026-12-13: 範囲ごとに組を選び直すと、境目で入店の
+    # 音の無いまま別の組が喋り出す。実測 smoke-31 の `[WARN] group_swap=1`（t=1172））
+    cast_hint = episode_hint(
+        "major",
+        3,
+        4,
+        1500.0,
+        2250.0,
+        "「じゃあ、それで」",
+        segments_total=6,
+        position=4,
+        main_cast=["office_man", "young_man"],
+    )
+    check(
+        "本編の指示（組を名指しで固定）",
+        "この範囲の組（本編の席）: **office_man, young_man**" in cast_hint,
+        True,
+    )
+    check("本編の指示（組を入れ替えない）", "組を入れ替えない" in cast_hint, True)
+    check("組の指定が無ければ足さない", "この範囲の組（本編の席）" in major_hint, False)
+    short_cast_hint = episode_hint(
+        "short",
+        1,
+        2,
+        1500.0,
+        1800.0,
+        segments_total=6,
+        position=3,
+        main_cast=["office_man", "young_man"],
+    )
+    check(
+        "ショートの指示（本編の組を避ける）",
+        "office_man, young_man は使わない" in short_cast_hint,
+        True,
+    )
 
     # 13. 行間の無音を詰める（喋る→数分黙る山を残さない）
     bursty = []
@@ -544,9 +625,48 @@ def main() -> int:
     check("間: 決定的（同じ入力なら同じ秒数）", gap_target_for_pair(normal, thinking), gap_target_for_pair(normal, thinking))
     check("間: 目標と下限・上限を返す", len(gap_plan_for_pair(normal, thinking)), 3)
     check("間: 考え込みは普通より長い", gap_plan_for_pair(normal, thinking)[0] > gap_plan_for_pair(reply, normal)[0], True)
+    voices_mixed = {"a": {"speedScale": 1.0}, "b": {"speedScale": 1.0}}
+    # 2026-12-13 の smoke-34: 検査（`switch_pause_findings()`）は README の
+    # 「切り替えの前は `t` を 6〜10 秒あける」を見るのに、並べ直しの目標は
+    # 3.5〜5.5 秒で、生成側が自分の検査を通れなかった（t=248 が 5.9 秒）。
+    # 目標の下限は検査の下限以上にする（片方だけ直すと取り残される）。
+    check(
+        "間: 話題転換の下限は検査の 6 秒以上",
+        GAP_SEC_TOPIC_SWITCH[0] >= SWITCH_PAUSE_MIN_GAP_SEC,
+        True,
+    )
+    kanji_switch = {
+        "speaker_id": "b",
+        "text": "そう言えば、街の景色も少し変わったね。",
+    }
+    check(
+        "間: 「そう言えば」（漢字）も話題転換",
+        gap_target_for_pair(normal, kanji_switch) >= SWITCH_PAUSE_MIN_GAP_SEC,
+        True,
+    )
+    # 行数が多く予算が詰まった枠でも、話題の切り替えの間だけは 6 秒を割らない
+    # （`_beat_topic_switch_gaps()` が他の間から借りる）。
+    switch_dense = [
+        {
+            "speaker_id": "a" if index % 2 else "b",
+            "text": "そうだね、今日は少し冷えるから気をつけてね。",
+        }
+        for index in range(120)
+    ]
+    switch_dense[60] = {"speaker_id": "a", "text": "そういえば、大掃除の話なんだけど。"}
+    switch_laid, _se_switch, _worst_switch = lay_out_timeline(
+        switch_dense, [], 900.0, voices_mixed
+    )
+    switch_gap = switch_laid[60]["t"] - (
+        switch_laid[59]["t"] + estimate_line_sec(switch_laid[59], voices_mixed)
+    )
+    check(
+        "間: 予算が詰まった枠でも話題転換は 6 秒以上",
+        switch_gap >= SWITCH_PAUSE_MIN_GAP_SEC - 1e-6,
+        True,
+    )
 
     # 1 時間に役割を混ぜて並べたとき、平均は保ったままばらつく
-    voices_mixed = {"a": {"speedScale": 1.0}, "b": {"speedScale": 1.0}}
     texts = [
         "うん。",
         "そうだね、今日は少し冷えるから気をつけてね。",
@@ -1147,6 +1267,38 @@ def main() -> int:
     check(
         "行数不足は見送る",
         parse_short_scene({"lines": good_rows[:5]}, ["c", "d"]),
+        None,
+    )
+    # 1 人だけが喋る小話は捨てる（掛け合いになっていない。実測 2026-12-14 の 07:00 は
+    # 1 人が 92 行続き、独白のまま配信された）。
+    check(
+        "1 人の独白の小話は見送る",
+        parse_short_scene(
+            {
+                "lines": [
+                    {"t": index * 10.0, "speaker_id": "c", "text": f"{index} 行目です。"}
+                    for index in range(12)
+                ]
+            },
+            ["c", "d"],
+        ),
+        None,
+    )
+    check(
+        "同じ話者が続く小話も見送る",
+        parse_short_scene(
+            {
+                "lines": [
+                    {
+                        "t": index * 10.0,
+                        "speaker_id": "c" if index < 10 else "d",
+                        "text": f"{index} 行目です。",
+                    }
+                    for index in range(12)
+                ]
+            },
+            ["c", "d"],
+        ),
         None,
     )
 

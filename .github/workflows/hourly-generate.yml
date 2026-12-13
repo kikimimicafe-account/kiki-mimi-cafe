@@ -224,7 +224,8 @@ jobs:
           GEMINI_QUOTA_RATIO: ${{ vars.GEMINI_QUOTA_RATIO }}
           GEMINI_PACE_FACTOR: ${{ vars.GEMINI_PACE_FACTOR }}
           GEMINI_SHORT_FILL_MAX: ${{ vars.GEMINI_SHORT_FILL_MAX }}
-          # 1 枠で使ってよい Gemini 呼び出しの上限（未設定なら 10。0 で無制限）。
+          # 1 枠で使ってよい Gemini 呼び出しの上限（未設定なら 20。0 で無制限）。
+          # 上限のうち 4 回は追記の確保枠として残す（TOP_UP_RESERVE_CALLS）。
           # 上限に達したら「任意の処理」（小話・行数不足の作り直し）だけを飛ばす。
           GEMINI_SLOT_MAX_CALLS: ${{ vars.GEMINI_SLOT_MAX_CALLS }}
           # 生成の分割数とショート本数（Gemini の呼び出し回数 = 無料枠の RPD を左右する）。

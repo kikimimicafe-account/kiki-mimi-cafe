@@ -1689,10 +1689,24 @@ EXIT_ANNOUNCE_TERMS: tuple[str, ...] = (
     "出る準備",
     "帰る準備",
     "立ち上がろう",
+    # 2026-12-13: 「お会計」の仲間と、席を立つ直前の柔らかい予告も拾う
+    # （実測 20261212-214546 は 659 秒の「お会計にしようか」のあと 8 分続いた）。
+    "お勘定",
+    "会計にし",
+    "帰るわ",
+    "帰るよ",
+    "そろそろ帰ろ",
+    "そろそろ失礼",
+    "席を立",
+    "店を出よう",
+    "じゃあ行こう",
+    "もう行かなきゃ",
 )
 # 予告の行から何秒ぶんを「退店の話」とみなすか（generate.py の
 # `repair_exit_linger()` が予告を落とす範囲。返事の「そろそろだね」まで拾う）。
-EXIT_LINGER_WINDOW_SEC = 30.0
+# 2026-12-13: 30 → 60 秒。実測の 659 秒の「お会計」は、返事が 40 秒ほど後ろに
+# あり、30 秒では落とせなかった（1 行だけ落ちて予告が残り、偽の退店に見えた）。
+EXIT_LINGER_WINDOW_SEC = 60.0
 # 1 か所で落とす行数の上限（予告＋返事の 2 行まで。会話まで巻き込まない）。
 EXIT_LINGER_DROP_MAX = 2
 # 予告のあと退店までの行数と秒数の両方がこれを超えたら「引き延ばし」とみなす
@@ -2138,6 +2152,14 @@ GROUP_SWAP_SFX_WINDOW_SEC = 30.0  # 交代の行の何秒前まで音を探す�
 GROUP_SWAP_SFX_GRACE_SEC = 10.0  # 交代の行の直後に鳴る音も許す
 ENTRY_SFX: tuple[str, ...] = ("door_bell", "door_open")
 CHANGE_SFX: tuple[str, ...] = ("door_bell", "door_open", "chair_pull", "footsteps")
+# 合図の無い全員入れ替えへ足す入店の音（`ensure_group_swap_cues()`）。
+# 新しい組の最初の行の `GROUP_SWAP_CUE_LEAD_SEC` 秒前に置く。既存の音と
+# `GROUP_SWAP_CUE_MIN_GAP_SEC` 秒以内で重なるときは 1.5 秒ずつ前へずらす
+# （`GROUP_SWAP_CUE_TRIES` 回まで。`GROUP_SWAP_SFX_WINDOW_SEC` の内側に収まる）。
+GROUP_SWAP_CUE_LEAD_SEC = 1.5
+GROUP_SWAP_CUE_STEP_SEC = 1.5
+GROUP_SWAP_CUE_TRIES = 8
+GROUP_SWAP_CUE_MIN_GAP_SEC = 1.5
 # 組（同時に喋っている顔ぶれ）の区切り。`present` があればその増減で切り、
 # 無ければ「同時に喋っている上位 2 人（ペア）」が変わるところで切る。
 # 実測 2026-12-12 のデバッグ 2 本（021806 / 022101）は、台本をテキストで保存する
@@ -2306,6 +2328,67 @@ def group_swap_findings(
             break
     return found
 
+
+def ensure_group_swap_cues(
+    lines: list[dict],
+    se: list[dict] | None = None,
+    duration: float = 0.0,
+    limit: int = 8,
+) -> tuple[list[dict], int]:
+    """合図の音の無い「組の全員入れ替え」へ入店の音を足す（決定的な修復）。
+
+    `group_swap_findings()` が見つけた**全員入れ替え**（前の組と共通のメンバーが
+    居ない）へ、新しい組の最初の行の `GROUP_SWAP_CUE_LEAD_SEC` 秒前に
+    `door_bell`（`ENTRY_SFX[0]`）を置く。1 人が加わるだけの増減は対象外
+    （椅子の音で足りるので、ベルの使い回しを増やさない）。
+
+    2026-12-13 の 30 分デバッグ smoke-32 は、範囲の指示で**組を名指し**した
+    ことで本編とショートの受け渡しは正しくなった（`組=` のログと実際の話者が
+    一致）が、ショートの範囲が**入店の合図を置かなかった**ため `group_swap=2`
+    （t=456.9 / 1095.4・前後 22.9 / 44.1 秒に音なし）が残った。合図はプロンプトで
+    頼むだけでは落ちるので、組の変化が確定している箇所（＝実際に喋る顔ぶれが
+    入れ替わっている箇所）へ音だけを機械的に足す。
+
+    台詞の時刻は動かさない（`se` を返すだけ）。既に窓の中に音がある箇所は
+    `group_swap_findings()` が返さないため、2 回かけても増えない
+    （`--from-meta` の作り直し・追記のあとの整形で二重にならない）。
+    戻り値は (se, 足した数)。`duration` を渡すと枠の外（負の時刻・末尾 1 秒以内）
+    には置かない。
+    """
+    items = [dict(item) for item in (se or []) if isinstance(item, dict)]
+    swaps = [
+        item
+        for item in group_swap_findings(lines, items, limit=max(1, limit))
+        if item.get("swap")
+    ]
+    if not swaps:
+        return items, 0
+    span = max(0.0, to_sec(duration))
+    busy = [to_sec(item.get("t")) for item in items]
+    added = 0
+    for item in swaps:
+        at = to_sec(item.get("t"))
+        lead = GROUP_SWAP_CUE_LEAD_SEC
+        placed: float | None = None
+        for _try in range(GROUP_SWAP_CUE_TRIES):
+            candidate = round(at - lead, 2)
+            lead += GROUP_SWAP_CUE_STEP_SEC
+            if candidate < 0.0:
+                continue
+            if span and candidate > span - 1.0:
+                continue
+            if any(abs(candidate - other) < GROUP_SWAP_CUE_MIN_GAP_SEC for other in busy):
+                continue
+            placed = candidate
+            break
+        if placed is None:
+            continue
+        items.append({"t": placed, "sound": ENTRY_SFX[0]})
+        busy.append(placed)
+        added += 1
+    if added:
+        items.sort(key=lambda item: to_sec(item.get("t")))
+    return items, added
 
 
 # ---------------------------------------------------------------
@@ -2735,10 +2818,51 @@ def align_scene_note_cast(note: object, count: int) -> str:
     return text
 
 
+# sceneNote の舞台を差し替えるときの行き先（README: 舞台はカフェの店内に固定）。
+SCENE_NOTE_STAGE_REPLACEMENT = "カフェの席"
+# 場所の語に続く助詞（「自宅の」「駅前で」）。語だけ残すと日本語が壊れるので一緒に落とす。
+SCENE_NOTE_STAGE_PARTICLES: tuple[str, ...] = ("の", "で", "に", "を", "へ", "から", "まで")
+# 落としたあとがこれで始まるなら「で、」を足さない（「早朝のカフェの席。」）。
+SCENE_NOTE_STAGE_TAIL = "。．.、，,！!？?」』）)"
+
+
+def align_scene_note_premises(note: object) -> tuple[str, str]:
+    """sceneNote の舞台（自宅・駅前・歩道…）をカフェの席へ直す（直した語を返す）。
+
+    舞台が店の外だと枠が成立しない（`premises_findings()`）が、sceneNote は
+    モデルが書いた 1 行で、作り直しは枠まるごとになる。`align_scene_note_cast()`
+    と同じく**語だけ差し替える**（実測 2026-12-13 の smoke-36 は
+    「年の瀬を控えた朝、自宅の古い家電を買い替えるか迷う二人の会話」で
+    `[WARN] premises=1（sceneNote:自宅）`）。
+
+    「自宅の古い家電」→「カフェの席で、古い家電」、「駅前で待ち合わせ」→
+    「カフェの席で、待ち合わせ」、「早朝の自宅。」→「早朝のカフェの席。」。
+    話題としての言及（「帰り道の記憶」）は `premises_stage_hit()` が拾わない。
+    """
+    text = str(note or "")
+    replaced: list[str] = []
+    for _ in range(3):
+        term = premises_stage_hit(text)
+        if not term:
+            break
+        start = text.find(term)
+        tail = text[start + len(term) :]
+        for particle in SCENE_NOTE_STAGE_PARTICLES:
+            if tail.startswith(particle):
+                tail = tail[len(particle) :]
+                break
+        if not tail or tail[0] in SCENE_NOTE_STAGE_TAIL:
+            text = text[:start] + SCENE_NOTE_STAGE_REPLACEMENT + tail
+        else:
+            text = text[:start] + SCENE_NOTE_STAGE_REPLACEMENT + "で、" + tail
+        replaced.append(term)
+    return text, "・".join(replaced)
+
+
 # 行間（無言）の上限。generate.py の `GAP_SEC_MAX` と同じ 30 秒
 # （`lay_out_timeline()` が役割ごとに配る間の上限。実測 10:00 枠は 39 行が約 94 秒
-# 間隔で 1 時間の半分以上が無音だった。2026-12-13 にセリフ同士の間隔は 3〜8 秒
-# （最大 10 秒）になったが、ここは「放送が止まった」水準だけを拾う 30 秒のまま）。
+# 間隔で 1 時間の半分以上が無音だった。2026-12-13 にセリフ同士の間隔は 5〜9 秒
+# （平均 7.5 秒・最大 10 秒）になったが、ここは「放送が止まった」水準だけを拾う 30 秒のまま）。
 LINE_GAP_WARN_SEC = 30.0
 # これ以上の無言は環境音では持たない（ショートエピソードを入れる）。
 # 20〜120 秒は generate.py が隙間へ店内の気配（role: ambience）を置いて埋める。
@@ -3007,6 +3131,8 @@ def farewell_cluster_findings(
 
     2 人が「ごちそうさま → ありがとう → また来ます → お気をつけて → さようなら」と
     言う 5 行は自然なので、`notice` は 6 行/4 種類から、`warn` は 7 行/5 種類から。
+    `duration` を渡したときは、`scope="mid"`（枠の途中の偽の退店）は長さに関わらず
+    `warn` にする（退店していないのに 6 行の別れを並べた時点で作り直す価値がある）。
 
     `scope` は塊の位置。`duration` を渡すと、枠の最後の 1 窓を `"tail"`（本当の締め）、
     それより前を `"mid"`（枠の途中の偽の退店）として返す。`duration` を渡さない
@@ -3051,6 +3177,12 @@ def farewell_cluster_findings(
         scope = "tail"
         if span > 0 and start < span - max(0.0, to_sec(window_sec)):
             scope = "mid"
+        # 2026-12-13: 中盤の別れの塊は、長さに関わらず `warn`（作り直す価値がある）。
+        # 退店していないのに別れの挨拶を 6 行並べた時点で「偽の退店」で、締めの
+        # `notice`（長いだけ）とは意味が違う。`script_quality_blockers()` は
+        # ドア音の近く（本物の入れ替わり）を除いてから使う。
+        if scope == "mid":
+            level = "warn"
         found.append(
             {
                 "t": round(start, 1),
@@ -3311,6 +3443,15 @@ def topic_switch_findings(
 SWITCH_PAUSE_WINDOW_LINES = 3  # 切り替えの直前、何行さかのぼって見るか
 SWITCH_PAUSE_MIN_LINES = 2  # そのうち「間」の行が何行あれば足りるか（生成側の指示は 2〜3 行）
 SWITCH_SFX_BEAT_SEC = 12.0  # 「間」の代わりに鳴っていればよい効果音の範囲（秒）
+# 直前の行からこれだけ**無言**が空いていれば、その無言そのものが「間」。
+# README の運用は「切り替えの前は効果音を置くか `t` を 6〜10 秒あける」で、
+# 並べ直し（`generate.GAP_SEC_TOPIC_SWITCH` = 6〜8 秒）も同じ秒数を狙う。
+# ここだけ 12 秒を要求していたため、生成側が 8 秒あけても警告が消えなかった
+# （実測 2026-12-13: smoke-33 の t=453.3 は 14.0 秒・smoke-34 の t=248 は
+# 5.9 秒。前者は間があり、後者は 6 秒に 0.1 秒足りない＝警告が正しい）。
+# 生成側の目標（`GAP_SEC_TOPIC_SWITCH[0]`）はこの値以上にする
+# （`check_timeline.py` が 2 つの定数の大小を検査する）。
+SWITCH_PAUSE_MIN_GAP_SEC = 6.0
 # 行頭の判定（`SWITCH_LEAD_INS` / `SWITCH_LEAD_STRIP` / `starts_with_topic_term()`）は
 # 定数の並びの側（`TOPIC_SWITCH_PER_HOUR_MAX` のすぐ下）に置いてある。
 # 「文中の『そういえば』は切り替えではない」は `topic_switch_findings()` も守る。
@@ -3326,6 +3467,8 @@ def switch_pause_findings(
     （「そういえば」等の定型句で入る話題の切り替え）。`pauses` は直前
     `SWITCH_PAUSE_WINDOW_LINES` 行のうち「間」の行数、`sfx` は直前
     `SWITCH_SFX_BEAT_SEC` 秒に鳴った効果音（無ければ空文字）。
+    直前の行から `SWITCH_PAUSE_MIN_GAP_SEC` 以上あいている箇所は、その無言が
+    「間」なので警告しない（README の「`t` を 6〜10 秒あける」）。
     枠の冒頭（入店直後）は切り替えではないので見ない。
     """
     rows = sorted(
@@ -3376,6 +3519,9 @@ def switch_pause_findings(
         window = rows[max(0, index - SWITCH_PAUSE_WINDOW_LINES) : index]
         pauses = sum(1 for item in window if is_pause_text(item.get("text")))
         if pauses >= SWITCH_PAUSE_MIN_LINES:
+            continue
+        # 直前の行から長く黙っていれば、その無言が「間」（記号の行は要らない）
+        if at - to_sec(rows[index - 1].get("t")) >= SWITCH_PAUSE_MIN_GAP_SEC:
             continue
         sfx = sfx_before(at)
         if sfx:
@@ -3802,6 +3948,41 @@ PREMISES_TERMS: tuple[str, ...] = (
     "駐車場",
     "コンビニの前",
 )
+# 場所の語の直後にこれが続くときは「舞台」ではなく**話題**としての言及
+# （「帰り道の記憶を語り合う」「電車の遅れをどう伝えるか」）。台詞を見ない
+# 方針と同じ理由で、sceneNote でも話題としての言及は許容する
+# （実測 2026-12-13: smoke-33 の「電車」・smoke-34 の「帰り道」が 2 続きで
+# 誤検知になった。どちらも舞台は「カフェの席」）。
+PREMISES_TOPIC_SUFFIXES: tuple[str, ...] = (
+    "の記憶",
+    "の思い出",
+    "の回想",
+    "の話",
+    "の話題",
+    "の遅れ",
+    "のエピソード",
+    "のことを",
+    "について",
+)
+
+
+def premises_stage_hit(text: object) -> str:
+    """場所の語が**舞台**として出てくる最初の語を返す（話題としての言及は飛ばす）。
+
+    入れ子の語（「横断歩道」⊃「歩道」）は長い方を採る。
+    """
+    body = str(text or "")
+    best = ""
+    for word in PREMISES_TERMS:
+        start = body.find(word)
+        while start >= 0:
+            after = body[start + len(word) : start + len(word) + len("のエピソード")]
+            if not after.startswith(PREMISES_TOPIC_SUFFIXES):
+                if len(word) > len(best):
+                    best = word
+                break
+            start = body.find(word, start + 1)
+    return best
 
 
 def premises_findings(
@@ -3817,14 +3998,14 @@ def premises_findings(
     found: list[dict[str, object]] = []
     note = str(scene_note or "")
     # 入れ子の語（「横断歩道」⊃「歩道」）は長い方を採る
-    term = max((word for word in PREMISES_TERMS if word in note), key=len, default="")
+    term = premises_stage_hit(note)
     if term:
         found.append({"where": "sceneNote", "term": term})
     for item in se or []:
         if not isinstance(item, dict):
             continue
         label = str(item.get("label") or "")
-        hit = max((word for word in PREMISES_TERMS if word in label), key=len, default="")
+        hit = premises_stage_hit(label)
         if not hit:
             continue
         found.append({"where": "se", "term": hit})
