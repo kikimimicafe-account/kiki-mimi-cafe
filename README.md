@@ -1397,6 +1397,7 @@ npm run dev     # http://localhost:8788
   - ログに出すのは枠・理由・HTTP ステータスだけ。トークンと応答本文は出しません。
   - GitHub 側の cron（`:10` / `:25` / `:40` / `:55`）は**保険として残します**。二重に発火しても、窓が満ちている回は `alreadyGenerated` で数分で終わります。
   - 在庫の深さは D1 の `generation_stock_slots`（本番は 2026-12-13 時点で `3`＝90 分）。Cloudflare Cron が動き出せば 2 枠でも足りますが、移行期間は 3 枠のままで構いません。
+  - **手動で起こすときの注意**: GitHub は同じ `concurrency` グループで「待機中（pending）」を 1 本しか持てず、2 本目を積むと**古い待機が cancelled** になります（2026-12-13 に実際に踏みました）。復旧でまとめて起こすときは、`gh run list --workflow=hourly-generate.yml` で `in_progress` / `pending` が消えたのを確認してから 1 本ずつ足してください。
 
 ### Gemini 無料枠の配分（`GEMINI_MODEL_POOL`）
 
