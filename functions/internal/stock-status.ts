@@ -11,7 +11,7 @@
  *
  * 返す `action` は 3 種類:
  *   - dispatch    … 窓に欠けがある。次の枠を作るべき（nextSlotToBuild）
- *   - skip_full   … 窓が満ちている（在庫 2 枠＝60 分そろっている）
+ *   - skip_full   … 窓が満ちている（在庫 stockDepth 枠そろっている）
  *   - skip_paused … 自動生成の停止中（generation_paused / hold の期限内）
  *
  * 生成を始める（attempts を増やす）のは `/internal/next-slot-config` だけ。
