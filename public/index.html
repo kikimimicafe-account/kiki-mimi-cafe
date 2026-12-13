@@ -550,10 +550,12 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
             <!-- 音量パネルの開閉（既定は折りたたみ・開閉状態は端末内に保存） -->
             <button id="btn-volume-toggle" data-component-id="button-text" data-component-type="button" data-component-variant="text" type="button" aria-expanded="false" aria-controls="volume-panel" class="flex w-full items-center gap-gutter-xs px-gutter-xs py-gutter-xs rounded-sm font-label text-label-sm text-outline transition-colors duration-state-change ease-state-change hover:text-on-surface-variant focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
               <span class="material-symbols-outlined text-[16px]" aria-hidden="true">tune</span>
-              <span id="volume-toggle-label" data-design-text-token="label-sm">音量を調整</span>
-              <!-- 閉じている間の要約（会話音声 80% ・ 環境音・効果音 30%） -->
-              <span id="volume-summary" class="ml-auto font-mono text-mono-sm text-outline tabular-nums truncate" data-design-text-token="mono-sm"></span>
+              <span id="volume-toggle-label" class="shrink-0 whitespace-nowrap" data-design-text-token="label-sm">音量を調整</span>
+              <!-- 開閉の矢印はラベルのすぐ横に置く（開いている「音量を閉じる」と同じ見え方）。
+                   要約より前に置くことで、狭い画面でも要約に押し出されて消えない。 -->
               <span id="volume-toggle-icon" class="material-symbols-outlined text-[18px] shrink-0 transition-transform duration-state-change ease-state-change" aria-hidden="true">expand_more</span>
+              <!-- 閉じている間の要約（会話音声 80% ・ 環境音・効果音 30%）。右端へ寄せる -->
+              <span id="volume-summary" class="ml-auto font-mono text-mono-sm text-outline tabular-nums truncate" data-design-text-token="mono-sm"></span>
             </button>
 
             <!-- 折りたたみ対象: トグル / スライダー / 現在値 -->

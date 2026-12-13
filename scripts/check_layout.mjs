@@ -238,6 +238,28 @@ if (/\bid="val-ambience"[^>]*>30</.test(html)) {
   ng('音量表示の初期値', '#val-ambience の初期表示を 30 にする');
 }
 
+/*
+ * 音量の開閉ボタン（2026-12）。閉じているときも矢印（∨）をラベルのすぐ横に出す。
+ * 要約（`ml-auto`）より後ろに置くと、狭い画面で要約に押し出されて右端へ飛び、
+ * 開いている「音量を閉じる」だけ矢印がラベルの横、という不揃いになる。
+ * ラベルは折り返さない（折り返すと矢印が 2 行目の横へずれる）。
+ */
+const volumeToggle = (html.match(/<button id="btn-volume-toggle"[\s\S]*?<\/button>/) || [''])[0];
+const volumeIconAt = volumeToggle.indexOf('id="volume-toggle-icon"');
+const volumeSummaryAt = volumeToggle.indexOf('id="volume-summary"');
+if (volumeIconAt >= 0 && volumeSummaryAt > volumeIconAt) {
+  ok('音量の開閉矢印はラベルの横（要約より前）');
+} else {
+  ng('音量の開閉矢印の位置', '#volume-toggle-icon は #volume-summary より前に置く');
+}
+
+const volumeLabelTag = volumeToggle.match(/<span id="volume-toggle-label"[^>]*>/)?.[0] || '';
+if (/\bshrink-0\b/.test(volumeLabelTag) && /\bwhitespace-nowrap\b/.test(volumeLabelTag)) {
+  ok('音量のラベルは折り返さない（矢印がラベルの横に残る）');
+} else {
+  ng('音量のラベル', '#volume-toggle-label に shrink-0 whitespace-nowrap を付ける');
+}
+
 const roster = html.indexOf('id="table-roster-section"');
 const controls = html.indexOf('id="seated-controls"');
 const headerClose = html.indexOf('</header>');

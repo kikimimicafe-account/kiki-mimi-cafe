@@ -62,6 +62,7 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     apply_present_timeline,
     audit_speech,
     bump_voice_speeds,
+    cap_sfx_count,
     chunk_hint,
     chunk_windows,
     clean_dialogue_lines,
@@ -70,6 +71,7 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     effective_chars,
     episode_hint,
     ensure_exit_door_close,
+    evergreen_hint,
     episode_plan,
     estimate_line_sec,
     estimate_speech_sec,
@@ -93,6 +95,7 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     rhythm_hint,
     rotation_hint,
     sfx_hint,
+    sfx_count_cap,
     short_scene_se,
     spoken_gaps,
     speed_is_slow,
@@ -152,9 +155,9 @@ def main() -> int:
     check("セリフは動かさない", out_lines[0]["t"], 0.0)
 
     # 6. 行数密度（「平均して何秒に 1 行か」から逆算。プロンプトの 4〜8 秒間隔）
-    #    1 行 15〜30 文字＝発話 2〜5 秒＋無言 1〜4 秒 ≒ 5.8 秒/行。
-    check("密度（60 分）は 580〜660 行", density_target(3600.0), (580, 660))
-    check("密度（10 分）", density_target(600.0), (97, 110))
+    #    1 行 15〜30 文字＝発話 2〜5 秒＋無言 1〜4 秒 ≒ 5.5 秒/行。
+    check("密度（60 分）は 620〜680 行", density_target(3600.0), (620, 680))
+    check("密度（10 分）", density_target(600.0), (104, 114))
     check("密度の下限 < 上限", density_target(3600.0)[0] < density_target(3600.0)[1], True)
     check("秒/行の範囲", LINE_INTERVAL_MAX_SEC > LINE_INTERVAL_MIN_SEC, True)
     # 短い行（15 文字）でも無言を 3 秒以上残す。行数が足りない枠は平均まで広がる。
@@ -164,7 +167,7 @@ def main() -> int:
         3.0 <= LINE_INTERVAL_MAX_SEC - short_speech <= 10.0,
         True,
     )
-    check("行間の目標は 5.8 秒（平均 5.8 秒に 1 行）", LINE_GAP_TARGET_SEC, 5.8)
+    check("行間の目標は 5.5 秒（平均 5.5 秒に 1 行）", LINE_GAP_TARGET_SEC, 5.5)
 
     # 7. 発話量の数え方（句読点・記号・空白は数えない）
     check("effective_chars", effective_chars("……ここ、静かでいいですね。"), 10)
@@ -248,7 +251,7 @@ def main() -> int:
         True,
     )
     check("1 行の長さを指定", f"1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字" in hint, True)
-    check("行間の目標（平均 5.8 秒）", f"平均 {LINE_GAP_TARGET_SEC:.1f} 秒" in hint, True)
+    check("行間の目標（平均 5.5 秒）", f"平均 {LINE_GAP_TARGET_SEC:.1f} 秒" in hint, True)
     check(
         "最後の行は余韻を残して置かせる",
         f"最後の行は {3600 - max(10, round(3600 * (1.0 - LAST_LINE_MAX_RATIO))):.0f} 秒あたりに置く"
@@ -357,17 +360,17 @@ def main() -> int:
     half_plan = episode_plan(1800.0, "2026-12-11T12:00")
     check("30 分は 3 範囲", [segment[2] for segment in half_plan], ["major", "short", "major"])
     check("30 分の範囲は枠を隙間なく覆う", (half_plan[0][0], half_plan[-1][1]), (0.0, 1800.0))
-    check("30 分の行数（290〜330 行）", density_target(1800.0), (290, 330))
+    check("30 分の行数（310〜340 行）", density_target(1800.0), (310, 340))
     half_hint = timeline_hint(1800.0)
-    check("30 分の行数の下限を秒数で指定", "行数は必ず 290 行以上" in half_hint, True)
-    check("30 分は目標の行数を名指し", "**目標 310 行**" in half_hint, True)
-    check("30 分は 5.8 秒に 1 行が目標", "5.8 秒に 1 行" in half_hint, True)
+    check("30 分の行数の下限を秒数で指定", "行数は必ず 310 行以上" in half_hint, True)
+    check("30 分は目標の行数を名指し", "**目標 325 行**" in half_hint, True)
+    check("30 分は 5.5 秒に 1 行が目標", "5.5 秒に 1 行" in half_hint, True)
     # 範囲ごとの指示は「モデルが下限より 2 割ほど少なく返す」ぶんを上乗せする
     # （実測 2026-12-13: 780 秒で 126 行を頼んで 108〜109 行・間隔の中央値 8.35 秒）。
-    check("範囲の行数は 1.0 倍なら従来どおり", density_quota(780.0), (126, 143))
-    check("範囲の上限は 1.2 倍で上乗せ", density_quota(780.0, 1.2), (152, 171))
-    check("範囲の指示は上乗せした行数を書く", "152 行以上・171 行まで" in timeline_hint(1800, 0, 780, 1.2), True)
-    check("枠全体の指示は上乗せしない", "290 行以上・330 行まで" in half_hint, True)
+    check("範囲の行数は 1.0 倍なら従来どおり", density_quota(780.0), (135, 147))
+    check("範囲の上限は 1.2 倍で上乗せ", density_quota(780.0, 1.2), (162, 176))
+    check("範囲の指示は上乗せした行数を書く", "162 行以上・176 行まで" in timeline_hint(1800, 0, 780, 1.2), True)
+    check("枠全体の指示は上乗せしない", "310 行以上・340 行まで" in half_hint, True)
     check("ショート 0 本も作れる", {segment[2] for segment in episode_plan(3600.0, "x", 0)}, {"major"})
     check(
         "範囲ごとの行数の下限の合計が枠と釣り合う",
@@ -380,7 +383,10 @@ def main() -> int:
     check("ショートの指示（独立した小話）", "ショートエピソード" in short_hint, True)
     check("ショートの指示（範囲を絶対秒で）", "1500〜1800 秒" in short_hint, True)
     check("ショートの指示（締めさせない）", "締めの挨拶で終わらせない" in short_hint, True)
-    check("ショートの指示（席を立たせない）", "席を立たない" in short_hint, True)
+    check("ショートの指示（別の席の組）", "別の席の別の組" in short_hint, True)
+    check("ショートの指示（present をその組だけに）", "`lines[].present`" in short_hint, True)
+    check("ショートの指示（入退店の合図）", "入店の合図" in short_hint, True)
+    check("ショートの指示（ドアの開閉を使わない）", "door_open" in short_hint and "door_close" in short_hint, True)
     major_hint = episode_hint(
         "major", 2, 4, 750.0, 1500.0, "「じゃあ、それで」", segments_total=6, position=2
     )
@@ -397,6 +403,14 @@ def main() -> int:
         True,
     )
     check("本編の指示（直前の範囲の最後を渡す）", "「じゃあ、それで」" in major_hint, True)
+    # 「30 分で話題が次々変わる」対策（v10）。範囲の指示で本題を 1 つに絞らせる
+    check("本編の指示（本題は1つ）", "**本題を 1 つ**" in major_hint, True)
+    check("本編の指示（切り替えは範囲内1回）", "範囲内で 1 回まで" in major_hint, True)
+    check("本編の指示（古い小話の本数を残さない）", "新しい小話" in major_hint, False)
+    # 「15 分ごとに新しい小話 2〜3 本」は話題の総ざらいを促していた（v10 で撤回）
+    evergreen = evergreen_hint("daytime", "2026-12-12T14:00")
+    check("時期を問わない種（本題と脱線）", "本題（と脱線）" in evergreen, True)
+    check("時期を問わない種（古い本数を残さない）", "15 分ごとの新しい小話" in evergreen, False)
     last_hint = episode_hint(
         "major", 4, 4, 2850.0, 3600.0, segments_total=6, position=6, is_last=True
     )
@@ -454,7 +468,7 @@ def main() -> int:
     check("発話長の推定（「……」は無音 1.9 秒）", estimate_line_sec({"text": "……"}, voices), 1.9)
     check("発話長の推定（「……。」は無音 2.2 秒）", estimate_line_sec({"text": "……。"}, voices), 2.2)
 
-    # 13b. 5.8 秒ペース: 580 行（下限）・短い行（15 文字）を 1 時間へ並べたときの平均の間
+    # 13b. 5.5 秒ペース: 620 行（下限）・短い行（15 文字）を 1 時間へ並べたときの平均の間
     #      （間は行数だけで決まる。lay_out_timeline は枠の予算を役割の重みで配り切る）
     dense_count = density_target(3600.0)[0]
     dense = [
@@ -468,11 +482,11 @@ def main() -> int:
         for index in range(len(dense_laid) - 1)
     ]
     check(
-        "580 行の平均の間（3〜6 秒）",
+        "620 行の平均の間（3〜6 秒）",
         3.0 <= sum(dense_gaps) / len(dense_gaps) <= 6.0,
         True,
     )
-    check("580 行なら最後まで喋る", dense_laid[-1]["t"] > 3500.0, True)
+    check("620 行なら最後まで喋る", dense_laid[-1]["t"] > 3500.0, True)
 
     # 13c. 間は役割で配る（ゆっくりめの平均は保ち、全部同じ秒数にしない）
     #      実測 2026-12 の 4 枠は中央値 3.1〜4.1 秒・標準偏差 0.05〜0.21 秒で、
@@ -830,12 +844,33 @@ def main() -> int:
         (door_added2, [item["sound"] for item in kept_se2]),
         (0, ["door_open", "door_close"]),
     )
-    # 締めに別れの挨拶が無い枠（退店していない）は触らない
+    # 締めに別れの挨拶が無くても、終盤に台詞があれば閉まる音は足す
+    # （2026-12-13 の 5 枠は挨拶もドアも無いまま、環境音だけで終わっていた）
+    no_close_se, no_close_added = ensure_exit_door_close(
+        [{"t": 1700.0, "text": "今日は楽しかったね。"}],
+        [{"t": 1765.0, "sound": "door_bell"}],
+        1800.0,
+    )
     check(
-        "退店していない枠は足さない",
+        "別れの挨拶が無くても閉まる音を足す",
+        (no_close_added, sorted(item["sound"] for item in no_close_se)),
+        (1, ["door_bell", "door_close"]),
+    )
+    # ドアの音も無い枠は、閉まる音だけを足す
+    bare_se, bare_added = ensure_exit_door_close(
+        [{"t": 1727.0, "text": "じゃあ、またね。"}], [], 1800.0
+    )
+    check(
+        "ドアも挨拶も無い枠に閉まる音を足す",
+        (bare_added, [item["sound"] for item in bare_se]),
+        (1, ["door_close"]),
+    )
+    # 終盤に台詞が無い枠（早めに会話が終わって余韻を残す）は触らない
+    check(
+        "終盤に台詞が無い枠は足さない",
         ensure_exit_door_close(
-            [{"t": 1700.0, "text": "今日は楽しかったね。"}],
-            [{"t": 1765.0, "sound": "door_bell"}],
+            [{"t": 1200.0, "text": "今日は楽しかったね。"}],
+            [{"t": 1210.0, "sound": "door_bell"}],
             1800.0,
         )[1],
         0,
@@ -952,6 +987,69 @@ def main() -> int:
     check(
         "退店ドアのあとに気配を置かない",
         [item["t"] for item in with_door if is_ambience_se(item) and item["t"] >= 86.0],
+        [],
+    )
+
+    # 22b. 効果音の総数上限（2026-12-13T09:30 は 56 個で、ほぼ BGM のように鳴っていた）
+    check("sfx 上限は 30 分 20 個", sfx_count_cap(1800.0), 20)
+    check("sfx 上限は 60 分 36 個", sfx_count_cap(3600.0), 36)
+    check("sfx 上限は 20 分 14 個", sfx_count_cap(1200.0), 14)
+    check("sfx 上限は短い枠でも最低 8 個", sfx_count_cap(300.0), 8)
+    cap_lines = [
+        {"t": float(index * 100), "text": "あ。", "speaker_id": "a"} for index in range(20)
+    ]
+    near_se = [
+        {"t": float(index * 100) + 2.0, "sound": "cup_put", "label": "カップを置く音"}
+        for index in range(20)
+    ]
+    far_ambience = [
+        {
+            "t": float(index * 100) + 50.0,
+            "sound": "page_turn",
+            "label": "ページをめくる音",
+            "role": "ambience",
+        }
+        for index in range(10)
+    ]
+    capped, capped_dropped = cap_sfx_count(cap_lines, near_se + far_ambience, 1800.0)
+    check("sfx 上限を超えたら落とす", capped_dropped, 10)
+    check("sfx 上限に収まる", len(capped), 20)
+    check("sfx は気配から先に落とす", [item["sound"] for item in capped], ["cup_put"] * 20)
+
+    far_plain = [
+        {"t": float(index * 100) + 50.0, "sound": "typing", "label": "キーボードを叩く音"}
+        for index in range(10)
+    ]
+    capped_far, dropped_far = cap_sfx_count(cap_lines, near_se + far_plain, 1800.0)
+    check(
+        "sfx は台詞から離れた音を先に落とす",
+        (dropped_far, sorted({item["sound"] for item in capped_far})),
+        (10, ["cup_put"]),
+    )
+
+    door_guard = [{"t": 1750.0, "sound": "door_close", "label": "ドアの閉まる音"}] + near_se
+    capped_door, dropped_door = cap_sfx_count(cap_lines, door_guard, 1800.0)
+    check(
+        "sfx はドアを落とさない",
+        (dropped_door, any(item["sound"] == "door_close" for item in capped_door)),
+        (1, True),
+    )
+
+    # 22c. 別れの挨拶もドアも無い枠は、閉まる音を足してから気配を足しても枠末に残らない
+    no_exit = [
+        {"t": 0.0, "text": "いらっしゃいませ。", "speaker_id": "a"},
+        {"t": 6.0, "text": "こんにちは。", "speaker_id": "b"},
+        {"t": 1727.0, "text": "じゃあ、またね。", "speaker_id": "b"},
+    ]
+    closed, closed_added = ensure_exit_door_close(no_exit, [], 1800.0)
+    tail_filled, _tail_added, _tail_short = fill_ambience_gaps(no_exit, closed, 1800.0)
+    check(
+        "足したドアのあとに枠末の気配を置かない",
+        [
+            item["t"]
+            for item in tail_filled
+            if is_ambience_se(item) and item["t"] > closed[-1]["t"]
+        ],
         [],
     )
 

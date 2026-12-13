@@ -581,14 +581,25 @@ OUTDOOR_SCENE_TERMS: tuple[str, ...] = (
     "コンビニの前",
 )
 
-# 実際には流していない BGM・店内音楽を話題にしない（鳴っている音と食い違う）
+# 実際には流していない BGM・店内音楽を話題にしない（鳴っている音と食い違う）。
+# 2026-12-13 の 5 枠は「ＢＧＭ、少し曲調が変わりましたね」「かかっている曲」
+# 「サントラ」が残った（全角の「ＢＧＭ」は素の `in` では拾えない）。
+# 趣味の「音楽」「ピアノ」「ジャズ」は禁止ではないので、店内の音を指す語だけにする。
 BGM_TERMS: tuple[str, ...] = (
+    "BGM",
+    "ＢＧＭ",
     "店内のBGM",
     "店のBGM",
     "店内音楽",
+    "店内の曲",
     "有線",
     "音楽が流れ",
     "曲が流れ",
+    "流れている曲",
+    "かかっている曲",
+    "曲調",
+    "サントラ",
+    "選曲",
 )
 
 # 効果音の直前に「その音が話題になる」語。生成後の位置合わせに使う。
@@ -2654,6 +2665,76 @@ def starts_with_topic_term(text: object) -> bool:
     return bool(switch_term_in_head(text))
 
 
+# 店内BGM・選曲は禁止事項（プロンプトの【禁止事項】）。コード側の検査が
+# validate_meta.py にしか無く、生成のたびに走る `warn_scenario_quality()` では
+# 見ていなかった（2026-12-13T09:30 は 5 行）。用語は `BGM_TERMS`（L584）を共有する。
+def bgm_topic_findings(
+    lines: list[dict], limit: int = 3
+) -> list[dict[str, object]]:
+    """店内BGM・選曲を話題にしている行を返す（`[{"t", "term"}]`）。
+
+    `BGM_TERMS` は全角・半角の揺れを `NFKC` で吸収する（「ＢＧＭ」→「BGM」）。
+    本文はログに出さない方針のため、時刻と一致した語だけを返す。
+    """
+    found: list[dict[str, object]] = []
+    for line in lines or []:
+        if not isinstance(line, dict):
+            continue
+        text = unicodedata.normalize("NFKC", str(line.get("text") or ""))
+        term = next((word for word in BGM_TERMS if word in text), "")
+        if not term:
+            continue
+        found.append({"t": round(to_sec(line.get("t")), 1), "term": term})
+        if len(found) >= limit:
+            break
+    return found
+
+
+# sceneNote の人数表現。生成は範囲ごとに分かれるため、`merge_chunks()` が
+# sceneNote を最初の範囲からだけ採ると「二人」のまま cast が 3 人になる
+# （実測 2026-12-13T09:30）。実際に喋った人数に合わせて語だけ差し替える。
+SCENE_COUNT_KANJI: dict[int, str] = {1: "一", 2: "二", 3: "三", 4: "四"}
+SCENE_COUNT_EXTRA: dict[int, tuple[str, ...]] = {
+    1: ("ひとり",),
+    2: ("ふたり",),
+}
+
+
+def scene_note_cast_count(note: object) -> int | None:
+    """sceneNote に書かれた人数（「二人」「2 人」など）を返す。曖昧なら None。"""
+    text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(note or "")))
+    if not text:
+        return None
+    counts = [
+        count
+        for count in SCENE_COUNT_KANJI
+        if f"{SCENE_COUNT_KANJI[count]}人" in text
+        or f"{count}人" in text
+        or any(word in text for word in SCENE_COUNT_EXTRA.get(count, ()))
+    ]
+    return counts[0] if len(counts) == 1 else None
+
+
+def align_scene_note_cast(note: object, count: int) -> str:
+    """sceneNote の人数表現を、実際に喋った人数へ合わせる（語だけ差し替える）。
+
+    人数の語が無い・読み取れない（「ふたり」など）・4 人を超えるときは触らない。
+    「二人で」→「三人で」、「2 人で」→「3 人で」のように、漢数字／算用数字の
+    書き方は元の表現に合わせる。
+    """
+    text = str(note or "")
+    current = scene_note_cast_count(text)
+    if current is None or current == count or count not in SCENE_COUNT_KANJI:
+        return text
+    kanji = SCENE_COUNT_KANJI[count]
+    source_kanji = SCENE_COUNT_KANJI[current]
+    if re.search(rf"{source_kanji}\s*人", text):
+        return re.sub(rf"{source_kanji}\s*人", f"{kanji}人", text, count=1)
+    if re.search(rf"{current}\s*人", text):
+        return re.sub(rf"{current}\s*人", f"{count}人", text, count=1)
+    return text
+
+
 # 行間（無言）の上限。generate.py の `GAP_SEC_MAX` と同じ 30 秒
 # （`lay_out_timeline()` が役割ごとに配る間の上限。実測 10:00 枠は 39 行が約 94 秒
 # 間隔で 1 時間の半分以上が無音だった。2026-12-13 にセリフ同士の間隔は 3〜8 秒
@@ -3005,43 +3086,59 @@ def exit_door_findings(
     duration: float,
     limit: int = 2,
 ) -> list[dict[str, object]]:
-    """締めの別れの挨拶のあとに `door_close` が無い箇所を返す。
+    """締めの退店が `door_close` で終わっているかを返す（足りなければ「締めが無い」）。
 
     戻り値は `[{"t", "sound", "farewell_t"}]`。`t` / `sound` は最後のドア系の音
-    （`EXIT_DOOR_FAMILY`）、`farewell_t` は締めの最初の別れの挨拶の時刻。
-    ドアの音が 1 つも無い枠は返さない（音を置いていないだけなので別の検査の担当）。
+    （`EXIT_DOOR_FAMILY`、ドアが 1 つも無ければ `sound` は空文字）、`farewell_t` は
+    締めの手がかりにした時刻（別れの挨拶が無ければ最後の台詞）。
+
+    2026-12-13 の 5 枠（07:00 / 07:30 / 08:00 / 09:30）は、別れの挨拶もドアの音も
+    無いまま終わり、`ensure_exit_door_close()` が動かず、`fill_ambience_gaps()` が
+    18 秒間隔の気配（29:11 / 29:29 / 29:47）で枠末を埋めていた。ここでは
+    **終盤（`EXIT_DOOR_TAIL_SEC`）に台詞があれば、挨拶やドアが無くても「締めが無い」**
+    として返す。終盤に台詞が無い枠（早めに会話が終わって余韻を残す）は対象外。
     """
+    rows = [line for line in (lines or []) if isinstance(line, dict)]
+    spoken = [
+        to_sec(line.get("t"))
+        for line in rows
+        if not is_pause_text(line.get("text"))
+    ]
+    if not spoken:
+        return []
     span = max(1.0, to_sec(duration) or 3600.0)
     start = span - max(0.0, EXIT_DOOR_TAIL_SEC)
+    last_t = max(spoken)
+    if last_t < start:
+        return []
     farewell_times = sorted(
         to_sec(line.get("t"))
-        for line in (lines or [])
-        if isinstance(line, dict)
-        and to_sec(line.get("t")) >= start
-        and farewell_tail_term(line.get("text"))
+        for line in rows
+        if to_sec(line.get("t")) >= start and farewell_tail_term(line.get("text"))
     )
-    if not farewell_times:
-        return []
-    first_farewell = farewell_times[0]
+    anchor = farewell_times[0] if farewell_times else last_t
     doors = sorted(
         (to_sec(item.get("t")), str(item.get("sound") or ""))
         for item in (se or [])
         if isinstance(item, dict) and str(item.get("sound") or "") in EXIT_DOOR_FAMILY
     )
-    if not doors:
-        return []
-    # 別れの挨拶の直前（`EXIT_FAREWELL_WINDOW_SEC`）以降に閉まる音があるなら成立している
+    # 終盤のドアだけを見る（枠の途中の入退店は締めの手がかりにならない）
+    tail_doors = [(at, sound) for at, sound in doors if at >= start]
+    # 締めの手がかり（別れの挨拶、無ければ最後の台詞）の直前以降に閉まる音があるなら成立
     if any(
-        sound == EXIT_DOOR_CLOSE_SFX and at >= first_farewell - EXIT_FAREWELL_WINDOW_SEC
-        for at, sound in doors
+        sound == EXIT_DOOR_CLOSE_SFX and at >= anchor - EXIT_FAREWELL_WINDOW_SEC
+        for at, sound in tail_doors
     ):
         return []
-    at, sound = doors[-1]
+    if tail_doors:
+        at, sound = tail_doors[-1]
+    else:
+        at, sound = last_t, ""
     return [
         {
             "t": round(at, 1),
             "sound": sound,
-            "farewell_t": round(first_farewell, 1),
+            "farewell_t": round(anchor, 1),
         }
     ][:limit]
 

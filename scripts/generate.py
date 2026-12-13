@@ -120,8 +120,10 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     SHORT_EPISODE_GAP_SEC,
     TIME_OF_DAY_TOPICS,
     apply_readings,
+    align_scene_note_cast,
     autofix_lines,
     autofix_summary,
+    bgm_topic_findings,
     brand_name_findings,
     cycle_findings,
     exit_door_findings,
@@ -152,6 +154,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     proofread_slot,
     repeated_line_findings,
     repeated_scene_phrases,
+    scene_note_cast_count,
     season_term_count,
     sfx_fit_finding,
     sfx_fit_label,
@@ -233,15 +236,16 @@ COVERAGE_MIN_RATIO = 0.08
 # 12〜20 秒へ詰めた。1 行の長さと役割ごとの間の比率は変えず、秒数だけ 0.75 倍。
 # 2026-12-12: 「まだ行数が少ない」との要望を受け、もう一段詰めた。
 # 2026-12-13: さらに「行数が足りない」との要望を受け、**行の頭から次の頭まで
-# 4〜8 秒（平均 5.8 秒）・1 行 15〜30 文字**で、30 分枠 290〜330 行
-# （20 分 194〜220 行・60 分 580〜660 行）へ詰めた。1 行を短くして往復を増やす
+# 4〜8 秒（平均 5.5 秒）・1 行 15〜30 文字**で、30 分枠 310〜340 行
+# （20 分 207〜226 行・60 分 620〜680 行）へ詰めた。1 行を短くして往復を増やす
 # 方向で行数を稼ぐ（長い独白で尺を埋めない）。間の長さは行数だけで決まる
 # （lay_out_timeline が枠いっぱいに配分する）ため、調整は行数側で行う。
 LINE_CHARS_MIN = 15
 LINE_CHARS_MAX = 30
 LINE_CHARS_TYPICAL = (LINE_CHARS_MIN + LINE_CHARS_MAX) // 2  # 22 文字（間の見積もりの基準）
-# 目標にする「1 行あたりの秒数」（発話＋無言の平均）。1800 秒 ÷ 5.8 ≒ 310 行。
-LINE_GAP_TARGET_SEC = 5.8
+# 目標にする「1 行あたりの秒数」（発話＋無言の平均）。1800 秒 ÷ 5.5 ≒ 327 行
+# （310〜340 行の中央 325 行＝5.54 秒/行）。
+LINE_GAP_TARGET_SEC = 5.5
 # 生成された t は「だいたいこの辺」で、実際には短い間隔も混ざる。
 # 枠に収まらない（行が多すぎる）ときだけ、並べ直しでここまで詰める。
 LINE_GAP_MIN_SEC = 1.8
@@ -255,8 +259,8 @@ LINE_GAP_MIN_SEC = 1.8
 # そのままに秒数だけを約 5 倍へ広げた（相槌は短く・考え込みは長く）。
 # 2026-12-12 に 4〜10 秒（平均 6 秒）へ詰めたので、さらに約 0.25 倍にした
 # （1 行 15〜30 文字＝発話 2〜5 秒 ＋ 無言 平均 3 秒）。2026-12-13 に
-# 30 分 290〜330 行（平均 5.8 秒/行）へ詰めたので、考え込み・電話・話題転換を
-# 中心にさらに約 0.85 倍した（無言の平均 2.3 秒・行間 5.8 秒）。
+# 30 分 310〜340 行（平均 5.3〜5.8 秒/行）へ詰めたので、考え込み・電話・話題転換を
+# 中心にさらに約 0.85 倍した（無言の平均 2.0 秒・行間 5.5 秒）。
 # 役割ごとの差は残し、全体として「2〜10 秒の範囲でテンポよくばらつく」に収める。
 GAP_SEC_BACKCHANNEL = (0.8, 1.6)  # 「うん」「たしかに」などの短い返し
 GAP_SEC_NORMAL = (1.8, 3.8)  # 普通の受け答え
@@ -316,11 +320,11 @@ TOPIC_SWITCH_PREFIXES = (
     "それはそうと",
 )
 # 行の間隔（1 行の頭から次の行の頭まで）。2026-12-13 のプロンプト改訂に
-# 合わせ、**3〜8 秒（平均 5.8 秒）**を指示する。1 行 15〜30 文字（発話 2〜5 秒）＋
-# 無言 1〜4 秒で、30 分枠 290〜330 行（1 行あたり平均 5.8 秒）。
+# 合わせ、**3〜8 秒（平均 5.5 秒）**を指示する。1 行 15〜30 文字（発話 2〜5 秒）＋
+# 無言 1〜4 秒で、30 分枠 310〜340 行（1 行あたり平均 5.3〜5.8 秒）。
 # 下限を割った枠は lay_out_timeline() が間を広げ、上限を超えた枠は詰める。
-LINE_INTERVAL_MAX_SEC = 6.21  # これより疎だと行数が足りない（30 分枠で 290 行が下限）
-LINE_INTERVAL_MIN_SEC = 5.45  # これより密だと速舌に聞こえる（30 分枠で 330 行が上限）
+LINE_INTERVAL_MAX_SEC = 5.81  # これより疎だと行数が足りない（30 分枠で 310 行が下限）
+LINE_INTERVAL_MIN_SEC = 5.29  # これより密だと速舌に聞こえる（30 分枠で 340 行が上限）
 # プロンプト（v5 以降）と API の `metaContract.notes` が指示する「生成の狙い」。
 # 上の 2 つは「1 行あたりの平均」の許容幅（density_target の下限・上限）で、
 # こちらは 1 行ずつの間隔のばらつき幅（3〜10 秒）を持つ。**無言ではなく
@@ -356,7 +360,7 @@ THIN_SCRIPT_RATIO = 0.5
 # 上限）のこの割合を超えたらログで知らせる。2026-12-09T19:00 の枠は旧 base_prompt の
 # まま 616 行（5〜7 秒間隔）で生成され、当時の目標 180〜300 行の 2 倍以上の出力
 # トークンを使っていた（配信も「隣の席の会話」より速舌になる）。いまの目安
-# 580〜660 行なら範囲内。生成は止めない。
+# 620〜680 行なら範囲内。生成は止めない。
 DENSE_SCRIPT_RATIO = 1.25
 # 作り直し（`script_quality_blockers()`）に回す「薄い・独白・繰り返し」の線引き。
 # `is_meta_dense()` は**生成の成否**を見るが、こちらは 1 回だけ作り直す判断に使う。
@@ -1679,14 +1683,14 @@ SYSTEM_HINTS = "出力は JSON オブジェクト1つだけ。前後に説明文
 def density_target(duration: float) -> tuple[int, int]:
     """枠の長さから、確保したい行数（下限・上限）を出す。
 
-    「何秒に 1 行か」から逆算する（30 分枠で 290〜330 行・60 分枠で 580〜660 行）。
+    「何秒に 1 行か」から逆算する（30 分枠で 310〜340 行・60 分枠で 620〜680 行）。
     以前は 1.3 行/分（60 分で 78 行）だったが、実測では 133 行でも
     「11 行喋って 4〜5 分黙る」山になり、体感は無言の連続だった。
     行数がそのまま会話の密度になるので、行ではなく秒で指定する
     （2026-12 のプロンプト改訂で 15〜25 秒 → 2026-12-10 に 12〜20 秒
     ＝180〜300 行 → 2026-12-12 に 4〜10 秒＝250〜300 行 → 2026-12-13 に
-    **4〜8 秒（平均 5.8 秒）＝290〜330 行**。30 分枠の下限 290 行が 6.21 秒/行、
-    上限 330 行が 5.45 秒/行。下限は切り上げ・上限は切り捨てなので、
+    **4〜8 秒（平均 5.5 秒）＝310〜340 行**。30 分枠の下限 310 行が 5.81 秒/行、
+    上限 340 行が 5.29 秒/行。下限は切り上げ・上限は切り捨てなので、
     どちらも「その行数以上／以下」の意味を保つ）。
     """
     duration = max(60.0, float(duration))
@@ -1900,11 +1904,16 @@ def episode_hint(
         head += [
             f"- 約 {span / 60:.0f} 分の**ショートエピソード**。前後とは切り離した小さな話題を"
             "1 つだけ書く（本編の続きにしない）。",
+            "- 話すのは**別の席の別の組**。前の範囲の最後に出ていた人物は避け、cast から 2 人を選ぶ。"
+            "最初の行の `lines[].present` にその 2 人だけを入れる（本編の組を在席にしない）。",
+            "- 入店の合図を範囲の最初の 10 秒（`door_bell` / `chair_pull` / `footsteps`）、"
+            "退席の合図を最後の 10 秒（`chair_pull` / `footsteps`）に置く。`door_open` / "
+            "`door_close` は使わない（枠の途中で店を出入りさせない）。",
             "- 始まりは店内の空気や今の話題の余韻から自然に入り、終わりは短く余韻を残して本編へ戻す。",
             "- 締めの挨拶で終わらせない（「それでは」「おやすみ」「またね」「お疲れ様」「また今度」を"
             "最後の行にしない）。最後の行も会話の途中でよい。",
             "- この範囲の終わりに数秒でも無言を作らない（最後の行は範囲の終わり 10 秒前まで）。",
-            "- 席を立たない・退店しない（door_open / door_close を置かない）。店の外へ出ない。",
+            "- 店の外へ出ない。会計・帰り道・ドアの開閉は書かない。",
         ]
     else:
         # 実測 2026-12-13: 「この範囲の終わりで会話を締めない」だけでは、最後の
@@ -1922,12 +1931,14 @@ def episode_hint(
         )
         head += [
             "- 同じ店・同じ席・同じ会話の続きとして書く（毎回あいさつから始め直さない）。",
-            "- 話題は前の範囲から自然につなぎ、新しい小話を 2〜3 本入れる。",
+            "- この範囲の話題は **本題を 1 つ**に絞って深く話す（前の範囲の続きなら同じ本題のまま）。"
+            "脱線は 2〜4 行で必ず本題へ戻し、別の話題に切り替えるのは範囲内で 1 回まで。",
             close_line,
             "- 範囲の頭から終わりまで会話を途切れさせない（最後の行まで普通の会話を続ける）。",
             "- 退店（door_open / door_close）は枠の最後の 1 回だけ。途中で全員を店の外へ出さない。"
             "出て行った組を次の範囲で席に戻さない（戻すと「退店したのに話している」になる）。",
-            "- ショートエピソードを挟んだ前後でも、席も話題も続いたまま戻る（挟まった小話は忘れてよい）。",
+            "- ショートエピソードを挟んだ前後でも、席も話題も続いたまま戻る（挟まった小話は忘れてよい）。"
+            "戻った最初の行の `present` は本編の組へ戻す（小話の組を在席にしない）。",
         ]
     head += [
         "- sceneNote と cast / attributes は枠で統一する。人数は固定しないが、cast 候補は増やさない。",
@@ -2502,7 +2513,7 @@ def evergreen_hint(time_of_day: str = "", slot: str = "") -> str:
     rotated = topics[offset:] + topics[:offset]
     lines = [
         "【時期を問わない話題の種（半分以上はここから選ぶ）】",
-        "- 季節の話ばかりにしない。15 分ごとの新しい小話 2〜3 本のうち、"
+        "- 季節の話ばかりにしない。この範囲の本題（と脱線）のうち、"
         "半分以上はこの中から選ぶ（全部使わなくてよい）。",
         "- 同じ話題を別の枠で使うときは、切り口を変える"
         "（買ったきっかけ／失敗談／ちょっとしたこだわり／相手とのズレ）。",
@@ -2908,6 +2919,29 @@ def rotation_hint(recent: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def spoken_cast_count(lines: list[dict]) -> int:
+    """同時に居る人数の最大を返す（`present` が無ければ話者の種類数）。
+
+    sceneNote の人数と比べるときに使う。ショートエピソードは別の席の組なので、
+    枠全体の話者を数えると本編の 2 人＋小話の 2 人で 4 人になり、sceneNote と
+    食い違ってしまう（本編の人数は `present` の最大で分かる）。
+    """
+    sizes = [
+        len(line.get("present") or [])
+        for line in (lines or [])
+        if isinstance(line, dict) and isinstance(line.get("present"), list)
+    ]
+    if sizes:
+        return max(sizes)
+    return len(
+        {
+            str(line.get("speaker_id"))
+            for line in (lines or [])
+            if isinstance(line, dict) and line.get("speaker_id")
+        }
+    )
+
+
 def warn_scenario_quality(meta: dict, config: dict) -> None:
     """生成後の偏り（sceneNote のテンプレ化・季節語の寄り）を件数だけで知らせる。
 
@@ -3117,6 +3151,25 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             f"[WARN] topic_switch={first['term']} lines={int(first['lines'])}"
             f" per_hour={float(first['per_hour']):.1f}"
             "（話題の入り方を変える）"
+        )
+
+    # 実際には流していない店内BGM・選曲を話題にしていないか（禁止事項）
+    bgm = bgm_topic_findings(lines)
+    if bgm:
+        where = ", ".join(f"t={to_float(item.get('t'), 0.0):.0f}" for item in bgm)
+        print(
+            f"[WARN] bgm_topic={len(bgm)}（{where} で店内BGM・曲の話）。"
+            "実際に鳴る音（ドアベル・カップ・足音）の話にする"
+        )
+
+    # sceneNote の人数が、実際に喋った人数と食い違っていないか
+    # （範囲ごとに生成して `merge_chunks()` が最初の sceneNote を採ると起こる）
+    speakers = spoken_cast_count(lines)
+    note_count = scene_note_cast_count(meta.get("sceneNote"))
+    if note_count is not None and note_count != speakers:
+        print(
+            f"[WARN] scene_note_cast={note_count} speakers={speakers}"
+            "（sceneNote の人数と実際に話した人数が違います）"
         )
 
     # 話題・席の組が変わるところに「間」が無い（唐突な切り替え）
@@ -3498,7 +3551,7 @@ def align_span_numbers(prompt: str, span_sec: float) -> str:
         "全体で600行前後（600〜679行）を目標に",
         f"全体で{low}行前後（{low}〜{high}行）を目標に",
     )
-    # v5 は「台詞の量は、1800秒（30分）で290〜330行（…）」と 30 分基準で書く。
+    # v5 は「台詞の量は、1800秒（30分）で310〜340行（…）」と 30 分基準で書く。
     # 尺が違うときは、その rate 表記も実際の尺（`timeline_hint()` と同じ数字）へ。
     base_low, base_high = density_target(1800.0)
     out = re.sub(
@@ -3513,8 +3566,8 @@ def align_span_numbers(prompt: str, span_sec: float) -> str:
         f"（{span_int}秒で約{low}〜{high}行の割合）",
         out,
     )
-    # v6 は「台詞の量は、1800秒（30分）あたり290〜330行を目安にする（1200秒で約195〜220行、
-    # 3600秒で約580〜660行換算）。」と 30 分基準・「あたり」表記で書く（上の `1800秒で…行`
+    # v6 は「台詞の量は、1800秒（30分）あたり310〜340行を目安にする（1200秒で約207〜226行、
+    # 3600秒で約620〜680行換算）。」と 30 分基準・「あたり」表記で書く（上の `1800秒で…行`
     # の置換にも当たらない）。20 分のデバッグ枠・60 分の復元で物量の指示がぶれないよう、
     # **行ごと**尺から逆算した値へ置き換える（数字の出どころは `density_target`）。
     out = re.sub(
@@ -3556,9 +3609,9 @@ def build_prompt(
         raise GenerateError("missing_config", "base_prompt が D1 にありません")
     if not custom_base and not template_mode_prompt(base):
         # 旧 base_prompt のまま動かすと、行数・間隔・話題・属性の指定がコード側の
-        # 追記と食い違い、狙いの密度（290〜330 行 / 4〜8 秒間隔）にならない。
+        # 追記と食い違い、狙いの密度（310〜340 行 / 4〜8 秒間隔）にならない。
         # 2026-12-09T19:00 は旧プロンプトのまま 616 行で生成された（当時の目安
-        # 180〜300 行の 2 倍以上。いまの目安 580〜660 行なら範囲内）。
+        # 180〜300 行の 2 倍以上。いまの目安 620〜680 行なら範囲内）。
         print(
             "[WARN] base_prompt が旧テンプレートです（{cast_blocks} などの差し込み口なし）。"
             "seed/update_base_prompt.sql を D1 へ適用してください"
@@ -4925,6 +4978,81 @@ def fill_ambience_gaps(
     return merged, len(added), short_gaps
 
 
+# 効果音の総数上限。base_prompt は「1 時間 36 個・30 分 20 個・20 分 14 個」と指定して
+# いるが、`fill_ambience_gaps()` は隙間ごとに最大 6 個を足すため、コード側に上限が無かった。
+# 2026-12-13T09:30 は 56 個（台詞 1 行につき 1 個以上）で、ほぼ BGM のように鳴っていた。
+# 基準は base_prompt と同じ数字（20 分 14・30 分 20・1 時間 36）。間は線形に補間する。
+SFX_COUNT_CAP_ANCHORS: tuple[tuple[float, int], ...] = (
+    (1200.0, 14),
+    (1800.0, 20),
+    (3600.0, 36),
+)
+SFX_COUNT_MIN = 8  # 20 分未満の短い枠でも最低限は残す（ドア・食器の音）
+# 台詞からこれ以上離れた効果音は「場面に紐づいていない」ので、上限を超えたとき先に落とす
+SFX_FAR_FROM_LINE_SEC = 8.0
+
+
+def sfx_count_cap(duration: float) -> int:
+    """枠の長さに対する効果音の総数上限（20 分 14・30 分 20・60 分 36）。"""
+    span = max(0.0, to_float(duration, 0.0))
+    if span <= 0:
+        return SFX_COUNT_CAP_ANCHORS[-1][1]
+    first_sec, first_cap = SFX_COUNT_CAP_ANCHORS[0]
+    if span <= first_sec:
+        return max(SFX_COUNT_MIN, int(round(first_cap * span / first_sec)))
+    for (a_sec, a_cap), (b_sec, b_cap) in zip(
+        SFX_COUNT_CAP_ANCHORS, SFX_COUNT_CAP_ANCHORS[1:]
+    ):
+        if span <= b_sec:
+            ratio = (span - a_sec) / (b_sec - a_sec)
+            return int(round(a_cap + (b_cap - a_cap) * ratio))
+    return SFX_COUNT_CAP_ANCHORS[-1][1]
+
+
+def cap_sfx_count(
+    lines: list[dict], se: list[dict], duration: float
+) -> tuple[list[dict], int]:
+    """効果音が上限を超えたら、聞こえ方の薄いものから落とす。
+
+    落とす順は「気配（`role: ambience`）→ 台詞から `SFX_FAR_FROM_LINE_SEC` 以上
+    離れた音 → 枠の後ろ寄り」。入退店のドア（`EXIT_DOOR_FAMILY`）は締めの手がかり
+    なので残す。上限より保護する音が多い枠は、落とせる分だけ落として上限を超えたまま
+    返す（ドアを消すと締めが崩れるため）。
+
+    戻り値は (se, 落とした数)。並びは時刻順に直す。
+    """
+    items = [item for item in (se or []) if isinstance(item, dict)]
+    cap = sfx_count_cap(duration)
+    overflow = len(items) - cap
+    if overflow <= 0:
+        return items, 0
+    line_times = sorted(
+        to_float(line.get("t"), 0.0) for line in (lines or []) if isinstance(line, dict)
+    )
+
+    def distance(at: float) -> float:
+        return min((abs(at - line_t) for line_t in line_times), default=0.0)
+
+    def rank(item: dict) -> int:
+        if str(item.get("sound") or "") in EXIT_DOOR_FAMILY:
+            return -1  # 落とさない
+        if is_ambience_se(item):
+            return 3
+        at = to_float(item.get("t"), 0.0)
+        return 2 if distance(at) >= SFX_FAR_FROM_LINE_SEC else 1
+
+    candidates = [
+        (rank(item), to_float(item.get("t"), 0.0), index)
+        for index, item in enumerate(items)
+        if rank(item) >= 0
+    ]
+    candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    dropped = {index for _rank, _at, index in candidates[:overflow]}
+    kept = [item for index, item in enumerate(items) if index not in dropped]
+    kept.sort(key=lambda item: to_float(item.get("t"), 0.0))
+    return kept, len(dropped)
+
+
 def spoken_gaps(
     lines: list[dict], duration: float, voices: dict[str, dict] | None = None
 ) -> list[dict]:
@@ -5388,6 +5516,14 @@ def fill_short_episodes(
         print(
             f"[WARN] 差し込み後も 2 分以上の隙間が {short_left} か所残ります"
             f"（1 枠 {SHORT_FILL_MAX_PER_SLOT} 本までの上限）"
+        )
+    # 小話の入退店の音と気配を足したぶん、総数の上限をもう一度見る
+    # （`normalize_meta()` で絞ったあとに差し込むため）
+    se, sfx_dropped = cap_sfx_count(lines, se, span)
+    if sfx_dropped:
+        print(
+            f"[INFO] 差し込み後の効果音を上限 {sfx_count_cap(span)} 個へ絞りました "
+            f"dropped={sfx_dropped} se={len(se)}"
         )
     print(
         f"[INFO] ショートエピソードを差し込みました scenes={added_scenes} "
@@ -6490,10 +6626,25 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
             f"door_close={tail_door}"
         )
 
+    # 効果音の総数を上限へ絞る（`fill_ambience_gaps()` が足した気配から先に落とす）
+    se, sfx_dropped = cap_sfx_count(lines, se, duration)
+    if sfx_dropped:
+        print(
+            f"[INFO] 効果音を上限 {sfx_count_cap(duration)} 個へ絞りました "
+            f"dropped={sfx_dropped} se={len(se)}"
+        )
+
     scene_note = raw.get("sceneNote")
     scene_note = (
         re.sub(r"\s+", " ", scene_note).strip()[:120] if isinstance(scene_note, str) else ""
     )
+    # 範囲ごとに生成した枠は sceneNote が最初の範囲のまま残る（`merge_chunks()`）。
+    # cast は全範囲の和集合なので「二人」と書いて 3 人が喋る枠が出る。語だけ直す。
+    speakers = spoken_cast_count(lines)
+    aligned_note = align_scene_note_cast(scene_note, speakers)
+    if aligned_note != scene_note:
+        print(f"[INFO] sceneNote の人数を実際に話した {speakers} 人へ合わせました")
+        scene_note = aligned_note
 
     return {
         "sceneNote": scene_note,
@@ -6539,7 +6690,7 @@ def is_thin_script(count: object, duration: float) -> bool:
     """行数が目安（`density_target` の下限）の `THIN_SCRIPT_RATIO` 未満か。
 
     「ほぼ無音の枠」を通知・ログで明示するための判定（配信は止めない）。
-    30 分枠なら目安 290 行・しきい値 145 行（2026-12-13 に 4〜8 秒/行へ詰めた
+    30 分枠なら目安 310 行・しきい値 155 行（2026-12-13 に 4〜8 秒/行へ詰めた
     ため。それ以前の目安 250 行・しきい値 125 行ではない）。2026-12-13 の 21:00
     （27 行）や、中盤の別れラリーを落としたあとの 22:00（110 行）が該当する。
     件数が読めないときは False（誤検知しない）。
@@ -6561,7 +6712,7 @@ def is_script_too_dense(count: object, duration: float) -> bool:
     「詰まりすぎ」は 2 つの意味で損をする:
       - 出力トークン（= 費用の 8 割）を目安の 1.25 倍以上使う
       - 行間が 4 秒を切って、「隣の席の会話」ではなく速舌に聞こえる
-    プロンプト側で 4〜8 秒間隔（30 分枠 290〜330 行）を指定しているので、
+    プロンプト側で 4〜8 秒間隔（30 分枠 310〜340 行）を指定しているので、
     超えたら**ログで知らせる**（生成は止めない。行を機械的に削ると話が飛ぶ）。
     件数が読めないときは False。
     """
@@ -6697,7 +6848,7 @@ def script_quality_blockers(meta: dict, duration: float) -> list[str]:
             f"効果音が {len(se)} 個で台詞 {len(lines)} 行と同数（音で尺を埋めている）"
         )
     # 行数が目安の半分未満＝ほぼ無音の枠。TTS の時間を使う前に 1 度だけ厚くする
-    # （実測 2026-12-13T21:00 は 27 行。30 分枠の目安は 290 行）。
+    # （実測 2026-12-13T21:00 は 27 行。30 分枠の目安は 310 行）。
     if is_thin_script(len(lines), duration):
         floor, _ceiling = density_target(duration)
         blockers.append(f"行数が {len(lines)} 行で目安 {floor} 行の半分未満（ほぼ無音）")

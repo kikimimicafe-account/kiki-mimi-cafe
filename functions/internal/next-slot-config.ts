@@ -74,7 +74,7 @@ interface NextSlotRequest {
  * デバッグの尺の上限（30 分 = 本番の枠と同じ長さ）。
  *
  * 20 分（1200 秒）にしていたのは TTS と転送の時間を抑えるため。30 分まで広げたのは
- * 「30 分枠の密度（`density_target(1800)` = 290〜330 行・4〜8 秒間隔）を耳で確かめる」
+ * 「30 分枠の密度（`density_target(1800)` = 310〜340 行・4〜8 秒間隔）を耳で確かめる」
  * ためで、本番の枠も 30 分（`SLOT_DURATION_MS`）になったので上限＝本番と同じ。
  */
 const DEBUG_MAX_DURATION_SEC = 1800;
@@ -536,9 +536,10 @@ function parseReadings(raw: string | null | undefined): Record<string, string> |
 /**
  * se（効果音）の個数の指示。
  *
- * 本番（30 分）は 1 時間あたり 20〜36 個の割合＝10〜18 個。短い枠は**尺に比例**させる。
+ * 本番（30 分）は 12〜20 個（1 時間あたり 20〜36 個の割合）。短い枠は**尺に比例**させる。
  * 20 分のデバッグ枠に「1 時間あたり 20〜36 個」を渡すと 1 時間換算で 40〜72 個になり、
  * 音が詰まって会話が聞き取りにくくなる（`validate_meta.py` は 1 時間あたり 20〜60 個で警告する）。
+ * 上限は base_prompt と同じ数字（20 分 14・30 分 20・1 時間 36）に揃える。
  */
 function seCountNote(durationSec: number): string {
   const base =
@@ -546,12 +547,12 @@ function seCountNote(durationSec: number): string {
     'セリフで音を話題にしたら、その直前か同時に鳴らす。';
   const full = SLOT_DURATION_MS / 1000;
   if (Math.round(Number(durationSec)) === full) {
-    return `se は 30 分（${full} 秒）あたり 10〜18 個（1 時間あたり 20〜36 個の割合）。${base}`;
+    return `se は 30 分（${full} 秒）あたり 12〜20 個（1 時間あたり 20〜36 個の割合）。${base}`;
   }
   const span = Math.max(60, Math.round(Number(durationSec) || full));
   const scale = span / full;
-  const low = Math.max(3, Math.round(10 * scale));
-  const high = Math.max(low + 2, Math.round(18 * scale));
+  const low = Math.max(3, Math.round(12 * scale));
+  const high = Math.max(low + 2, Math.round(20 * scale));
   return `se は ${span} 秒の枠で ${low}〜${high} 個（1 時間あたり 20〜36 個の割合）。${base}`;
 }
 
@@ -572,7 +573,7 @@ function buildMetaContract(
     '属性名は人物の性別・年齢層と矛盾させない（男性キャラに「女子高生」「主婦」、女性キャラに「男子学生」「お父さん」を付けない）。',
     '人数は固定しない。全員を必ず登場させなくてよく、途中参加・途中退席も可。`lines[].present` に、その行の時点で席に居る cast の id を入れ、人数が変わった最初の行だけ更新する（最大 4 名）。',
     '舞台は店内の同じ席。客が店を出た後の外の描写・歩きながらの会話は書かない。全員退店は枠の最後の 1 回だけ。15 分ごとの場面転換で店を出させない。退店した組を同じ枠で再入店させない（出て行った組がまた会話を始めると「退店したのに話している」になる）。',
-    `lines[].t / se[].t は枠内の絶対秒（0〜${Math.round(Number(durationSec))}）。1 行は 15〜30 文字。会話の間隔（1 行の頭から次の行の頭まで）は 3〜8 秒（平均 5.8 秒）を目安に、3〜10 秒の範囲でテンポよくばらつかせる（1 行の発話が 2〜5 秒あるので、無言は 1〜4 秒）。10 秒を超える無言は作らない。6 秒以上空くときは、se の総数上限を超えない範囲で間に効果音を 1 つ置く。`,
+    `lines[].t / se[].t は枠内の絶対秒（0〜${Math.round(Number(durationSec))}）。1 行は 15〜30 文字。会話の間隔（1 行の頭から次の行の頭まで）は 3〜8 秒（平均 5.5 秒）を目安に、3〜10 秒の範囲でテンポよくばらつかせる（1 行の発話が 2〜5 秒あるので、無言は 1〜4 秒）。10 秒を超える無言は作らない。6 秒以上空くときは、se の総数上限を超えない範囲で間に効果音を 1 つ置く。`,
     'speaker_id は characters.id（属性スラッグ）。字幕に出るのは attributes の値（無ければ characters.display_name）。',
     'sound は soundKeys のいずれか。未定義キーは無音スキップで字幕だけ出る。coffee_brew は「ミル → エスプレッソ」の合成キー（マスターが淹れている背景）。',
     seCountNote(durationSec),

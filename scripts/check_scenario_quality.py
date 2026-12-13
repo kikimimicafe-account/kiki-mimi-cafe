@@ -16,8 +16,10 @@ from scenario_quality import (
     LINE_GAP_WARN_SEC,
     MEAL_MIN_GAP_SEC,
     apply_readings,
+    align_scene_note_cast,
     autofix_lines,
     autofix_text,
+    bgm_topic_findings,
     brand_name_findings,
     contact_findings,
     cycle_findings,
@@ -55,6 +57,7 @@ from scenario_quality import (
     proofread_issues,
     repeated_line_findings,
     repeated_scene_phrases,
+    scene_note_cast_count,
     scene_note_similarity,
     season_term_count,
     sfx_cue,
@@ -2160,15 +2163,101 @@ check(
     [],
 )
 check(
-    "exit_door 締めに別れの挨拶が無ければ見ない",
+    "exit_door 締めに別れの挨拶が無くても終盤の台詞があれば見る",
     exit_door_findings(
         [{"t": 1700.0, "text": "今日は楽しかったね。"}],
         [{"t": 1765.0, "sound": "door_bell"}],
         1800.0,
     ),
+    [{"t": 1765.0, "sound": "door_bell", "farewell_t": 1700.0}],
+)
+check(
+    "exit_door ドアの音も無ければ最後の台詞の時刻を返す",
+    exit_door_findings(exit_lines, [], 1800.0),
+    [{"t": 1760.0, "sound": "", "farewell_t": 1760.0}],
+)
+# 2026-12-13T09:30 の実例（28:47 の台詞のあと、ドアも挨拶も無いまま環境音だけ）
+check(
+    "exit_door ドアも挨拶も無い枠を拾う",
+    exit_door_findings([{"t": 1727.0, "text": "じゃあ、またね。"}], [], 1800.0),
+    [{"t": 1727.0, "sound": "", "farewell_t": 1727.0}],
+)
+check(
+    "exit_door 枠の途中のドアでは締めにならない",
+    exit_door_findings(
+        [{"t": 600.0, "text": "そろそろ出るね。"}, {"t": 1727.0, "text": "じゃあ、またね。"}],
+        [{"t": 610.0, "sound": "door_close"}],
+        1800.0,
+    ),
+    [{"t": 1727.0, "sound": "", "farewell_t": 1727.0}],
+)
+check(
+    "exit_door 終盤に台詞が無ければ見ない",
+    exit_door_findings(
+        [{"t": 1200.0, "text": "今日は楽しかったね。"}],
+        [{"t": 1210.0, "sound": "door_bell"}],
+        1800.0,
+    ),
     [],
 )
-check("exit_door ドアの音が無ければ見ない", exit_door_findings(exit_lines, [], 1800.0), [])
+
+# 14c. 店内BGM・選曲を話題にしない（2026-12-13 の 5 枠で残った）
+check(
+    "bgm 全角のＢＧＭを拾う",
+    [
+        (item["term"], item["t"])
+        for item in bgm_topic_findings(
+            [{"t": 590.0, "text": "この店のＢＧＭ、ジャズに変わったね。"}]
+        )
+    ],
+    [("BGM", 590.0)],
+)
+check(
+    "bgm 曲調・サントラを拾う",
+    [
+        item["term"]
+        for item in bgm_topic_findings(
+            [
+                {"t": 100.0, "text": "かかっている曲、いいですね。"},
+                {"t": 200.0, "text": "サントラを買った話。"},
+            ]
+        )
+    ],
+    ["かかっている曲", "サントラ"],
+)
+check(
+    "bgm 趣味の音楽の話は拾わない",
+    bgm_topic_findings(
+        [{"t": 10.0, "text": "音楽の趣味は広いほうで、ピアノも習っていた。"}]
+    ),
+    [],
+)
+
+# 14d. sceneNote の人数を、実際に喋った人数へ合わせる（範囲ごとの生成でずれる）
+check("scene_count 漢数字を読む", scene_note_cast_count("朝のカフェで二人が話す。"), 2)
+check("scene_count 算用数字を読む", scene_note_cast_count("3 人で近況を話す。"), 3)
+check("scene_count 人数が無ければ None", scene_note_cast_count("朝のカフェで近況を話す。"), None)
+check(
+    "scene_count 二人を三人へ",
+    align_scene_note_cast("朝のカフェで二人が近況を話す。", 3),
+    "朝のカフェで三人が近況を話す。",
+)
+check(
+    "scene_count 算用数字の書き方を保つ",
+    align_scene_note_cast("2 人で近況を話す。", 3),
+    "3人で近況を話す。",
+)
+check(
+    "scene_count 人数が合っていれば触らない",
+    align_scene_note_cast("二人で近況を話す。", 2),
+    "二人で近況を話す。",
+)
+check(
+    "scene_count 読み取れない表現は触らない",
+    align_scene_note_cast("ふたりで近況を話す。", 3),
+    "ふたりで近況を話す。",
+)
+
 
 # 14b. 閉めたドアより後ろに残った台詞・効果音（2026-12-11: door_close 1743.8 秒の
 #      直後に台詞、そのあとに店内の環境音が残っていた）
