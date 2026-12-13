@@ -46,6 +46,7 @@ const {
   parseStockDepth,
   pickStockSlot,
   stockWindow,
+  summarizeStock,
 } = require(path.join(OUT, 'stock.js'));
 
 let failed = 0;
@@ -203,6 +204,51 @@ sourceCheck(
 );
 sourceCheck('先読みは休止枠の早期返却より前（休止枠でも次の枠を埋める）',
   source.indexOf(stockCall) >= 0 && source.indexOf(stockCall) < source.indexOf("status: 'paused'"));
+
+/* --- 9. 窓の集計（/internal/stock-status・Cloudflare Cron の判定材料） --- */
+// 外から「あと何枠そろっているか」を見るための集計。用意済みの基準は
+// pickStockSlot と同じ（done と休止枠だけ）。ここが緩むと、外から
+// 生成を起こす判定（在庫が欠けている）が狂う。
+check(
+  'そろっている数を数える（done + 休止枠）',
+  summarizeStock([
+    row('2026-12-13T12:30', 'done'),
+    row('2026-12-13T13:00', null, 'rest'),
+  ]),
+  { readyCount: 2, missingSlots: [], nextSlotToBuild: null }
+);
+check(
+  '欠けている枠を古い順に返す',
+  summarizeStock([row('2026-12-13T13:00'), row('2026-12-13T12:30')], 2),
+  {
+    readyCount: 0,
+    missingSlots: ['2026-12-13T12:30', '2026-12-13T13:00'],
+    nextSlotToBuild: '2026-12-13T12:30',
+  }
+);
+check(
+  '1 枠だけ欠けている（在庫 1 枠）',
+  summarizeStock([row('2026-12-13T12:30', 'done'), row('2026-12-13T13:00')]),
+  { readyCount: 1, missingSlots: ['2026-12-13T13:00'], nextSlotToBuild: '2026-12-13T13:00' }
+);
+check(
+  '深さより多い枠が渡されても深さで切る',
+  summarizeStock(
+    [
+      row('2026-12-13T12:30', 'done'),
+      row('2026-12-13T13:00', 'done'),
+      row('2026-12-13T13:30', 'done'),
+    ],
+    2
+  ),
+  { readyCount: 2, missingSlots: [], nextSlotToBuild: null }
+);
+check('pending は用意済みに数えない', summarizeStock([row('2026-12-13T12:30', 'pending')]), {
+  readyCount: 0,
+  missingSlots: ['2026-12-13T12:30'],
+  nextSlotToBuild: '2026-12-13T12:30',
+});
+check('nextSlotToBuild は pickStockSlot と一致する', summarizeStock([row('a'), row('b', 'done')]).nextSlotToBuild, pickStockSlot([row('a'), row('b', 'done')]));
 
 if (failed > 0) {
   console.log(`\nstock checks failed (${failed})`);

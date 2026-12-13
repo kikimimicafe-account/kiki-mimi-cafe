@@ -31,6 +31,7 @@ kikimimi/
 │   ├── internal/save-script.ts       # POST /internal/save-script（Bearer・台本を D1/R2 へ保存）
 │   ├── internal/slot-script.ts       # POST /internal/slot-script（Bearer・台本の読み出し＝音声復元用）
 │   ├── internal/gemini-usage.ts      # GET/POST /internal/gemini-usage（Bearer・Gemini の日次使用量）
+│   ├── internal/stock-status.ts      # GET /internal/stock-status（Bearer・在庫を読むだけ＝D1 へ書かない）
 │   └── internal/complete-slot.ts     # POST /internal/complete-slot（Bearer）
 ├── schema.sql                  # D1 スキーマ（DDL のみ）
 ├── seed.example.sql            # 初期データのテンプレート（値は空）
@@ -53,6 +54,8 @@ kikimimi/
 │   ├── check_sfx_playback.mjs    # 合成キー（coffee_brew）・旧キー・アンロック競合・途中入店のシーク＝npm run check:sfx
 │   ├── check_schedule.mjs        # 字幕・効果音の進行（背面タブでの取りこぼし）＝npm run check:schedule
 │   ├── check_stock.mjs           # 先読み（ストック）枠の選び方＝npm run check:stock
+│   ├── check_cron_dispatch.mjs   # Cloudflare Cron → Actions 発火の判定＝npm run check:cron
+│   ├── stock_status.mjs          # 在庫の状態を見る（生成しない）＝npm run stock:status
 │   ├── check_gemini_usage.mjs    # Gemini の日次使用量 API（加算・90% の判定・認証）＝npm run check:usage
 │   ├── check_timeline.py         # 実測長での t 引き直し・速さ/会話量の判定を検証＝npm run check:timeline
 │   ├── scenario_quality.py       # 読み辞書・季節語・sceneNote の重複判定（generate/validate で共有）
@@ -60,6 +63,7 @@ kikimimi/
 │   ├── normalize_sfx.py        # se/ の生素材を public/sounds/ 用に正規化
 │   └── validate_meta.py        # meta/{slot}.json の契約チェック（NG ワード・属性・効果音キー・季節/電話）
 ├── wrangler.toml.example       # Pages 設定テンプレート（実体の wrangler.toml は .env から生成・Git 管理外）
+├── workers/cron-dispatch/      # Cloudflare Cron → workflow_dispatch（在庫が欠けたときだけ起こす）
 └── .env.example                # ローカル/生成バッチ用の環境変数テンプレート
 ```
 
@@ -1351,6 +1355,48 @@ npm run dev     # http://localhost:8788
   npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('generation_stock_slots','3',datetime('now'))"
   npx wrangler d1 execute kiki-mimi --remote --command "DELETE FROM system_configs WHERE config_key='generation_stock_slots'"  # 既定（2＝在庫 2 枠）へ戻す
   ```
+
+- **Actions の cron が落ちるとき（Cloudflare Cron から確実に起こす）**: GitHub の `schedule` は**混雑時に発火そのものが落ちます**。本番の実測（2026-12-08〜12-13、`gh run list` の `event=schedule`）では、予定 96 回/日に対して実行が作られたのは **36〜55 回（約 50%）**、遅延も 0・6・9・14 分とばらつき、**2026-12-13 は 10:03〜11:49 JST の 106 分間 1 本も発火せず**、在庫（当時 2 枠＝60 分）が尽きて 12:00 枠が「準備中」のまま放送されました。30 分枠は 1 時間に 2 枠消費するので、発火率が 50% を切ると在庫は必ず尽きます。
+
+  そこで `workers/cron-dispatch`（Cloudflare Cron・15 分間隔）から、**在庫が欠けているときだけ** GitHub の `workflow_dispatch` を叩きます。
+
+  | 判定 | 動き |
+  | --- | --- |
+  | 在庫が欠けている（`action=dispatch`） | 実行中（queued / in_progress）の run が無ければ起こす |
+  | 在庫が満ちている（`action=skip_full`） | 何もしない（ランナーも Gemini も消費しない） |
+  | 自動生成の停止中（`action=skip_paused`） | 何もしない |
+  | 在庫の読み取りに失敗 | 何もしない（誤爆より沈黙。GitHub 側の cron が保険） |
+  | 実行中の確認に失敗 | 起こす（在庫優先。二重生成は `concurrency` が直列化） |
+
+  在庫は `GET /internal/stock-status`（Bearer・**読み取り専用**・D1 へ書かない）で見ます。`broadcast_logs.attempts` を増やさないので、何度呼んでも枠を消費しません。
+
+  ```bash
+  npm run stock:status                      # いまの在庫（そろっている数・次に作る枠・action）
+  npm run stock:status -- --json            # 生の JSON
+  npm run stock:status -- --slot 2026-12-13T15:00  # その枠を「いま」とみなして窓を見る
+  npm run check:cron                        # 判定のセルフテスト（起こす／起こさないの契約）
+  ```
+
+  設定（2 つの秘密は `wrangler secret`。リポジトリにも `wrangler.toml` にも置きません）:
+
+  ```bash
+  # 1) 反映（Cloudflare API トークンに「Workers Scripts: Edit」が必要。
+  #    Pages だけの権限だと `No access to the specified resource` で失敗します）
+  npm run cron:deploy
+
+  # 2) GitHub の Fine-grained PAT（対象: kikimimicafe-account/kiki-mimi-cafe / Actions: Read and write）
+  npx wrangler secret put GITHUB_DISPATCH_TOKEN --config workers/cron-dispatch/wrangler.toml
+  # 3) Pages の INTERNAL_TOKEN と同じ値
+  npx wrangler secret put INTERNAL_TOKEN --config workers/cron-dispatch/wrangler.toml
+
+  npm run cron:tail                         # {"event":"cron_dispatch",...} が 15 分ごとに出る
+  ```
+
+  - `cron:tail` の `reason` が `stock_full` なら正常（在庫が満ちている）、`dispatch` は在庫を埋めた回、`run_in_progress` は GitHub 側がまだ動いている回です。
+  - Worker は**公開ルートを持ちません**（`wrangler.toml` に `route` / `zone_id` を書かない）。入口は cron だけです。
+  - ログに出すのは枠・理由・HTTP ステータスだけ。トークンと応答本文は出しません。
+  - GitHub 側の cron（`:10` / `:25` / `:40` / `:55`）は**保険として残します**。二重に発火しても、窓が満ちている回は `alreadyGenerated` で数分で終わります。
+  - 在庫の深さは D1 の `generation_stock_slots`（本番は 2026-12-13 時点で `3`＝90 分）。Cloudflare Cron が動き出せば 2 枠でも足りますが、移行期間は 3 枠のままで構いません。
 
 ### Gemini 無料枠の配分（`GEMINI_MODEL_POOL`）
 

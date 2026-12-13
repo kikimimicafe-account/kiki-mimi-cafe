@@ -10,6 +10,15 @@ name: Hourly generate
 # 終わるので、1 時間あたりに作る枠数は 2 枠のまま（増えるのは在庫だけ）。
 # 深さは system_configs.generation_stock_slots（既定 2・1 で従来の「次の枠」だけ）。
 #
+# 【重要】GitHub の schedule は混雑時に発火そのものが落ちる。本番の実測
+# （2026-12-08〜12-13）では予定 96 回/日に対して実行が作られたのは 36〜55 回
+# （約 50%）。遅延も 0〜14 分、2026-12-13 は 10:03〜11:49 JST の 106 分間
+# 1 本も発火せず、在庫が尽きて 12:00 枠が「準備中」のまま放送された。
+# そのため workers/cron-dispatch（Cloudflare Cron・15 分間隔）が
+# /internal/stock-status を見て、在庫が欠けているときだけ workflow_dispatch で
+# このジョブを起こす。ここ（GitHub 側の cron）は保険として残す。二重に発火しても
+# 窓が満ちている回は alreadyGenerated で数分で終わる。
+#
 # ログには slot / status のみを出し、プロンプト・人格・案件内容は出力しない。
 #
 # 必要な GitHub Secrets / Variables は README「GitHub Actions の設定」を参照。

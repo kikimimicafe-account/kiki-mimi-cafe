@@ -37,13 +37,8 @@ import {
   unauthorizedResponse,
 } from '../_lib/http';
 import { SFX_KEYS } from '../_lib/sfx';
-import {
-  parseStockDepth,
-  pickStockSlot,
-  stockWindow,
-  STOCK_DEPTH_DEFAULT,
-  type StockCandidate,
-} from '../_lib/stock';
+import { pickStockSlot, stockWindow } from '../_lib/stock';
+import { loadStockCandidates, readStockDepth } from '../_lib/stock-store';
 import {
   isValidSlot,
   jstDateKey,
@@ -421,22 +416,10 @@ function resolveSlot(value: unknown): string | null {
 }
 
 /**
- * 先読みする枠数（`system_configs.generation_stock_slots`。未設定は既定 2）。
- * 読めないときも既定値で続行する（設定の不備で生成を止めない）。
- */
-async function readStockDepth(env: Env): Promise<number> {
-  try {
-    const row = await env.DB.prepare(
-      "SELECT config_value FROM system_configs WHERE config_key = 'generation_stock_slots'"
-    ).first<{ config_value: string }>();
-    return parseStockDepth(row?.config_value);
-  } catch {
-    return STOCK_DEPTH_DEFAULT;
-  }
-}
-
-/**
  * 窓（`fromSlot`＝いまの枠 の次の枠から depth 枠）のうち、生成が要る一番早い枠を返す。
+ *
+ * 深さ（`generation_stock_slots`。未設定は既定 2）は呼び出し側が
+ * `_lib/stock-store.ts` の `readStockDepth` で読んで渡す。
  *
  * `fromSlot` は「いまの枠」を渡す（`slotFromMs(Date.now())`）。次の枠を渡すと窓が
  * 1 枠ずれて、直近の次の枠を飛ばしてしまう。
@@ -452,30 +435,9 @@ async function pickStockSlotForRequest(
 ): Promise<string | null> {
   const window = stockWindow(fromSlot, depth);
   if (!window.length) return null;
-  const placeholders = window.map(() => '?').join(',');
-  try {
-    const logs = await env.DB.prepare(
-      `SELECT slot, status FROM broadcast_logs WHERE slot IN (${placeholders})`
-    )
-      .bind(...window)
-      .all<{ slot: string; status: string | null }>();
-    const plans = await env.DB.prepare(
-      'SELECT target_slot, kind FROM slot_plans WHERE is_active = 1 ' +
-        `AND target_slot IN (${placeholders})`
-    )
-      .bind(...window)
-      .all<{ target_slot: string; kind: string | null }>();
-    const statusBySlot = new Map((logs.results ?? []).map((row) => [row.slot, row.status]));
-    const kindBySlot = new Map((plans.results ?? []).map((row) => [row.target_slot, row.kind]));
-    const candidates: StockCandidate[] = window.map((candidate) => ({
-      slot: candidate,
-      status: statusBySlot.get(candidate) ?? null,
-      planKind: kindBySlot.get(candidate) ?? null,
-    }));
-    return pickStockSlot(candidates, depth);
-  } catch {
-    return null;
-  }
+  const candidates = await loadStockCandidates(env, window);
+  if (!candidates) return null;
+  return pickStockSlot(candidates, depth);
 }
 
 function parseIdList(raw: string | null | undefined): string[] {

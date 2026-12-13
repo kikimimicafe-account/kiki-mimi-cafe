@@ -14,5 +14,5 @@
     "noEmit": true,
     "isolatedModules": true
   },
-  "include": ["functions/**/*.ts"]
+  "include": ["functions/**/*.ts", "workers/**/*.ts"]
 }

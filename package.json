@@ -17,6 +17,8 @@
     "check:slots": "node scripts/check_slots.mjs",
     "check:usage": "node scripts/check_gemini_usage.mjs",
     "check:stock": "node scripts/check_stock.mjs",
+    "check:cron": "node scripts/check_cron_dispatch.mjs",
+    "stock:status": "node scripts/stock_status.mjs",
     "check:audio": "node scripts/check_audio_recovery.mjs",
     "check:sfx": "node scripts/check_sfx_playback.mjs",
     "check:sfxmap": "node scripts/check_sfx_map.mjs",
@@ -57,7 +59,9 @@
     "db:seed:remote": "python scripts/sync_wrangler.py --require-id && wrangler d1 execute kiki-mimi --remote --file=./seed/seed.sql",
     "pages:project:create": "wrangler pages project create kiki-mimi-cafe --production-branch=main",
     "pages:deploy:closed": "python scripts/asset_versions.py && python scripts/sync_wrangler.py --require-id && wrangler pages deploy ./public --project-name kiki-mimi-cafe --branch=closed-test --commit-dirty=true",
-    "pages:deploy:prod": "python scripts/asset_versions.py && python scripts/sync_wrangler.py --require-id && wrangler pages deploy ./public --project-name kiki-mimi-cafe --branch=main --commit-dirty=true"
+    "pages:deploy:prod": "python scripts/asset_versions.py && python scripts/sync_wrangler.py --require-id && wrangler pages deploy ./public --project-name kiki-mimi-cafe --branch=main --commit-dirty=true",
+    "cron:deploy": "wrangler deploy --config workers/cron-dispatch/wrangler.toml",
+    "cron:tail": "wrangler tail kiki-mimi-cafe-cron --config workers/cron-dispatch/wrangler.toml"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261203.1",

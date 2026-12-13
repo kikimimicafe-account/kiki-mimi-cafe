@@ -77,6 +77,43 @@ export function isStockSlotReady(candidate: StockCandidate): boolean {
   return candidate.planKind === 'rest';
 }
 
+/** 窓の状態（「あと何枠そろっているか」を外から見るための集計） */
+export interface StockSummary {
+  /** 窓のうち、もう用意できている枠の数 */
+  readyCount: number;
+  /** 窓のうち、まだ用意できていない枠（古い順） */
+  missingSlots: string[];
+  /** 次に作るべき枠（＝missingSlots の先頭）。全部そろっていれば null */
+  nextSlotToBuild: string | null;
+}
+
+/**
+ * 窓の状態を集計する（純粋関数・単体テスト対象）。
+ *
+ * 生成バッチは `pickStockSlot` の戻り値だけを見ればよいが、**外から「在庫が
+ * 足りているか」を確認したい**用途（監視・Cloudflare Cron からの発火判定）では
+ * 「用意できている数」と「欠けている枠」が要る。判定基準は `pickStockSlot` と
+ * 同じ（done と休止枠だけを用意済みとみなす）。
+ *
+ * @param candidates 窓の枠（順序は不問。slot の昇順に直してから見る）
+ * @param depth 見る枠数（`parseStockDepth` と同じ丸め）
+ */
+export function summarizeStock(
+  candidates: readonly StockCandidate[],
+  depth: number = STOCK_DEPTH_DEFAULT
+): StockSummary {
+  const safeDepth = parseStockDepth(depth);
+  const ordered = [...candidates]
+    .sort((a, b) => (a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0))
+    .slice(0, safeDepth);
+  const missingSlots = ordered.filter((candidate) => !isStockSlotReady(candidate)).map((c) => c.slot);
+  return {
+    readyCount: ordered.length - missingSlots.length,
+    missingSlots,
+    nextSlotToBuild: missingSlots[0] ?? null,
+  };
+}
+
 /**
  * 窓のうち、生成が要る一番早い枠を返す（純粋関数・単体テスト対象）。
  *
@@ -88,10 +125,5 @@ export function pickStockSlot(
   candidates: readonly StockCandidate[],
   depth: number = STOCK_DEPTH_DEFAULT
 ): string | null {
-  const safeDepth = parseStockDepth(depth);
-  const ordered = [...candidates].sort((a, b) => (a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0));
-  for (const candidate of ordered.slice(0, safeDepth)) {
-    if (!isStockSlotReady(candidate)) return candidate.slot;
-  }
-  return null;
+  return summarizeStock(candidates, depth).nextSlotToBuild;
 }

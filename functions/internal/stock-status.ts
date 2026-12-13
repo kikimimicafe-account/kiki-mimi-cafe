@@ -1,0 +1,87 @@
+/* =========================================================
+ * GET /internal/stock-status
+ * ---------------------------------------------------------
+ * 読み取り専用。Bearer 認証必須。**D1 へは書かない**
+ * （broadcast_logs の attempts も status も汚さない）。
+ *
+ * 目的は「いま在庫が足りているか」を外から確認できるようにすること。
+ * GitHub Actions の schedule は混雑時に発火そのものが落ちる（実測で
+ * 予定の約半分）ため、Cloudflare Cron（`workers/cron-dispatch`）や
+ * 監視から**必要なときだけ**生成を起こすための判定材料を返す。
+ *
+ * 返す `action` は 3 種類:
+ *   - dispatch    … 窓に欠けがある。次の枠を作るべき（nextSlotToBuild）
+ *   - skip_full   … 窓が満ちている（在庫 2 枠＝60 分そろっている）
+ *   - skip_paused … 自動生成の停止中（generation_paused / hold の期限内）
+ *
+ * 生成を始める（attempts を増やす）のは `/internal/next-slot-config` だけ。
+ * ここは「見る」だけなので、何度呼んでも枠を消費しない。
+ *
+ * `?slot=2026-12-13T15:00` を付けると、その枠を「いまの枠」とみなして
+ * 窓を見る（過去の欠けを後から確認する・復旧の見通しを立てるとき用）。
+ * ========================================================= */
+
+import { isAuthorized } from '../_lib/auth';
+import { readGeneration } from '../_lib/config';
+import { errorResponse, jsonResponse, methodNotAllowed, NO_STORE, unauthorizedResponse } from '../_lib/http';
+import { isStockSlotReady, stockWindow, summarizeStock } from '../_lib/stock';
+import { loadStockCandidates, readStockDepth } from '../_lib/stock-store';
+import { isValidSlot, slotFromMs, slotStartMs } from '../_lib/time';
+import type { Env } from '../_lib/types';
+
+export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
+  if (request.method !== 'GET') return methodNotAllowed('GET');
+  if (!isAuthorized(request, env)) return unauthorizedResponse();
+  if (!env || !env.DB) return errorResponse(503, 'database_not_configured');
+
+  const nowMs = Date.now();
+  // 「いまの枠」。?slot= で任意の枠を「いま」とみなせる（読み取り専用）
+  const asked = (new URL(request.url).searchParams.get('slot') || '').trim();
+  if (asked && !isValidSlot(asked)) return errorResponse(400, 'invalid_slot');
+  const currentSlot = asked || slotFromMs(nowMs);
+
+  try {
+    const stockDepth = await readStockDepth(env);
+    const window = stockWindow(currentSlot, stockDepth);
+    const candidates = await loadStockCandidates(env, window);
+    // 読めなかったときに「全部欠けている」と答えると、外から生成を
+    // 起こされてしまう。判定できないことは 503 で明示する。
+    if (!candidates) return errorResponse(503, 'stock_unavailable');
+
+    const summary = summarizeStock(candidates, stockDepth);
+    const generation = await readGeneration(env);
+    const action = generation.blocked
+      ? 'skip_paused'
+      : summary.nextSlotToBuild
+        ? 'dispatch'
+        : 'skip_full';
+
+    return jsonResponse(
+      {
+        ok: true,
+        now: new Date(nowMs).toISOString(),
+        currentSlot,
+        currentSlotStartMs: slotStartMs(currentSlot),
+        stockDepth,
+        // 自動生成の停止（公開停止＝maintenance_mode は生成を止めない）
+        generationPaused: generation.blocked,
+        generationHoldUntil: generation.holdUntil,
+        // 窓（いまの枠の次の枠から stockDepth 枠）
+        window: candidates.map((candidate) => ({
+          slot: candidate.slot,
+          status: candidate.status,
+          planKind: candidate.planKind,
+          ready: isStockSlotReady(candidate),
+        })),
+        readyCount: summary.readyCount,
+        missingSlots: summary.missingSlots,
+        nextSlotToBuild: summary.nextSlotToBuild,
+        action,
+      },
+      200,
+      { 'cache-control': NO_STORE }
+    );
+  } catch {
+    return errorResponse(500, 'internal_error');
+  }
+};

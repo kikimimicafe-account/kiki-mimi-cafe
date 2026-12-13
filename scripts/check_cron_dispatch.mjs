@@ -1,0 +1,223 @@
+#!/usr/bin/env node
+/* =========================================================
+ * 「Cloudflare Cron → GitHub Actions の発火」のセルフテスト
+ * ---------------------------------------------------------
+ * GitHub の schedule は混雑時に発火そのものが落ちる（本番実測:
+ * 2026-12-08〜12-13 で予定 96 回/日に対し 36〜55 回・遅延 0〜14 分・
+ * 最長 106 分の空白）。そのため Cloudflare Cron から在庫を見て
+ * 「欠けているときだけ」workflow_dispatch を叩く。ここでは
+ *
+ *   - 判定（decide.ts）が「起こす / 起こさない」を誤らないこと
+ *     （秘密が無い・在庫が満ちている・停止中・実行中は起こさない。
+ *       在庫の読み取り失敗は沈黙、実行中の確認失敗は起こす）
+ *   - 在庫エンドポイント（/internal/stock-status）が読み取り専用で、
+ *     Bearer 認証と GET だけを受けること
+ *   - Worker が公開ルートを持たない（route を書かない）こと
+ *   - GitHub 側の cron（保険）が残っていること
+ *   - トークンをログに出さないこと
+ *
+ *   npm run check:cron
+ * ========================================================= */
+
+import { execSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const OUT = path.join(ROOT, '.tmp', 'cron-decide');
+
+execSync(
+  `npx tsc workers/cron-dispatch/decide.ts --outDir "${OUT}" --target es2022 ` +
+    '--module commonjs --moduleResolution node10 --skipLibCheck --strict',
+  { cwd: ROOT, stdio: 'inherit' }
+);
+fs.writeFileSync(path.join(OUT, 'package.json'), JSON.stringify({ type: 'commonjs' }));
+const require = createRequire(import.meta.url);
+const { evaluateRuns, evaluateStockProbe } = require(path.join(OUT, 'decide.js'));
+
+let failed = 0;
+const check = (label, actual, expected) => {
+  const ok = JSON.stringify(actual) === JSON.stringify(expected);
+  if (ok) {
+    console.log(`[OK] ${label} = ${JSON.stringify(actual)}`);
+  } else {
+    failed += 1;
+    console.log(`[NG] ${label} actual=${JSON.stringify(actual)} expected=${JSON.stringify(expected)}`);
+  }
+};
+
+const sourceCheck = (label, ok) => {
+  if (ok) {
+    console.log(`[OK] ${label}`);
+  } else {
+    failed += 1;
+    console.log(`[NG] ${label}`);
+  }
+};
+
+/* --- 1. 在庫エンドポイントの応答の判定 --- */
+const base = {
+  hasSiteUrl: true,
+  hasInternalToken: true,
+  hasGithubToken: true,
+  httpStatus: 200,
+  body: JSON.stringify({ ok: true, action: 'dispatch', nextSlotToBuild: '2026-12-13T12:30' }),
+};
+
+const probe = (patch) => evaluateStockProbe({ ...base, ...patch });
+
+check('在庫に欠けがある → 実行中の確認へ進む', probe({}), {
+  action: 'check_runs',
+  reason: 'stock_missing',
+  slot: '2026-12-13T12:30',
+});
+check(
+  '在庫が満ちている（action=skip_full）→ 起こさない',
+  probe({ body: JSON.stringify({ ok: true, action: 'skip_full', nextSlotToBuild: null }) }),
+  { action: 'skip', reason: 'stock_full', slot: null }
+);
+check(
+  '生成の停止中（action=skip_paused）→ 起こさない',
+  probe({ body: JSON.stringify({ ok: true, action: 'skip_paused', nextSlotToBuild: '2026-12-13T12:30' }) }),
+  { action: 'skip', reason: 'generation_paused', slot: null }
+);
+check('GITHUB_DISPATCH_TOKEN 未設定 → 起こさない', probe({ hasGithubToken: false }), {
+  action: 'skip',
+  reason: 'missing_github_token',
+  slot: null,
+});
+check('INTERNAL_TOKEN 未設定 → 起こさない', probe({ hasInternalToken: false }), {
+  action: 'skip',
+  reason: 'missing_internal_token',
+  slot: null,
+});
+check('SITE_BASE_URL 未設定 → 起こさない', probe({ hasSiteUrl: false }), {
+  action: 'skip',
+  reason: 'missing_site_base_url',
+  slot: null,
+});
+check('認証エラー（401）→ 起こさない', probe({ httpStatus: 401, body: '' }), {
+  action: 'skip',
+  reason: 'internal_token_rejected',
+  slot: null,
+});
+check('在庫の読み取り失敗（500）→ 起こさない', probe({ httpStatus: 500, body: '' }), {
+  action: 'skip',
+  reason: 'stock_http_500',
+  slot: null,
+});
+check('在庫の応答が壊れている → 起こさない', probe({ body: '<html>' }), {
+  action: 'skip',
+  reason: 'stock_invalid_json',
+  slot: null,
+});
+check('ok:false → 起こさない', probe({ body: JSON.stringify({ ok: false }) }), {
+  action: 'skip',
+  reason: 'stock_not_ok',
+  slot: null,
+});
+check(
+  'action=dispatch でも枠が無い → 起こさない（無限に起こさない）',
+  probe({ body: JSON.stringify({ ok: true, action: 'dispatch', nextSlotToBuild: null }) }),
+  { action: 'skip', reason: 'no_slot_to_build', slot: null }
+);
+check(
+  '知らない action → 起こさない（既定は沈黙）',
+  probe({ body: JSON.stringify({ ok: true, action: 'weird', nextSlotToBuild: '2026-12-13T12:30' }) }),
+  { action: 'skip', reason: 'no_slot_to_build', slot: null }
+);
+
+
+/* --- 2. 実行中かどうかの判定 --- */
+const runsBody = (list) => JSON.stringify({ total_count: list.length, workflow_runs: list });
+
+check('実行中（in_progress）がいれば起こさない', evaluateRuns(200, runsBody([{ status: 'in_progress' }])), {
+  action: 'skip',
+  reason: 'run_in_progress',
+  slot: null,
+});
+check('待機中（queued）がいれば起こさない', evaluateRuns(200, runsBody([{ status: 'queued' }])), {
+  action: 'skip',
+  reason: 'run_in_progress',
+  slot: null,
+});
+check('直近が完了済みだけなら起こす', evaluateRuns(200, runsBody([{ status: 'completed' }])), {
+  action: 'dispatch',
+  reason: 'idle',
+  slot: null,
+});
+check('run が 1 本も無ければ起こす', evaluateRuns(200, runsBody([])), {
+  action: 'dispatch',
+  reason: 'idle',
+  slot: null,
+});
+// 実行中の確認に失敗したときは「在庫が欠けている」方を優先して起こす
+// （二重生成は GitHub の concurrency が直列化する）。
+check('実行中の確認が 500 → 起こす', evaluateRuns(500, ''), {
+  action: 'dispatch',
+  reason: 'runs_http_500',
+  slot: null,
+});
+check('実行中の応答が壊れている → 起こす', evaluateRuns(200, 'not json'), {
+  action: 'dispatch',
+  reason: 'runs_invalid_json',
+  slot: null,
+});
+
+
+/* --- 3. エンドポイント（読み取り専用・認証・GET だけ） --- */
+const endpoint = fs.readFileSync(path.join(ROOT, 'functions/internal/stock-status.ts'), 'utf8');
+sourceCheck('在庫エンドポイントは Bearer 認証を要求する', /isAuthorized\(request, env\)/.test(endpoint));
+sourceCheck('在庫エンドポイントは GET だけを受ける', /method !== 'GET'/.test(endpoint));
+sourceCheck(
+  '在庫エンドポイントは D1 へ書かない（読み取り専用）',
+  !/\b(INSERT|UPDATE|DELETE)\b/.test(endpoint)
+);
+sourceCheck('応答は no-store', /NO_STORE/.test(endpoint));
+sourceCheck(
+  'action の 3 値を返す',
+  /'skip_paused'/.test(endpoint) && /'dispatch'/.test(endpoint) && /'skip_full'/.test(endpoint)
+);
+sourceCheck(
+  '在庫の読み取り失敗は 503（「全部欠け」と誤って答えない）',
+  /stock_unavailable/.test(endpoint)
+);
+sourceCheck(
+  '集計は stock.ts の純粋関数を使う（判定を 2 か所に書かない）',
+  /summarizeStock/.test(endpoint) && /stockWindow/.test(endpoint)
+);
+
+/* --- 4. Worker（公開ルートを持たない・トークンを出さない） --- */
+const worker = fs.readFileSync(path.join(ROOT, 'workers/cron-dispatch/index.ts'), 'utf8');
+const workerToml = fs.readFileSync(path.join(ROOT, 'workers/cron-dispatch/wrangler.toml'), 'utf8');
+sourceCheck(
+  'Worker は workflow_dispatch を叩く',
+  /\/actions\/workflows\//.test(worker) && /dispatches/.test(worker)
+);
+sourceCheck(
+  'Worker は実行中の run を確認してから起こす',
+  /evaluateRuns/.test(worker) && /runs\?per_page=5/.test(worker)
+);
+sourceCheck('cron は 15 分間隔', /crons = \["\*\/15 \* \* \* \*"\]/.test(workerToml));
+sourceCheck(
+  '公開ルートを持たない（route / zone_id / account_id を書かない）',
+  !/^\s*(route|routes|zone_id|account_id)\s*=/m.test(workerToml)
+);
+sourceCheck('秘密は wrangler secret（toml に値を書かない）', !/TOKEN\s*=\s*"/i.test(workerToml));
+sourceCheck(
+  'ログにトークンを出さない',
+  !/log\(\s*\{[\s\S]{0,300}(githubToken|internalToken)\s*[,}:]/.test(worker)
+);
+
+/* --- 5. GitHub 側の cron（保険）が残っている --- */
+const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/hourly-generate.yml'), 'utf8');
+sourceCheck('GitHub 側の :10 / :40 が残っている（保険）', /cron: '10,40 \* \* \* \*'/.test(workflow));
+sourceCheck('GitHub 側の :25 / :55 が残っている（保険）', /cron: '25,55 \* \* \* \*'/.test(workflow));
+
+if (failed > 0) {
+  console.log(`\ncron dispatch checks failed (${failed})`);
+  process.exit(1);
+}
+console.log('\ncron dispatch checks passed');

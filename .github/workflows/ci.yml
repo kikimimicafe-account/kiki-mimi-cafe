@@ -138,6 +138,9 @@ jobs:
       - name: 先読み（ストック）枠の選び方のセルフテスト
         run: node scripts/check_stock.mjs
 
+      - name: Cloudflare Cron → Actions 発火（在庫が欠けたときだけ起こす）のセルフテスト
+        run: node scripts/check_cron_dispatch.mjs
+
       - name: キャスト人数（1人枠の on/off）のセルフテスト
         run: |
           npx tsc functions/_lib/casting.ts --outDir .tmp/tscast --target es2022 \
