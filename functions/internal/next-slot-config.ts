@@ -145,16 +145,20 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 
     // 0.7) 先読み（ストック）: 枠を明示されていないときだけ、対象を「窓のうち、
     //      まだ用意できていない一番早い枠」へ進める。1 枠先だけを作ると、生成が
-    //      枠の頭をまたいだ時点でその枠が「準備中」のまま 30 分止まる。既定 3 枠先
-    //      （＝次の枠と、その次の 2 枠＝在庫 60 分）まで作っておけば、生成が 1 枠
-    //      遅れても放送は止まらない。生成の入口は 30 分枠あたり 2 回（:10/:25/:40/:55）
-    //      あるので、窓が満ちていれば 2 回目は alreadyGenerated で終わる。
+    //      枠の頭をまたいだ時点でその枠が「準備中」のまま 30 分止まる。既定 2 枠
+    //      （＝次の枠とその次＝在庫 60 分）まで作っておけば、生成が遅れても放送は
+    //      止まらない。生成の入口は 30 分枠あたり 2 回（:10/:25/:40/:55）あるので、
+    //      窓が満ちていれば 2 回目は alreadyGenerated で終わる。
     //      深さは system_configs.generation_stock_slots（1〜6。1 で従来どおり）。
     //      休止枠と生成済みの枠は飛ばすだけで、attempts も汚さない（読み取りのみ）。
     //      デバッグ（dryRun）は「次の枠」のまま（収録の対象を勝手に動かさない）。
     const stockDepth = await readStockDepth(env);
     if (!askedSlot && !dryRun) {
-      const picked = await pickStockSlotForRequest(env, requested, stockDepth);
+      // 窓の先頭は「次の枠」でなければならない。stockWindow() は fromSlot の**次**から
+      // 数えるので、ここには「いまの枠」を渡す。requested（＝次の枠）を渡すと窓が
+      // 1 枠ずれ、直近の次の枠を飛ばして 1 枠先だけを作ってしまう（2026-12-13 に
+      // Actions の停止後、12:00 枠が飛ばされた原因）。
+      const picked = await pickStockSlotForRequest(env, slotFromMs(Date.now()), stockDepth);
       if (picked && picked !== slot) {
         slot = picked;
         slotStart = slotStartMs(slot);
@@ -417,7 +421,7 @@ function resolveSlot(value: unknown): string | null {
 }
 
 /**
- * 先読みする枠数（`system_configs.generation_stock_slots`。未設定は既定 3）。
+ * 先読みする枠数（`system_configs.generation_stock_slots`。未設定は既定 2）。
  * 読めないときも既定値で続行する（設定の不備で生成を止めない）。
  */
 async function readStockDepth(env: Env): Promise<number> {
@@ -432,7 +436,10 @@ async function readStockDepth(env: Env): Promise<number> {
 }
 
 /**
- * 窓（`fromSlot` の次の枠から depth 枠）のうち、生成が要る一番早い枠を返す。
+ * 窓（`fromSlot`＝いまの枠 の次の枠から depth 枠）のうち、生成が要る一番早い枠を返す。
+ *
+ * `fromSlot` は「いまの枠」を渡す（`slotFromMs(Date.now())`）。次の枠を渡すと窓が
+ * 1 枠ずれて、直近の次の枠を飛ばしてしまう。
  *
  * すべて用意済みなら null。そのとき呼び出し側は「次の枠」のまま進むので、
  * 生成バッチは alreadyGenerated で数秒で終わる（＝余計な生成をしない）。

@@ -1198,7 +1198,7 @@ npm run check:mute           # ミュート／解除（音量だけ 0・再生�
 npm run check:notice         # 準備中・停止中の告知（次に開く時刻・カウントダウン）
 npm run check:autoseat       # 「再開したら自動で入店する」（トグル・自動再生の制限で席を立たせる）
 npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote の重複
-npm run check:stock          # 先読み（ストック）枠の選び方（既定 3 枠＝在庫 2 枠・休止枠は飛ばす・枠の明示時は動かさない）
+npm run check:stock          # 先読み（ストック）枠の選び方（既定 2 枠＝次の枠とその次・休止枠は飛ばす・枠の明示時は動かさない）
 npm run check:usage          # Gemini の日次使用量（加算・90% で別モデルへ・認証と入力検証）＝CI でも実行
 npm run check:security       # 本番 /admin が 404・no-store・レート制限（ハンドラごと）
 npm run check:admin          # 運用コンソールの画面・JS の結線（過去の台本の一覧・書き出し、キューの操作を含む）・ローカル配信の配線
@@ -1345,11 +1345,11 @@ npm run dev     # http://localhost:8788
 - 台本のレビュー用に `.github/workflows/daily-scenario.yml`（毎日 00:10 JST / `workflow_dispatch` で任意期間）があります。下記「シナリオの日次レポート」を参照してください。
 - 実行ログには `slot` と `status` のみを出し、プロンプト・人格・案件内容は出力しません。Discord 通知も同じ方針（枠・状態・件数・`sceneNote` まで）。
 - `wrangler.toml` は `.env` から生成します（`npm run config:sync`）。R2 のバケット名を変えるときは `wrangler.toml.example` を編集してください（`database_name` / `database_id` は生成時に `.env` で上書きされます）。
-- **先読み（ストック）**: 1 枠（30 分）の生成は TTS の速度調整を含めて 10 分前後（実測 8〜12 分）。それでも「次の枠」だけを作ると、生成が枠の頭をまたいだ時点でその枠が**準備中のまま 30 分止まります**（60 分枠だった頃の本番の `broadcast_logs` 実測では 76 枠中 10 枠＝13% が放送開始後に完成、最大 38 分遅れ）。そこで `/internal/next-slot-config` は、枠を指定されていないとき**窓（次の枠から `system_configs.generation_stock_slots` 枠）のうち、まだ用意できていない一番早い枠**を選びます。生成の入口は毎時 `:10` / `:25` / `:40` / `:55` の 4 回（＝**30 分枠あたり 2 回**）あるので、1 回目で次の枠、2 回目でその次が埋まり、**既定 3 枠＝在庫 2 枠（60 分）**が常に残ります（`slot_plans.kind='rest'` と `done` の枠は飛ばす）。窓が満ちている回は `alreadyGenerated` で数分で終わるため、1 時間あたりに作る枠数は 2 枠のままです。枠を明示した要求（`--slot`・管理画面）とデバッグ（`dryRun`）は先読みしません。深さは D1 の 1 行で変えられます（1 で従来の「次の枠」だけに戻る）。
+- **先読み（ストック）**: 1 枠（30 分）の生成は TTS の速度調整を含めて 10 分前後（実測 8〜12 分）。それでも「次の枠」だけを作ると、生成が枠の頭をまたいだ時点でその枠が**準備中のまま 30 分止まります**（60 分枠だった頃の本番の `broadcast_logs` 実測では 76 枠中 10 枠＝13% が放送開始後に完成、最大 38 分遅れ）。そこで `/internal/next-slot-config` は、枠を指定されていないとき**窓（いまの枠の次の枠から `system_configs.generation_stock_slots` 枠）のうち、まだ用意できていない一番早い枠**を選びます（窓の先頭は必ず「次の枠」で、1 枠ずらしません）。生成の入口は毎時 `:10` / `:25` / `:40` / `:55` の 4 回（＝**30 分枠あたり 2 回**）あるので、枠が進むたびに 1 枠足され、**既定 2 枠＝次の枠とその次（在庫 2 枠・60 分）**が常に用意できている状態になります。2 本目（`:25` / `:55`）は 1 回目の失敗・遅延を拾う再試行で、窓が満ちている回は `alreadyGenerated` で数分で終わるため、1 時間あたりに作る枠数は 2 枠のままです（`slot_plans.kind='rest'` と `done` の枠は飛ばす）。枠を明示した要求（`--slot`・管理画面）とデバッグ（`dryRun`）は先読みしません。深さは D1 の 1 行で変えられます（1 で従来の「次の枠」だけ、3 で在庫 3 枠）。
 
   ```bash
-  npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('generation_stock_slots','4',datetime('now'))"
-  npx wrangler d1 execute kiki-mimi --remote --command "DELETE FROM system_configs WHERE config_key='generation_stock_slots'"  # 既定（3＝在庫 2 枠）へ戻す
+  npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('generation_stock_slots','3',datetime('now'))"
+  npx wrangler d1 execute kiki-mimi --remote --command "DELETE FROM system_configs WHERE config_key='generation_stock_slots'"  # 既定（2＝在庫 2 枠）へ戻す
   ```
 
 ### Gemini 無料枠の配分（`GEMINI_MODEL_POOL`）
