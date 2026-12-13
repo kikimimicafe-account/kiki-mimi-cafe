@@ -8,7 +8,7 @@ Cloudflare（Pages / D1 / R2）＋ GitHub Actions ＋ Gemini API ＋ VOICEVOX �
 
 ## 仕組み
 
-1. GitHub Actions が毎時 10 分・40 分に、**2 枠先（1 時間先）まで**の会話脚本を生成（Gemini。ストックを持たせて、生成が正時をまたいでも放送が止まらないようにする）
+1. GitHub Actions が 30 分枠あたり 2 回（毎時 `:10` / `:25` / `:40` / `:55`）に会話脚本を生成（Gemini。**常に 2 枠＝60 分の在庫**を持たせて、生成が枠の頭をまたいでも放送が止まらないようにする）
 2. VOICEVOX（Docker / CPU）で音声合成し、MP3 を R2 へ、台本（セリフ・SE・sceneNote）を D1 `slot_scripts` と R2 `meta/` `logs/` へ保存
 3. Cloudflare Pages Functions が「現在の枠」を配信（音声・字幕・PR 表記）
 4. ブラウザは「席に着く」を押すと入店演出（ドア・ベル・環境音）のあと、枠内の途中から疑似ライブ再生
@@ -1198,7 +1198,7 @@ npm run check:mute           # ミュート／解除（音量だけ 0・再生�
 npm run check:notice         # 準備中・停止中の告知（次に開く時刻・カウントダウン）
 npm run check:autoseat       # 「再開したら自動で入店する」（トグル・自動再生の制限で席を立たせる）
 npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote の重複
-npm run check:stock          # 先読み（ストック）枠の選び方（既定 2 枠・休止枠は飛ばす・枠の明示時は動かさない）
+npm run check:stock          # 先読み（ストック）枠の選び方（既定 3 枠＝在庫 2 枠・休止枠は飛ばす・枠の明示時は動かさない）
 npm run check:usage          # Gemini の日次使用量（加算・90% で別モデルへ・認証と入力検証）＝CI でも実行
 npm run check:security       # 本番 /admin が 404・no-store・レート制限（ハンドラごと）
 npm run check:admin          # 運用コンソールの画面・JS の結線（過去の台本の一覧・書き出し、キューの操作を含む）・ローカル配信の配線
@@ -1340,16 +1340,16 @@ npm run dev     # http://localhost:8788
 | `R2_BUCKET` | `kikimimi-media` | アップロード先バケット名 |
 
 - ローカルで台本を溜めるときは `LLM_BACKEND=ollama` で宛先を手元の Ollama へ回せます（Actions では設定しません。→「[ローカルの Ollama で作り溜めする](#ローカルの-ollama-で作り溜めするllm_backendollama)」）。
-- 生成バッチは `.github/workflows/hourly-generate.yml`（毎時 10 分・40 分 UTC、:25 / :55 は取りこぼし再試行 / `workflow_dispatch` で任意枠も可）。`ffmpeg` はジョブ内で自動インストールし、`--self-check` が VOICEVOX 起動前に ffmpeg・認証・UA・Gemini をまとめて検証します。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` / `--force-retry` あり）。
+- 生成バッチは `.github/workflows/hourly-generate.yml`（毎時 10 分・25 分・40 分・55 分 UTC＝30 分枠あたり 2 回 / `workflow_dispatch` で任意枠も可）。`ffmpeg` はジョブ内で自動インストールし、`--self-check` が VOICEVOX 起動前に ffmpeg・認証・UA・Gemini をまとめて検証します。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` / `--force-retry` あり）。
 - Gemini の応答が返らない（読み取りタイムアウト・接続断）ときは、待ち続けずに `gemini_timeout` / `gemini_network` として代替モデルへ回し、それでも駄目なら **`complete-slot(failed)` と Discord 通知を必ず出して** 次の実行（:25）に渡します（2026-12-08 の `#67` は生の `TimeoutError` が `main()` をすり抜け、15 分 49 秒待ったうえで failed 記録も通知も残しませんでした）。待ち時間は `GEMINI_TIMEOUT_SEC`、生成フェーズ全体は `GEMINI_BUDGET_SEC` で調整できます。
 - 台本のレビュー用に `.github/workflows/daily-scenario.yml`（毎日 00:10 JST / `workflow_dispatch` で任意期間）があります。下記「シナリオの日次レポート」を参照してください。
 - 実行ログには `slot` と `status` のみを出し、プロンプト・人格・案件内容は出力しません。Discord 通知も同じ方針（枠・状態・件数・`sceneNote` まで）。
 - `wrangler.toml` は `.env` から生成します（`npm run config:sync`）。R2 のバケット名を変えるときは `wrangler.toml.example` を編集してください（`database_name` / `database_id` は生成時に `.env` で上書きされます）。
-- **先読み（ストック）**: 1 枠の生成に TTS を含めて 30〜40 分かかるため、「次の正時枠」だけを作ると、生成が正時をまたいだ時点でその枠が**準備中のまま 1 時間止まります**（本番の `broadcast_logs` 実測では 76 枠中 10 枠＝13% が放送開始後に完成、最大 38 分遅れ）。そこで `/internal/next-slot-config` は、枠を指定されていないとき**窓（次の正時から `system_configs.generation_stock_slots` 枠）のうち、まだ用意できていない一番早い枠**を選びます（既定 2 枠＝常に 2 時間ぶんの余裕。`slot_plans.kind='rest'` と `done` の枠は飛ばす）。1 時間あたりに作る枠数は増えず（毎時 1 枠のまま）、位相が 1 時間ぶん前へずれるだけです。枠を明示した要求（`--slot`・管理画面）とデバッグ（`dryRun`）は先読みしません。深さは D1 の 1 行で変えられます（1 で従来の「次の正時枠」だけに戻る）。
+- **先読み（ストック）**: 1 枠（30 分）の生成は TTS の速度調整を含めて 10 分前後（実測 8〜12 分）。それでも「次の枠」だけを作ると、生成が枠の頭をまたいだ時点でその枠が**準備中のまま 30 分止まります**（60 分枠だった頃の本番の `broadcast_logs` 実測では 76 枠中 10 枠＝13% が放送開始後に完成、最大 38 分遅れ）。そこで `/internal/next-slot-config` は、枠を指定されていないとき**窓（次の枠から `system_configs.generation_stock_slots` 枠）のうち、まだ用意できていない一番早い枠**を選びます。生成の入口は毎時 `:10` / `:25` / `:40` / `:55` の 4 回（＝**30 分枠あたり 2 回**）あるので、1 回目で次の枠、2 回目でその次が埋まり、**既定 3 枠＝在庫 2 枠（60 分）**が常に残ります（`slot_plans.kind='rest'` と `done` の枠は飛ばす）。窓が満ちている回は `alreadyGenerated` で数分で終わるため、1 時間あたりに作る枠数は 2 枠のままです。枠を明示した要求（`--slot`・管理画面）とデバッグ（`dryRun`）は先読みしません。深さは D1 の 1 行で変えられます（1 で従来の「次の枠」だけに戻る）。
 
   ```bash
-  npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('generation_stock_slots','3',datetime('now'))"
-  npx wrangler d1 execute kiki-mimi --remote --command "DELETE FROM system_configs WHERE config_key='generation_stock_slots'"  # 既定（2）へ戻す
+  npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('generation_stock_slots','4',datetime('now'))"
+  npx wrangler d1 execute kiki-mimi --remote --command "DELETE FROM system_configs WHERE config_key='generation_stock_slots'"  # 既定（3＝在庫 2 枠）へ戻す
   ```
 
 ### Gemini 無料枠の配分（`GEMINI_MODEL_POOL`）
@@ -1467,7 +1467,7 @@ python scripts/scenario_report.py --export-dict
 **生成（AI）の使いすぎ調査:** `scripts/ai_usage_report.mjs`（`npm run report:ai-usage`）が
 D1 から `broadcast_logs.attempts`（その枠を生成のために確保した回数）・所要時間・
 `slot_scripts.line_count`・`error_code` を集計し、**読み取りだけで** 1 枚に出します
-（`attempts` は 1 が正常、2 以上は「毎時 10 分・40 分の失敗 → `:25` / `:55` の再試行」か手動の作り直し）。
+（`attempts` は 1 が正常、2 以上は「1 回目（`:10` / `:40`）の失敗 → 2 回目（`:25` / `:55`）の再試行」か手動の作り直し）。
 
 ```bash
 npm run report:ai-usage                 # 直近 48 枠（24 時間・本番 D1）

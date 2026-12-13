@@ -145,8 +145,10 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 
     // 0.7) 先読み（ストック）: 枠を明示されていないときだけ、対象を「窓のうち、
     //      まだ用意できていない一番早い枠」へ進める。1 枠先だけを作ると、生成が
-    //      枠の頭をまたいだ時点でその枠が「準備中」のまま 30 分止まる。既定 2 枠先
-    //      （＝1 時間先）まで作っておけば、生成が 30 分遅れても放送は止まらない。
+    //      枠の頭をまたいだ時点でその枠が「準備中」のまま 30 分止まる。既定 3 枠先
+    //      （＝次の枠と、その次の 2 枠＝在庫 60 分）まで作っておけば、生成が 1 枠
+    //      遅れても放送は止まらない。生成の入口は 30 分枠あたり 2 回（:10/:25/:40/:55）
+    //      あるので、窓が満ちていれば 2 回目は alreadyGenerated で終わる。
     //      深さは system_configs.generation_stock_slots（1〜6。1 で従来どおり）。
     //      休止枠と生成済みの枠は飛ばすだけで、attempts も汚さない（読み取りのみ）。
     //      デバッグ（dryRun）は「次の枠」のまま（収録の対象を勝手に動かさない）。
@@ -415,7 +417,7 @@ function resolveSlot(value: unknown): string | null {
 }
 
 /**
- * 先読みする枠数（`system_configs.generation_stock_slots`。未設定は既定 2）。
+ * 先読みする枠数（`system_configs.generation_stock_slots`。未設定は既定 3）。
  * 読めないときも既定値で続行する（設定の不備で生成を止めない）。
  */
 async function readStockDepth(env: Env): Promise<number> {

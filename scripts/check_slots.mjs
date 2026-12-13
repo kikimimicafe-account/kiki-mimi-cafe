@@ -9,7 +9,7 @@
  *
  *   - slot 形式（:00 / :30）と 30 分への切り下げ
  *   - 次の枠・前の枠・枠の終わり・枠内の経過秒
- *   - 生成 cron（:10 / :40、再試行 :25 / :55）
+ *   - 生成 cron（:10 / :40、2 本目・再試行 :25 / :55）
  *   - 管理画面のキュー（SLOT_MS 30 分・24 時間 = 48 枠）
  *   - デバッグの上限（尺 30 分・目標時間 30 分・seek 1800 秒）
  *   - 告知（public/js/notice-time.js）の :30 表記
@@ -97,10 +97,10 @@ check('始まる前は 0', elapsedSeconds('2026-12-11T15:30', at(15, 0)), 0);
 check('枠の表記（:30）', jstSlotLabel('2026-12-11T15:30'), '2026年12月11日 15時30分');
 check('枠の表記（:00）', jstSlotLabel('2026-12-11T15:00'), '2026年12月11日 15時00分');
 
-/* --- 7. 生成の cron（30 分ごと・再試行つき） --- */
+/* --- 7. 生成の cron（30 分枠あたり 2 回・2 本目は在庫づくりと再試行） --- */
 const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/hourly-generate.yml'), 'utf8');
 check('生成は :10 / :40', /-\s*cron:\s*'10,40 \* \* \* \*'/.test(workflow), true);
-check('再試行は :25 / :55', /-\s*cron:\s*'25,55 \* \* \* \*'/.test(workflow), true);
+check('2 本目（在庫づくり・再試行）は :25 / :55', /-\s*cron:\s*'25,55 \* \* \* \*'/.test(workflow), true);
 check('60 分ごとの cron は残っていない', /cron:\s*'(10|25|40|55) \* \* \* \*'/.test(workflow), false);
 
 /* --- 8. 管理画面（キュー・デバッグ） --- */
