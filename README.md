@@ -1398,7 +1398,7 @@ npm run dev     # http://localhost:8788
 
 - **Actions の cron が落ちるとき（5 分ごとの見張り＋Cloudflare Cron）**: GitHub の `schedule` は**混雑時に発火そのものが落ちます**。本番の実測（2026-12-08〜12-14、`gh run list` の `event=schedule`）では、予定 96 回/日に対して実行が作られたのは **36〜55 回（約 50%）**、遅延も 0〜60 分とばらつき、**2026-12-14 は 30 分枠あたり 1 回（＝在庫が増えない）**状態でした。30 分枠は 1 時間に 2 枠消費するので、発火率が 50% を切ると在庫は必ず尽きます。
 
-  そこで GitHub 内で完結する軽量ディスパッチャ `.github/workflows/generate-dispatch.yml` を置いています。**5 分ごと**と **`Hourly generate` の完了時**に `/internal/stock-status`（読み取り専用）を見て、**在庫が欠けているときだけ** `hourly-generate.yml` を `workflow_dispatch` で 1 本起こします。VOICEVOX は起動しないので、在庫が満ちている回は数秒で終わります。生成が実行中（queued / in_progress）のとき、在庫が満ちているとき、生成停止中は何もしません。生成完了後の連鎖により、在庫が薄い間は**30 分に 2 本以上**積まれます。
+  そこで GitHub 内で完結する軽量ディスパッチャ `.github/workflows/generate-dispatch.yml` を置いています。**5 分ごと**と **`Hourly generate` の完了時**に `/internal/stock-status`（読み取り専用）を見て、**在庫が欠けているときだけ** `hourly-generate.yml` を `workflow_dispatch` で 1 本起こします。VOICEVOX は起動しないので、在庫が満ちている回は数秒で終わります。生成が実行中（queued / in_progress）のとき、在庫が満ちているとき、生成停止中は何もしません。**生成ジョブ自身の最後**でも同じ判定を行い、まだ欠けていれば次の 1 本を起こします（自分自身の run は `IGNORE_RUN_ID` で除外）。これにより、GitHub の schedule / workflow_run が落ちても、在庫が薄い間は**30 分に 2 本以上**積まれます。
 
   さらに Cloudflare Cron 版 `workers/cron-dispatch`（15 分間隔）も同じ判定を持っています。GitHub 側の見張りで足りますが、Cloudflare を併用すると発火元が 2 つになります（二重発火は `alreadyGenerated` と `concurrency` で吸収）。
 

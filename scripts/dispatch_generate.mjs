@@ -78,7 +78,7 @@ export function evaluateStockProbe(probe) {
  * 「いま実行中（queued / in_progress）の run があるか」の応答を判定する。
  * 実行中の確認に失敗したときは起こす（在庫優先。二重生成は concurrency が直列化）。
  */
-export function evaluateRuns(httpStatus, body) {
+export function evaluateRuns(httpStatus, body, ignoreRunId = '') {
   if (httpStatus !== 200) return { action: 'dispatch', reason: `runs_http_${httpStatus}`, slot: null };
 
   let parsed;
@@ -90,8 +90,11 @@ export function evaluateRuns(httpStatus, body) {
   const runs = parsed?.workflow_runs;
   if (!Array.isArray(runs)) return { action: 'dispatch', reason: 'runs_missing_list', slot: null };
 
+  const ignored = String(ignoreRunId || '').trim();
   let busy = 0;
   for (const run of runs) {
+    // 生成ジョブの最後から呼ぶときは、自分自身（in_progress）を「実行中」に数えない。
+    if (ignored && String(run?.id ?? '') === ignored) continue;
     const status = run?.status;
     if (status === 'queued' || status === 'in_progress' || status === 'waiting' || status === 'pending') {
       busy += 1;
@@ -173,6 +176,7 @@ export async function run(env = {}, options = {}) {
   const githubToken = String(env.GITHUB_TOKEN || '').trim();
   const repo = String(env.GITHUB_REPOSITORY || '').trim();
   const ref = String(env.GITHUB_REF_NAME || 'main').trim() || 'main';
+  const ignoreRunId = String(env.IGNORE_RUN_ID || '').trim();
   const dryRun = options.dryRun === true || String(env.DRY_RUN || '') === '1';
 
   if (!site) {
@@ -213,7 +217,7 @@ export async function run(env = {}, options = {}) {
   }
 
   const runs = await readRuns(repo, githubToken);
-  const gate = evaluateRuns(runs.httpStatus, runs.body);
+  const gate = evaluateRuns(runs.httpStatus, runs.body, ignoreRunId);
   if (gate.action !== 'dispatch') {
     log({ step: 'runs', ...gate, slot: probe.slot, httpStatus: runs.httpStatus });
     return 0;

@@ -151,6 +151,24 @@ const parityRuns = [
 for (const [label, status, body] of parityRuns) {
   check(`Node 版の実行中判定も同じ（${label}）`, nodeDispatch.evaluateRuns(status, body), evaluateRuns(status, body));
 }
+check(
+  'Node 版は自分自身の run を実行中に数えない',
+  nodeDispatch.evaluateRuns(
+    200,
+    JSON.stringify({ workflow_runs: [{ id: 123, status: 'in_progress' }, { id: 122, status: 'completed' }] }),
+    '123'
+  ),
+  { action: 'dispatch', reason: 'idle', slot: null }
+);
+check(
+  'Node 版は他の実行中 run がいれば起こさない',
+  nodeDispatch.evaluateRuns(
+    200,
+    JSON.stringify({ workflow_runs: [{ id: 123, status: 'in_progress' }, { id: 124, status: 'queued' }] }),
+    '123'
+  ),
+  { action: 'skip', reason: 'run_in_progress', slot: null }
+);
 
 
 /* --- 2. 実行中かどうかの判定 --- */
@@ -264,6 +282,21 @@ sourceCheck(
 sourceCheck(
   'ディスパッチャは失敗直後の連鎖をしない（同じ失敗を繰り返さない）',
   /workflow_run\.conclusion == 'success'/.test(dispatchWorkflow)
+);
+
+// 生成ジョブ自身の最後からも次の1本を起こす（schedule / workflow_run が落ちても連鎖する）。
+sourceCheck(
+  '生成ジョブは Actions を起こせる（actions: write）',
+  /permissions:[\s\S]{0,120}actions:\s*write/.test(workflow)
+);
+sourceCheck(
+  '生成ジョブの最後に在庫を見て次の1本を起こすステップがある',
+  /在庫が欠けていれば次の生成を起こす/.test(workflow) &&
+    /node scripts\/dispatch_generate\.mjs/.test(workflow)
+);
+sourceCheck(
+  '生成ジョブは自分自身を実行中に数えない（IGNORE_RUN_ID）',
+  /IGNORE_RUN_ID:\s*\$\{\{\s*github\.run_id\s*\}\}/.test(workflow)
 );
 
 if (failed > 0) {
