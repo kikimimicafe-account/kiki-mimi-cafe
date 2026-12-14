@@ -15,6 +15,7 @@ from scenario_quality import (
     LAST_LINE_MAX_RATIO,
     LINE_GAP_WARN_SEC,
     MEAL_MIN_GAP_SEC,
+    NEAR_DUPLICATE_RATIO,
     apply_readings,
     align_scene_note_cast,
     align_scene_note_premises,
@@ -27,6 +28,7 @@ from scenario_quality import (
     door_pair_findings,
     ensure_group_swap_cues,
     ensure_switch_pauses,
+    exit_departure_findings,
     exit_door_findings,
     exit_linger_findings,
     exit_resume_findings,
@@ -37,6 +39,7 @@ from scenario_quality import (
     farewell_resume_findings,
     farewell_tail_term,
     farewell_term,
+    first_appearance_cue_findings,
     group_blocks,
     group_segment_findings,
     group_swap_findings,
@@ -46,11 +49,13 @@ from scenario_quality import (
     long_gap_findings,
     meal_pacing_findings,
     merge_readings,
+    missing_sfx_label_findings,
     monologue_findings,
     motif_repeat_findings,
     most_similar_scene_note,
     narration_findings,
     natural_sfx_label,
+    near_duplicate_findings,
     outdoor_scene_findings,
     parse_readings,
     pause_silence_sec,
@@ -62,10 +67,12 @@ from scenario_quality import (
     scene_note_cast_count,
     scene_note_similarity,
     season_term_count,
+    self_answer_findings,
     sfx_cue,
     sfx_fit_finding,
     sfx_label_findings,
     solo_address_findings,
+    speaker_not_in_present_findings,
     switch_pause_findings,
     switch_term_in_head,
     tail_pause_findings,
@@ -2528,6 +2535,273 @@ check(
     "farewell_greeting 締めの寄せ集めを数える",
     len(farewell_greeting_findings(cluster_lines, 1800.0)) > 0,
     True,
+)
+
+# 17. `se[].label`（字幕の短い説明）が無い効果音（警告のみ）
+check(
+    "sfx_label_missing label が揃っていれば返さない",
+    missing_sfx_label_findings(
+        [
+            {"t": 7.0, "sound": "cup_put", "label": "カップを置く音"},
+            {"t": 20.0, "sound": "door_close", "label": "ドアが閉まる音"},
+        ]
+    ),
+    [],
+)
+check(
+    "sfx_label_missing label の無い音だけを早い順に返す",
+    missing_sfx_label_findings(
+        [
+            {"t": 8.0, "sound": "phone_tap"},
+            {"t": 2.0, "sound": "cup_put", "label": "カップを置く音"},
+            {"t": 4.0, "sound": ""},
+        ]
+    ),
+    [{"t": 8.0, "sound": "phone_tap"}],
+)
+
+# 18. `lines[].present` に話者が入っていない行（警告のみ）
+check(
+    "present_missing 話者が present に居れば返さない",
+    speaker_not_in_present_findings(
+        [
+            {"t": 0.0, "speaker_id": "a", "present": ["a", "b"]},
+            {"t": 5.0, "speaker_id": "b", "present": ["a", "b"]},
+        ]
+    ),
+    [],
+)
+check(
+    "present_missing 居ない人物の台詞を返す",
+    speaker_not_in_present_findings(
+        [
+            {"t": 0.0, "speaker_id": "a", "present": ["a", "b"]},
+            {"t": 10.0, "speaker_id": "c", "present": ["a", "b"]},
+        ]
+    ),
+    [{"t": 10.0, "speaker": "c", "present": ["a", "b"]}],
+)
+check(
+    "present_missing present の無い旧台本は判定しない",
+    speaker_not_in_present_findings(
+        [
+            {"t": 0.0, "speaker_id": "a"},
+            {"t": 5.0, "speaker_id": "c"},
+        ]
+    ),
+    [],
+)
+
+# 19. 枠の途中で初めて現れた人物に入店・着席の合図が無い（警告のみ）
+check(
+    "first_appearance 合図があれば返さない",
+    first_appearance_cue_findings(
+        [
+            {"t": 10.0, "speaker_id": "a", "present": ["a", "b"]},
+            {"t": 300.0, "speaker_id": "c", "present": ["a", "b", "c"]},
+        ],
+        [{"t": 305.0, "sound": "chair_pull"}],
+    ),
+    [],
+)
+check(
+    "first_appearance 合図の無い初出を返す",
+    first_appearance_cue_findings(
+        [
+            {"t": 10.0, "speaker_id": "a", "present": ["a", "b"]},
+            {"t": 300.0, "speaker_id": "c", "present": ["a", "b", "c"]},
+        ],
+        [],
+    ),
+    [{"t": 300.0, "speaker": "c", "sfx": ""}],
+)
+check(
+    "first_appearance present の無い台本は初出の台詞で見る",
+    first_appearance_cue_findings(
+        [
+            {"t": 10.0, "speaker_id": "a"},
+            {"t": 300.0, "speaker_id": "c"},
+        ],
+        [],
+    ),
+    [{"t": 300.0, "speaker": "c", "sfx": ""}],
+)
+
+# 20. 同じ話者が自分で問いかけて自分で答える（警告のみ）
+check(
+    "self_answer 相手が答えれば返さない",
+    self_answer_findings(
+        [
+            {"t": 0.0, "speaker_id": "a", "text": "コーヒーにする？"},
+            {"t": 5.0, "speaker_id": "b", "text": "じゃあ、これで。"},
+        ]
+    ),
+    [],
+)
+check(
+    "self_answer 同じ話者の問い直しを返す",
+    self_answer_findings(
+        [
+            {"t": 0.0, "speaker_id": "a", "text": "コーヒーにする？"},
+            {"t": 5.0, "speaker_id": "a", "text": "じゃあ、これで。"},
+        ]
+    ),
+    [{"t": 5.0, "prev_t": 0.0, "term": "じゃあ"}],
+)
+check(
+    "self_answer 同じ話者の続きの相槌は返さない",
+    self_answer_findings(
+        [
+            {"t": 0.0, "speaker_id": "a", "text": "今日は寒いですね。"},
+            {"t": 5.0, "speaker_id": "a", "text": "そうですね。"},
+        ]
+    ),
+    [],
+)
+check(
+    "self_answer 疑問文の終わりは「？」が無くても見る",
+    self_answer_findings(
+        [
+            {"t": 0.0, "speaker_id": "a", "text": "次はどうする"},
+            {"t": 5.0, "speaker_id": "a", "text": "じゃあ、これで。"},
+        ]
+    ),
+    [{"t": 5.0, "prev_t": 0.0, "term": "じゃあ"}],
+)
+check(
+    "self_answer 「そう言ってもらえる…」は答えとみなさない",
+    self_answer_findings(
+        [
+            {"t": 0.0, "speaker_id": "a", "text": "毛色の違うミステリーはどうだろう。"},
+            {"t": 5.0, "speaker_id": "a", "text": "そう言ってもらえると嬉しいよ。"},
+        ]
+    ),
+    [],
+)
+check(
+    "self_answer 「そうですね」は答えとして見る",
+    self_answer_findings(
+        [
+            {"t": 0.0, "speaker_id": "a", "text": "コーヒーにする？"},
+            {"t": 5.0, "speaker_id": "a", "text": "そうですね。"},
+        ]
+    ),
+    [{"t": 5.0, "prev_t": 0.0, "term": "そうですね"}],
+)
+
+# 21. 短い間の「ほぼ同じ台詞」（完全一致は repeated_line の担当）
+check(
+    "near_duplicate 別の話題なら返さない",
+    near_duplicate_findings(
+        [
+            {"t": 0.0, "text": "今日は少し冷えますね。"},
+            {"t": 8.0, "text": "新しい豆が入ったらしいよ。"},
+        ]
+    ),
+    [],
+)
+near_found = near_duplicate_findings(
+    [
+        {"t": 0.0, "text": "今日は少し冷えますね。"},
+        {"t": 8.0, "text": "今日は少し冷えますよね。"},
+    ]
+)
+check(
+    "near_duplicate 言い換えを返す",
+    (
+        len(near_found),
+        near_found[0]["t"],
+        near_found[0]["prev_t"],
+        near_found[0]["ratio"] >= NEAR_DUPLICATE_RATIO,
+    ),
+    (1, 8.0, 0.0, True),
+)
+check(
+    "near_duplicate 完全一致は repeated_line に任せる",
+    near_duplicate_findings(
+        [
+            {"t": 0.0, "text": "今日は少し冷えますね。"},
+            {"t": 8.0, "text": "今日は少し冷えますね。"},
+        ]
+    ),
+    [],
+)
+
+# 22. 退店が「最後の一言 → 椅子 → 足音 → ドア」になっているか（警告のみ）
+clean_exit_se = [
+    {"t": 1700.0, "sound": "chair_pull"},
+    {"t": 1704.0, "sound": "footsteps"},
+    {"t": 1706.0, "sound": "door_open"},
+    {"t": 1708.0, "sound": "door_close"},
+]
+clean_exit_lines = [
+    {"t": 1660.0, "speaker_id": "a", "text": "お疲れ様でした。"},
+    {"t": 1665.0, "speaker_id": "b", "text": "また来ます。"},
+]
+check(
+    "exit_departure 椅子・足音・ドアが揃えば返さない",
+    exit_departure_findings(clean_exit_lines, clean_exit_se, 1800.0),
+    [],
+)
+exit_found = exit_departure_findings(
+    clean_exit_lines,
+    [{"t": 1710.0, "sound": "door_close"}],
+    1800.0,
+)
+check(
+    "exit_departure ドアだけなら椅子と足音を返す",
+    (
+        exit_found[0]["door_t"],
+        exit_found[0]["last_line_t"],
+        exit_found[0]["missing"],
+        exit_found[0]["gap"],
+    ),
+    (1710.0, 1665.0, ["chair_pull", "footsteps"], 45.0),
+)
+check(
+    "exit_departure 足音だけでも椅子を返す",
+    (
+        len(
+            exit_departure_findings(
+                clean_exit_lines,
+                [
+                    {"t": 1704.0, "sound": "footsteps"},
+                    {"t": 1708.0, "sound": "door_close"},
+                ],
+                1800.0,
+            )
+        ),
+        exit_departure_findings(
+            clean_exit_lines,
+            [
+                {"t": 1704.0, "sound": "footsteps"},
+                {"t": 1708.0, "sound": "door_close"},
+            ],
+            1800.0,
+        )[0]["missing"],
+    ),
+    (1, ["chair_pull"]),
+)
+check(
+    "exit_departure 閉めたあとのベル（入れ替わり）は見ない",
+    exit_departure_findings(
+        clean_exit_lines,
+        [
+            {"t": 1710.0, "sound": "door_close"},
+            {"t": 1715.0, "sound": "door_bell"},
+        ],
+        1800.0,
+    ),
+    [],
+)
+check(
+    "exit_departure 閉めたあとに台詞が残る枠は見ない",
+    exit_departure_findings(
+        clean_exit_lines + [{"t": 1715.0, "speaker_id": "a", "text": "まだ話したいね。"}],
+        [{"t": 1710.0, "sound": "door_close"}],
+        1800.0,
+    ),
+    [],
 )
 
 if failed:

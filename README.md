@@ -1377,7 +1377,7 @@ npm run dev     # http://localhost:8788
 | `GEMINI_SHORT_FILL_MAX` | `3` | 無音の穴を埋める小話（入店→会話→退店）の上限。枠が苦しいときは `1`〜`2` に下げる |
 | `GEMINI_SLOT_MAX_CALLS` | `20` | **1 枠**で使ってよい Gemini 呼び出しの上限（`0` で無制限）。上限に達したら「任意の処理」（小話の穴埋め・行数不足の作り直し）だけを飛ばし、本編の生成は止めない。上限のうち 4 回は**追記の確保枠**（`TOP_UP_RESERVE_CALLS`）として先に残す。48 枠/日 × 20 = 960 で 1 モデル 2 本ぶんの 1000 RPD に収まる値。ログに `calls=6/20` と出る |
 | `GENERATION_SEGMENT_MINUTES` | `15` | 本編 1 回の生成で受け持つ長さ（分・10〜45）。30 分枠（本番）は 15 分＝**本編 2 回＋ショート 1 回**。30 にすると本編が 1 回減り、入力トークンもほぼ半減する（無料枠の RPD 対策）。範囲外の値は 15 に戻す |
-| `GENERATION_SHORTS` | 自動（60 分で 2 本） | ショートエピソードの本数。`1` で 1 回減、`0` で無し（1 本＝Gemini 1 回）。`--short-episodes` が優先 |
+| `GENERATION_SHORTS` | `0`（ショート無し） | ショートエピソードの本数（1 本＝Gemini 1 回）。`auto` で従来の自動（60 分で 2 本）。`--short-episodes` が優先 |
 | `PROOFREAD_MODE` | `rules` | 日本語チェックの強さ。`rules`＝機械で直せる型だけを決定的に直す（**AI は使わない**）／`off`＝何もしない（機械修正もしない）。`--proofread-mode` でも指定可。AI 校正（`suspect` / `full`）と `PROOFREAD_API_*` は 2026-12 に廃止（値を残していても `rules` で続行し、警告を 1 回出す） |
 | `GEMINI_TIMEOUT_SEC` | `300` | 1 リクエストの待ち時間（秒・下限 30）。応答が返らないときは同じモデルで粘らず、すぐ代替モデルへ回す |
 | `GEMINI_BUDGET_SEC` | `1500` | 生成フェーズ全体の予算（秒・0 以下で無制限）。超えたら `gemini_timeout` で failed にし、:25 の再試行に回す（TTS 35 分と合わせて 75 分のジョブに収める） |
@@ -1511,7 +1511,7 @@ npx wrangler d1 execute kiki-mimi --remote --json --command \
 - 戻すときは `.tmp/d1_configs.json`（更新前の `system_configs`）と `.tmp/backup_characters_*.json` を使う。
 
 - 効かないまま生成すると、実行ログに **`[WARN] base_prompt が旧テンプレートです`** が出ます（`build_prompt` の検出）。行数が目安を超えた枠は **`[WARN] stage=density lines=…`**（全体）と **`[WARN] gemini chunk=… lines=… は目安の上限 … を超過`**（範囲ごと）で分かります。
-- 呼び出し回数を減らす設定（品質とのトレードオフ。どれも任意）: `GENERATION_SEGMENT_MINUTES=30`（本編 4→2 回）・`GENERATION_SHORTS=1`（-1 回）・`GEMINI_SHORT_FILL_MAX=0`（穴埋めをやめる）。全部入れると 1 枠 **2〜3 回**（48 枠/日で 96〜144 回）まで下がります。チェック（`PROOFREAD_MODE`）は既定で Gemini を呼ばないので、ここには効きません。
+- 呼び出し回数を減らす設定（品質とのトレードオフ。どれも任意）: `GENERATION_SEGMENT_MINUTES=30`（本編 4→2 回）・`GENERATION_SHORTS=0`（従来の自動 2 本から -2 回。既定）・`GEMINI_SHORT_FILL_MAX=0`（穴埋めをやめる）。全部入れると 1 枠 **2〜3 回**（48 枠/日で 96〜144 回）まで下がります。チェック（`PROOFREAD_MODE`）は既定で Gemini を呼ばないので、ここには効きません。
 - 集計は `npm run report:ai-usage`（`■ 行数（＝出力トークンの量）` に平均行数と「詰まりすぎ／薄い」の枠数が出ます。`--limit 72` で期間を広げる）。
 - 枠が枯れかけているとき（`gemini_quota_tight()`）と、1 枠の呼び出しが `GEMINI_SLOT_MAX_CALLS`（既定 20）に達したときは、**小話の穴埋めと行数不足の作り直しを飛ばして**本編の生成を優先します。
 

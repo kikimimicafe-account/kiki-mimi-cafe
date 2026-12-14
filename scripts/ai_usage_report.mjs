@@ -278,7 +278,7 @@ function printGuide() {
 
 ■ 呼び出し回数（＝無料枠の RPD）を減らす設定
   GENERATION_SEGMENT_MINUTES=30  … 本編 4 回 → 2 回（60 分枠。入力トークンも半減）
-  GENERATION_SHORTS=1            … ショート 2 本 → 1 本（-1 回）。0 で無し
+  GENERATION_SHORTS=0            … ショート無し（既定）。auto で従来の自動 2 本
   PROOFREAD_MODE=rules           … 既定。AI を使わず機械で直す（0 回）。off で機械修正もしない
   GEMINI_SLOT_MAX_CALLS=8        … 1 枠の上限。超えたら小話の穴埋めを飛ばす（既定 16）
   GEMINI_SHORT_FILL_MAX=0        … 2 分以上の隙間の埋め直しを止める（-0〜3 回）

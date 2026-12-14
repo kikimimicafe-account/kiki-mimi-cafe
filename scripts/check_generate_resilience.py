@@ -174,8 +174,11 @@ def main() -> int:
                     os.environ[key] = value
 
     default_kinds = plan_kinds(None, None)
-    check("episode default segments", len(default_kinds), 6)
-    check("episode default shorts", default_kinds.count("short"), 2)
+    check("episode default segments", len(default_kinds), 4)
+    check("episode default shorts", default_kinds.count("short"), 0)
+    auto_kinds = plan_kinds(None, "auto")
+    check("episode auto segments", len(auto_kinds), 6)
+    check("episode auto shorts", auto_kinds.count("short"), 2)
     wide_kinds = plan_kinds("30", "1")
     check("episode 30min segments", len(wide_kinds), 3)
     check("episode 30min shorts", wide_kinds.count("short"), 1)
@@ -306,9 +309,10 @@ def main() -> int:
 
     try:
         generate.call_gemini = pair_call  # type: ignore[assignment]
-        # 本番と同じ並び（本編 + ショート + 本編…）で呼ぶ。既定は等分割でショートが無い。
+        # 本番と同じ並び（本編 + ショート + 本編…）で呼ぶ。ショートは既定で
+        # 0 本なので、この検証では明示的に 2 本入れる。
         generate.generate_raw_meta(
-            "prompt", "model", "key", 3600, plan=generate.episode_plan(3600.0)
+            "prompt", "model", "key", 3600, plan=generate.episode_plan(3600.0, "", 2)
         )
     finally:
         generate.call_gemini = original_call  # type: ignore[assignment]
@@ -328,6 +332,48 @@ def main() -> int:
             "前の本編で話していた young_man, calm_woman は使わない" in prompt
             for prompt in calls[1:]
         ),
+        True,
+    )
+
+    # 3 人枠は 3 人目まで名指しする（2 人に絞ると、3 人目が範囲の途中で
+    # 入店の音も無しに合流する）。cast_size は workflow の cast 人数から渡る。
+    trio_calls: list[str] = []
+
+    def trio_call(prompt: str, model: str, api_key: str, retries: int = 3) -> dict:
+        trio_calls.append(prompt)
+        return {
+            "sceneNote": "夜のカフェ",
+            "cast": ["a", "b", "c"],
+            "attributes": {"a": "若い男性", "b": "落ち着いた女性", "c": "店員"},
+            "lines": [
+                {
+                    "t": index * 6.0,
+                    "speaker_id": ("a", "b", "c")[index % 3],
+                    "text": "今日は冷えますね、そうですね。",
+                }
+                for index in range(150)
+            ],
+            "se": [],
+        }
+
+    try:
+        generate.call_gemini = trio_call  # type: ignore[assignment]
+        generate.generate_raw_meta(
+            "prompt",
+            "model",
+            "key",
+            1800,
+            plan=[
+                (0.0, 900.0, "major", 1, 2),
+                (900.0, 1800.0, "major", 2, 2),
+            ],
+            cast_size=3,
+        )
+    finally:
+        generate.call_gemini = original_call  # type: ignore[assignment]
+    check(
+        "3 人枠は 3 人目まで名指しする",
+        any("**a, b, c**（3 人）" in prompt for prompt in trio_calls[1:]),
         True,
     )
 

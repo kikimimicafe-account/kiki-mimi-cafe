@@ -129,10 +129,12 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     brand_name_findings,
     cycle_findings,
     ensure_group_swap_cues,
+    exit_departure_findings,
     exit_door_findings,
     exit_linger_findings,
     exit_resume_findings,
     exit_tail_trailing_findings,
+    first_appearance_cue_findings,
     farewell_cluster_findings,
     farewell_greeting_findings,
     farewell_loop_findings,
@@ -147,12 +149,14 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     long_gap_findings,
     meal_pacing_findings,
     merge_readings,
+    missing_sfx_label_findings,
     MONOLOGUE_RUN_LINES,
     MONOLOGUE_RUN_SEC,
     monologue_findings,
     motif_repeat_findings,
     most_similar_scene_note,
     natural_sfx_label,
+    near_duplicate_findings,
     normalize_line,
     pause_silence_sec,
     premises_findings,
@@ -161,9 +165,11 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     repeated_scene_phrases,
     scene_note_cast_count,
     season_term_count,
+    self_answer_findings,
     sfx_fit_finding,
     sfx_fit_label,
     solo_address_findings,
+    speaker_not_in_present_findings,
     starts_with_topic_term,
     strip_scene_annotations,
     switch_pause_findings,
@@ -473,22 +479,34 @@ def generation_segment_minutes() -> float:
     return value
 
 
-def generation_short_count(explicit: int | None = None) -> int | None:
-    """枠に差し込むショートエピソードの本数（`None` は尺から自動＝60 分で 2 本）。
+GENERATION_SHORTS_DEFAULT = 0  # 既定はショート無し（呼び出し回数と組の入れ替えを減らす）
 
-    `--short-episodes`（CLI）が最優先。無ければ `GENERATION_SHORTS`（0 で無し）。
-    ショートは 1 本につき Gemini 1 回なので、減らすとそのぶん呼び出しが減る。
+
+def generation_short_count(explicit: int | None = None) -> int | None:
+    """枠に差し込むショートエピソードの本数（既定 0 本）。
+
+    `--short-episodes`（CLI）が最優先。無ければ `GENERATION_SHORTS`。
+    未設定は **0 本**（ショートを挟むと組が入れ替わり、境目の入店音・
+    `present` の整合が崩れやすいため）。従来の「尺から自動」に戻すときは
+    `GENERATION_SHORTS=auto` を明示する（60 分で 2 本）。
+
+    ショートは 1 本につき Gemini 1 回なので、減らすとそのぶん呼び出しも減る。
     """
     if explicit is not None:
         return max(0, int(explicit))
     raw = env("GENERATION_SHORTS").strip()
     if not raw:
+        return GENERATION_SHORTS_DEFAULT
+    if raw.lower() in {"auto", "default"}:
         return None
     try:
         return max(0, int(float(raw)))
     except ValueError:
-        print(f"[WARN] GENERATION_SHORTS={raw!r} は数値ではありません（自動に戻します）")
-        return None
+        print(
+            f"[WARN] GENERATION_SHORTS={raw!r} は数値でも auto でもありません"
+            f"（既定の {GENERATION_SHORTS_DEFAULT} 本で続けます）"
+        )
+        return GENERATION_SHORTS_DEFAULT
 
 
 # --- 台本の構成（逆算）と効果音の役割 -------------------------------------
@@ -1974,7 +1992,7 @@ def episode_hint(
     さらに 2026-12 からは、枠を「本編」と「ショートエピソード」に分けている
     （`episode_plan`）。**ショートは独立した小話**として書き、前後を締めない。
 
-    `main_cast` は本編の組（`chunk_speakers()` が直近の本編から拾った 2 人）。
+    `main_cast` は本編の組（`chunk_speakers()` が直近の本編から拾った 2〜3 人）。
     本編の範囲へは「この組だけで話す」と名指しし、ショートへは「この組は使わない」
     と渡す。範囲ごとに組を選び直すと、境目で入店の音の無いまま別の組が喋り出す
     （実測 2026-12-13 の 30 分デバッグ smoke-31: `[WARN] group_swap=1` が t=1172 で、
@@ -2016,7 +2034,8 @@ def episode_hint(
         cast_names = [str(item).strip() for item in (main_cast or []) if str(item).strip()]
         # 本編の組を範囲へ固定する指示（2 人以上いるときだけ）。
         cast_line = (
-            f"- この範囲の組（本編の席）: **{', '.join(cast_names)}**。範囲の頭から"
+            f"- この範囲の組（本編の席）: **{', '.join(cast_names)}**"
+            f"（{len(cast_names)} 人）。範囲の頭から"
             "終わりまでこの組だけで話す（別の人物を席に足さない・組を入れ替えない・"
             "範囲の途中で席を立たせない）。"
             if len(cast_names) >= 2
@@ -2056,6 +2075,13 @@ def episode_hint(
             "「15 分ごとの新しい小話」「30 分の時間配分」は、**この分割生成には使わない**。"
             "この範囲は 1 本の会話として書き、席・組・本題を範囲の中で変えない"
             "（範囲の境目でも退店しない）。",
+            # base_prompt の 3 人枠の指示（2 人で始めて途中で 3 人目が合流）は、
+            # 分割生成では「範囲の途中で `present` が増える」＝入店音の無い
+            # 3 人目（実測 2026-12-13 の 13:30 は 18:06 に 3 人目が参加）を作る。
+            "- base_prompt の「3 人：2 人で始めて途中で 3 人目が合流してもよい」も、"
+            "**この分割生成では使わない**。3 人で話す枠は範囲の頭から 3 人を席に置き、"
+            "`lines[].present` と入店の合図（door_bell / chair_pull / footsteps）を"
+            "範囲の最初の 10 秒にまとめる（範囲の途中で席を増やさない）。",
             close_line,
             "- 範囲の頭から終わりまで会話を途切れさせない（最後の行まで普通の会話を続ける）。",
             "- 退店（door_open / door_close）は枠の最後の 1 回だけ。途中で全員を店の外へ出さない。"
@@ -2757,11 +2783,15 @@ def generate_raw_meta(
     duration: float,
     extra_hint: str = "",
     plan: list[tuple] | None = None,
+    cast_size: int = 2,
 ) -> dict:
     """meta（JSON）を作る。長い枠は範囲ごとに分けて生成してまとめる。
 
     `plan` は `episode_plan()` の並び（`(start, end, kind, index, total)`）。
     省略時は 15 分ずつの等分割にフォールバックする（テスト・単発の生成）。
+
+    `cast_size` は枠の cast 人数。本編の組を 2 人に固定すると、3 人枠で
+    3 人目が「範囲の途中で合流」する原因になるため、2〜3 人の範囲で名指しする。
 
     1 つの範囲の生成が失敗したら、山を作らないよう 1 回でまとめて作り直す
     （その場合でも `lay_out_timeline` が間を詰める）。
@@ -2921,8 +2951,12 @@ def generate_raw_meta(
         # ショートを挟んでも、本編は同じ組・同じ本題の続きとして戻す）。
         if kind == "major":
             major_tail = previous_tail
-            speakers = chunk_speakers(raw)
-            if len(speakers) >= 2:
+            # 3 人枠は 3 人目まで名指しする（2 人に絞ると、残り 1 人が範囲の
+            # 途中で入店の音も無しに合流する）。4 人以上は base_prompt の
+            # 席分け（2 人ずつの組）に任せ、ここでは 3 人までにする。
+            speaker_limit = max(2, min(3, int(cast_size or 2)))
+            speakers = chunk_speakers(raw, limit=speaker_limit)
+            if len(speakers) >= 2 and not main_cast:
                 main_cast = speakers
         group_note = f" 組={','.join(main_cast)}" if kind == "major" and main_cast else ""
         print(f"[INFO] gemini {label} t={start:.0f}-{end:.0f} OK{group_note}")
@@ -3547,6 +3581,16 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             "。`present` を変える行の前後に入店（door_bell/door_open）か椅子（chair_pull）の音を置く"
         )
 
+    # 話者が `lines[].present` に入っていない（聞き手には居ない人が喋っている）
+    missing_present = speaker_not_in_present_findings(lines)
+    if missing_present:
+        first = missing_present[0]
+        print(
+            f"[WARN] present_missing={len(missing_present)}（t={float(first['t']):.0f} の"
+            f" {first['speaker']} が present に居ません）"
+            "。話す人はその行の present に入れる"
+        )
+
     # 同じモチーフ（話題の型）を別の組でもう一度やっていないか
     motifs = motif_repeat_findings(lines)
     if motifs:
@@ -3574,6 +3618,25 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             f"[WARN] repeated_line={len(repeats)}（最多 {int(first['count'])} 回: "
             f"t={to_float(first['first_t'], 0.0):.0f}〜{to_float(first['last_t'], 0.0):.0f}）"
             "。同じ台詞を繰り返して尺を埋めない"
+        )
+
+    # 同じ話者が自分の問いに自分で答えていないか（会話が成立していない）。
+    self_answers = self_answer_findings(lines)
+    if self_answers:
+        first = self_answers[0]
+        print(
+            f"[WARN] self_answer={len(self_answers)}（t={float(first['t']):.0f} で同じ話者が"
+            f"「{first['term']}」と自分の問いに答えています。相手の行を挟む）"
+        )
+
+    # 短い間の「ほぼ同じ台詞」（完全一致は repeated_line が見る）。
+    duplicates = near_duplicate_findings(lines)
+    if duplicates:
+        first = duplicates[0]
+        print(
+            f"[WARN] near_duplicate={len(duplicates)}（t={float(first['prev_t']):.0f} と"
+            f" t={float(first['t']):.0f} が類似 {float(first['ratio']):.2f}。"
+            "同じことを言い直さない）"
         )
 
     # 別れの挨拶の使い回し（「お疲れ様でした。」×18 のような締めのループ）
@@ -3614,6 +3677,40 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             f"[WARN] exit_door={first['sound']}（t={to_float(first.get('t'), 0.0):.0f} が最後の"
             f"ドア音。別れの挨拶は t={to_float(first.get('farewell_t'), 0.0):.0f} から）"
             "。退店は door_close で閉めて終える（ベルは入店の音）"
+        )
+
+    # 最後の door_close の直前に椅子・足音があるか（最後の台詞から 50 秒後に
+    # いきなり閉まる音だけ、を防ぐ）。警告だけ。自動挿入は実データを見てから。
+    departures = exit_departure_findings(lines, meta.get("se") or [], duration)
+    if departures:
+        first = departures[0]
+        missing = "・".join(str(item) for item in first["missing"])
+        print(
+            f"[WARN] exit_departure={len(departures)}（t={float(first['door_t']):.0f} の"
+            f"閉まる音の直前 10 秒に {missing} が無い。最後の台詞 t="
+            f"{float(first['last_line_t']):.0f} の {float(first['gap']):.0f} 秒後）"
+            "。最後の一言 → 椅子 → 足音 → ドアの順にする"
+        )
+
+    # 範囲の途中で初めて席に現れた人物に入店・着席の合図が無いか（`present` の増加）
+    firsts = first_appearance_cue_findings(lines, meta.get("se") or [])
+    if firsts:
+        first = firsts[0]
+        print(
+            f"[WARN] first_appearance={len(firsts)}（t={float(first['t']):.0f} で"
+            f" {first['speaker']} が初めて席に。前後 30 秒に入店・椅子の音なし）"
+            "。増えるなら範囲の頭にまとめるか、入店の音を置く"
+        )
+
+    # 効果音の説明（`se[].label`）が無いもの（後から足した SE は sound だけ）。
+    missing_labels = missing_sfx_label_findings(meta.get("se") or [], limit=99)
+    if missing_labels:
+        sounds = ", ".join(
+            sorted({str(item["sound"]) for item in missing_labels})[:5]
+        )
+        print(
+            f"[WARN] sfx_label_missing={len(missing_labels)}（{sounds} に説明がありません）"
+            "。字幕では「物音」になるため、`label` を付ける"
         )
 
     # 閉めたドアより後ろに台詞・効果音が残っていないか（`trim_after_exit_door()` の抜け）
@@ -8627,7 +8724,15 @@ def resolve_meta(
             break
         try:
             meta = normalize_meta(
-                generate_raw_meta(prompt, model, api_key, duration, dense_hint, episode_list),
+                generate_raw_meta(
+                    prompt,
+                    model,
+                    api_key,
+                    duration,
+                    dense_hint,
+                    episode_list,
+                    cast_size=len(config.get("cast") or []),
+                ),
                 config,
                 args.max_seconds,
             )

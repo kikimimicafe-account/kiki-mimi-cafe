@@ -320,7 +320,14 @@ def main() -> int:
     # 15 分ずつの等分割だと、各範囲の終わりでモデルが会話を締め（「それでは」
     # 「お疲れ様」）、締め → 無言 → 別の会話のやり直しが 1 時間に何度も起きて
     # 「ループ」に聞こえていた。本編は続き物として書き、端数はショートで埋める。
-    plan = episode_plan(3600.0, "2026-12-07T15:00")
+    # 既定はショート 0 本（呼び出し回数と組の入れ替えを減らす）。ショートを
+    # 使う並びは、明示的に本数を渡して検証する。
+    check(
+        "既定はショートを挟まない（60 分）",
+        [segment[2] for segment in episode_plan(3600.0, "2026-12-07T15:00")].count("short"),
+        0,
+    )
+    plan = episode_plan(3600.0, "2026-12-07T15:00", 2)
     kinds = [segment[2] for segment in plan]
     check("本編 + ショートで埋める（60 分）", kinds.count("short"), 2)
     check("先頭は本編", kinds[0], "major")
@@ -356,12 +363,15 @@ def main() -> int:
         all(segment[1] - segment[0] <= 900.0 + 0.01 for segment in plan if segment[2] == "major"),
         True,
     )
-    check("同じ枠なら同じ並び", episode_plan(3600.0, "2026-12-07T15:00"), plan)
+    check("同じ枠なら同じ並び", episode_plan(3600.0, "2026-12-07T15:00", 2), plan)
     check(
         "枠が違えば並びも変わる",
         len(
             {
-                tuple(segment[:2] for segment in episode_plan(3600.0, f"2026-12-0{day}T15:00"))
+                tuple(
+                    segment[:2]
+                    for segment in episode_plan(3600.0, f"2026-12-0{day}T15:00", 2)
+                )
                 for day in range(1, 8)
             }
         )
@@ -373,8 +383,14 @@ def main() -> int:
         [(segment[2], segment[0], segment[1]) for segment in episode_plan(1200.0, "x")],
         [("major", 0.0, 1200.0)],
     )
-    # 30 分枠（デバッグの上限 1800 秒）は「本編 + ショート + 本編」の 3 範囲に分かれる
-    half_plan = episode_plan(1800.0, "2026-12-11T12:00")
+    # 30 分枠（デバッグの上限 1800 秒）は、ショートを 1 本頼むと
+    # 「本編 + ショート + 本編」の 3 範囲に分かれる（既定はショート 0 本で 2 範囲）。
+    check(
+        "30 分の既定は本編だけ",
+        [segment[2] for segment in episode_plan(1800.0, "2026-12-11T12:00")],
+        ["major", "major"],
+    )
+    half_plan = episode_plan(1800.0, "2026-12-11T12:00", 1)
     check("30 分は 3 範囲", [segment[2] for segment in half_plan], ["major", "short", "major"])
     check("30 分の範囲は枠を隙間なく覆う", (half_plan[0][0], half_plan[-1][1]), (0.0, 1800.0))
     check("30 分の行数（310〜340 行）", density_target(1800.0), (310, 340))

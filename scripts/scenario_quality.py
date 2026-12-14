@@ -19,6 +19,7 @@ import json
 import re
 import unicodedata
 from collections.abc import Callable
+from difflib import SequenceMatcher
 
 # ---------------------------------------------------------------
 # VOICEVOX の読み（TTS 入力だけを置き換える）
@@ -925,6 +926,34 @@ def natural_sfx_label(sound: object, label: object = "") -> str:
     if not any(word in text for word in SFX_META_LABEL_TERMS):
         return text
     return SFX_FIT_LABELS.get(str(sound or ""), "")
+
+
+def missing_sfx_label_findings(
+    se: list[dict], limit: int = 8
+) -> list[dict[str, object]]:
+    """`se[].label`（字幕に出る短い説明）が無い効果音を返す。
+
+    `ensure_group_swap_cues()` などが後から足す SE は `sound` だけを持つため、
+    字幕では `FALLBACK_SFX_LABEL`（プレイヤー側の「物音」）になり、何の音か
+    分からなくなる。ここでは**警告だけ**を出し、修復は実データを見てから行う。
+
+    戻り値は `[{"t", "sound"}]`（早い順・`limit` 件まで）。本文は返さない。
+    """
+    found: list[dict[str, object]] = []
+    for item in sorted(
+        (entry for entry in (se or []) if isinstance(entry, dict)),
+        key=lambda entry: to_sec(entry.get("t")),
+    ):
+        sound = str(item.get("sound") or "").strip()
+        if not sound:
+            continue
+        label = str(item.get("label") or "").strip()
+        if label:
+            continue
+        found.append({"t": round(to_sec(item.get("t")), 1), "sound": sound})
+        if len(found) >= limit:
+            break
+    return found
 
 
 # 時間帯ごとの話題プール（同じ話題が短時間に重なるのを避ける）
@@ -2266,6 +2295,131 @@ def group_blocks(
     return kept
 
 
+def speaker_not_in_present_findings(
+    lines: list[dict], limit: int = 4
+) -> list[dict[str, object]]:
+    """`lines[].present` に話者が入っていない行を返す。
+
+    `present` は「その行の時点で席に居る人」なので、`speaker_id` が入っていない
+    台本は、聞き手には**居ないはずの人物が喋っている**ように聞こえる。
+    `apply_present_timeline()` が全行へ配る前の生データや、古い台本の監査用。
+
+    戻り値は `[{"t", "speaker", "present"}]`（早い順・`limit` 件まで）。
+    `present` が無い台本（全行に `present` が無い）は判定しない（空を返す）。
+    """
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    if not any(
+        isinstance(line.get("present"), list) and line.get("present") for line in rows
+    ):
+        return []
+    found: list[dict[str, object]] = []
+    for line in rows:
+        present = line.get("present")
+        if not isinstance(present, list) or not present:
+            continue
+        names = {
+            str(item) for item in present if isinstance(item, str) and str(item).strip()
+        }
+        speaker = str(line.get("speaker_id") or "").strip()
+        if not speaker or speaker in names:
+            continue
+        found.append(
+            {
+                "t": round(to_sec(line.get("t")), 1),
+                "speaker": speaker,
+                "present": sorted(names),
+            }
+        )
+        if len(found) >= limit:
+            break
+    return found
+
+
+FIRST_APPEARANCE_SKIP_SEC = 60.0  # 枠の冒頭は「最初から居る組」なので見ない
+FIRST_APPEARANCE_WINDOW_SEC = 30.0  # 初出の前後どこまで合図の音を探すか
+
+
+def first_appearance_cue_findings(
+    lines: list[dict],
+    se: list[dict],
+    skip_sec: float = FIRST_APPEARANCE_SKIP_SEC,
+    window_sec: float = FIRST_APPEARANCE_WINDOW_SEC,
+    limit: int = 4,
+) -> list[dict[str, object]]:
+    """枠の途中で初めて席に現れた人物に、入店・着席の合図が無い箇所を返す。
+
+    `present` があればその増減で「初めて席に現れた」時点を決める。無い台本は
+    その話者の最初の台詞を使う（テキストから戻した台本の監査用）。
+    初出の前後 `window_sec` 秒に `chair_pull` / `footsteps` / `door_*` が無ければ、
+    聞き手には「音も無しに人が増えた」ように聞こえる。
+
+    戻り値は `[{"t", "speaker", "sfx"}]`（早い順・`limit` 件まで）。
+    """
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    if not rows:
+        return []
+    effects = [
+        (to_sec(item.get("t")), str(item.get("sound") or ""))
+        for item in (se or [])
+        if isinstance(item, dict)
+    ]
+    has_present = any(
+        isinstance(line.get("present"), list) and line.get("present") for line in rows
+    )
+    skip = max(0.0, float(skip_sec))
+    window = max(0.0, float(window_sec))
+    firsts: list[tuple[float, str]] = []
+    seen: set[str] = set()
+    if has_present:
+        current: set[str] = set()
+        for line in rows:
+            raw = line.get("present")
+            if isinstance(raw, list):
+                value = {str(item) for item in raw if isinstance(item, str) and item}
+                if value:
+                    current = value
+            added = current - seen
+            if added:
+                at = to_sec(line.get("t"))
+                for speaker in sorted(added):
+                    if at >= skip:
+                        firsts.append((at, speaker))
+                seen |= current
+    else:
+        for line in rows:
+            speaker = str(line.get("speaker_id") or "").strip()
+            if not speaker or speaker in seen:
+                continue
+            seen.add(speaker)
+            at = to_sec(line.get("t"))
+            if at >= skip:
+                firsts.append((at, speaker))
+    found: list[dict[str, object]] = []
+    for at, speaker in firsts:
+        hit = next(
+            (
+                sound
+                for when, sound in effects
+                if sound in CHANGE_SFX and abs(when - at) <= window
+            ),
+            "",
+        )
+        if hit:
+            continue
+        found.append(
+            {"t": round(at, 1), "speaker": speaker, "sfx": hit}
+        )
+        if len(found) >= limit:
+            break
+    return found
+
+
 def group_swap_findings(
     lines: list[dict], se: list[dict], limit: int = 4
 ) -> list[dict[str, object]]:
@@ -2904,6 +3058,149 @@ def normalize_line(text: object) -> str:
     return _NORMALIZE_LINE_RE.sub("", str(text or ""))
 
 
+SELF_ANSWER_TERMS: tuple[str, ...] = (
+    "なら",
+    "じゃあ",
+    "でも",
+    "それは",
+    # 「そう」だけだと「そう言ってもらえると…」のような続きの文まで拾うため、
+    # 答えとして成立する形に限定する。
+    "そうですね",
+    "そうだね",
+    "そうだな",
+    "そうか",
+    "そうです",
+    "たしかに",
+)
+
+# 問いかけの末尾（「？」が無い台本でも拾う）。同じ話者の続きの相槌を
+# 誤検知しないよう、**直前の行が疑問文のときだけ**自分で答えたとみなす。
+_QUESTION_TAIL_RE = re.compile(
+    r"(か|かな|の|だろう|でしょう|ませんか|ますか|ですか|どう|どうする|どうした"
+    r"|何|誰|どこ|いつ|なぜ|なんで)[。！？!?」』）)]*$"
+)
+
+
+def looks_like_question(text: object) -> bool:
+    """台詞が問いかけで終わっているか（`？` の有無に依存しない）。"""
+    value = str(text or "").strip()
+    if not value:
+        return False
+    if "？" in value or "?" in value:
+        return True
+    return bool(_QUESTION_TAIL_RE.search(value))
+
+
+def self_answer_findings(
+    lines: list[dict], limit: int = 4
+) -> list[dict[str, object]]:
+    """同じ話者が続けて「自分で問いかけて自分で答える」形を返す。
+
+    実測 2026-12-13 の 13:30 は 00:54 → 00:59 が同じ話者で、2 行目が
+    「じゃあ…」と自分の問いに答えていた。会話が成立していないように聞こえる。
+
+    同じ話者の続き（「今日は寒いですね。」→「そうですね。」）は会話として
+    自然なので、**直前の行が疑問文のときだけ**返す（`looks_like_question()`）。
+
+    戻り値は `[{"t", "prev_t", "term"}]`（早い順・`limit` 件まで）。本文は返さない。
+    """
+    found: list[dict[str, object]] = []
+    previous: dict | None = None
+    for line in sorted(
+        (item for item in (lines or []) if isinstance(item, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    ):
+        text = str(line.get("text") or "").strip()
+        if not text or is_pause_text(text):
+            continue
+        speaker = str(line.get("speaker_id") or "").strip()
+        if previous is not None:
+            prev_speaker = str(previous.get("speaker_id") or "").strip()
+            prev_text = str(previous.get("text") or "").strip()
+            if (
+                speaker
+                and speaker == prev_speaker
+                and prev_text
+                and looks_like_question(prev_text)
+            ):
+                term = next(
+                    (word for word in SELF_ANSWER_TERMS if text.startswith(word)), ""
+                )
+                if term:
+                    found.append(
+                        {
+                            "t": round(to_sec(line.get("t")), 1),
+                            "prev_t": round(to_sec(previous.get("t")), 1),
+                            "term": term,
+                        }
+                    )
+                    if len(found) >= limit:
+                        break
+        previous = line
+    return found
+
+
+NEAR_DUPLICATE_WINDOW_SEC = 15.0  # これ以内にほぼ同じ台詞が出たら「言い直し」
+NEAR_DUPLICATE_RATIO = 0.82  # 正規化した文字列の類似度
+NEAR_DUPLICATE_MIN_CHARS = 10  # 短い相槌は対象外
+
+
+def near_duplicate_findings(
+    lines: list[dict],
+    window_sec: float = NEAR_DUPLICATE_WINDOW_SEC,
+    ratio: float = NEAR_DUPLICATE_RATIO,
+    min_chars: int = NEAR_DUPLICATE_MIN_CHARS,
+    limit: int = 5,
+) -> list[dict[str, object]]:
+    """短い間に「ほぼ同じ台詞」を言い直していないかを返す。
+
+    `repeated_line_findings()` は正規化後の**完全一致**しか拾えないため、
+    「今日は少し冷えますね」→「今日は少し冷えますよね」のような言い換えは
+    すり抜ける（実測 2026-12-13 の 13:30 は 00:09 / 00:15 がこの形）。
+    完全一致は `repeated_line_findings()` の担当なので、ここでは除外する。
+
+    戻り値は `[{"t", "prev_t", "ratio", "sample"}]`（早い順・`limit` 件まで）。
+    `sample` は 12 文字まで（ログに全文を出さない方針）。
+    """
+    rows = sorted(
+        (item for item in (lines or []) if isinstance(item, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    span = max(0.0, float(window_sec))
+    threshold = min(1.0, max(0.0, float(ratio)))
+    min_len = max(1, int(min_chars))
+    recent: list[tuple[float, str, str]] = []
+    found: list[dict[str, object]] = []
+    for line in rows:
+        text = str(line.get("text") or "").strip()
+        if not text or is_pause_text(text):
+            continue
+        bare = normalize_line(text)
+        if len(bare) < min_len:
+            continue
+        at = to_sec(line.get("t"))
+        recent = [item for item in recent if at - item[0] <= span]
+        for prev_t, prev_bare, _prev_text in reversed(recent):
+            if bare == prev_bare:
+                continue
+            score = SequenceMatcher(None, bare, prev_bare, autojunk=False).ratio()
+            if score < threshold:
+                continue
+            found.append(
+                {
+                    "t": round(at, 1),
+                    "prev_t": round(prev_t, 1),
+                    "ratio": round(score, 3),
+                    "sample": text[:12],
+                }
+            )
+            break
+        recent.append((at, bare, text))
+        if len(found) >= limit:
+            break
+    return found
+
+
 def repeated_line_findings(
     lines: list[dict],
     min_count: int = REPEATED_LINE_MIN_COUNT,
@@ -3297,6 +3594,94 @@ def exit_door_findings(
             "t": round(at, 1),
             "sound": sound,
             "farewell_t": round(anchor, 1),
+        }
+    ][:limit]
+
+
+EXIT_DEPARTURE_WINDOW_SEC = 10.0  # 閉まる音の直前どこまで椅子・足音を探すか
+
+
+def exit_departure_findings(
+    lines: list[dict],
+    se: list[dict],
+    duration: float,
+    window_sec: float = EXIT_DEPARTURE_WINDOW_SEC,
+    limit: int = 2,
+) -> list[dict[str, object]]:
+    """最後の `door_close` の直前に、椅子・足音の合図が無い箇所を返す。
+
+    `exit_door_findings()` は「閉まる音があるか」しか見ないため、最後の台詞の
+    50 秒後にいきなり `door_close` が鳴る枠（実測 2026-12-13 の 13:30 は
+    29:07 に `door_close` だけ）でも通ってしまう。退店は
+    「最後の一言 → `chair_pull` → `footsteps` → `door_open` → `door_close`」なので、
+    **最後の閉まる音を基準**に直前 `window_sec` 秒の合図を確認する。
+
+    戻り値は `[{"door_t", "last_line_t", "missing", "farewell_t", "gap"}]`
+    （`missing` は `chair_pull` / `footsteps` のうち無いもの）。本文は返さない。
+    閉まる音が終盤に無い枠は `exit_door_findings()` の担当なので返さない。
+    """
+    rows = [line for line in (lines or []) if isinstance(line, dict)]
+    spoken = [
+        to_sec(line.get("t"))
+        for line in rows
+        if not is_pause_text(line.get("text"))
+    ]
+    if not spoken:
+        return []
+    span = max(1.0, to_sec(duration) or 3600.0)
+    start = span - max(0.0, EXIT_DOOR_TAIL_SEC)
+    last_line = max(spoken)
+    if last_line < start:
+        return []
+    doors = sorted(
+        (to_sec(item.get("t")), str(item.get("sound") or ""))
+        for item in (se or [])
+        if isinstance(item, dict) and str(item.get("sound") or "") in EXIT_DOOR_FAMILY
+    )
+    closes = [at for at, sound in doors if sound == EXIT_DOOR_CLOSE_SFX]
+    if not closes:
+        return []
+    door_t = max(closes)
+    # 閉めたあとにベル（入店）が続く枠は、別の組の入れ替わりなので退店ではない。
+    if any(sound == EXIT_DOOR_BELL_SFX and at > door_t + 0.05 for at, sound in doors):
+        return []
+    # 閉まる音より後ろに台詞が残る枠は `exit_tail_trailing_findings()` の担当。
+    if door_t < last_line - 0.05:
+        return []
+    window = max(0.0, float(window_sec))
+    window_start = door_t - window
+    before = [
+        (at, sound)
+        for at, sound in sorted(
+            (
+                (to_sec(item.get("t")), str(item.get("sound") or ""))
+                for item in (se or [])
+                if isinstance(item, dict)
+            ),
+            key=lambda pair: pair[0],
+        )
+        if window_start <= at < door_t - 0.05
+    ]
+    missing = [
+        name
+        for name in ("chair_pull", "footsteps")
+        if not any(sound == name for _at, sound in before)
+    ]
+    if not missing:
+        return []
+    farewells = sorted(
+        to_sec(line.get("t"))
+        for line in rows
+        if farewell_tail_term(line.get("text"))
+        and to_sec(line.get("t")) >= door_t - EXIT_FAREWELL_WINDOW_SEC
+    )
+    return [
+        {
+            "door_t": round(door_t, 1),
+            "last_line_t": round(last_line, 1),
+            "missing": missing,
+            "farewell_t": round(farewells[0], 1) if farewells else 0.0,
+            "gap": round(door_t - last_line, 1),
         }
     ][:limit]
 

@@ -231,9 +231,10 @@ jobs:
           # 上限に達したら「任意の処理」（小話・行数不足の作り直し）だけを飛ばす。
           GEMINI_SLOT_MAX_CALLS: ${{ vars.GEMINI_SLOT_MAX_CALLS }}
           # 生成の分割数とショート本数（Gemini の呼び出し回数 = 無料枠の RPD を左右する）。
-          # 未設定なら 15 分 × (本編 4 + ショート 2) = 6 回。30 分 + ショート 1 なら 3 回。
+          # 未設定なら 15 分 × 本編 4 = 4 回（ショート 0）。30 分 + ショート 0 なら 2 回。
+          # 従来の自動ショート（60 分で 2 本）に戻すときは GENERATION_SHORTS=auto。
           GENERATION_SEGMENT_MINUTES: ${{ vars.GENERATION_SEGMENT_MINUTES }}
-          GENERATION_SHORTS: ${{ vars.GENERATION_SHORTS }}
+          GENERATION_SHORTS: ${{ vars.GENERATION_SHORTS || '0' }}
           # 日本語チェックの強さ（rules / off）。未設定なら rules。
           # チェックは AI を使わない（機械で直せる型だけ直す。Gemini は生成だけ）。
           # 廃止した値（suspect / full）が残っていても rules で続行し、警告を 1 回出す。

@@ -49,19 +49,23 @@ from scenario_quality import (  # noqa: E402
     contact_findings,
     cycle_findings,
     door_pair_findings,
+    exit_departure_findings,
     exit_linger_findings,
     farewell_loop_findings,
     exit_resume_findings,
     farewell_greeting_findings,
     farewell_resume_findings,
+    first_appearance_cue_findings,
     group_segment_findings,
     group_swap_findings,
     is_ambience_se,
     is_pause_text,
     long_gap_findings,
+    missing_sfx_label_findings,
     monologue_findings,
     motif_repeat_findings,
     narration_findings,
+    near_duplicate_findings,
     outdoor_scene_findings,
     premises_findings,
     promise_conflict_findings,
@@ -69,9 +73,11 @@ from scenario_quality import (  # noqa: E402
     repeated_line_findings,
     repeated_scene_phrases,
     season_term_count,
+    self_answer_findings,
     sfx_fit_finding,
     sfx_label_findings,
     solo_address_findings,
+    speaker_not_in_present_findings,
     switch_pause_findings,
     tail_pause_findings,
     topic_concentration,
@@ -819,6 +825,17 @@ def main() -> int:
             " 退店せずに会話が続いています（予告したら立ち上がる動作と最後の一言だけにする）"
         )
 
+    # --- 最後の door_close の直前に椅子・足音が無い（いきなり閉まる）--------
+    departures = exit_departure_findings(lint_lines, se_items, duration)
+    if departures:
+        first = departures[0]
+        missing = "・".join(str(item) for item in first["missing"])
+        warnings.append(
+            f"t={float(first['door_t']):.0f} の閉まる音の直前に {missing} がありません"
+            f"（最後の台詞 t={float(first['last_line_t']):.0f} の"
+            f" {float(first['gap']):.0f} 秒後）。最後の一言 → 椅子 → 足音 → ドアの順にする"
+        )
+
     # --- 枠の終わりの別れの挨拶ループ（締めの挨拶で尺を増やしている）------
     loops = farewell_loop_findings(lint_lines, duration)
     if loops:
@@ -922,6 +939,13 @@ def main() -> int:
             f"効果音の説明に制作側の言葉があります（{detail}）。"
             "字幕にそのまま出るので「〜音」の短い形にする（「背景音」「環境音」は使わない）"
         )
+    missing_labels = missing_sfx_label_findings(se_items, limit=99)
+    if missing_labels:
+        sounds = ", ".join(sorted({str(item["sound"]) for item in missing_labels})[:5])
+        warnings.append(
+            f"効果音の説明（label）が無いものが {len(missing_labels)} 個あります（{sounds}）。"
+            "字幕では「物音」になるため、短い説明を付ける"
+        )
 
     # --- 席の組が音も無しに入れ替わっていないか（唐突な交代）---------------
     swaps = group_swap_findings(lint_lines, se_items)
@@ -932,6 +956,28 @@ def main() -> int:
             f"t={first['t']:.0f} で組が入れ替わっています（{kind} "
             f"+{int(first['added'])}/-{int(first['removed'])} 人・動作の音なし）。"
             "`present` を変える行の前後に入店（door_bell/door_open）か椅子（chair_pull）の音を置く"
+        )
+
+    # --- 話者がその行の present に居ない（居ない人が喋っている）------------
+    missing_present = speaker_not_in_present_findings(lint_lines)
+    if missing_present:
+        detail = ", ".join(
+            f"t={float(item['t']):.0f}:{item['speaker']}" for item in missing_present[:3]
+        )
+        warnings.append(
+            f"話している人がその行の present に居ません（{detail}）。"
+            "話す人は必ずその行の present に入れる"
+        )
+
+    # --- 範囲の途中で初めて席に現れた人物に入店・着席の合図が無い -----------
+    firsts = first_appearance_cue_findings(lint_lines, se_items)
+    if firsts:
+        detail = ", ".join(
+            f"t={float(item['t']):.0f}:{item['speaker']}" for item in firsts[:3]
+        )
+        warnings.append(
+            f"途中で初めて席に現れた人物に合図の音がありません（{detail}）。"
+            "入店（door_bell/door_open）か椅子（chair_pull）の音を前後 30 秒に置く"
         )
 
     # --- 組をまたいだ話題の使い回し -------------------------------------
@@ -1017,6 +1063,30 @@ def main() -> int:
         warnings.append(
             f"同じ一文が繰り返されています（{detail} / {where}）。"
             "同じ台詞を並べて尺を埋めない（1 回ずつ言えば足りる）"
+        )
+
+    # --- 短い間の「ほぼ同じ台詞」（完全一致の言い直し）----------------------
+    duplicates = near_duplicate_findings(lint_lines)
+    if duplicates:
+        detail = ", ".join(
+            f"t={float(item['prev_t']):.0f}→{float(item['t']):.0f}"
+            f"（{float(item['ratio']):.2f}）"
+            for item in duplicates[:3]
+        )
+        warnings.append(
+            f"短い間にほぼ同じ台詞が {len(duplicates)} 組あります（{detail}）。"
+            "同じことを言い直さず、相手の言葉を受けて進める"
+        )
+
+    # --- 同じ話者が自分の問いに自分で答えている -----------------------------
+    self_answers = self_answer_findings(lint_lines)
+    if self_answers:
+        detail = ", ".join(
+            f"t={float(item['t']):.0f}:{item['term']}" for item in self_answers[:3]
+        )
+        warnings.append(
+            f"同じ話者が自分の問いに自分で答えています（{detail}）。"
+            "問いかけたら相手の行を挟む"
         )
 
     # --- 別れの挨拶の使い回し -------------------------------------------
