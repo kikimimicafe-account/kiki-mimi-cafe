@@ -8464,7 +8464,7 @@ def prepare_audio(
             samples = {index: wav_to_mono_int16(wavs[index], sample_rate) for index in sorted(wavs)}
             durations = {index: item.size / float(sample_rate) for index, item in samples.items()}
             audit = audit_speech(lines, durations, duration, voices)
-            log_audit(slot, audit, retry=True)
+            log_audit(slot, audit, retry=True, profile=profile)
     return samples, durations, audit, voices
 
 
