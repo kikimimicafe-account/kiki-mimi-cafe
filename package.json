@@ -18,6 +18,7 @@
     "check:usage": "node scripts/check_gemini_usage.mjs",
     "check:stock": "node scripts/check_stock.mjs",
     "check:cron": "node scripts/check_cron_dispatch.mjs",
+    "dispatch:generate": "node scripts/dispatch_generate.mjs",
     "stock:status": "node scripts/stock_status.mjs",
     "check:audio": "node scripts/check_audio_recovery.mjs",
     "check:sfx": "node scripts/check_sfx_playback.mjs",

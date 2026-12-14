@@ -23,7 +23,7 @@ import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = path.join(ROOT, '.tmp', 'cron-decide');
@@ -36,6 +36,7 @@ execSync(
 fs.writeFileSync(path.join(OUT, 'package.json'), JSON.stringify({ type: 'commonjs' }));
 const require = createRequire(import.meta.url);
 const { evaluateRuns, evaluateStockProbe } = require(path.join(OUT, 'decide.js'));
+const nodeDispatch = await import(pathToFileURL(path.join(ROOT, 'scripts/dispatch_generate.mjs')).href);
 
 let failed = 0;
 const check = (label, actual, expected) => {
@@ -129,6 +130,28 @@ check(
   { action: 'skip', reason: 'no_slot_to_build', slot: null }
 );
 
+/* --- 1b. GitHub Actions 側の軽量ディスパッチャ（Node）と同じ判定 --- */
+// Worker（TypeScript）と scripts/dispatch_generate.mjs（Node）の判定がずれると、
+// Cloudflare では動くのに GitHub 側では動かない（またはその逆）になる。
+const parityProbes = [
+  ['欠け', base],
+  ['満ちている', { ...base, body: JSON.stringify({ ok: true, action: 'skip_full', nextSlotToBuild: null }) }],
+  ['停止中', { ...base, body: JSON.stringify({ ok: true, action: 'skip_paused', nextSlotToBuild: '2026-12-13T12:30' }) }],
+  ['認証エラー', { ...base, httpStatus: 401, body: '' }],
+  ['壊れた JSON', { ...base, body: '<html>' }],
+];
+for (const [label, input] of parityProbes) {
+  check(`Node 版の在庫判定も同じ（${label}）`, nodeDispatch.evaluateStockProbe(input), evaluateStockProbe(input));
+}
+const parityRuns = [
+  ['実行中', 200, JSON.stringify({ workflow_runs: [{ status: 'in_progress' }] })],
+  ['完了のみ', 200, JSON.stringify({ workflow_runs: [{ status: 'completed' }] })],
+  ['確認失敗', 500, ''],
+];
+for (const [label, status, body] of parityRuns) {
+  check(`Node 版の実行中判定も同じ（${label}）`, nodeDispatch.evaluateRuns(status, body), evaluateRuns(status, body));
+}
+
 
 /* --- 2. 実行中かどうかの判定 --- */
 const runsBody = (list) => JSON.stringify({ total_count: list.length, workflow_runs: list });
@@ -211,10 +234,37 @@ sourceCheck(
   !/log\(\s*\{[\s\S]{0,300}(githubToken|internalToken)\s*[,}:]/.test(worker)
 );
 
-/* --- 5. GitHub 側の cron（保険）が残っている --- */
+/* --- 5. GitHub 側の cron（保険）と、軽量ディスパッチャ --- */
 const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/hourly-generate.yml'), 'utf8');
 sourceCheck('GitHub 側の :10 / :40 が残っている（保険）', /cron: '10,40 \* \* \* \*'/.test(workflow));
 sourceCheck('GitHub 側の :25 / :55 が残っている（保険）', /cron: '25,55 \* \* \* \*'/.test(workflow));
+
+const dispatchWorkflow = fs.readFileSync(
+  path.join(ROOT, '.github/workflows/generate-dispatch.yml'),
+  'utf8'
+);
+sourceCheck(
+  'ディスパッチャは 5 分ごとに在庫を見る',
+  /cron:\s*'\*\/5 \* \* \* \*'/.test(dispatchWorkflow)
+);
+sourceCheck(
+  'ディスパッチャは生成完了後にも連鎖する（workflow_run）',
+  /workflow_run:/.test(dispatchWorkflow) && /workflows:\s*\['Hourly generate'\]/.test(dispatchWorkflow)
+);
+sourceCheck(
+  'ディスパッチャは Actions を起こせる（actions: write）',
+  /permissions:[\s\S]{0,120}actions:\s*write/.test(dispatchWorkflow)
+);
+sourceCheck(
+  'ディスパッチャは VOICEVOX を起動せず Node だけで判定する',
+  /node scripts\/dispatch_generate\.mjs/.test(dispatchWorkflow) &&
+    !/voicevox/.test(dispatchWorkflow) &&
+    !/python scripts\/generate\.py/.test(dispatchWorkflow)
+);
+sourceCheck(
+  'ディスパッチャは失敗直後の連鎖をしない（同じ失敗を繰り返さない）',
+  /workflow_run\.conclusion == 'success'/.test(dispatchWorkflow)
+);
 
 if (failed > 0) {
   console.log(`\ncron dispatch checks failed (${failed})`);

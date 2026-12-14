@@ -8,7 +8,7 @@ Cloudflare（Pages / D1 / R2）＋ GitHub Actions ＋ Gemini API ＋ VOICEVOX �
 
 ## 仕組み
 
-1. GitHub Actions が 30 分枠あたり 2 回（毎時 `:10` / `:25` / `:40` / `:55`）に会話脚本を生成（Gemini。**常に 2 枠＝60 分の在庫**を持たせて、生成が枠の頭をまたいでも放送が止まらないようにする）
+1. GitHub Actions が 30 分枠あたり 2 回以上（毎時 `:10` / `:25` / `:40` / `:55` ＋在庫が薄いときの連鎖発火）に会話脚本を生成（Gemini。**最大 6 枠＝3 時間の在庫**を持たせて、生成が枠の頭をまたいでも放送が止まらないようにする）
 2. VOICEVOX（Docker / CPU）で音声合成し、MP3 を R2 へ、台本（セリフ・SE・sceneNote）を D1 `slot_scripts` と R2 `meta/` `logs/` へ保存
 3. Cloudflare Pages Functions が「現在の枠」を配信（音声・字幕・PR 表記）
 4. ブラウザは「席に着く」を押すと入店演出（ドア・ベル・環境音）のあと、枠内の途中から疑似ライブ再生
@@ -1242,7 +1242,7 @@ npm run check:mute           # ミュート／解除（音量だけ 0・再生�
 npm run check:notice         # 準備中・停止中の告知（次に開く時刻・カウントダウン）
 npm run check:autoseat       # 「再開したら自動で入店する」（トグル・自動再生の制限で席を立たせる）
 npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote の重複
-npm run check:stock          # 先読み（ストック）枠の選び方（既定 2 枠＝次の枠とその次・休止枠は飛ばす・枠の明示時は動かさない）
+npm run check:stock          # 先読み（ストック）枠の選び方（既定 6 枠＝3 時間先・休止枠は飛ばす・枠の明示時は動かさない）
 npm run check:usage          # Gemini の日次使用量（加算・90% で別モデルへ・認証と入力検証）＝CI でも実行
 npm run check:security       # 本番 /admin が 404・no-store・レート制限（ハンドラごと）
 npm run check:admin          # 運用コンソールの画面・JS の結線（過去の台本の一覧・書き出し、キューの操作を含む）・ローカル配信の配線
@@ -1384,28 +1384,30 @@ npm run dev     # http://localhost:8788
 | `R2_BUCKET` | `kikimimi-media` | アップロード先バケット名 |
 
 - ローカルで台本を溜めるときは `LLM_BACKEND=ollama` で宛先を手元の Ollama へ回せます（Actions では設定しません。→「[ローカルの Ollama で作り溜めする](#ローカルの-ollama-で作り溜めするllm_backendollama)」）。
-- 生成バッチは `.github/workflows/hourly-generate.yml`（毎時 10 分・25 分・40 分・55 分 UTC＝30 分枠あたり 2 回 / `workflow_dispatch` で任意枠も可）。`ffmpeg` はジョブ内で自動インストールし、`--self-check` が VOICEVOX 起動前に ffmpeg・認証・UA・Gemini をまとめて検証します。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` / `--force-retry` あり）。
+- 生成バッチは `.github/workflows/hourly-generate.yml`（毎時 10 分・25 分・40 分・55 分 UTC＝30 分枠あたり 2 回 / `workflow_dispatch` で任意枠も可）と、その発火を補う `.github/workflows/generate-dispatch.yml`（5 分ごと＋生成完了後の `workflow_run`。在庫が欠けているときだけ `hourly-generate.yml` を起こす）で動きます。`ffmpeg` はジョブ内で自動インストールし、`--self-check` が VOICEVOX 起動前に ffmpeg・認証・UA・Gemini をまとめて検証します。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` / `--force-retry` あり）。
 - Gemini の応答が返らない（読み取りタイムアウト・接続断）ときは、待ち続けずに `gemini_timeout` / `gemini_network` として代替モデルへ回し、それでも駄目なら **`complete-slot(failed)` と Discord 通知を必ず出して** 次の実行（:25）に渡します（2026-12-08 の `#67` は生の `TimeoutError` が `main()` をすり抜け、15 分 49 秒待ったうえで failed 記録も通知も残しませんでした）。待ち時間は `GEMINI_TIMEOUT_SEC`、生成フェーズ全体は `GEMINI_BUDGET_SEC` で調整できます。
 - 台本のレビュー用に `.github/workflows/daily-scenario.yml`（毎日 00:10 JST / `workflow_dispatch` で任意期間）があります。下記「シナリオの日次レポート」を参照してください。
 - 実行ログには `slot` と `status` のみを出し、プロンプト・人格・案件内容は出力しません。Discord 通知も同じ方針（枠・状態・件数・`sceneNote` まで）。
 - `wrangler.toml` は `.env` から生成します（`npm run config:sync`）。R2 のバケット名を変えるときは `wrangler.toml.example` を編集してください（`database_name` / `database_id` は生成時に `.env` で上書きされます）。
-- **先読み（ストック）**: 1 枠（30 分）の生成は TTS の速度調整を含めて 10 分前後（実測 8〜12 分）。それでも「次の枠」だけを作ると、生成が枠の頭をまたいだ時点でその枠が**準備中のまま 30 分止まります**（60 分枠だった頃の本番の `broadcast_logs` 実測では 76 枠中 10 枠＝13% が放送開始後に完成、最大 38 分遅れ）。そこで `/internal/next-slot-config` は、枠を指定されていないとき**窓（いまの枠の次の枠から `system_configs.generation_stock_slots` 枠）のうち、まだ用意できていない一番早い枠**を選びます（窓の先頭は必ず「次の枠」で、1 枠ずらしません）。生成の入口は毎時 `:10` / `:25` / `:40` / `:55` の 4 回（＝**30 分枠あたり 2 回**）あるので、枠が進むたびに 1 枠足され、**既定 2 枠＝次の枠とその次（在庫 2 枠・60 分）**が常に用意できている状態になります。2 本目（`:25` / `:55`）は 1 回目の失敗・遅延を拾う再試行で、窓が満ちている回は `alreadyGenerated` で数分で終わるため、1 時間あたりに作る枠数は 2 枠のままです（`slot_plans.kind='rest'` と `done` の枠は飛ばす）。枠を明示した要求（`--slot`・管理画面）とデバッグ（`dryRun`）は先読みしません。深さは D1 の 1 行で変えられます（1 で従来の「次の枠」だけ、3 で在庫 3 枠）。
+- **先読み（ストック）**: 1 枠（30 分）の生成は TTS の速度調整を含めて 6〜12 分です。それでも「次の枠」だけを作ると、生成が枠の頭をまたいだ時点でその枠が**準備中のまま 30 分止まります**（60 分枠だった頃の本番の `broadcast_logs` 実測では 76 枠中 10 枠＝13% が放送開始後に完成、最大 38 分遅れ）。そこで `/internal/next-slot-config` は、枠を指定されていないとき**窓（いまの枠の次の枠から `system_configs.generation_stock_slots` 枠）のうち、まだ用意できていない一番早い枠**を選びます（窓の先頭は必ず「次の枠」で、1 枠ずらしません）。生成の入口は毎時 `:10` / `:25` / `:40` / `:55` の 4 回（＝**30 分枠あたり 2 回**）に加え、`generate-dispatch.yml` が在庫の欠けを見て 1 本ずつ起こします。在庫が薄い間は生成完了後の `workflow_run` 連鎖で 30 分に 2 本以上を積み、**既定 6 枠＝次の枠から 3 時間先まで**を用意します。満ちたあとは枠が進んで 1 枠欠けるたびに 1 本だけ作る（消費量と同じ）ため、`slot_plans.kind='rest'` と `done` の枠は飛ばします。枠を明示した要求（`--slot`・管理画面）とデバッグ（`dryRun`）は先読みしません。深さは D1 の 1 行で変えられます（1 で従来の「次の枠」だけ、6 で在庫 3 時間）。
 
   ```bash
   npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('generation_stock_slots','3',datetime('now'))"
-  npx wrangler d1 execute kiki-mimi --remote --command "DELETE FROM system_configs WHERE config_key='generation_stock_slots'"  # 既定（2＝在庫 2 枠）へ戻す
+  npx wrangler d1 execute kiki-mimi --remote --command "DELETE FROM system_configs WHERE config_key='generation_stock_slots'"  # 既定（6＝在庫 3 時間）へ戻す
   ```
 
-- **Actions の cron が落ちるとき（Cloudflare Cron から確実に起こす）**: GitHub の `schedule` は**混雑時に発火そのものが落ちます**。本番の実測（2026-12-08〜12-13、`gh run list` の `event=schedule`）では、予定 96 回/日に対して実行が作られたのは **36〜55 回（約 50%）**、遅延も 0・6・9・14 分とばらつき、**2026-12-13 は 10:03〜11:49 JST の 106 分間 1 本も発火せず**、在庫（当時 2 枠＝60 分）が尽きて 12:00 枠が「準備中」のまま放送されました。30 分枠は 1 時間に 2 枠消費するので、発火率が 50% を切ると在庫は必ず尽きます。
+- **Actions の cron が落ちるとき（5 分ごとの見張り＋Cloudflare Cron）**: GitHub の `schedule` は**混雑時に発火そのものが落ちます**。本番の実測（2026-12-08〜12-14、`gh run list` の `event=schedule`）では、予定 96 回/日に対して実行が作られたのは **36〜55 回（約 50%）**、遅延も 0〜60 分とばらつき、**2026-12-14 は 30 分枠あたり 1 回（＝在庫が増えない）**状態でした。30 分枠は 1 時間に 2 枠消費するので、発火率が 50% を切ると在庫は必ず尽きます。
 
-  そこで `workers/cron-dispatch`（Cloudflare Cron・15 分間隔）から、**在庫が欠けているときだけ** GitHub の `workflow_dispatch` を叩きます。
+  そこで GitHub 内で完結する軽量ディスパッチャ `.github/workflows/generate-dispatch.yml` を置いています。**5 分ごと**と **`Hourly generate` の完了時**に `/internal/stock-status`（読み取り専用）を見て、**在庫が欠けているときだけ** `hourly-generate.yml` を `workflow_dispatch` で 1 本起こします。VOICEVOX は起動しないので、在庫が満ちている回は数秒で終わります。生成が実行中（queued / in_progress）のとき、在庫が満ちているとき、生成停止中は何もしません。生成完了後の連鎖により、在庫が薄い間は**30 分に 2 本以上**積まれます。
+
+  さらに Cloudflare Cron 版 `workers/cron-dispatch`（15 分間隔）も同じ判定を持っています。GitHub 側の見張りで足りますが、Cloudflare を併用すると発火元が 2 つになります（二重発火は `alreadyGenerated` と `concurrency` で吸収）。
 
   | 判定 | 動き |
   | --- | --- |
   | 在庫が欠けている（`action=dispatch`） | 実行中（queued / in_progress）の run が無ければ起こす |
   | 在庫が満ちている（`action=skip_full`） | 何もしない（ランナーも Gemini も消費しない） |
   | 自動生成の停止中（`action=skip_paused`） | 何もしない |
-  | 在庫の読み取りに失敗 | 何もしない（誤爆より沈黙。GitHub 側の cron が保険） |
+  | 在庫の読み取りに失敗 | 何もしない（誤爆より沈黙。5 分ごとの見張りが次回拾う） |
   | 実行中の確認に失敗 | 起こす（在庫優先。二重生成は `concurrency` が直列化） |
 
   在庫は `GET /internal/stock-status`（Bearer・**読み取り専用**・D1 へ書かない）で見ます。`broadcast_logs.attempts` を増やさないので、何度呼んでも枠を消費しません。
@@ -1414,10 +1416,11 @@ npm run dev     # http://localhost:8788
   npm run stock:status                      # いまの在庫（そろっている数・次に作る枠・action）
   npm run stock:status -- --json            # 生の JSON
   npm run stock:status -- --slot 2026-12-13T15:00  # その枠を「いま」とみなして窓を見る
+  npm run dispatch:generate -- --dry-run    # ディスパッチャの判定だけ（起こさない）
   npm run check:cron                        # 判定のセルフテスト（起こす／起こさないの契約）
   ```
 
-  設定（2 つの秘密は `wrangler secret`。リポジトリにも `wrangler.toml` にも置きません）:
+  設定（Cloudflare Cron を併用する場合。2 つの秘密は `wrangler secret`。リポジトリにも `wrangler.toml` にも置きません）:
 
   ```bash
   # 1) 反映（Cloudflare API トークンに「Workers Scripts: Edit」が必要。
@@ -1436,7 +1439,7 @@ npm run dev     # http://localhost:8788
   - Worker は**公開ルートを持ちません**（`wrangler.toml` に `route` / `zone_id` を書かない）。入口は cron だけです。
   - ログに出すのは枠・理由・HTTP ステータスだけ。トークンと応答本文は出しません。
   - GitHub 側の cron（`:10` / `:25` / `:40` / `:55`）は**保険として残します**。二重に発火しても、窓が満ちている回は `alreadyGenerated` で数分で終わります。
-  - 在庫の深さは D1 の `generation_stock_slots`（本番は 2026-12-13 時点で `3`＝90 分）。Cloudflare Cron が動き出せば 2 枠でも足りますが、移行期間は 3 枠のままで構いません。
+  - 在庫の深さは D1 の `generation_stock_slots`（本番は 2026-12-14 から `6`＝3 時間）。`generate-dispatch.yml` と `:10/:25/:40/:55` の cron で、薄い間は 30 分に 2 本以上積み、満ちたら消費量（2 枠/時）に戻ります。
   - **手動で起こすときの注意**: GitHub は同じ `concurrency` グループで「待機中（pending）」を 1 本しか持てず、2 本目を積むと**古い待機が cancelled** になります（2026-12-13 に実際に踏みました）。復旧でまとめて起こすときは、`gh run list --workflow=hourly-generate.yml` で `in_progress` / `pending` が消えたのを確認してから 1 本ずつ足してください。
 
 ### Gemini 無料枠の配分（`GEMINI_MODEL_POOL`）

@@ -4,12 +4,13 @@
  * ---------------------------------------------------------
  * 「次の枠」だけを作ると、生成が枠の頭をまたいだ時点でその枠が準備中の
  * まま 30 分止まる（60 分枠だった頃の本番の台帳では 76 枠中 10 枠）。
- * 30 分枠は生成 1 回（10 分前後）で 1 枠しか作れないが、生成の入口は
- * 30 分枠あたり 2 回（:10/:25/:40/:55）ある。そこで窓（いまの枠の次の枠から
- * depth 枠）のうち「まだ用意できていない一番早い枠」を毎回選べば、枠が進むたびに
- * 1 枠足されて在庫が保たれる。既定の深さ 2 は「次の枠 + 在庫 1 枠＝2 枠
- * （60 分）」で、窓が満ちている回は null（＝alreadyGenerated で終わり、
- * 生成数は増えない）。窓の先頭は必ず「次の枠」（1 枠ずらさない）。
+ * 30 分枠は生成 1 回（6〜12 分）で 1 枠しか作れないが、生成の入口は
+ * 30 分枠あたり 2 回（:10/:25/:40/:55）に加え、generate-dispatch.yml が
+ * 在庫の欠けを見て 1 本ずつ起こす。そこで窓（いまの枠の次の枠から
+ * depth 枠）のうち「まだ用意できていない一番早い枠」を毎回選べば、薄い間は
+ * 30 分に 2 本以上積める。既定の深さ 6 は「次の枠から 3 時間先まで」で、
+ * 窓が満ちている回は null（＝alreadyGenerated で終わり、生成数は増えない）。
+ * 窓の先頭は必ず「次の枠」（1 枠ずらさない）。
  *
  *   - 窓の作り方（既定 3 枠・月/年またぎを含む）
  *   - 深さの読み方（未設定・壊れた値・範囲外）
@@ -60,23 +61,27 @@ const check = (label, actual, expected) => {
   }
 };
 
-/* --- 1. 既定の深さ（次の枠とその次＝在庫 2 枠） --- */
-check('既定の深さは 2 枠', STOCK_DEPTH_DEFAULT, 2);
+/* --- 1. 既定の深さ（次の枠から 6 枠＝3 時間先） --- */
+check('既定の深さは 6 枠', STOCK_DEPTH_DEFAULT, 6);
 check('上限は 6 枠', STOCK_DEPTH_MAX, 6);
 
 /* --- 2. 深さの読み方（D1 の 1 行で変える値） --- */
-check('未設定は既定', parseStockDepth(undefined), 2);
-check('空文字は既定', parseStockDepth('  '), 2);
-check('数値でない値は既定', parseStockDepth('two'), 2);
+check('未設定は既定', parseStockDepth(undefined), 6);
+check('空文字は既定', parseStockDepth('  '), 6);
+check('数値でない値は既定', parseStockDepth('two'), 6);
 check('0 は 1 に丸める', parseStockDepth('0'), 1);
 check('上限超えは 6 に丸める', parseStockDepth('24'), 6);
 check('通常の値はそのまま', parseStockDepth(' 3 '), 3);
 check('数値型も受ける', parseStockDepth(4), 4);
 
 /* --- 3. 窓の作り方 --- */
-check('既定は次の枠から 2 枠', stockWindow('2026-12-10T18:00'), [
+check('既定は次の枠から 6 枠', stockWindow('2026-12-10T18:00'), [
   '2026-12-10T18:30',
   '2026-12-10T19:00',
+  '2026-12-10T19:30',
+  '2026-12-10T20:00',
+  '2026-12-10T20:30',
+  '2026-12-10T21:00',
 ]);
 check('深さ 3 は 3 枠', stockWindow('2026-12-10T18:00', 3), [
   '2026-12-10T18:30',
@@ -104,8 +109,9 @@ check('未生成は用意済みでない', isStockSlotReady({ slot: 'a', status:
 check('失敗した pending は作り直す', isStockSlotReady({ slot: 'a', status: 'pending', planKind: null }), false);
 check('テーマ予約は生成する', isStockSlotReady({ slot: 'a', status: null, planKind: 'theme' }), false);
 
-const window2 = stockWindow('2026-12-10T18:00'); // 既定の深さ 2
+const window2 = stockWindow('2026-12-10T18:00', 2);
 const window3 = stockWindow('2026-12-10T18:00', 3);
+const window6 = stockWindow('2026-12-10T18:00', 6);
 const row = (slot, status = null, planKind = null) => ({ slot, status, planKind });
 
 /* --- 5. 窓から 1 枠を選ぶ（1 回の実行で 1 枠） --- */
@@ -147,6 +153,14 @@ check(
   pickStockSlot([row(window3[0], 'done'), row(window3[1], 'done'), row(window3[2])], 3),
   '2026-12-10T19:30'
 );
+check(
+  '深さ 6 なら 6 枠目も作る（3 時間先まで）',
+  pickStockSlot(
+    window6.map((slot, index) => row(slot, index < window6.length - 1 ? 'done' : null)),
+    6
+  ),
+  '2026-12-10T21:00'
+);
 check('深さ 1 では 2 枠目を作らない（従来の動き）', pickStockSlot([row(window2[0], 'done'), row(window2[1])], 1), null);
 
 /* --- 6. 30 分枠あたり 2 回の実行で在庫 2 枠を維持する（本番の並びを再現） --- */
@@ -168,6 +182,22 @@ check(
   '枠が進んだら次の 1 枠を足す（在庫 2 枠を維持）',
   pickStockSlot([row('2026-12-10T19:00', 'done'), row('2026-12-10T19:30')]),
   '2026-12-10T19:30'
+);
+
+// 在庫が薄いとき（深さ 6 で 6 枠とも空）は、1 本目が次の枠、完了後の 2 本目が
+// その次を埋める。生成が 6〜12 分なので、30 分に 2 本を積める。
+check(
+  '薄いときの 1 本目は次の枠',
+  pickStockSlot(window6.map((slot) => row(slot))),
+  '2026-12-10T18:30'
+);
+check(
+  '1 本目完了後の 2 本目はその次（30 分に 2 本）',
+  pickStockSlot([
+    row('2026-12-10T18:30', 'done'),
+    ...window6.slice(1).map((slot) => row(slot)),
+  ]),
+  '2026-12-10T19:00'
 );
 
 /* --- 7. Actions 停止後の復旧は「次の枠」から（窓を 1 枠ずらさない） --- */

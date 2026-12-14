@@ -1,0 +1,69 @@
+name: Generate dispatch
+
+# 生成の自動発火を補う軽量ディスパッチャ（VOICEVOX は起動しない）。
+#
+# GitHub の schedule は混雑時に発火そのものが落ちる。本番実測
+# （2026-12-08〜12-13）では予定 96 回/日に対して実行が 36〜55 回
+# （約 50%）しか作られず、2026-12-14 も 30 分枠あたり 1 回
+# （＝在庫が増えない）状態だった。
+#
+# このワークフローは 2 つの入口を持つ:
+#   - schedule: 5 分ごと … 取りこぼしの見張り。在庫が欠けていれば 1 本起こす
+#   - workflow_run: Hourly generate の完了 … 在庫がまだ欠けていれば次の 1 本を連鎖
+# 生成が実行中（queued / in_progress）のとき、在庫が満ちているとき、生成停止中は
+# 何もしない。在庫は /internal/stock-status（読み取り専用）で見るので attempts を
+# 消費しない。発火判定は scripts/dispatch_generate.mjs（npm run check:cron が検証）。
+#
+# 注意: このワークフローは Actions の workflow_dispatch を叩くため actions: write が要る。
+# github.token で起こした workflow_dispatch は GitHub の再帰防止の対象外（明示的に許可）。
+
+on:
+  schedule:
+    # 最短間隔の 5 分。生成 1 本は実測 6〜12 分なので、完了後の workflow_run と
+    # 合わせて「在庫が欠けている間は30分に2本以上」積める。
+    - cron: '*/5 * * * *'
+  workflow_run:
+    workflows: ['Hourly generate']
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      dryRun:
+        description: '1=在庫と実行中を見るだけ（生成は起こさない）'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: generate-dispatch
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Tokyo
+
+jobs:
+  dispatch:
+    # 生成が失敗した直後は連鎖させない（同じ失敗を短時間に繰り返さない）。
+    # schedule / 手動実行は常に判定する。
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 在庫が欠けているときだけ生成を起こす
+        env:
+          SITE_BASE_URL: ${{ vars.SITE_BASE_URL || secrets.SITE_BASE_URL }}
+          INTERNAL_TOKEN: ${{ secrets.INTERNAL_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          # workflow_run / schedule でも default branch（main）を明示する
+          GITHUB_REF_NAME: ${{ github.event.repository.default_branch }}
+          DRY_RUN: ${{ inputs.dryRun || '' }}
+        run: node scripts/dispatch_generate.mjs

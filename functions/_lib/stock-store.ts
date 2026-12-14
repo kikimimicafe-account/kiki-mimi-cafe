@@ -13,7 +13,7 @@ import { parseStockDepth, STOCK_DEPTH_DEFAULT, type StockCandidate } from './sto
 import type { Env } from './types';
 
 /**
- * 先読みする枠数（`system_configs.generation_stock_slots`。未設定は既定 2）。
+ * 先読みする枠数（`system_configs.generation_stock_slots`。未設定は既定 6＝3 時間先）。
  * 読めないときも既定値で続行する（設定の不備で生成を止めない）。
  */
 export async function readStockDepth(env: Env): Promise<number> {
