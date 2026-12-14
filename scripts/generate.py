@@ -10027,7 +10027,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[INFO] slot={slot} status=skip already_generated")
             return 0
 
-        # 直近の quality_blocked で待ち時間中の枠しか空きが無いとき。
+        # quality_blocked の自動リトライ待ち（15〜60 分）・試行回数上限の枠しか
+        # 空きが無いとき。
         # 同じ枠を作り直しても同じ検査で落ちるので、この回は何も作らない
         # （next-slot-config が retryBlocked: true を返す。管理画面の「作成」は
         # 枠を明示するので、この待ち時間は効かない）。

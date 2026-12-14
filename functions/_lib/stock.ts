@@ -47,22 +47,90 @@ export interface StockCandidate {
   /** slot_plans.kind（is_active = 1 の行だけ。無ければ null） */
   planKind: string | null;
   /**
-   * 直近の失敗（`quality_blocked`）から `QUALITY_RETRY_COOLDOWN_MIN` 分が
-   * 経っていない枠。同じ台本をもう一度作っても同じ検査で落ちるので、いまは
-   * 作り直さず別の枠を埋める（2026-12-14 の 20:00 は 1 時間に 3 回続けて
-   * 同じ枠で落ち、その間ほかの枠が空いたままだった）。
+   * 自動リトライを止めている枠。次のどちらか:
+   *   - 直近の失敗（`quality_blocked`）から、その枠の待ち時間が経っていない
+   *   - 試行回数が `QUALITY_RETRY_MAX_ATTEMPTS` に達した（上限）
+   * 同じ台本をもう一度作っても同じ検査で落ちるので、いまは作り直さず別の枠を
+   * 埋める（2026-12-14 の 20:00 は 1 時間に 3 回続けて同じ枠で落ち、その間
+   * ほかの枠が空いたままだった）。
    * 台帳を読めないとき（未指定）は false と同じ扱い。
    */
   retryBlocked?: boolean;
 }
 
 /**
- * `quality_blocked` で落ちた枠を作り直すまでの間隔（分）。
- * 生成 1 本は 6〜12 分・入口は 30 分に 2 回なので、1 時間あければ
- * 「一時的な崩れ」は拾い直せて、「毎回同じ所で落ちる枠」で埋まらない。
+ * `quality_blocked` で落ちた枠を作り直すまでの**最大**待ち時間（分）。
+ * 放送開始が遠い枠はこの値まで待ち、「一時的な崩れ」だけを拾い直す。
  * 管理画面の「作成」は枠を明示するので、この待ち時間は効かない（手で押せる）。
  */
 export const QUALITY_RETRY_COOLDOWN_MIN = 60;
+
+/**
+ * 放送直前の失敗でも自動で拾い直せるよう、待ち時間を残り時間に応じて
+ * 短くするときの下限（分）。残り時間が短くても、これ未満の間隔では
+ * 再試行しない（生成 1 本は 3〜12 分かかるため）。
+ */
+export const QUALITY_RETRY_MIN_COOLDOWN_MIN = 15;
+
+/**
+ * 待ち時間を「放送開始までの残り時間 ÷ この値」に縮める。
+ * 例: 残り 180 分 → 60 分（上限）、残り 90 分 → 30 分、残り 45 分 → 15 分（下限）。
+ */
+export const QUALITY_RETRY_COOLDOWN_DIVISOR = 3;
+
+/**
+ * 同じ枠を自動で作り直す最大試行回数（初回を含む）。
+ * 3 回続けて同じ検査で落ちる枠は、自動では諦めて手動編集に委ねる
+ * （Gemini の無料枠を同じ失敗に使い続けない）。
+ */
+export const QUALITY_RETRY_MAX_ATTEMPTS = 3;
+
+/**
+ * 放送開始までの残り時間（分）から、その枠の作り直し待ち時間（分）を返す。
+ * 残り時間の 1/3 を目安にし、`QUALITY_RETRY_MIN_COOLDOWN_MIN`〜
+ * `QUALITY_RETRY_COOLDOWN_MIN` に収める。
+ */
+export function qualityRetryCooldownMin(remainingMin: number): number {
+  if (!Number.isFinite(remainingMin)) return QUALITY_RETRY_COOLDOWN_MIN;
+  const scaled = Math.round(remainingMin / QUALITY_RETRY_COOLDOWN_DIVISOR);
+  return Math.min(
+    QUALITY_RETRY_COOLDOWN_MIN,
+    Math.max(QUALITY_RETRY_MIN_COOLDOWN_MIN, scaled)
+  );
+}
+
+/** 試行回数が自動リトライの上限に達しているか */
+export function isQualityRetryExhausted(attempts: unknown): boolean {
+  const value = Number(attempts);
+  return Number.isFinite(value) && value >= QUALITY_RETRY_MAX_ATTEMPTS;
+}
+
+/**
+ * `quality_blocked` の枠の自動リトライを止めるか（待ち時間中または回数上限）。
+ *
+ * 待ち時間は**失敗時点**の残り時間から決める（判定時点の残り時間で毎回計算すると、
+ * 時間が経つほど待ち時間が縮んで遠い枠まで早く再試行されてしまう）。
+ * `failedAtMs` / `slotStartMs` / `nowMs` はすべて同じ時計（D1 の
+ * `strftime('%s','now')` を ms にしたもの）で渡す。時刻が読めないときは
+ * 待ち時間なし（false）として扱う（生成を止めすぎない）。
+ */
+export function isQualityRetryBlocked(input: {
+  attempts?: unknown;
+  failedAtMs?: number | null;
+  slotStartMs?: number | null;
+  nowMs: number;
+}): boolean {
+  if (isQualityRetryExhausted(input.attempts)) return true;
+  const failedAtMs = input.failedAtMs;
+  if (typeof failedAtMs !== 'number' || !Number.isFinite(failedAtMs)) return false;
+  if (!Number.isFinite(input.nowMs) || input.nowMs <= 0) return false;
+  const slotStart = Number.isFinite(input.slotStartMs)
+    ? (input.slotStartMs as number)
+    : Number.NaN;
+  const remainingAtFailureMin = (slotStart - failedAtMs) / 60000;
+  const cooldownMin = qualityRetryCooldownMin(remainingAtFailureMin);
+  return input.nowMs - failedAtMs < cooldownMin * 60000;
+}
 
 /**
  * `system_configs.generation_stock_slots` の値を深さに変換する。
@@ -102,7 +170,7 @@ export interface StockSummary {
   readyCount: number;
   /** 窓のうち、まだ用意できていない枠（古い順） */
   missingSlots: string[];
-  /** 欠けているうち、直近の失敗で作り直しを待っている枠（`retryBlocked`） */
+  /** 欠けているうち、自動リトライを止めている枠（`retryBlocked`＝待ち時間中/上限） */
   blockedSlots: string[];
   /**
    * 次に作るべき枠（＝missingSlots のうち retryBlocked でない先頭）。

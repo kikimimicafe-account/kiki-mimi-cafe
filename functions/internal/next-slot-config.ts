@@ -160,11 +160,11 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
         slot = stock.nextSlotToBuild;
         slotStart = slotStartMs(slot);
       } else if (!stock.nextSlotToBuild && stock.blockedSlots.includes(slot)) {
-        // 窓の欠けが「直近の quality_blocked で待ち時間中」の枠だけのとき。
+        // 窓の欠けが「quality_blocked の待ち時間中または試行回数上限」の枠だけのとき。
         // 同じ枠を作り直しても同じ検査で落ちるので、この回は何も作らない
         // （2026-12-14 の 20:00 は 1 時間に 3 回続けて同じ枠で落ちた）。
         // generate.py は retryBlocked を見て数秒で終わる。管理画面の「作成」は
-        // 枠を明示する（askedSlot）ので、この待ち時間は効かない。
+        // 枠を明示する（askedSlot）ので、この待ち時間・上限は効かない。
         return noStoreJson({ ok: true, slot, alreadyGenerated: false, retryBlocked: true });
       }
     }
@@ -436,8 +436,8 @@ function resolveSlot(value: unknown): string | null {
  * 返すのは集計そのもの（`nextSlotToBuild` と `blockedSlots`）。作る枠が無ければ
  * `nextSlotToBuild` は null で、そのとき呼び出し側は「次の枠」のまま進むので、
  * 生成バッチは alreadyGenerated で数秒で終わる（＝余計な生成をしない）。
- * 欠けがすべて `retryBlocked`（直近の quality_blocked の待ち時間中）のときは
- * 呼び出し側が `retryBlocked: true` を返し、同じ枠を作り直さない。
+ * 欠けがすべて `retryBlocked`（quality_blocked の待ち時間中または試行回数上限）の
+ * ときは呼び出し側が `retryBlocked: true` を返し、同じ枠を作り直さない。
  * 読み取りに失敗したときも null（従来どおり 1 枠先で進める）。
  */
 async function stockSummaryForRequest(

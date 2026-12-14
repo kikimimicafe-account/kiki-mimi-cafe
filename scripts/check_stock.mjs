@@ -42,11 +42,16 @@ fs.writeFileSync(path.join(OUT, 'package.json'), JSON.stringify({ type: 'commonj
 const require = createRequire(import.meta.url);
 const {
   QUALITY_RETRY_COOLDOWN_MIN,
+  QUALITY_RETRY_MAX_ATTEMPTS,
+  QUALITY_RETRY_MIN_COOLDOWN_MIN,
   STOCK_DEPTH_DEFAULT,
   STOCK_DEPTH_MAX,
+  isQualityRetryBlocked,
+  isQualityRetryExhausted,
   isStockSlotReady,
   parseStockDepth,
   pickStockSlot,
+  qualityRetryCooldownMin,
   stockWindow,
   summarizeStock,
 } = require(path.join(OUT, 'stock.js'));
@@ -208,9 +213,89 @@ check(
 
 /* --- 6b. quality_blocked の枠は作り直さず、別の枠を埋める --- */
 // 2026-12-14 の 20:00 は 1 時間に 3 回続けて同じ枠で落ち、その間ほかの枠が
-// 空いたままだった。直近の失敗から QUALITY_RETRY_COOLDOWN_MIN 分（60 分）は
-// 同じ枠を作り直さず、次の枠を埋める。
-check('作り直しの待ち時間は 60 分', QUALITY_RETRY_COOLDOWN_MIN, 60);
+// 空いたままだった。直近の失敗から、その枠の待ち時間（放送開始までの残り時間に
+// 応じて 15〜60 分）が経つまでは同じ枠を作り直さず、次の枠を埋める。
+// 3 回試して落ちた枠は自動リトライの上限として飛ばす。
+check('作り直しの最大待ち時間は 60 分', QUALITY_RETRY_COOLDOWN_MIN, 60);
+check('作り直しの最小待ち時間は 15 分', QUALITY_RETRY_MIN_COOLDOWN_MIN, 15);
+check('自動リトライの上限は 3 回（初回を含む）', QUALITY_RETRY_MAX_ATTEMPTS, 3);
+check('残り 180 分の待ち時間は 60 分（上限）', qualityRetryCooldownMin(180), 60);
+check('残り 120 分の待ち時間は 40 分', qualityRetryCooldownMin(120), 40);
+check('残り 90 分の待ち時間は 30 分', qualityRetryCooldownMin(90), 30);
+check('残り 60 分の待ち時間は 20 分', qualityRetryCooldownMin(60), 20);
+check('残り 45 分の待ち時間は 15 分（下限）', qualityRetryCooldownMin(45), 15);
+check('残り 30 分でも待ち時間は 15 分', qualityRetryCooldownMin(30), 15);
+check('数値でない残り時間は最大待ち 60 分', qualityRetryCooldownMin(Number.NaN), 60);
+check('試行 2 回はまだ上限でない', isQualityRetryExhausted(2), false);
+check('試行 3 回は上限', isQualityRetryExhausted(3), true);
+
+// 失敗時点の残り時間で待ち時間を固定する。
+// 放送 60 分前に失敗した枠の待ち時間は 20 分。
+const retryNow = Date.UTC(2026, 11, 14, 23, 30, 0);
+const slotStartAt = (minutesAfterNow) => retryNow + minutesAfterNow * 60000;
+const failedWhenRemaining = (remainingMin) => slotStartAt(remainingMin) - remainingMin * 60000;
+check(
+  '放送 60 分前に失敗した枠は 19 分後なら待ち時間中',
+  isQualityRetryBlocked({
+    attempts: 1,
+    failedAtMs: failedWhenRemaining(60),
+    slotStartMs: slotStartAt(60),
+    nowMs: failedWhenRemaining(60) + 19 * 60000,
+  }),
+  true
+);
+check(
+  '放送 60 分前に失敗した枠は 21 分後なら作り直す',
+  isQualityRetryBlocked({
+    attempts: 1,
+    failedAtMs: failedWhenRemaining(60),
+    slotStartMs: slotStartAt(60),
+    nowMs: failedWhenRemaining(60) + 21 * 60000,
+  }),
+  false
+);
+// 11:30 枠（残り 180 分）の待ち時間は 60 分のまま（判定時点で残りが減っても変わらない）。
+check(
+  '放送 180 分前に失敗した枠は 59 分後なら待ち時間中',
+  isQualityRetryBlocked({
+    attempts: 1,
+    failedAtMs: failedWhenRemaining(180),
+    slotStartMs: slotStartAt(180),
+    nowMs: failedWhenRemaining(180) + 59 * 60000,
+  }),
+  true
+);
+check(
+  '放送 180 分前に失敗した枠は 61 分後なら作り直す',
+  isQualityRetryBlocked({
+    attempts: 1,
+    failedAtMs: failedWhenRemaining(180),
+    slotStartMs: slotStartAt(180),
+    nowMs: failedWhenRemaining(180) + 61 * 60000,
+  }),
+  false
+);
+check(
+  '放送 180 分前に失敗した枠は途中で残り時間が減っても 59 分は待つ',
+  isQualityRetryBlocked({
+    attempts: 1,
+    failedAtMs: failedWhenRemaining(180),
+    slotStartMs: slotStartAt(180),
+    nowMs: failedWhenRemaining(180) + 50 * 60000,
+  }),
+  true
+);
+check(
+  '試行 3 回に達した枠は待ち時間が過ぎても作り直さない',
+  isQualityRetryBlocked({
+    attempts: 3,
+    failedAtMs: failedWhenRemaining(60) - 24 * 60 * 60000,
+    slotStartMs: slotStartAt(60),
+    nowMs: retryNow,
+  }),
+  true
+);
+check('失敗時刻が無ければ待ち時間扱いにしない', isQualityRetryBlocked({ attempts: 1, failedAtMs: null, slotStartMs: slotStartAt(60), nowMs: retryNow }), false);
 check(
   '待ち時間中の枠は飛ばして次の枠を埋める',
   pickStockSlot([row(window2[0], 'failed', null, true), row(window2[1])]),
@@ -274,6 +359,18 @@ sourceCheck('先読みは休止枠の早期返却より前（休止枠でも次�
 sourceCheck(
   '待ち時間中の枠だけなら retryBlocked を返す（同じ枠を作り直さない）',
   /retryBlocked:\s*true/.test(source)
+);
+sourceCheck(
+  'D1 の失敗時刻と現在時刻から待ち時間を判定する（Worker の時計を混ぜない）',
+  /loadStockCandidates/.test(
+    fs.readFileSync(path.join(ROOT, 'functions/_lib/stock-store.ts'), 'utf8')
+  ) &&
+    /strftime\('%s', 'now'\)/.test(
+      fs.readFileSync(path.join(ROOT, 'functions/_lib/stock-store.ts'), 'utf8')
+    ) &&
+    /isQualityRetryBlocked/.test(
+      fs.readFileSync(path.join(ROOT, 'functions/_lib/stock-store.ts'), 'utf8')
+    )
 );
 
 /* --- 9. 窓の集計（/internal/stock-status・Cloudflare Cron の判定材料） --- */

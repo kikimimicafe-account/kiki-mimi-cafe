@@ -12,8 +12,8 @@
  * 返す `action` は 4 種類:
  *   - dispatch    … 窓に欠けがある。次の枠を作るべき（nextSlotToBuild）
  *   - skip_full   … 窓が満ちている（在庫 stockDepth 枠そろっている）
- *   - skip_blocked … 欠けはあるが、直近の quality_blocked の待ち時間中の枠だけ
- *                    （向こう QUALITY_RETRY_COOLDOWN_MIN 分は作り直さない）
+ *   - skip_blocked … 欠けはあるが、quality_blocked の自動リトライ待ち
+ *                    （待ち時間中または試行回数上限）の枠だけ
  *   - skip_paused … 自動生成の停止中（generation_paused / hold の期限内）
  *
  * 生成を始める（attempts を増やす）のは `/internal/next-slot-config` だけ。

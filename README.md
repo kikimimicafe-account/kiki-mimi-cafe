@@ -1450,10 +1450,12 @@ npm run dev     # http://localhost:8788
     `npx wrangler d1 execute kiki-mimi --remote --command "SELECT slot, status, error_code, error_detail, completed_at FROM broadcast_logs WHERE status='failed' ORDER BY slot DESC LIMIT 10"`。
     `error_detail` には**どの検査で落ちたか**（`quality_blocked` の理由）が 1 行で入ります。同じ内容は Discord の「生成停止」通知の `・詳細:` にも出ます
     （失敗した枠は R2 のログを上げないので、`r2_log_key` は null のままです）。
-    **同じ枠が 60 分以内に作り直されない**のは意図した動きです（`_lib/stock.ts` の `QUALITY_RETRY_COOLDOWN_MIN`）。
-    直近に `quality_blocked` で落ちた枠は「欠け」に数えたまま飛ばし、次の枠を埋めます（`/internal/stock-status` の `action=skip_blocked`・`blockedSlots`）。
-    生成ステップが `quality_blocked` で失敗した直後も、`QUALITY_BLOCKED=1` をワークフローへ渡して次の未生成枠へ連鎖します（同じ枠は待ち時間で飛ばすので、失敗のたびに連鎖が止まって次の枠が詰まるのを防ぎます）。`quality_blocked` 以外の失敗では連鎖しません。
-    手で今すぐ作り直したいときは `admin.bat` の「作成」（枠を明示するので待ち時間は効きません）。
+    **同じ枠がすぐに作り直されない**のは意図した動きです（`_lib/stock.ts` の `QUALITY_RETRY_COOLDOWN_MIN` など）。
+    `quality_blocked` で落ちた枠は「欠け」に数えたまま、**失敗時点の放送開始までの残り時間に応じた待ち時間（残り時間の 1/3・15〜60 分。遠い枠は 60 分のまま）**が経つまで飛ばし、次の枠を埋めます。
+    放送直前の枠（例: 残り 60 分なら 20 分、残り 45 分なら 15 分）は短い間隔で拾い直します。また、**試行回数が 3 回（初回を含む）に達した枠は自動では作り直しません**（`QUALITY_RETRY_MAX_ATTEMPTS`）。
+    これらは `/internal/stock-status` の `action=skip_blocked`・`blockedSlots` に出ます。
+    生成ステップが `quality_blocked` で失敗した直後も、`QUALITY_BLOCKED=1` をワークフローへ渡して次の未生成枠へ連鎖します（同じ枠は待ち時間・回数上限で飛ばすので、失敗のたびに連鎖が止まって次の枠が詰まるのを防ぎます）。`quality_blocked` 以外の失敗では連鎖しません。
+    手で今すぐ作り直したいときは `admin.bat` の「作成」（枠を明示するので待ち時間・回数上限は効きません）。
     `error_detail` 列は 2026-12-14 に足したので、古い DB では
     `npx wrangler d1 execute kiki-mimi --remote --command "ALTER TABLE broadcast_logs ADD COLUMN error_detail TEXT"` が 1 回だけ必要です。
 
