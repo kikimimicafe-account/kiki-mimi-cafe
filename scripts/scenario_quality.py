@@ -1691,6 +1691,16 @@ FAREWELL_CLOSING_TERMS: tuple[str, ...] = (
     "じゃあね",
     "また来てください",
     "では。",
+    # 2026-12-14 追加。実測の偽の別れ（786 / 894 / 1239 秒）は「ではこれで」
+    # 「お会いしましょう」「またここで」「お待ちしています」で、語彙に無いため
+    # `farewell_term()` が空になり、`farewell_resume_findings()` も
+    # `compress_mid_farewell_rallies()` も素通りしていた。
+    "ではこれで",
+    "では、これで",
+    "お会いしましょう",
+    "また会いましょう",
+    "またここで",
+    "お待ちしています",
 )
 # 締めの窓（枠の最後 150〜180 秒）でだけ別れの挨拶とみなす語。`FAREWELL_CLOSING_TERMS`
 # は枠の**途中**の判定（偽の退店・挨拶の合計・`repair_exit_linger()`）にも使うため、
@@ -2874,6 +2884,124 @@ def topic_concentration(
     return found[:5]
 
 
+# A→B→A の話題ピンポン（2 行前と同じ話題へ戻り、1 行前とは別の話題）が
+# 何行続いたら「交互の混在」とみなすか。3 行は会話の揺り戻しとして自然なので、
+# 4 行（A B A B A の 5 行のうち 4 回の戻り）から拾う。
+TOPIC_PINGPONG_RUN = 4
+
+
+def topic_pingpong_findings(
+    lines: list[dict],
+    run: int = TOPIC_PINGPONG_RUN,
+    limit: int = 3,
+) -> list[dict[str, object]]:
+    """A→B→A の話題ピンポン（2 行前の話題へ戻る並び）を返す。
+
+    戻り値は `[{"t", "lines"}]`（早い順・`limit` 件まで）。`t` は交互の開始秒、
+    `lines` は「2 行前と同じ話題・1 行前とは別の話題」が続いた回数。
+    本文は返さない（ログに会話を出さない方針）。
+
+    `topic_switch_findings()` は「そういえば」などの**行頭の定型句**しか見ない
+    ため、定型句なしで watercolor ↔ cleaning を往復する形は素通りする
+    （2026-12-14 の実測 27→72→189 秒）。ここでは内容語（漢字・カタカナ）の
+    一致だけを見る。各行に複数の話題語がある場合は「直前とも 2 行前とも一致」に
+    なるため、ピンポンとは数えない。
+    """
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    if len(rows) < 3:
+        return []
+    words = [topic_words(row.get("text")) for row in rows]
+    need = max(2, int(run))
+    found: list[dict[str, object]] = []
+    start = 0
+    streak = 0
+    for index in range(2, len(rows)):
+        current, previous, before = words[index], words[index - 1], words[index - 2]
+        near = current & previous
+        far = current & before
+        if current and previous and before and not near and far:
+            if streak == 0:
+                start = index - 2
+            streak += 1
+            continue
+        if streak >= need:
+            found.append(
+                {
+                    "t": round(to_sec(rows[start].get("t")), 1),
+                    "lines": streak,
+                }
+            )
+            if len(found) >= limit:
+                return found
+        streak = 0
+    if streak >= need and len(found) < limit:
+        found.append(
+            {
+                "t": round(to_sec(rows[start].get("t")), 1),
+                "lines": streak,
+            }
+        )
+    found.sort(key=lambda item: float(item["t"]))
+    return found[:limit]
+
+
+# 隣り合う行が内容語でつながらない状態が何行続いたら「話題の散らばり」と
+# みなすか。実測 2026-12-14 の 7 枠は 9〜27 行（06:30 の電車の遅延とパン屋が
+# 1〜2 行おきに入れ替わる箇所が 27 行、04:00 / 05:30 が 21 行）。8 行から
+# 警告し、20 行からは `generate.py` の作り直しゲートに回す。
+TOPIC_SCATTER_RUN = 8
+
+
+def topic_scatter_findings(
+    lines: list[dict],
+    run: int = TOPIC_SCATTER_RUN,
+    limit: int = 3,
+) -> list[dict[str, object]]:
+    """隣の行と内容語が重ならない並び（話題が毎行入れ替わる）を返す。
+
+    `topic_pingpong_findings()` は「2 行前と同じ語へ戻る」形を見るが、実測の
+    06:30 は電車の遅延とパン屋を **別の語彙** で交互に話しており、語の一致が
+    無いため素通りした（`topic_words()` は「電車」「パン屋」のような語しか
+    見ない）。ここでは「両方に内容語があるのに、隣の行と 1 語も共有しない」が
+    `run` 行続く区間を拾う。相槌だけの行（内容語なし）は会話のつなぎなので
+    連続を切る。
+
+    戻り値は `[{"t", "lines"}]`（早い順・`limit` 件まで）。本文は返さない。
+    """
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    words = [topic_words(row.get("text")) for row in rows]
+    need = max(2, int(run))
+    found: list[dict[str, object]] = []
+    start = 0
+    streak = 0
+    for index in range(1, len(rows)):
+        current, previous = words[index], words[index - 1]
+        if current and previous and not (current & previous):
+            if streak == 0:
+                start = index - 1
+            streak += 1
+            continue
+        if streak >= need:
+            found.append(
+                {"t": round(to_sec(rows[start].get("t")), 1), "lines": streak}
+            )
+            if len(found) >= limit:
+                return found
+        streak = 0
+    if streak >= need and len(found) < limit:
+        found.append(
+            {"t": round(to_sec(rows[start].get("t")), 1), "lines": streak}
+        )
+    found.sort(key=lambda item: float(item["t"]))
+    return found[:limit]
+
+
 def topic_slot_findings(
     lines: list[dict],
     min_lines: int = TOPIC_SLOT_MIN_LINES,
@@ -3264,7 +3392,7 @@ def self_answer_findings(
     return found
 
 
-NEAR_DUPLICATE_WINDOW_SEC = 15.0  # これ以内にほぼ同じ台詞が出たら「言い直し」
+NEAR_DUPLICATE_WINDOW_SEC = 20.0  # これ以内にほぼ同じ台詞が出たら「言い直し」
 NEAR_DUPLICATE_RATIO = 0.82  # 正規化した文字列の類似度
 NEAR_DUPLICATE_MIN_CHARS = 10  # 短い相槌は対象外
 
@@ -3281,7 +3409,9 @@ def near_duplicate_findings(
     `repeated_line_findings()` は正規化後の**完全一致**しか拾えないため、
     「今日は少し冷えますね」→「今日は少し冷えますよね」のような言い換えは
     すり抜ける（実測 2026-12-13 の 13:30 は 00:09 / 00:15 がこの形）。
-    完全一致は `repeated_line_findings()` の担当なので、ここでは除外する。
+    2026-12-14: 完全一致も**近い間隔**なら言い直しなので、ここでも拾う
+    （`repeated_line_findings()` は枠全体で 3 回以上を見るため、2 回の
+    エコーは素通りしていた。実測 740 / 755 秒は 15.75 秒差の同一文）。
 
     戻り値は `[{"t", "prev_t", "ratio", "sample"}]`（早い順・`limit` 件まで）。
     `sample` は 12 文字まで（ログに全文を出さない方針）。
@@ -3305,9 +3435,11 @@ def near_duplicate_findings(
         at = to_sec(line.get("t"))
         recent = [item for item in recent if at - item[0] <= span]
         for prev_t, prev_bare, _prev_text in reversed(recent):
-            if bare == prev_bare:
-                continue
-            score = SequenceMatcher(None, bare, prev_bare, autojunk=False).ratio()
+            score = (
+                1.0
+                if bare == prev_bare
+                else SequenceMatcher(None, bare, prev_bare, autojunk=False).ratio()
+            )
             if score < threshold:
                 continue
             found.append(
@@ -3557,11 +3689,15 @@ def farewell_loop_findings(
 # 「失礼します → 良い年の瀬を → さようなら → お気をつけて → では」のように
 # **毎回違う挨拶**を並べる型はすり抜ける（実測でも 4 行/3 種類＝しきい値未満で
 # 警告ゼロだった）。ここでは窓の中の**行数と種類**だけを見る。
-FAREWELL_CLUSTER_WINDOW_SEC = 150.0  # 別れの挨拶を数える窓（30 分枠なら最後の 2 分半）
+FAREWELL_CLUSTER_WINDOW_SEC = 210.0  # 別れの挨拶を数える窓（30 分枠なら最後の 3 分半）
 FAREWELL_CLUSTER_NOTICE_LINES = 6  # これ以上で「締めが長い」と知らせる
 FAREWELL_CLUSTER_NOTICE_TERMS = 4  # 種類もこれ以上（1 人 1 回ずつでは届かない量）
 FAREWELL_CLUSTER_WARN_LINES = 7  # ここからは作り直しの対象（level="warn"）
 FAREWELL_CLUSTER_WARN_TERMS = 5
+# 中盤の偽の別れは、締めより少ない行数でも十分に不自然（退店していないのに
+# 「ではこれで」「お会いしましょう」を並べる）。窓の中の 4 行/3 種類から拾う。
+FAREWELL_CLUSTER_MID_MIN_LINES = 4
+FAREWELL_CLUSTER_MID_MIN_TERMS = 3
 
 
 def farewell_cluster_findings(
@@ -3607,7 +3743,18 @@ def farewell_cluster_findings(
         start = hits[index][0]
         block = [item for item in hits[index:] if item[0] - start <= window_sec]
         terms = {item[1] for item in block}
-        if len(block) < FAREWELL_CLUSTER_NOTICE_LINES or len(terms) < FAREWELL_CLUSTER_NOTICE_TERMS:
+        # 枠の最後の 1 窓だけを「本当の締め」とみなす。duration を渡さない旧来の
+        # 呼び出しは、これまでどおり締めの検査として扱う（メッセージを変えない）。
+        scope = "tail"
+        if span > 0 and start < span - max(0.0, to_sec(window_sec)):
+            scope = "mid"
+        need_lines = (
+            FAREWELL_CLUSTER_MID_MIN_LINES if scope == "mid" else FAREWELL_CLUSTER_NOTICE_LINES
+        )
+        need_terms = (
+            FAREWELL_CLUSTER_MID_MIN_TERMS if scope == "mid" else FAREWELL_CLUSTER_NOTICE_TERMS
+        )
+        if len(block) < need_lines or len(terms) < need_terms:
             index += 1
             continue
         counts: dict[str, int] = {}
@@ -3619,13 +3766,8 @@ def farewell_cluster_findings(
             and len(terms) >= FAREWELL_CLUSTER_WARN_TERMS
             else "notice"
         )
-        # 枠の最後の 1 窓だけを「本当の締め」とみなす。duration を渡さない旧来の
-        # 呼び出しは、これまでどおり締めの検査として扱う（メッセージを変えない）。
-        scope = "tail"
-        if span > 0 and start < span - max(0.0, to_sec(window_sec)):
-            scope = "mid"
         # 2026-12-13: 中盤の別れの塊は、長さに関わらず `warn`（作り直す価値がある）。
-        # 退店していないのに別れの挨拶を 6 行並べた時点で「偽の退店」で、締めの
+        # 退店していないのに別れの挨拶を 4 行並べた時点で「偽の退店」で、締めの
         # `notice`（長いだけ）とは意味が違う。`script_quality_blockers()` は
         # ドア音の近く（本物の入れ替わり）を除いてから使う。
         if scope == "mid":
@@ -4324,7 +4466,11 @@ def _is_farewell_text(text: object) -> bool:
 # 「帰ろう」「お会計」のような**退店の予告**を見るが、こちらは**別れの挨拶そのもの**を
 # 見る（「またね」「お疲れ様」で別れたあとに新話題が始まっていないか）。
 FAREWELL_RESUME_CLUSTER_LINES = 2  # この行数以上の挨拶が ...
-FAREWELL_RESUME_CLUSTER_SEC = 40.0  # ... この秒数以内に並んだら「別れた」とみなす
+FAREWELL_RESUME_CLUSTER_SEC = 75.0  # ... この秒数以内に並んだら「別れた」とみなす
+# 挨拶と挨拶の間に通常会話が 1〜2 行挟まっても、同じ別れの局面としてつなぐ
+# （実測 549 / 585 は「またね」の次に短い通常会話が 1 行入り、塊が 1 行で切れて
+# `farewells < 2` になっていた）。
+FAREWELL_RESUME_BRIDGE_LINES = 2
 # 別れのあとに「会話が続いている」とみなす量。数行の余韻（「ありがとう、気をつけて」）は
 # 正常なので、行数と秒数の**両方**を超えたときだけ偽の退店とする
 # （実測 2026-12-08〜09 は 14〜16 分で別れて、そのあと 40 分以上話していた）。
@@ -4384,27 +4530,35 @@ def farewell_resume_findings(
         if not text or is_pause_text(text) or not _is_farewell_text(text):
             index += 1
             continue
-        # 挨拶の塊を集める（近い挨拶・短い相槌は同じ塊とみなす）
+        # 挨拶の塊を集める。開始から `cluster_sec` 以内の挨拶は、間に通常会話が
+        # 1〜2 行挟まっても同じ塊とみなす（短い相槌は無条件で読み飛ばす）。
         end = index
-        while end + 1 < len(rows):
-            nxt = rows[end + 1]
+        farewells = 1
+        quiet = 0
+        cursor = index + 1
+        while cursor < len(rows):
+            nxt = rows[cursor]
             nxt_text = str(nxt.get("text") or "")
-            if is_pause_text(nxt_text):
-                end += 1
-                continue
-            if to_sec(nxt.get("t")) - to_sec(rows[end].get("t")) > cluster_sec:
+            if to_sec(nxt.get("t")) - to_sec(rows[index].get("t")) > cluster_sec:
                 break
-            if _is_farewell_text(nxt_text) or len(normalize_line(nxt_text)) <= 4:
-                end += 1
+            if is_pause_text(nxt_text):
+                cursor += 1
                 continue
-            break
-        farewells = sum(
-            1
-            for item in rows[index : end + 1]
-            if _is_farewell_text(str(item.get("text") or ""))
-        )
+            if _is_farewell_text(nxt_text):
+                end = cursor
+                farewells += 1
+                quiet = 0
+                cursor += 1
+                continue
+            if len(normalize_line(nxt_text)) <= 4:
+                cursor += 1
+                continue
+            quiet += 1
+            if quiet > FAREWELL_RESUME_BRIDGE_LINES:
+                break
+            cursor += 1
         if farewells < need:
-            index = end + 1
+            index += 1
             continue
         cluster_start_t = to_sec(rows[index].get("t"))
         if found and cluster_start_t - float(found[-1]["t"]) < FAREWELL_RESUME_MERGE_SEC:

@@ -90,6 +90,8 @@ from scenario_quality import (
     tail_pause_findings,
     tokugaki_findings,
     topic_concentration,
+    topic_pingpong_findings,
+    topic_scatter_findings,
     topic_slot_findings,
     topic_switch_findings,
     trim_tail_pauses,
@@ -683,6 +685,57 @@ long_slot = [
     for index in range(80)
 ]
 check("topic 長い枠の少数は拾わない", topic_slot_findings(long_slot), [])
+# A→B→A の話題ピンポン（2 行前の話題へ戻り、1 行前とは別の話題）。
+pingpong_lines = [
+    {"t": 0.0, "text": "水彩の話をしよう。"},
+    {"t": 10.0, "text": "掃除の話はどう。"},
+    {"t": 20.0, "text": "水彩の筆がね。"},
+    {"t": 30.0, "text": "掃除の道具は。"},
+    {"t": 40.0, "text": "水彩の紙が。"},
+    {"t": 50.0, "text": "掃除の雑巾は。"},
+]
+check(
+    "topic_pingpong A→B→A を拾う",
+    [(item["t"], item["lines"]) for item in topic_pingpong_findings(pingpong_lines)],
+    [(0.0, 4)],
+)
+check(
+    "topic_pingpong 同じ話題の深掘りは拾わない",
+    topic_pingpong_findings(
+        [
+            {"t": 0.0, "text": "水彩の話をしよう。"},
+            {"t": 10.0, "text": "水彩の筆がね。"},
+            {"t": 20.0, "text": "水彩の紙が。"},
+            {"t": 30.0, "text": "水彩の色は。"},
+            {"t": 40.0, "text": "水彩の乾きは。"},
+        ]
+    ),
+    [],
+)
+# 語彙が一致しない型（毎行、隣と別の話題）。実測 06:30 の 20 行を縮めた形。
+scatter_lines = [
+    {"t": float(index * 10), "text": f"{word}の話をしています。"}
+    for index, word in enumerate(
+        ["水彩", "掃除", "料理", "旅行", "写真", "音楽", "読書", "映画", "庭仕事"]
+    )
+]
+check(
+    "topic_scatter 隣とつながらない 8 行を拾う",
+    [(item["t"], item["lines"]) for item in topic_scatter_findings(scatter_lines)],
+    [(0.0, 8)],
+)
+check(
+    "topic_scatter 話題がつながる並びは拾わない",
+    topic_scatter_findings(
+        [
+            {"t": float(index * 10), "text": f"水彩の{word}の話。"}
+            for index, word in enumerate(
+                ["筆", "紙", "色", "乾き", "道具", "作品", "教室", "仲間", "予定"]
+            )
+        ]
+    ),
+    [],
+)
 
 
 check("sfx 手書きは pen_write", sfx_cue("ノートに書き込む音"), ("ノートに書", ("pen_write",)))
@@ -2141,6 +2194,28 @@ check(
     farewell_resume_findings(fake_exit, [{"t": 632.0, "sound": "door_open", "label": "ドアの音"}]),
     [],
 )
+# 挨拶の間に通常会話が 1 行挟まっても、同じ別れの局面としてつなぐ
+# （実測 549 / 585 は「またね」の次に短い通常会話が入り、塊が 1 行で切れていた）。
+bridged_exit = [
+    {"t": 600.0, "text": "ではこれで。", "speaker_id": "a"},
+    {"t": 610.0, "text": "うん、そう思う。", "speaker_id": "b"},
+    {"t": 620.0, "text": "お会いしましょう。", "speaker_id": "a"},
+] + [
+    {
+        "t": 640.0 + 40.0 * index,
+        "text": "そういえば、先週言ってた本の話なんだけど。",
+        "speaker_id": "a" if index % 2 == 0 else "b",
+    }
+    for index in range(10)
+]
+check(
+    "farewell_resume 1 行の会話を挟んでも拾う",
+    [
+        (int(item["t"]), int(item["after"]), item["lines"], item["talk"])
+        for item in farewell_resume_findings(bridged_exit)
+    ],
+    [(600, 640, 2, 10)],
+)
 check(
     "farewell_resume 顔ぶれが変わったら拾わない（新しい組）",
     farewell_resume_findings(
@@ -2267,6 +2342,11 @@ check("farewell_term 最長一致", farewell_term("おやすみなさい。"), "
 check("farewell_term では、また", farewell_term("では、また来週。"), "では、また")
 check("farewell_term 相槌は違う", farewell_term("うん、そうだね。"), "")
 check("farewell_term 記号だけの行", farewell_term("……。"), "")
+# 2026-12-14: 偽の別れ（786 / 894 / 1239 秒）の言い回し。語彙に無いと
+# `farewell_resume_findings()` も `compress_mid_farewell_rallies()` も素通りする。
+check("farewell_term ではこれで", farewell_term("ではこれで。"), "ではこれで")
+check("farewell_term お会いしましょう", farewell_term("またここでお会いしましょう。"), "お会いしましょう")
+check("farewell_term お待ちしています", farewell_term("お待ちしています。"), "お待ちしています")
 
 # 12b. 締めの窓でだけ別れの挨拶とみなす語（2026-12-11: 「ありがとうございました」
 #      「また明日」が語彙に無く、締めの挨拶が素通りしていた。枠の途中でつなぎに
@@ -2329,6 +2409,27 @@ check(
         )
     ],
     ["notice"],
+)
+# 中盤は締めより少ない 4 行/3 種類から warn。退店していないのに
+# 「ではこれで」「お会いしましょう」を並べるのは偽の退店。
+mid_cluster = [
+    {"t": 600.0, "text": "ではこれで。"},
+    {"t": 610.0, "text": "お会いしましょう。"},
+    {"t": 620.0, "text": "またここで。"},
+    {"t": 630.0, "text": "お待ちしています。"},
+]
+check(
+    "farewell_cluster 中盤の 4 行は warn",
+    [
+        (item["lines"], item["terms"], item["level"], item["scope"])
+        for item in farewell_cluster_findings(mid_cluster, duration=1800.0)
+    ],
+    [(4, 4, "warn", "mid")],
+)
+check(
+    "farewell_cluster 締めの 4 行は自然",
+    farewell_cluster_findings(mid_cluster),
+    [],
 )
 
 # 14. 退店が「閉まる音」で終わっているか（入店のベルだけで終わらせない）
@@ -2702,7 +2803,7 @@ check(
     [{"t": 5.0, "prev_t": 0.0, "term": "そうですね"}],
 )
 
-# 21. 短い間の「ほぼ同じ台詞」（完全一致は repeated_line の担当）
+# 21. 短い間の「ほぼ同じ台詞」（近い間隔の完全一致も含む）
 check(
     "near_duplicate 別の話題なら返さない",
     near_duplicate_findings(
@@ -2730,14 +2831,17 @@ check(
     (1, 8.0, 0.0, True),
 )
 check(
-    "near_duplicate 完全一致は repeated_line に任せる",
-    near_duplicate_findings(
-        [
-            {"t": 0.0, "text": "今日は少し冷えますね。"},
-            {"t": 8.0, "text": "今日は少し冷えますね。"},
-        ]
-    ),
-    [],
+    "near_duplicate 近い完全一致も拾う",
+    [
+        (item["t"], item["prev_t"], item["ratio"])
+        for item in near_duplicate_findings(
+            [
+                {"t": 0.0, "text": "今日は少し冷えますね。"},
+                {"t": 8.0, "text": "今日は少し冷えますね。"},
+            ]
+        )
+    ],
+    [(8.0, 0.0, 1.0)],
 )
 
 # 22. 退店が「最後の一言 → 椅子 → 足音 → ドア」になっているか（警告のみ）

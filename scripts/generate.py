@@ -186,6 +186,8 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     switch_pause_findings,
     tail_pause_findings,
     topic_concentration,
+    topic_pingpong_findings,
+    topic_scatter_findings,
     topic_slot_findings,
     topic_switch_findings,
     tokugaki_findings,
@@ -386,9 +388,9 @@ CHUNK_QUOTA_SCALE = 1.2
 # 1 回の追記で頼む行数の上限と、追記の回数（Gemini の呼び出しを 2 回まで）。
 TOP_UP_ROUNDS = 6
 TOP_UP_LINES_MAX = 100
-# 追記も「頼んだ分の 6〜7 割」しか返らない（実測: 71 行を頼んで 18 + 16 行）。
-# 足りない行数の 1.5 倍を頼む（上限 `TOP_UP_LINES_MAX`）。
-TOP_UP_ASK_RATIO = 2.0
+# 追記も「頼んだ分の 6〜7 割」しか返らないが、不足の 2 倍を頼むと目標を
+# 超えて尺を水増しする（実測 155 行から 99 + 80 行を追記し 235 行）。
+# 不足ぶんだけを頼み、届かなければ次の周で残りを頼む（上限 `TOP_UP_LINES_MAX`）。
 # 追記の目標に足す余裕（行）。追記の**あと**に走る整形（`reapply_line_repairs()`）が
 # 別れの挨拶などを落とすため、`pace_min` ちょうどを狙うと「追記で 207 行 → 整形で
 # 197 行」となり、目標を割ったまま全体の作り直しへ進む（実測 2026-12-13 の smoke-37:
@@ -443,6 +445,10 @@ DENSE_SCRIPT_RATIO = 1.25
 SE_FLOOD_MIN_COUNT = 20  # これ以上あるうえで台詞と同数以上なら「音で尺を埋めた」
 QUALITY_RETRY_REPEAT_COUNT = 6  # 同じ一文がこれ以上なら作り直す（3〜5 回は自然）
 QUALITY_RETRY_MONOLOGUE_LINES = 12  # 同じ話者がこれ以上続いたら独白とみなす
+# 話題が毎行入れ替わる「散らばり」を作り直しに回す長さ。8 行は警告だけにし、
+# 20 行（実測 2026-12-14 の 06:30 は 27 行）から失敗させる。1 回の作り直しで
+# 直らないときに枠を落とすため、明確に崩れた長さだけをゲートにする。
+TOPIC_SCATTER_BLOCK_RUN = 20
 # 出演が 1 人の枠で sceneNote が「二人」になっていないかを見る語
 PAIR_SCENE_TERMS = ("二人", "２人", "2人", "ふたり", "2 人")
 # 1 つの会話に同時に居る人数の上限（UI の「隣のテーブル」も 4 名まで）
@@ -1921,9 +1927,10 @@ def timeline_hint(
         f"{end - 45:.0f}〜{end - 10:.0f} 秒あたりに置く"
         "（最後の一言が終わったあとは、退店の効果音と静かな余韻だけにする）。",
         "- 話題は範囲の中で **1 つ**。切り替えてよいのは範囲内で 1 回まで。"
+        "**A→B→A の話題ピンポン**（別の話題を出して、すぐ元の話題へ戻る）をしない。"
         "切り替えでも長く黙らない。",
         "- 話が尽きたら、新しい話題を足さず、同じ話題の具体（場面・物・相手の言葉・"
-        "昔の出来事）へ戻る。会話の往復（相手の返事・相槌）は必ず入れるが、"
+        "昔の出来事）へ戻る（話題そのものを往復させない）。会話の往復（相手の返事・相槌）は必ず入れるが、"
         "同じ台詞を言い直して尺を埋めない。",
         "- se は枠全体に散らし、同じ効果音を続けて置かない（金属音の連打は耳につく）。",
         "- 枠の終わりを記号や情景の呟きで終えない。退店するなら「最後の一言 → "
@@ -2114,19 +2121,25 @@ def episode_hint(
             "質問・言い換えを必ず挟む。読書・書き物・スマホなど手元の作業に没頭する"
             "時間を、情景の説明だけで埋めない）。",
             "- この範囲の話題は **本題を 1 つ**に絞って深く話す（前の範囲の続きなら同じ本題のまま）。"
-            "脱線は 2〜4 行で必ず本題へ戻し、別の話題に切り替えるのは範囲内で 1 回まで。",
+            "脱線は 2〜4 行で必ず本題へ戻し、別の話題に切り替えるのは範囲内で 1 回まで。"
+            "別の話題を出してすぐ本題へ戻る（A→B→A）ことはしない。",
+            f"- `plan_hint` の時間配分（0〜{span / 60:.0f} 分）は**枠全体**の設計。"
+            "この範囲では範囲の頭を 0 分として、導入 8% → 本題 67% → 余韻 17% → "
+            "締め 8%（最後の範囲だけ）で読む。",
             # 実測 2026-12-13 の 30 分デバッグ smoke-31: 「そういえば」で始める話題の
             # 転換が 4 か所あり、どれも直前の「間」も効果音も無かった（`[WARN]
             # switch_pause=4` / `[WARN] topic_switch=… per_hour=10.0`）。本題を 1 つに
             # 絞る約束なので、その場で別の話題を始めさせない。
             "- 「そういえば」「話は変わるけど」で**別の話題を始めない**（本題の中の具体・"
             "相手の言葉・店内の変化へ戻す。話題を切り替えるのは範囲内で 1 回まで）。",
-            # base_prompt（D1）は「30 分を小話 4〜5 本」「組を 2〜3 回入れ替え」
-            # 「0〜30 分の配分」を指示している。分割生成では範囲ごとに 1 話題・同じ組で
-            # 書かせるため、ここで**明示的に上書き**する（両方が効くと、範囲の途中で
+            # base_prompt v13 は「8 往復ほど」「脱線は 1 回」「本題 1 つ」を指示する。
+            # 分割生成では範囲ごとに 1 話題・同じ組で書かせるため、時間配分と組の
+            # 入れ替えだけをここで**明示的に上書き**する（両方が効くと、範囲の途中で
             # 小話を区切って話題の島を作る。実測 20261212-214546）。
-            "- base_prompt の「30 分を 6〜8 分の小話 4〜5 本」「組を 2〜3 回入れ替える」"
-            "「15 分ごとの新しい小話」「30 分の時間配分」は、**この分割生成には使わない**。"
+            "- base_prompt の「8 往復ほど」「脱線は 1 回」「話題は本題 1 つ」は、"
+            "**この範囲でもそのまま守る**（往復数は目安。届かないときに行や話題を足さない）。"
+            "base_prompt の「30 分の時間配分」「組を 2〜3 回入れ替える」"
+            "「15 分ごとの新しい小話」は、**この分割生成には使わない**。"
             "この範囲は 1 本の会話として書き、席・組・本題を範囲の中で変えない"
             "（範囲の境目でも退店しない）。",
             # base_prompt の 3 人枠の指示（2 人で始めて途中で 3 人目が合流）は、
@@ -2229,7 +2242,7 @@ def chunk_speakers(raw: object, limit: int = 2) -> list[str]:
 
 
 CHUNK_BOUNDARY_FAREWELL_SEC = 60.0  # 範囲の境目の手前、この秒数を「締め」とみなす
-CHUNK_BOUNDARY_MIN_TERMS = 2  # 別れの挨拶がこれ以上あれば「締めてしまった」とみなす
+CHUNK_BOUNDARY_MIN_TERMS = 1  # 別れの挨拶がこれ以上あれば「締めてしまった」とみなす
 
 
 def trim_chunk_boundary_farewells(
@@ -2407,12 +2420,6 @@ def top_up_prompt(
     lines.sort(key=lambda item: to_float(item.get("t"), 0.0))
     cast = [str(item) for item in (meta.get("cast") or []) if isinstance(item, str)]
     attributes = meta.get("attributes") if isinstance(meta.get("attributes"), dict) else {}
-    tail = [
-        f"[{to_float(item.get('t'), 0.0):.0f}] {item.get('speaker_id')}: "
-        f"{str(item.get('text') or '').strip()}"
-        for item in lines[-4:]
-        if str(item.get("text") or "").strip()
-    ]
     head = [
         "深夜のカフェの会話台本を書いている。いまの台本は行数が足りない。",
         "**追加する行だけ**を JSON で返す（既存の行は書き換えない・言い直さない）。",
@@ -2434,8 +2441,6 @@ def top_up_prompt(
     scene = str(meta.get("sceneNote") or "").strip()
     if scene:
         head.append(f"- 場面: {scene}")
-    if tail:
-        head.append("- 直前の行（この続きとして自然につなぐ）: " + " / ".join(tail))
     head += ["", "【入れてよい場所（この区間の中の絶対秒だけ）】"]
     # 区間の両端にいる話者と**その台詞の頭**を添える（追記の行が「前の話者の
     # 続き」になって同話者の連続・噛み合わない返事になるのを防ぐ。実測
@@ -2444,12 +2449,16 @@ def top_up_prompt(
     # デバッグでは区間の前後と無関係な「ケーキ」の話を追記が持ち込んだ）。
     by_time = {round(to_float(item.get("t"), 0.0), 1): item for item in lines}
 
-    def neighbor(when: float) -> str:
+    def neighbor(when: float, skip_farewell: bool = False) -> str:
         item = by_time.get(round(when, 1))
         if not isinstance(item, dict):
             return ""
         speaker = str(item.get("speaker_id") or "").strip()
         text = str(item.get("text") or "").strip().replace("\n", " ")
+        # 別れの挨拶を「次は …」として渡すと、追記がその続き（偽の別れ）を
+        # 書きやすい。直後が別れなら、境界の台詞としては渡さない。
+        if skip_farewell and farewell_term(text):
+            return ""
         if len(text) > TOP_UP_CONTEXT_CHARS:
             text = text[:TOP_UP_CONTEXT_CHARS] + "…"
         if speaker and text:
@@ -2457,8 +2466,8 @@ def top_up_prompt(
         return speaker
 
     for start, end in gaps[:8]:
-        before = neighbor(start)
-        after = neighbor(end)
+        before = neighbor(start, skip_farewell=True)
+        after = neighbor(end, skip_farewell=True)
         ends = [
             part
             for part in (
@@ -2468,6 +2477,23 @@ def top_up_prompt(
             if part
         ]
         note = f"。{' / '.join(ends)}" if ends else ""
+        # この区間の**直前の 4 行**を添える（全体の最終 4 行を渡すと、どの区間でも
+        # 「別れの挨拶の続き」を書かせてしまう。実測 2026-12-14 の最終 4 行は
+        # 1646 / 1671 / 1698 秒の別れで、全 gap の追記が偽の別れになっていた）。
+        prior = [
+            item
+            for item in lines
+            if to_float(item.get("t"), 0.0) < start
+            and str(item.get("text") or "").strip()
+            and not farewell_term(str(item.get("text") or ""))
+        ][-4:]
+        if prior:
+            prior_text = " / ".join(
+                f"[{to_float(item.get('t'), 0.0):.0f}] {item.get('speaker_id')}: "
+                f"{str(item.get('text') or '').strip()[:TOP_UP_CONTEXT_CHARS]}"
+                for item in prior
+            )
+            note += f"。この区間の直前の流れ（この続きとして自然につなぐ）: {prior_text}"
         # 区間の中に既にある行を数え、**この区間へ入れる行数**を名指しする。
         # 「区間ごとに 4〜6 行ずつ」だけだと、長い区間を 1 人だけで何十行も
         # 埋めてしまう（実測 2026-12-14 の 07:00 は 1 人が 92 行・374 秒続いた）。
@@ -2756,10 +2782,7 @@ def top_up_script(
                 f"[INFO] 行数の追記はしません（埋められる間隔がありません lines={count}）"
             )
             break
-        want = min(
-            TOP_UP_LINES_MAX,
-            max(1, int(round((int(min_lines) - count) * TOP_UP_ASK_RATIO))),
-        )
+        want = min(TOP_UP_LINES_MAX, max(1, int(min_lines) - count))
         prompt = top_up_prompt(
             meta, duration, count, min_lines, max_lines, want, gaps, profile
         )
@@ -2770,7 +2793,10 @@ def top_up_script(
                 raise
             print(f"[WARN] 行数の追記に失敗（{err.code}）。{count} 行のまま続けます")
             break
-        meta, added = merge_top_up(meta, extra, duration, max_lines, gaps)
+        # 追記の受け入れ上限は「枠の上限（max_lines）」ではなく**目標行数**。
+        # 240 行まで受け入れると、不足 57 行に 80 行を足して 235 行になる
+        # （実測 2026-12-14）。目標を超える追記は尺の水増しなので捨てる。
+        meta, added = merge_top_up(meta, extra, duration, min_lines, gaps)
         returned = len([item for item in (extra.get("lines") or []) if isinstance(item, dict)])
         print(
             f"[INFO] gemini 追記 lines={count}→{count + added}"
@@ -3189,27 +3215,31 @@ def plan_hint(duration: float, phone: bool = False) -> str:
     turn = span * 0.75
     outro = span * 0.92
     lines = [
-        "【この枠の設計（台詞より先に決める・決めた内容は出力に含めない）】",
+        "【この枠全体の設計（台詞より先に決める・決めた内容は出力に含めない）】",
         "- 書き始める前に次の 4 点を決める。うち「関係」と「きっかけ」だけを sceneNote の"
         " 1 文に圧縮し、「山場」と「退場」は台詞と効果音で表す。",
         "  1. 関係: 誰と誰か／どれくらいの距離感か（呼び方も決め、枠内で変えない）",
         "  2. きっかけ: なぜ今日、この店で、この話をするのか（用事を 1 つ）",
         "  3. 山場: 枠の中で 1 回だけ動く瞬間（打ち明け・勘違い・決断）。大げさにしない",
         "  4. 退場: どの台詞とどの効果音で終わるか（先に固定する）",
-        f"- 時間配分: 0〜{intro / 60:.0f} 分 入店・着席・注文（あいさつと天気はここで終える）→ "
+        f"- 時間配分（枠全体。分割生成ではこの範囲の頭を 0 分として同じ比率で読む）: "
+        f"0〜{intro / 60:.0f} 分 入店・着席・注文（あいさつと天気はここで終える）→ "
         f"{intro / 60:.0f}〜{turn / 60:.0f} 分 本題（山場は 1 回）→ "
         f"{turn / 60:.0f}〜{outro / 60:.0f} 分 余韻 → "
         f"{outro / 60:.0f}〜{span / 60:.0f} 分 退場（新しい話題を出さない）",
         "- この枠は「隣の席の 1 組」を聞き続ける。店の外・歩きながら・帰り道の会話にしない。"
         "全員が退店するのは枠の最後の 1 回だけ。退店したら同じ組を再入店させない。",
-        "- 人数は固定しない。途中で席に加わる／先に帰るのは可。"
+        "- 単発生成では人数は固定しない。途中で席に加わる／先に帰るのは可。"
+        "**分割生成では範囲の頭から人数を固定**し、範囲の途中で合流させない。"
         "その場合は `lines[].present` を変えた行で更新し、加わった最初の発話の前に着席/入店の音、"
         "抜ける最後の発話の後に椅子の音を置く（全員退店は最後だけ）。",
         "- 1 つの話題を**深く**話す（本題は範囲ごとに 1 つ）。6〜8 分で小話を区切って"
         "次の話題へ移らない（行数を合わせるために話題を足さない）。"
+        "**A→B→A の話題ピンポン**（別の話題を出して、すぐ本題へ戻る）をしない。"
         "話題を切り替えるのは範囲内で 1 回まで。切り替えでは、効果音を 1 つ置くか "
         "`t` を 8〜12 秒あけてから入る（「……」だけの行で区切らない）。",
         "- 席の組を丸ごと入れ替えるのは、会話が自然に終わったときだけ（枠全体で 0〜1 回）。"
+        "**分割生成の範囲内では組を替えない**（範囲の頭から固定）。"
         "15 分ごとに組を替えない（中盤の話を分断しない）。"
         "入れ替える前に同じやり取りをループさせない。全員が退店するのは枠の最後の 1 回だけ。"
         "新しい組は到着から始める（入店の音 → 着席 → 注文か挨拶の一言 → 本題）。"
@@ -3222,7 +3252,8 @@ def plan_hint(duration: float, phone: bool = False) -> str:
         "同じ組のまま話を続けない。動作の描写だけで組を残さない。",
         "- 話題の切り替えで席を立たせない。15 分ごとに場面を完結させず、同じ席の会話を続ける。"
         "切り替えの入り方は毎回変える（相手の発言を受ける／効果音に反応する／目の前の物に触る／"
-        "小さな出来事を挟む）。「そういえば」で入るのは 1 範囲に 2 回まで。",
+        "小さな出来事を挟む）。「そういえば」で入るのは 1 範囲に 1 回まで"
+        "（本題を別の話題に置き換えない）。",
         "- 天気・寒さ・温かさは冒頭の 1 往復まで。そのあとは具体的な出来事（用事・人・"
         "予定・小さな失敗）を話す。「寒い→息が白い→襟を立てる」のような言い換えを続けない。",
         "- 「お会計にしよう」「そろそろ帰ろう」は枠の最後（92% 以降）に一度だけ。"
@@ -3230,9 +3261,9 @@ def plan_hint(duration: float, phone: bool = False) -> str:
         "（新しい話題・笑い話・もう一段の山を足さない）。",
         "- 話が着地しかけたら、そこで終える方向に進める（終わりかけた話題を巻き戻さない）。"
         "「出よう」と言ったあとに話し込む・「もう少しだけ」で延ばす、を繰り返さない。",
-        "- 1 人だけが長く語り続けない（電話の枠を除き、同じ人が 4 行以上続けて話さない）。"
+        "- 1 人だけが長く語り続けない（電話の枠を除き、同じ人が 3 行以上続けて話さない）。"
         "1 回の発話は 3 文まで。長い説明は相手の反応を挟む。"
-        "**終盤（最後の 10 分）も残った全員で話す**（1 人の独白や、短い一言の並べで"
+        "**最後の範囲の終盤（最後の 10 分）も残った全員で話す**（1 人の独白や、短い一言の並べで"
         "締めない＝相方が黙ったまま別れの挨拶だけが続く型にしない）。",
     ]
     if phone:
@@ -3329,7 +3360,9 @@ def eavesdrop_hint(profile: str = "normal") -> str:
             "前の話題を知らなくても分かる、その場かぎりの日常の話にする。",
             "- 聞き手が「意識を向ければ会話、逸らせば生活音」を行き来できるよう、"
             + interval_line,
-            "- 話題は時間帯・人物・切り口で散らす。同じ話題の蒸し返しをしない。"
+            "- 話題は範囲ごとに **1 つ**。範囲内では同じ話題の具体を深め、"
+            "別の話題を出して戻る（A→B→A）ことはしない。"
+            "同じ話題を別の組で蒸し返さない"
             "（例: 頼んだ飲み物 → 選んだ理由／好みの違い／相手とのズレ）",
         ]
     )
@@ -3343,8 +3376,8 @@ def rhythm_hint() -> str:
             "- 1 往復の長さを不揃いにする（長い説明 → 短い相槌 → 「……」→ また長い）。"
             "同じくらいの長さの台詞を 3 回続けない。",
             "- 相槌を毎回同じにしない。受け流し（へえ／ふーん）・聞き返し（え、いつ？）・"
-            "ズラし（それより、さっきの）・言いよどみ（いや、まあ、その）・沈黙（「……」）を混ぜる。"
-            "同じ相槌を 3 回続けない。",
+            "ズラし（それより、さっきの**同じ話題の具体**）・言いよどみ（いや、まあ、その）・"
+            "沈黙（「……」）を混ぜる。同じ相槌を 3 回続けない。",
             "- 相手の言葉を受けて、少しズレた反応を返す（「もらい物」→「先輩が『もらい物』って言うの、"
             "珍しいなって」）。噛み合いすぎた相槌は台本っぽく聞こえる。",
             "- 感想の言い換えを続けない。次の台詞には新しい情報か感情の変化を必ず 1 つ入れる。",
@@ -3355,7 +3388,7 @@ def rhythm_hint() -> str:
             "またね。」のような 3〜4 行の周期を作らない）。1 周で終えたら、"
             "会話を戻さずに退店の動作へ進める。",
             "- 話題の切り替えは「そういえば」「ところで」で始めるのだけに頼らない"
-            "（枠全体で 3 回まで）。"
+            "（1 グループ 1 回まで。本題を別の話題に置き換えない）。"
             "相手の発言を受ける・効果音に反応する・目の前の物に触れる、などで入る。",
             "- 「間」は無音の行ではなく、効果音と `t` の間隔で作る"
             "（「……。」だけの行は書かない。記号で行数を作らない）。"
@@ -3794,7 +3827,7 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             f"「{first['term']}」と自分の問いに答えています。相手の行を挟む）"
         )
 
-    # 短い間の「ほぼ同じ台詞」（完全一致は repeated_line が見る）。
+    # 短い間の「ほぼ同じ台詞」（近い間隔の完全一致も含む）。
     duplicates = near_duplicate_findings(lines)
     if duplicates:
         first = duplicates[0]
@@ -3802,6 +3835,27 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             f"[WARN] near_duplicate={len(duplicates)}（t={float(first['prev_t']):.0f} と"
             f" t={float(first['t']):.0f} が類似 {float(first['ratio']):.2f}。"
             "同じことを言い直さない）"
+        )
+
+    # A→B→A の話題ピンポン（2 行前と同じ話題へ戻り、1 行前とは別の話題）。
+    # 「そういえば」のような定型句が無いため、`topic_switch_findings()` では
+    # 拾えない（実測 2026-12-14 の watercolor ↔ cleaning の 4 往復）。
+    pingpongs = topic_pingpong_findings(lines)
+    if pingpongs:
+        first = pingpongs[0]
+        print(
+            f"[WARN] topic_pingpong={len(pingpongs)}（t={to_float(first['t'], 0.0):.0f} から"
+            f" {int(first['lines'])} 行、2 行前の話題へ戻る並び）"
+            "。1 つの話題の具体を深め、A→B→A で往復しない"
+        )
+    # 語彙が一致しない型の話題ピンポン（隣の行と内容語が 8 行つながらない）。
+    scatters = topic_scatter_findings(lines)
+    if scatters:
+        first = scatters[0]
+        print(
+            f"[WARN] topic_scatter={len(scatters)}（t={to_float(first['t'], 0.0):.0f} から"
+            f" {int(first['lines'])} 行、隣の行と話題がつながっていない）"
+            "。1〜2 行おきに別の話題へ飛ばない"
         )
 
     # 別れの挨拶の使い回し（「お疲れ様でした。」×18 のような締めのループ）
@@ -6867,6 +6921,36 @@ MID_FAREWELL_EXTRA_TERMS: tuple[str, ...] = (
     "また明日",
     "またどこかで",
 )
+# 1 行だけでも「偽の別れ」と確定できる語。`FAREWELL_TERMS` の「お疲れ様」
+# 「失礼します」は日常の挨拶でも出るため、単発判定には使わない。ここは
+# 締めの言い回しだけに絞る（実測 894 秒の「ではこれで」は 1 行で、
+# `farewell_resume_findings()` の 2 行クラスタにも掛からなかった）。
+MID_FAREWELL_SOLO_TERMS: tuple[str, ...] = (
+    "ではこれで",
+    "では、これで",
+    "お会いしましょう",
+    "また会いましょう",
+    "またここで",
+    "お待ちしています",
+    "お気をつけて",
+    "お元気で",
+    "ごきげんよう",
+    "またの機会",
+    "良いお年を",
+    "良い年末",
+    "良い年の瀬",
+    "では、また",
+    "ではまた",
+    "じゃあ、また",
+    "じゃあね",
+    "さようなら",
+    "さよなら",
+    "お先に失礼",
+    "また明日",
+    "またどこかで",
+)
+# 単発の別れを拾う位置（枠の最初の挨拶と、本当の締めは除く）。
+MID_FAREWELL_SOLO_RATIO = (0.08, 0.90)
 # 挨拶の一言として落とす上限の長さ（「ありがとうございました、助かりました」の
 # ような通常会話の行は残す）。
 MID_FAREWELL_EXTRA_MAX_LEN = 30
@@ -6928,6 +7012,24 @@ def mid_farewell_term(text: object) -> str:
     return ""
 
 
+def mid_farewell_solo_term(text: object) -> str:
+    """1 行だけの別れでも「偽の別れ」と確定できる語を返す（無ければ空文字）。
+
+    `mid_farewell_term()` は「お疲れ様」「失礼します」のような日常の挨拶も
+    拾うため、単発の窓を作る判断には使わない。ここでは `MID_FAREWELL_SOLO_TERMS`
+    の締めの言い回しだけを、長い語から順に見る。
+    """
+    body = str(text or "")
+    if not body or is_pause_text(body):
+        return ""
+    if len(normalize_line(body)) > MID_FAREWELL_EXTRA_MAX_LEN:
+        return ""
+    for term in sorted(MID_FAREWELL_SOLO_TERMS, key=len, reverse=True):
+        if term in body:
+            return term
+    return ""
+
+
 def mid_farewell_filler(text: object) -> bool:
     """別れのラリーの「締めの一言」（語彙外の言い回し）か。行を落とす判断にだけ使う。
 
@@ -6977,6 +7079,19 @@ def mid_farewell_drop_rows(
             continue
         start = max(0.0, to_float(finding.get("t"), 0.0) - MID_FAREWELL_LEAD_SEC)
         windows.append((start, min(span, start + MID_FAREWELL_MAX_SEC), True))
+    # 1 行だけの偽の別れ（「ではこれで」「お会いしましょう」）。2 行クラスタに
+    # ならないため `farewell_resume_findings()` も `farewell_cluster_findings()`
+    # も拾わない。単発の締めの言い回しだけを、前 45 秒〜後 60 秒の窓にする
+    # （前は言い出しの相槌、後は「気をつけてね」のような締めの一言を落とす）。
+    low, high = MID_FAREWELL_SOLO_RATIO
+    for line in rows:
+        t = to_float(line.get("t"), 0.0)
+        if not (span * low <= t <= span * high):
+            continue
+        if not mid_farewell_solo_term(line.get("text")):
+            continue
+        start = max(0.0, t - MID_FAREWELL_LEAD_SEC)
+        windows.append((start, min(span, t + MID_FAREWELL_ACK_SEC), True))
     if not windows:
         return set()
 
@@ -8047,6 +8162,32 @@ def script_quality_blockers(
         )
     if farewell_resume_findings(lines, se):
         blockers.append("別れの挨拶のあとに同じ組が会話を再開している")
+    # 別れの挨拶の使い回し（同じ語を 5 回以上、または 1 時間換算の上限超え）。
+    # 締めの挨拶で行数を稼ぐ型は、cluster（短時間に集中）だけでは薄まる。
+    greetings = farewell_greeting_findings(lines, duration, limit=1)
+    if greetings:
+        first = greetings[0]
+        blockers.append(
+            f"別れの挨拶「{first['term']}」を {int(first['lines'])} 回使っている"
+            "（締めの挨拶で尺を増やしている）"
+        )
+    # A→B→A の話題ピンポン（2 行前の話題へ戻る並びが 4 回以上）。
+    pingpongs = topic_pingpong_findings(lines, limit=1)
+    if pingpongs:
+        first = pingpongs[0]
+        blockers.append(
+            f"t={to_float(first['t'], 0.0):.0f} から同じ話題へ戻る"
+            f"（A→B→A）並びが {int(first['lines'])} 行続いている"
+        )
+    # 語彙が一致しない話題の散らばり（1〜2 行おきに別の話題へ飛ぶ）。
+    # 実測 2026-12-14 の 06:30 は 20 行続き、既存の検査はすべて素通りした。
+    scatters = topic_scatter_findings(lines, run=TOPIC_SCATTER_BLOCK_RUN, limit=1)
+    if scatters:
+        first = scatters[0]
+        blockers.append(
+            f"t={to_float(first['t'], 0.0):.0f} から {int(first['lines'])} 行、"
+            "隣の行と話題がつながっていない（1〜2 行おきに別の話題へ飛んでいる）"
+        )
     if exit_resume_findings(lines, se, duration):
         blockers.append("退店したあとに会話が再開している")
     if exit_linger_findings(lines, se, duration):
@@ -8195,6 +8336,11 @@ def quality_retry_hint(blockers: list[str]) -> str:
         "音の無いまま次の組の会話を始めない。\n"
         "- 組が変わったら話題も変える。同じモチーフ（片付け・道具の手入れ・靴・看板・"
         "スマホ・読書・冬の寒さなど）を別の組でもう一度やらない。\n"
+        "- 1 つの話題をこの範囲の間ずっと深める（区切って次の話題へ移らない）。"
+        "A→B→A のように前の話題へ戻らない"
+        "（2 行前と同じ話題・1 行前は別の話題、を繰り返さない）。\n"
+        "- 隣り合う行を無関係な話題にしない。1〜2 行おきに別の話題へ飛ばさず、"
+        "相手の言葉を受けて同じ話題の具体へ進める。\n"
         "- 行数を増やすのは新しい話題・小さな出来事で行う。挨拶の言い直しで埋めない。\n"
     )
 
@@ -9039,6 +9185,29 @@ def resolve_meta(
             )
             if top_up_added:
                 print(f"[INFO] 追記で {top_up_added} 行を足しました")
+            # 追記は `lay_out_timeline()` の**あと**に走るため、足した行の `t` は
+            # 既存の行間へ寄せただけ（追記後にレイアウトし直さないと、隙間が
+            # 偏ったまま・追記ぶんだけ後半が詰まったままになる）。行数が動いた
+            # 枠だけ並べ直し、そのあと追記ぶんにも校正をかける。
+            if top_up_added or len(meta.get("lines") or []) != lines_before_gaps:
+                laid_lines, laid_se, longest_gap = lay_out_timeline(
+                    list(meta.get("lines") or []),
+                    list(meta.get("se") or []),
+                    duration,
+                    voices,
+                    phone_slot,
+                )
+                meta = write_and_validate(dict(meta, lines=laid_lines, se=laid_se))
+                print(
+                    "[INFO] 追記のあとに並べ直しました"
+                    f"（最長の無言 {longest_gap:.0f} 秒）"
+                )
+                # 追記ぶんは `autofix_proofread()` の**前**に生成されているため、
+                # ここでもう一度通す（誤字・表記の乱れを残さない。呼び出し 0 回）。
+                meta, topped_fixed = autofix_proofread(meta, args)
+                if topped_fixed:
+                    meta = write_and_validate(meta)
+                    print(f"[INFO] 追記のあとに校正しました（{topped_fixed} 行）")
             # 追記・独白の削除で生まれた 20 秒以上の無言を、店内の気配で埋め直す。
             # `fill_ambience_gaps()` は `normalize_meta()` の時点で走るため、そのあとに
             # 台詞が減った区間は無音のまま残る（実測 2026-12-14 の 07:00 は独白 92 行を

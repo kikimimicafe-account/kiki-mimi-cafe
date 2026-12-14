@@ -589,6 +589,37 @@ def main() -> int:
         "新しい人物を出さない" in top_up_calls[0],
         True,
     )
+    check(
+        "追記の指示は不足ぶんだけ頼む",
+        "返す行数: **17 行**" in top_up_calls[0],
+        True,
+    )
+    # 全体の最終 4 行（別れの挨拶）を「直前」にすると、どの区間の追記も
+    # 偽の別れになる。区間ごとの直前の流れを渡す。
+    context_meta = {
+        "sceneNote": "夜のカフェ",
+        "cast": ["young_man", "calm_woman"],
+        "lines": [
+            {"t": 0.0, "speaker_id": "young_man", "text": "今日は寒いね。"},
+            {"t": 10.0, "speaker_id": "calm_woman", "text": "そうだね。"},
+            {
+                "t": 500.0,
+                "speaker_id": "young_man",
+                "text": "最後の別れですが、また会いましょう。",
+            },
+        ],
+        "se": [],
+    }
+    context_prompt = generate.top_up_prompt(
+        context_meta, 600.0, 3, 20, 30, 2, [(10.0, 500.0)]
+    )
+    check(
+        "追記の指示は区間ごとの直前を使う",
+        "この区間の直前の流れ" in context_prompt
+        and "今日は寒いね。" in context_prompt
+        and "最後の別れですが" not in context_prompt,
+        True,
+    )
 
     # 埋められる間隔が無ければ追記しない（「既存の行の合間へ薄く入れる」しかない
     # 状態で続けると、3 秒おきに別の話題が割り込み、閉めたドアの後ろにも 1 行入る。
@@ -2889,6 +2920,38 @@ def main() -> int:
         [],
     )
 
+    # --- 1 行だけの偽の別れ（クラスタにならない）----------------------------
+    # 2026-12-14 の 894 秒は「ではこれで」の 1 行だけで、前後に通常会話が
+    # 続いていた。2 行クラスタの検査にも掛からないため、単発の窓で落とす。
+    solo_lines = [
+        {"t": 300.0, "speaker_id": "a", "text": "今日は寒いね。"},
+        {"t": 400.0, "speaker_id": "b", "text": "ほんと、手がかじける。"},
+        {"t": 420.0, "speaker_id": "a", "text": "ではこれで。"},
+        {"t": 426.0, "speaker_id": "b", "text": "うん、わかった。"},
+        {"t": 432.0, "speaker_id": "a", "text": "気をつけてね。"},
+        {"t": 480.0, "speaker_id": "b", "text": "そういえば、新しい豆が入ったらしいよ。"},
+        {"t": 490.0, "speaker_id": "a", "text": "へえ、飲んでみたいな。"},
+        {"t": 500.0, "speaker_id": "b", "text": "明日にでも頼んでみよう。"},
+    ]
+    solo_kept, solo_dropped = generate.compress_mid_farewell_rallies(solo_lines, [], 1800.0)
+    check("mid farewell drops a solo goodbye", solo_dropped, 3)
+    check(
+        "mid farewell keeps the talk after a solo goodbye",
+        [line["text"] for line in solo_kept],
+        [
+            "今日は寒いね。",
+            "ほんと、手がかじける。",
+            "そういえば、新しい豆が入ったらしいよ。",
+            "へえ、飲んでみたいな。",
+            "明日にでも頼んでみよう。",
+        ],
+    )
+    solo_door_kept, solo_door_dropped = generate.compress_mid_farewell_rallies(
+        solo_lines, [{"t": 430.0, "sound": "door_close"}], 1800.0
+    )
+    check("mid farewell keeps a solo goodbye next to a door", solo_door_dropped, 0)
+    check("mid farewell keeps all lines next to a door", len(solo_door_kept), len(solo_lines))
+
     # --- 動作の説明（ト書き）がセリフに混ざる--------------------------------
     tokugaki_lines = [
         {"t": 10.0, "present": ["a"], "speaker_id": "a", "text": "今夜は冷えますね。"},
@@ -2974,9 +3037,59 @@ def main() -> int:
         ],
         [],
     )
+    # --- 話題が毎行入れ替わる（語彙が一致しないピンポン）----------------------
+    scatter_words = [
+        "水彩", "掃除", "料理", "旅行", "写真", "音楽", "読書", "映画", "庭仕事",
+        "盆栽", "陶芸", "登山", "将棋", "華道", "茶道", "書道", "編物", "刺繍",
+        "鉄道", "模型", "絵画",
+    ]
+
+    def scatter_lines(count: int) -> list[dict]:
+        return [
+            {
+                "t": float(index * 10),
+                "present": ["a", "b"],
+                "speaker_id": "a" if index % 2 == 0 else "b",
+                "text": f"{scatter_words[index]}の話をしています。",
+            }
+            for index in range(count)
+        ]
+
+    check(
+        "quality blockers flag a long topic scatter",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {"lines": scatter_lines(21), "se": [], "cast": [{"id": "a"}, {"id": "b"}]},
+                1800.0,
+            )
+            if "隣の行と話題" in item
+        ],
+        [
+            "t=0 から 20 行、隣の行と話題がつながっていない"
+            "（1〜2 行おきに別の話題へ飛んでいる）"
+        ],
+    )
+    check(
+        "quality blockers allow a short topic scatter",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {"lines": scatter_lines(8), "se": [], "cast": [{"id": "a"}, {"id": "b"}]},
+                1800.0,
+            )
+            if "隣の行と話題" in item
+        ],
+        [],
+    )
     check(
         "quality retry hint mentions narration",
         "動作の説明" in generate.quality_retry_hint(["x"]),
+        True,
+    )
+    check(
+        "quality retry hint mentions topic pingpong",
+        "A→B→A" in generate.quality_retry_hint(["x"]),
         True,
     )
     check(

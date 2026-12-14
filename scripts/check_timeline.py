@@ -805,7 +805,7 @@ def main() -> int:
     )
     check(
         "話題の入り方を固定しない（「そういえば」に上限）",
-        "「そういえば」で入るのは 1 範囲に 2 回まで" in design,
+        "「そういえば」で入るのは 1 範囲に 1 回まで" in design,
         True,
     )
     relation = relationship_hint(2, False)
