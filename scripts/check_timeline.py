@@ -22,6 +22,8 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     AMBIENCE_GAP_MAX_PER_GAP,
     COVERAGE_MIN_RATIO,
     AMBIENCE_SFX,
+    coverage_min,
+    thin_floor,
     is_ambience_se,
     EPISODE_SHORT_MAX_SEC,
     EPISODE_SHORT_MIN_SEC,
@@ -178,6 +180,18 @@ def main() -> int:
         pacing_target(1800.0)[1] < density_target(1800.0)[0],
         True,
     )
+    # 深夜（quiet）は 1 行 8〜11 秒（平均 9.5 秒）へ広げる。30 分 164〜225 行。
+    check("深夜のペース（30 分）は 164〜225 行", pacing_target(1800.0, "quiet"), (164, 225))
+    check("深夜のペース（15 分）は 82〜112 行", pacing_target(900.0, "quiet"), (82, 112))
+    check(
+        "深夜のほうが行数は少ない",
+        pacing_target(1800.0, "quiet")[0] < pacing_target(1800.0)[0],
+        True,
+    )
+    check("ほぼ無音の下限（normal 30 分）", thin_floor(1800.0), 155)
+    check("ほぼ無音の下限（quiet 30 分）", thin_floor(1800.0, "quiet"), 124)
+    check("発話量の下限（normal）", coverage_min("normal"), COVERAGE_MIN_RATIO)
+    check("発話量の下限（quiet）", coverage_min("quiet"), 0.06)
 
     # 7. 発話量の数え方（句読点・記号・空白は数えない）
     check("effective_chars", effective_chars("……ここ、静かでいいですね。"), 10)
@@ -284,6 +298,23 @@ def main() -> int:
         "範囲ぶんの行数（15 分 -> 自然なペースを添える）",
         f"{pacing_target(900.0)[0]}〜{pacing_target(900.0)[1]} 行が自然" in part
         and "行数は必ず" not in part,
+        True,
+    )
+    # 深夜（quiet）は間隔 8〜11 秒・平均 9.5 秒へ広げる（normal の文言は変えない）
+    quiet_hint = timeline_hint(1800.0, profile="quiet")
+    check(
+        "深夜の行間は 8〜11 秒（平均 9.5 秒）",
+        "8〜11 秒前後（平均 9.5 秒）" in quiet_hint,
+        True,
+    )
+    check(
+        "深夜は 13 秒を超える無言を作らない",
+        "13 秒を超える無言を作らない" in quiet_hint,
+        True,
+    )
+    check(
+        "通常の行間は従来どおり 5〜9 秒（平均 7.5 秒）",
+        "5〜9 秒前後（平均 7.5 秒）" in timeline_hint(1800.0),
         True,
     )
 
@@ -798,6 +829,16 @@ def main() -> int:
         True,
     )
     check("電話枠に足音を出さない", "足音（footsteps）は使わない" in sfx_hint(True), True)
+    # 深夜は 1 時間 10〜15 個（30 分 5〜8 個）を名指しする。normal の文言は変えない。
+    quiet_sfx = sfx_hint(False, 1800.0, "quiet")
+    normal_sfx = sfx_hint(False, 1800.0)
+    check("深夜の効果音は 1 時間 10〜15 個", "1 時間に 10〜15 個" in quiet_sfx, True)
+    check("深夜の効果音は 30 分 5〜8 個", "30 分で 5〜8 個" in quiet_sfx, True)
+    check(
+        "通常の効果音に深夜の密度を書かない",
+        "1 時間に 10〜15 個" in normal_sfx,
+        False,
+    )
     check(
         "直近の枠をプロンプトに載せる",
         "2026-12-06T21:00: 夜の店内" in rotation_hint([{"slot": "2026-12-06T21:00", "sceneNote": "夜の店内"}]),
@@ -1086,6 +1127,31 @@ def main() -> int:
     )
     check("2 分以上の隙間にも環境音は置く", sparse_added >= AMBIENCE_GAP_MAX_PER_GAP, True)
 
+    # 深夜は 30 秒未満の無言をそのままにし、1 枠 4 個まで・24 秒間隔にする
+    quiet_sparse, quiet_ambience_added, _quiet_short = fill_ambience_gaps(
+        sparse_lines, [], 240.0, profile="quiet"
+    )
+    quiet_ambience = [item for item in quiet_sparse if is_ambience_se(item)]
+    check("深夜の環境音は 1 枠 4 個まで", quiet_ambience_added, 4)
+    check(
+        "深夜の環境音は 24 秒以上あける",
+        all(
+            later["t"] - earlier["t"] >= 24.0
+            for earlier, later in zip(quiet_ambience, quiet_ambience[1:])
+        ),
+        True,
+    )
+    _quiet_tight, quiet_tight_added, _ = fill_ambience_gaps(
+        [
+            {"t": 0.0, "text": "いらっしゃいませ。", "speaker_id": "a"},
+            {"t": 25.0, "text": "こんにちは。", "speaker_id": "b"},
+        ],
+        [],
+        40.0,
+        profile="quiet",
+    )
+    check("深夜は 30 秒未満の無言をそのままにする", quiet_tight_added, 0)
+
     # 電話（屋外）の枠には店内の気配を置かない
     _phone, phone_added, _phone_short = fill_ambience_gaps(dense_lines, [], 95.0, phone=True)
     check("電話枠は隙間を埋めない", phone_added, 0)
@@ -1131,6 +1197,12 @@ def main() -> int:
     check("sfx 上限は 60 分 36 個", sfx_count_cap(3600.0), 36)
     check("sfx 上限は 20 分 14 個", sfx_count_cap(1200.0), 14)
     check("sfx 上限は短い枠でも最低 8 個", sfx_count_cap(300.0), 8)
+    # 深夜は 1 時間 10〜15 個に合わせて上限を下げる（20 分 5・30 分 7・60 分 15）
+    check("深夜の sfx 上限は 30 分 7 個", sfx_count_cap(1800.0, "quiet"), 7)
+    check("深夜の sfx 上限は 20 分 5 個", sfx_count_cap(1200.0, "quiet"), 5)
+    check("深夜の sfx 上限は 60 分 15 個", sfx_count_cap(3600.0, "quiet"), 15)
+    check("深夜の sfx 上限は短い枠でも最低 4 個", sfx_count_cap(300.0, "quiet"), 4)
+    check("sfx 上限のプロファイル名は正規化する", sfx_count_cap(1800.0, " QUIET "), 7)
     cap_lines = [
         {"t": float(index * 100), "text": "あ。", "speaker_id": "a"} for index in range(20)
     ]
@@ -1151,6 +1223,10 @@ def main() -> int:
     check("sfx 上限を超えたら落とす", capped_dropped, 10)
     check("sfx 上限に収まる", len(capped), 20)
     check("sfx は気配から先に落とす", [item["sound"] for item in capped], ["cup_put"] * 20)
+    quiet_capped, quiet_dropped = cap_sfx_count(
+        cap_lines, near_se + far_ambience, 1800.0, profile="quiet"
+    )
+    check("深夜は sfx を上限まで絞る", (len(quiet_capped), quiet_dropped > 0), (7, True))
 
     far_plain = [
         {"t": float(index * 100) + 50.0, "sound": "typing", "label": "キーボードを叩く音"}

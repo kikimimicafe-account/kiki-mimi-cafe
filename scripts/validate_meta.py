@@ -66,12 +66,15 @@ from scenario_quality import (  # noqa: E402
     motif_repeat_findings,
     narration_findings,
     near_duplicate_findings,
+    normalize_scene_profile,
     outdoor_scene_findings,
     premises_findings,
     promise_conflict_findings,
     proofread_slot,
     repeated_line_findings,
     repeated_scene_phrases,
+    scene_brew_per_hour,
+    scene_sfx_per_hour,
     season_term_count,
     self_answer_findings,
     sfx_fit_finding,
@@ -272,6 +275,29 @@ def parse_ng_words(args: argparse.Namespace) -> list[str]:
     return [word.strip() for word in re.split(r"[,\n]", raw) if word.strip()]
 
 
+def sfx_per_hour_warning(
+    profile: object, se_count: int, duration: float
+) -> str | None:
+    """効果音の密度がプロファイルの目安から外れたら警告文を返す。
+
+    30 分未満は件数がぶれるので判定しない。`scene_profile=quiet` は
+    1 時間 10〜15 個（`scenario_quality.SCENE_SFX_PER_HOUR`）。
+    """
+    if se_count <= 0 or duration < 1800:
+        return None
+    per_hour = se_count * 3600.0 / duration
+    sfx_low, sfx_high = scene_sfx_per_hour(profile)
+    if sfx_low <= per_hour <= sfx_high:
+        return None
+    name = normalize_scene_profile(profile)
+    return (
+        f"se が 1 時間あたり {per_hour:.0f} 個。"
+        f"{sfx_low}〜{sfx_high} 個が目安"
+        f"（scene_profile={name}。少ないと『隣の席が静かすぎる』、"
+        "多いと効果音が耳につく）"
+    )
+
+
 def parse_cast_gender(raw: str | None) -> dict[str, str]:
     """`--cast-gender young_man=male,plain_woman=female` を辞書にする。"""
     mapping: dict[str, str] = {}
@@ -323,8 +349,15 @@ def main() -> int:
         nargs="*",
         help=f"使い回しを見る話題（未指定なら {'/'.join(REPEATED_TOPIC_TERMS)}）",
     )
+    parser.add_argument(
+        "--scene-profile",
+        choices=("normal", "quiet"),
+        default="normal",
+        help="時間帯の込み具合。quiet は効果音の目安を 10〜15 個/時にする",
+    )
     parser.add_argument("--strict", action="store_true", help="警告もエラーとして扱う（CI 用）")
     args = parser.parse_args()
+    profile = normalize_scene_profile(args.scene_profile)
 
     try:
         meta = read_meta(args.meta)
@@ -567,12 +600,9 @@ def main() -> int:
     audible = [item for item in se_items if not is_ambience_se(item)]
     sounds = [str(item.get("sound") or "") for item in audible]
     if se_items and duration >= 1800:  # 30 分未満は件数がぶれるので見ない
-        per_hour = len(se_items) * 3600.0 / duration
-        if not SFX_PER_HOUR[0] <= per_hour <= SFX_PER_HOUR[1]:
-            warnings.append(
-                f"se が 1 時間あたり {per_hour:.0f} 個。{SFX_PER_HOUR[0]}〜{SFX_PER_HOUR[1]} 個が目安"
-                "（少ないと『隣の席が静かすぎる』、多いと効果音が耳につく）"
-            )
+        density_warning = sfx_per_hour_warning(profile, len(se_items), duration)
+        if density_warning:
+            warnings.append(density_warning)
         # 同じ音ばかり鳴っていないか（cup_put / chair_pull に偏る事例があった）
         counts = Counter(sounds)
         if sounds:
@@ -592,7 +622,7 @@ def main() -> int:
                 )
             # 背景でマスターがコーヒーを淹れている音（ミル → エスプレッソ）
             brew = counts.get("coffee_brew", 0) + counts.get("coffee_grinder", 0)
-            low, high = BREW_PER_HOUR
+            low, high = scene_brew_per_hour(profile)
             want = low * duration / 3600.0
             if brew == 0:
                 warnings.append(

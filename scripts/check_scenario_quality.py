@@ -16,6 +16,8 @@ from scenario_quality import (
     LINE_GAP_WARN_SEC,
     MEAL_MIN_GAP_SEC,
     NEAR_DUPLICATE_RATIO,
+    QUIET_END_HOUR,
+    QUIET_START_HOUR,
     apply_readings,
     align_scene_note_cast,
     align_scene_note_premises,
@@ -56,6 +58,7 @@ from scenario_quality import (
     narration_findings,
     natural_sfx_label,
     near_duplicate_findings,
+    normalize_scene_profile,
     outdoor_scene_findings,
     parse_readings,
     pause_silence_sec,
@@ -64,8 +67,17 @@ from scenario_quality import (
     proofread_issues,
     repeated_line_findings,
     repeated_scene_phrases,
+    scene_ambience,
+    scene_brew_per_hour,
+    scene_coverage_min,
     scene_note_cast_count,
     scene_note_similarity,
+    scene_pace_interval,
+    scene_pace_line_sec,
+    scene_pace_mean,
+    scene_profile,
+    scene_sfx_per_hour,
+    scene_thin_floor_ratio,
     season_term_count,
     self_answer_findings,
     sfx_cue,
@@ -82,6 +94,7 @@ from scenario_quality import (
     topic_switch_findings,
     trim_tail_pauses,
 )
+from validate_meta import sfx_per_hour_warning
 
 failed = 0
 
@@ -2802,6 +2815,118 @@ check(
         1800.0,
     ),
     [],
+)
+
+# --- scene profile（normal / quiet）--------------------------------------
+# 時間帯で「自然な会話量」「効果音の密度」「薄すぎ判定」を変える。値は
+# generate.py / validate_meta.py と共有する（ここが唯一の出所）。
+check(
+    "scene profile normalize",
+    [normalize_scene_profile(value) for value in (" quiet ", "AUTO", "", None)],
+    ["quiet", "normal", "normal", "normal"],
+)
+check(
+    "scene profile night",
+    scene_profile(slot="2026-12-14T12:00", time_of_day="night"),
+    "quiet",
+)
+check(
+    "scene profile daytime",
+    scene_profile(slot="2026-12-14T23:30", time_of_day="daytime"),
+    "normal",
+)
+check(
+    "scene profile quiet start",
+    scene_profile(slot="2026-12-14T21:00"),
+    "quiet",
+)
+check(
+    "scene profile before quiet start",
+    scene_profile(slot="2026-12-14T20:59"),
+    "normal",
+)
+check(
+    "scene profile quiet end",
+    scene_profile(slot="2026-12-15T04:59"),
+    "quiet",
+)
+check(
+    "scene profile after quiet end",
+    scene_profile(slot="2026-12-15T05:00"),
+    "normal",
+)
+check(
+    "scene profile explicit wins",
+    scene_profile(slot="2026-12-14T23:30", explicit="normal"),
+    "normal",
+)
+check(
+    "scene profile auto uses slot hour",
+    scene_profile(slot="2026-12-14T23:30", explicit="auto"),
+    "quiet",
+)
+check(
+    "scene quiet hours",
+    (QUIET_START_HOUR, QUIET_END_HOUR),
+    (21, 5),
+)
+check("scene pace normal", scene_pace_line_sec("normal"), (7.5, 9.0))
+check("scene pace quiet", scene_pace_line_sec("quiet"), (8.0, 11.0))
+check("scene interval normal", scene_pace_interval("normal"), (5.0, 9.0, 10.0))
+check("scene interval quiet", scene_pace_interval("quiet"), (8.0, 11.0, 13.0))
+check("scene mean normal", scene_pace_mean("normal"), 7.5)
+check("scene mean quiet", scene_pace_mean("quiet"), 9.5)
+check("scene sfx normal", scene_sfx_per_hour("normal"), (20, 60))
+check("scene sfx quiet 10〜15/hr", scene_sfx_per_hour("quiet"), (10, 15))
+check("scene brew normal", scene_brew_per_hour("normal"), (3, 6))
+check("scene brew quiet", scene_brew_per_hour("quiet"), (2, 3))
+check("scene thin floor normal", scene_thin_floor_ratio("normal"), 0.5)
+check("scene thin floor quiet", scene_thin_floor_ratio("quiet"), 0.4)
+check("scene coverage normal", scene_coverage_min("normal"), 0.08)
+check("scene coverage quiet", scene_coverage_min("quiet"), 0.06)
+check(
+    "scene ambience quiet",
+    (
+        scene_ambience("quiet")["min_gap"],
+        scene_ambience("quiet")["step"],
+        scene_ambience("quiet")["max_per_gap"],
+        scene_ambience("quiet")["max_per_slot"],
+    ),
+    (30.0, 24.0, 4, 4),
+)
+check(
+    "scene ambience unknown falls back to normal",
+    scene_ambience("unknown"),
+    scene_ambience("normal"),
+)
+
+# validate_meta.py の密度警告（30 分未満は判定しない）
+check(
+    "sfx density normal 24/hr ok",
+    sfx_per_hour_warning("normal", 12, 1800.0),
+    None,
+)
+check(
+    "sfx density quiet 10/hr ok",
+    sfx_per_hour_warning("quiet", 5, 1800.0),
+    None,
+)
+check(
+    "sfx density quiet 8/hr warns",
+    (sfx_per_hour_warning("quiet", 4, 1800.0) or "").startswith(
+        "se が 1 時間あたり 8 個。10〜15 個が目安"
+    ),
+    True,
+)
+check(
+    "sfx density quiet 24/hr warns",
+    "10〜15 個が目安" in (sfx_per_hour_warning("quiet", 12, 1800.0) or ""),
+    True,
+)
+check(
+    "sfx density short slot skipped",
+    sfx_per_hour_warning("quiet", 1, 900.0),
+    None,
 )
 
 if failed:

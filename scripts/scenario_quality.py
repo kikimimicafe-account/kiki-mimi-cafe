@@ -22,6 +22,130 @@ from collections.abc import Callable
 from difflib import SequenceMatcher
 
 # ---------------------------------------------------------------
+# 店の込み具合（scene profile: normal / quiet）
+# ---------------------------------------------------------------
+# 同じ台本でも、夕方のにぎわいと深夜の静けさでは「自然な会話量」が違う。
+# 時間帯（API の timeOfDay と同じ 21:00〜04:59 を深夜とする）から
+# `normal` / `quiet` を決め、次の 4 つをプロファイル別に持つ:
+#   ① 行の間隔と行数目安（`pacing_target()`）
+#   ② 効果音の密度（1 時間あたり。quiet は 10〜15 個）
+#   ③ 薄すぎ判定の下限（`thin_floor()`）
+#   ④ 発話量の下限（`coverage_min()`）と隙間の環境音の置き方
+# 値は generate.py / validate_meta.py / チェックスクリプトで共有する。
+SCENE_PROFILES = ("normal", "quiet")
+DEFAULT_SCENE_PROFILE = "normal"
+QUIET_START_HOUR = 21
+QUIET_END_HOUR = 5
+
+# 1 行あたりの秒数目安（詰めた側・広げた側）。`pacing_target()` の逆算に使う。
+# normal: 7.5〜9.0 秒 -> 30 分で 200〜240 行
+# quiet:  8.0〜11.0 秒 -> 30 分で 164〜225 行（間を長めに取り、声数を減らす）
+SCENE_PACE_LINE_SEC: dict[str, tuple[float, float]] = {
+    "normal": (7.5, 9.0),
+    "quiet": (8.0, 11.0),
+}
+# 1 行の頭から次の行の頭までの間隔（最小・最大・上限）。
+SCENE_PACE_INTERVAL: dict[str, tuple[float, float, float]] = {
+    "normal": (5.0, 9.0, 10.0),
+    "quiet": (8.0, 11.0, 13.0),
+}
+SCENE_PACE_MEAN: dict[str, float] = {"normal": 7.5, "quiet": 9.5}
+# 効果音の密度（1 時間あたり）。quiet は「隣の席が静かすぎない」下限も下げる。
+SCENE_SFX_PER_HOUR: dict[str, tuple[int, int]] = {
+    "normal": (20, 60),
+    "quiet": (10, 15),
+}
+# 背景でコーヒーを淹れる音の回数（1 時間あたり）。
+SCENE_BREW_PER_HOUR: dict[str, tuple[int, int]] = {
+    "normal": (3, 6),
+    "quiet": (2, 3),
+}
+# 行数が密度の目安（`density_target()`）のこの割合未満なら「ほぼ無音」。
+SCENE_THIN_FLOOR_RATIO: dict[str, float] = {"normal": 0.5, "quiet": 0.4}
+# 発話量（発話秒 ÷ 枠）の下限。quiet は行数が少ないぶん下限も下げる。
+SCENE_COVERAGE_MIN: dict[str, float] = {"normal": 0.08, "quiet": 0.06}
+# 隙間の環境音（`fill_ambience_gaps()`）。min_gap 秒以上の無言へ、
+# step 秒間隔で最大 max_per_gap 個・1 枠 max_per_slot 個まで置く。
+SCENE_AMBIENCE: dict[str, dict[str, float]] = {
+    "normal": {
+        "min_gap": 20.0,
+        "step": 18.0,
+        "edge": 5.0,
+        "max_per_gap": 6,
+        "max_per_slot": 12,
+    },
+    "quiet": {
+        "min_gap": 30.0,
+        "step": 24.0,
+        "edge": 6.0,
+        "max_per_gap": 4,
+        "max_per_slot": 4,
+    },
+}
+
+
+def normalize_scene_profile(value: object) -> str:
+    """`normal` / `quiet` 以外（空・auto・古い値）は既定へ寄せる。"""
+    name = str(value or "").strip().lower()
+    return name if name in SCENE_PROFILES else DEFAULT_SCENE_PROFILE
+
+
+def scene_profile(slot: object = "", time_of_day: object = "", explicit: object = "") -> str:
+    """枠の時間帯から `normal` / `quiet` を決める（`SCENE_PROFILE` が最優先）。
+
+    `explicit` に `normal` / `quiet` が入っていればそれを使う（`auto` は時間帯から）。
+    API の `timeOfDay` は 21:00〜04:59 を `night` にするので、まずそれを見る。
+    `timeOfDay` が無いときは枠（`2026-12-14T23:30`）の時だけを見る。
+    深夜を「静かな時間帯」として扱い、効果音・行数を控えめにする。
+    """
+    name = str(explicit or "").strip().lower()
+    if name in SCENE_PROFILES:
+        return name
+    of_day = str(time_of_day or "").strip().lower()
+    if of_day:
+        # API が時間帯を返したら枠の時刻より優先する（`daytime` の 23:30 は normal）。
+        return "quiet" if of_day == "night" else DEFAULT_SCENE_PROFILE
+    match = re.match(r"^\d{4}-\d{2}-\d{2}[T ](\d{2})", str(slot or "").strip())
+    if match:
+        hour = int(match.group(1))
+        if hour >= QUIET_START_HOUR or hour < QUIET_END_HOUR:
+            return "quiet"
+    return DEFAULT_SCENE_PROFILE
+
+
+def scene_pace_line_sec(profile: object = "") -> tuple[float, float]:
+    return SCENE_PACE_LINE_SEC[normalize_scene_profile(profile)]
+
+
+def scene_pace_interval(profile: object = "") -> tuple[float, float, float]:
+    return SCENE_PACE_INTERVAL[normalize_scene_profile(profile)]
+
+
+def scene_pace_mean(profile: object = "") -> float:
+    return SCENE_PACE_MEAN[normalize_scene_profile(profile)]
+
+
+def scene_sfx_per_hour(profile: object = "") -> tuple[int, int]:
+    return SCENE_SFX_PER_HOUR[normalize_scene_profile(profile)]
+
+
+def scene_brew_per_hour(profile: object = "") -> tuple[int, int]:
+    return SCENE_BREW_PER_HOUR[normalize_scene_profile(profile)]
+
+
+def scene_thin_floor_ratio(profile: object = "") -> float:
+    return SCENE_THIN_FLOOR_RATIO[normalize_scene_profile(profile)]
+
+
+def scene_coverage_min(profile: object = "") -> float:
+    return SCENE_COVERAGE_MIN[normalize_scene_profile(profile)]
+
+
+def scene_ambience(profile: object = "") -> dict[str, float]:
+    return SCENE_AMBIENCE[normalize_scene_profile(profile)]
+
+
+# ---------------------------------------------------------------
 # VOICEVOX の読み（TTS 入力だけを置き換える）
 # ---------------------------------------------------------------
 # カフェ・季節・日常で読み違いが出やすい語。値はカタカナ（ひらがなも自動変換）。

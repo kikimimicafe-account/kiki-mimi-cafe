@@ -87,6 +87,11 @@ def main() -> int:
     check("dense boundary", generate.is_meta_dense(600, 0.09, 600), True)
     check("dense short", generate.is_meta_dense(599, 0.50, 600), False)
     check("dense quiet", generate.is_meta_dense(650, 0.079, 600), False)
+    # 深夜（quiet）は発話量の下限を 6% へ下げる（normal は 8%）
+    check("dense quiet 7%", generate.is_meta_dense(620, 0.07, 620, "quiet"), True)
+    check("dense quiet 6%", generate.is_meta_dense(620, 0.06, 620, "quiet"), True)
+    check("dense quiet 5.9%", generate.is_meta_dense(620, 0.059, 620, "quiet"), False)
+    check("dense normal 7%", generate.is_meta_dense(620, 0.07, 620, "normal"), False)
 
     # 検証を通った meta の選び方（行数→発話量）
     check("best first", generate.is_better_candidate(None, 10, 0.10), True)
@@ -777,6 +782,7 @@ def main() -> int:
         model: str,
         api_key: str,
         rounds: int = generate.TOP_UP_ROUNDS,
+        profile: str = "normal",
     ) -> dict:
         fill_goals.append(int(min_lines))
         grow = fill_grow[0]
@@ -1242,6 +1248,61 @@ def main() -> int:
     check("thin 600 lines", generate.is_thin_script(600, 3600), False)
     check("thin unknown count", generate.is_thin_script(None, 3600), False)
     check("thin zero duration", generate.is_thin_script(28, 0), False)
+    # 深夜（quiet）はしきい値を 0.4 へ下げる（60 分の目安 620 行 -> 248 行）
+    check("thin quiet 247 lines", generate.is_thin_script(247, 3600, "quiet"), True)
+    check("thin quiet 248 lines", generate.is_thin_script(248, 3600, "quiet"), False)
+    check("thin normal 248 lines", generate.is_thin_script(248, 3600), True)
+    check("thin quiet 60 lines", generate.is_thin_script(60, 3600, "quiet"), True)
+
+    # 枠の normal / quiet の決め方（環境変数 > timeOfDay > 枠の時刻）
+    previous_profile = os.environ.pop("SCENE_PROFILE", None)
+    try:
+        check(
+            "profile night timeOfDay",
+            generate.scene_profile_for(
+                {"slot": "2026-12-14T12:00", "timeOfDay": "night"}
+            ),
+            "quiet",
+        )
+        check(
+            "profile daytime timeOfDay",
+            generate.scene_profile_for(
+                {"slot": "2026-12-14T23:30", "timeOfDay": "daytime"}
+            ),
+            "normal",
+        )
+        check(
+            "profile from slot hour",
+            generate.scene_profile_for({"slot": "2026-12-14T23:30"}),
+            "quiet",
+        )
+        check(
+            "profile config sceneProfile",
+            generate.scene_profile_for(
+                {"slot": "2026-12-14T12:00", "sceneProfile": "quiet"}
+            ),
+            "quiet",
+        )
+        check(
+            "profile explicit config beats slot",
+            generate.scene_profile_for(
+                {"slot": "2026-12-14T23:30", "sceneProfile": "normal"}
+            ),
+            "normal",
+        )
+        os.environ["SCENE_PROFILE"] = "normal"
+        check(
+            "profile env beats night",
+            generate.scene_profile_for(
+                {"slot": "2026-12-14T23:30", "timeOfDay": "night"}
+            ),
+            "normal",
+        )
+    finally:
+        if previous_profile is None:
+            os.environ.pop("SCENE_PROFILE", None)
+        else:
+            os.environ["SCENE_PROFILE"] = previous_profile
 
     # 全モデルが使えなかったことは通知から分かり、JSON の生テキストは出さない
     alert = generate.build_alert_message(
@@ -1688,6 +1749,19 @@ def main() -> int:
     check("template no duplicate contract", template_prompt.count("【出力する JSON の形"), 0)
     check("template no duplicate sfx keys", template_prompt.count("【効果音キー"), 0)
     check("template no duplicate timeline", "【タイムコード（最重要）】" in template_prompt, False)
+    # 深夜は「静けさ」の指示を足す。normal のプロンプトは変えない。
+    quiet_template_config = dict(template_config, sceneProfile="quiet")
+    quiet_template_prompt = generate.build_prompt(quiet_template_config, duration=1200.0)
+    check(
+        "quiet prompt has scene profile",
+        "深夜" in quiet_template_prompt and "静けさ" in quiet_template_prompt,
+        True,
+    )
+    check(
+        "normal prompt has no scene profile",
+        "静けさ" in template_prompt,
+        False,
+    )
 
     # 2026-12-10 テンプレート: お題の差し込み口（{request_topic}）を持つ場合、
     # コード側の【この枠のお題】を重ねない（テンプレート側が本題の作り方まで決める）。
@@ -2016,6 +2090,38 @@ def main() -> int:
         # 効果音の個数を機械側の上限（`sfx_count_cap()`）と同じ数字に揃える
         check("v10 se count 30min", "30分・1800秒枠では12〜20個前後" in v4_prompt, True)
         check("v10 se cap 30min", "30分20個" in v4_prompt, True)
+        # 深夜はテンプレート本文の効果音の個数・上限・空け方も quiet へ揃える。
+        quiet_v4_prompt = generate.build_prompt(
+            dict(v4_config, sceneProfile="quiet"), duration=1200.0
+        )
+        check("quiet v4 interval 8-11", "8〜11秒前後" in quiet_v4_prompt, True)
+        check(
+            "quiet v4 no stale 5-9 interval",
+            "5〜9秒前後" in quiet_v4_prompt,
+            False,
+        )
+        check(
+            "quiet v4 se count",
+            "1時間あたり10〜15個（20分・1200秒枠では3〜5個前後、"
+            "30分・1800秒枠では5〜8個前後）" in quiet_v4_prompt,
+            True,
+        )
+        check(
+            "quiet v4 se cap",
+            "上限（1時間15個、30分7個、20分5個）" in quiet_v4_prompt,
+            True,
+        )
+        check(
+            "quiet v4 no normal se count",
+            "1時間あたり20〜36個" in quiet_v4_prompt,
+            False,
+        )
+        check("quiet v4 first se cap", "最初の3分は1個まで" in quiet_v4_prompt, True)
+        check(
+            "quiet v4 se gap",
+            "6分以上効果音が空かない" in quiet_v4_prompt,
+            True,
+        )
         check("v4 pause rows discouraged", "「……。」だけの行は書かない" in v4_prompt, True)
         check("v4 no outdoor talk allowed", "客が自分の行動として話すのは可" in v4_prompt, False)
         # 本文の「台詞の量は、1800秒（30分）あたり310〜340行…」は尺に合わせて行ごと

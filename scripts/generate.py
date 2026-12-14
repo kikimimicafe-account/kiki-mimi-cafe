@@ -113,6 +113,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     OUTSIDE_SCENE_TERMS,
     REPEATED_TOPIC_TERMS,
     SCENE_NOTE_SIMILARITY_MAX,
+    SCENE_PROFILES,
     SEASON_PHRASE,
     SEASON_PHRASE_LINES_MAX,
     SEASON_TERMS_PER_HOUR_MAX,
@@ -158,12 +159,22 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     natural_sfx_label,
     near_duplicate_findings,
     normalize_line,
+    normalize_scene_profile,
     pause_silence_sec,
     premises_findings,
     proofread_slot,
     repeated_line_findings,
     repeated_scene_phrases,
+    scene_ambience,
+    scene_brew_per_hour,
+    scene_coverage_min,
     scene_note_cast_count,
+    scene_pace_interval,
+    scene_pace_line_sec,
+    scene_pace_mean,
+    scene_profile as resolve_scene_profile,
+    scene_sfx_per_hour,
+    scene_thin_floor_ratio,
     season_term_count,
     self_answer_findings,
     sfx_fit_finding,
@@ -679,6 +690,20 @@ def env(name: str, default: str = "") -> str:
     return (os.environ.get(name) or default).strip()
 
 
+def scene_profile_for(config: dict) -> str:
+    """枠の `normal` / `quiet` を決める（`SCENE_PROFILE` > timeOfDay > 枠の時刻）。
+
+    `SCENE_PROFILE=normal|quiet` を明示すると全枠で固定できる（A/B 用）。
+    未設定・`auto` は API の `timeOfDay`（21:00〜04:59 が night）と枠の時刻から
+    決める。`config["sceneProfile"]` は API 側で明示されたときの受け口。
+    """
+    return resolve_scene_profile(
+        slot=str(config.get("slot") or ""),
+        time_of_day=str(config.get("timeOfDay") or ""),
+        explicit=env("SCENE_PROFILE") or str(config.get("sceneProfile") or ""),
+    )
+
+
 def require_env(name: str) -> str:
     value = env(name)
     if not value:
@@ -920,7 +945,7 @@ def notify_topic_created(
         config.get("durationSec"), SLOT_DURATION_SEC
     )
     floor, ceiling = density_target(duration)
-    thin = is_thin_script(lines, duration)
+    thin = is_thin_script(lines, duration, scene_profile_for(config))
     head = "⚠️ **KIKI-MIMI 生成完了（薄い）**" if thin else "☕ **KIKI-MIMI 生成完了**"
     message = (
         f"{head}{suffix} (`{slot}`)\n"
@@ -1778,7 +1803,7 @@ def density_target(duration: float) -> tuple[int, int]:
     return low, high
 
 
-def pacing_target(duration: float) -> tuple[int, int]:
+def pacing_target(duration: float, profile: str = "normal") -> tuple[int, int]:
     """自然なペースで喋ったときの行数の目安（下限・上限）。
 
     `density_target()` は「30 分 310〜340 行」の詰めた目安で、プロンプトで
@@ -1786,12 +1811,33 @@ def pacing_target(duration: float) -> tuple[int, int]:
     （実測 20261212-214546: 話題の島 92%・戻り 82 回・「そういえば」9 回）。
     こちらは 1 行 5〜9 秒（平均 7.5 秒）の結果として自然に収まる行数で、
     プロンプトの目安と追記の判断にだけ使う（検査のしきい値は変えない）。
-    30 分枠で 200〜240 行・15 分で 100〜120 行。
+    normal は 30 分枠で 200〜240 行・15 分で 100〜120 行。
+
+    `profile="quiet"`（深夜）は 1 行 8〜11 秒（平均 9.5 秒）へ広げ、
+    30 分枠で 164〜225 行にする（声数を減らし、間を長めに取る）。
     """
     duration = max(60.0, float(duration))
-    low = max(4, int(math.ceil(duration / PACE_LINE_SEC_MIN)))
-    high = max(low + 10, int(duration / PACE_LINE_SEC_MAX))
+    dense_sec, sparse_sec = scene_pace_line_sec(profile)
+    low = max(4, int(math.ceil(duration / sparse_sec)))
+    high = max(low + 10, int(duration / dense_sec))
     return low, high
+
+
+def thin_floor(duration: float, profile: str = "normal") -> int:
+    """「ほぼ無音」とみなす行数の下限（`density_target` × プロファイル別の比率）。
+
+    normal は従来どおり密度の目安の半分（30 分 310 行 -> 155 行）。
+    quiet は行数が少ない前提なので 0.4（30 分 310 行 -> 124 行）に下げる。
+    通知・ログの `is_thin_script()` と `script_quality_blockers()` が共有する。
+    """
+    floor, _ceiling = density_target(duration)
+    ratio = scene_thin_floor_ratio(profile)
+    return max(1, int(floor * ratio))
+
+
+def coverage_min(profile: str = "normal") -> float:
+    """発話量（発話秒 ÷ 枠）の下限。quiet は 6%、normal は 8%。"""
+    return scene_coverage_min(profile)
 
 
 def density_quota(duration: float, scale: float = 1.0) -> tuple[int, int]:
@@ -1816,6 +1862,7 @@ def timeline_hint(
     start: float = 0.0,
     end: float | None = None,
     quota_scale: float = 1.0,
+    profile: str = "normal",
 ) -> str:
     """`t` の置き方の指示（「喋る→数分黙る」山を作らせない）。
 
@@ -1837,16 +1884,23 @@ def timeline_hint(
     start = max(0.0, min(float(start), duration))
     end = duration if end is None else max(start + 60.0, min(float(end), duration))
     span = max(60.0, end - start)
-    low, high = pacing_target(span)
+    low, high = pacing_target(span, profile)
+    pace_min, pace_max, pace_hard_max = scene_pace_interval(profile)
+    pace_mean = scene_pace_mean(profile)
+    silence_note = (
+        "1 行の発話が 2〜5 秒あるので、**無言は 1〜6 秒**になる。"
+        if profile == "normal"
+        else "1 行の発話が 2〜5 秒あるので、無言はそのぶん短くなる。"
+    )
     lines = [
         "【タイムコード（最重要）】",
         f"- lines[].t と se[].t は枠の先頭からの絶対秒。t は {start:.0f}〜{end:.0f} 秒に置く。",
         "- 会話はずっと続いているように置く。数分の無言を作らない"
         "（長い無言は「放送が止まった」ように聞こえる）。",
-        f"- 行の間隔（1 行の頭から次の行の頭まで）は {PACE_INTERVAL_MIN_SEC:.0f}〜"
-        f"{PACE_INTERVAL_MAX_SEC:.0f} 秒前後（平均 {LINE_GAP_TARGET_SEC:.1f} 秒）。"
-        "1 行の発話が 2〜5 秒あるので、**無言は 1〜6 秒**になる。"
-        f"{PROMPT_INTERVAL_HARD_MAX_SEC:.0f} 秒を超える無言を作らない。"
+        f"- 行の間隔（1 行の頭から次の行の頭まで）は {pace_min:.0f}〜"
+        f"{pace_max:.0f} 秒前後（平均 {pace_mean:.1f} 秒）。"
+        + silence_note
+        + f"{pace_hard_max:.0f} 秒を超える無言を作らない。"
         "同じ秒数を続けず、テンポよくばらつかせる。",
         "- 行数はこの間隔の**結果**。数字を合わせるために間を詰めたり、話題を足したりしない"
         f"（{span:.0f} 秒なら {low}〜{high} 行が自然。行数より間と話の続きを優先する）。",
@@ -1856,7 +1910,7 @@ def timeline_hint(
         f"短い行を続けず、相手の言葉を受けて {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字で返す"
         "（別れの挨拶も 1 人 1 行だけ）。",
         "- 行数が足りないときは、行を足すのではなく、6 秒以上あいた箇所の `t` の間隔を "
-        f"{PACE_INTERVAL_MIN_SEC:.0f}〜{PACE_INTERVAL_MAX_SEC:.0f} 秒へ広げる"
+        f"{pace_min:.0f}〜{pace_max:.0f} 秒へ広げる"
         "（新しい話題を足さない・同じ台詞の言い直しは禁止）。",
         f"- {PROMPT_SFX_GAP_SEC:.0f} 秒以上空く行間には、効果音の総数上限"
         "（【効果音の置き方】の個数）を超えない範囲で、間に効果音を 1 つ置く"
@@ -2344,8 +2398,11 @@ def top_up_prompt(
     max_lines: int,
     want: int,
     gaps: list[tuple[float, float]],
+    profile: str = "normal",
 ) -> str:
     """行数が足りない台本へ「追加の行だけ」を書かせる指示（既存の行は触らせない）。"""
+    pace_min, pace_max, _hard = scene_pace_interval(profile)
+    pace_mean = scene_pace_mean(profile)
     lines = [item for item in (meta.get("lines") or []) if isinstance(item, dict)]
     lines.sort(key=lambda item: to_float(item.get("t"), 0.0))
     cast = [str(item) for item in (meta.get("cast") or []) if isinstance(item, str)]
@@ -2415,13 +2472,18 @@ def top_up_prompt(
         # 「区間ごとに 4〜6 行ずつ」だけだと、長い区間を 1 人だけで何十行も
         # 埋めてしまう（実測 2026-12-14 の 07:00 は 1 人が 92 行・374 秒続いた）。
         inside = sum(1 for item in lines if start < to_float(item.get("t"), 0.0) < end)
-        room = max(1, int(round((end - start) / LINE_GAP_TARGET_SEC)) - inside)
+        room = max(1, int(round((end - start) / pace_mean)) - inside)
         head.append(
             f"- {start:.0f}〜{end:.0f} 秒（{end - start:.0f} 秒あいている{note}。"
             f"ここに {room} 行ほど）"
         )
     if not gaps:
-        head.append("- 無い（既存の行の合間へ 8〜10 秒おきに薄く入れる）")
+        if profile == "normal":
+            head.append("- 無い（既存の行の合間へ 8〜10 秒おきに薄く入れる）")
+        else:
+            head.append(
+                f"- 無い（既存の行の合間へ {pace_min:.0f}〜{pace_max:.0f} 秒おきに薄く入れる）"
+            )
     head += [
         "",
         "【書き方】",
@@ -2659,6 +2721,7 @@ def top_up_script(
     model: str,
     api_key: str,
     rounds: int = TOP_UP_ROUNDS,
+    profile: str = "normal",
 ) -> dict:
     """行数が足りない台本へ、追加の行だけを `rounds` 回まで書き足す。
 
@@ -2678,7 +2741,12 @@ def top_up_script(
                 f"（この枠の呼び出しが上限 {gemini_slot_max_calls()} 回に達しました）"
             )
             break
-        gaps = sparse_gaps(lines, duration, merge_lines=TOP_UP_WINDOW_MERGE_LINES)
+        gaps = sparse_gaps(
+            lines,
+            duration,
+            min_gap=scene_pace_interval(profile)[1],
+            merge_lines=TOP_UP_WINDOW_MERGE_LINES,
+        )
         if not gaps:
             # 埋められる間隔が無い＝「既存の行の合間へ薄く入れる」しかない。それは
             # 3 秒おきに別の話題が割り込む並びになる（実測 2026-12-14 の 06:30 は
@@ -2692,7 +2760,9 @@ def top_up_script(
             TOP_UP_LINES_MAX,
             max(1, int(round((int(min_lines) - count) * TOP_UP_ASK_RATIO))),
         )
-        prompt = top_up_prompt(meta, duration, count, min_lines, max_lines, want, gaps)
+        prompt = top_up_prompt(
+            meta, duration, count, min_lines, max_lines, want, gaps, profile
+        )
         try:
             extra, model = call_gemini_any(prompt, model, api_key)
         except GenerateError as err:
@@ -2724,6 +2794,7 @@ def fill_line_gaps(
     model: str,
     api_key: str,
     validate=None,
+    profile: str = "normal",
 ) -> tuple[dict, int]:
     """行数が足りない台本を、追記 → 整形の順で `TOP_UP_PASSES` 周まで厚くする。
 
@@ -2758,7 +2829,9 @@ def fill_line_gaps(
                     "[INFO] 整形で減ったぶんをもう一度追記します"
                     f"（lines={lines_now}/{goal}・目安 {pace_min}）"
                 )
-            topped = top_up_script(meta, duration, goal, pace_max, model, api_key)
+            topped = top_up_script(
+                meta, duration, goal, pace_max, model, api_key, profile=profile
+            )
             grew = count(topped) - lines_now
             if grew > 0:
                 meta = topped
@@ -2784,6 +2857,7 @@ def generate_raw_meta(
     extra_hint: str = "",
     plan: list[tuple] | None = None,
     cast_size: int = 2,
+    profile: str = "normal",
 ) -> dict:
     """meta（JSON）を作る。長い枠は範囲ごとに分けて生成してまとめる。
 
@@ -2860,7 +2934,13 @@ def generate_raw_meta(
         part_prompt = (
             prompt
             + "\n\n"
-            + timeline_hint(duration, start, end, quota_scale=CHUNK_QUOTA_SCALE)
+            + timeline_hint(
+                duration,
+                start,
+                end,
+                quota_scale=CHUNK_QUOTA_SCALE,
+                profile=profile,
+            )
             + "\n\n"
             + hint_for(offset, previous_tail, previous_kind)
             + extra_hint
@@ -2882,7 +2962,7 @@ def generate_raw_meta(
         # 全体を作り直す前に、その範囲だけ 1 回だけ増やし直す（Gemini 呼び出しを節約）。
         # 2026-12-13: 頼む量を `pacing_target()`（1 行 5〜9 秒）へ変更。従来の
         # `density_target`（4〜8 秒）はモデルが行数を合わせようとして話題を撒いた。
-        pace_floor, pace_ceiling = pacing_target(end - start)
+        pace_floor, pace_ceiling = pacing_target(end - start, profile)
         floor, _ceiling = density_target(end - start)
         ask_floor, ask_ceiling = pace_floor, pace_ceiling
         count = len([item for item in (raw.get("lines") or []) if isinstance(item, dict)])
@@ -2895,8 +2975,9 @@ def generate_raw_meta(
             # （行を削ると話が飛ぶ）。プロンプトの間隔指定が効いていない疑いをログに残す。
             print(
                 f"[WARN] gemini {label} lines={count} は自然な目安の上限 {ask_ceiling} を超過"
-                f"（{PROMPT_INTERVAL_MIN_SEC:.0f}〜"
-                f"{PROMPT_INTERVAL_MAX_SEC:.0f} 秒間隔より密。base_prompt の行数指定を確認）"
+                f"（{scene_pace_interval(profile)[0]:.0f}〜"
+                f"{scene_pace_interval(profile)[1]:.0f} 秒間隔より密。"
+                "base_prompt の行数指定を確認）"
             )
         if count < pace_floor * CHUNK_RETRY_RATIO:
             # 下限を大きく割ったときだけ作り直す（6 割以上ある範囲は追記で補う。
@@ -2910,7 +2991,9 @@ def generate_raw_meta(
                 + f"{ask_floor} 行前後（"
                 + f"1 分あたり {ask_floor * 60 / span_sec:.1f} 行以上）までにする（**同じ話題の中**で往復を増やす）。\n"
                 + f"- t は {start:.0f}〜{end:.0f} 秒の範囲に置き、cast / attributes は変えない。\n"
-                + f"- 数分の無言を作らない（行の間隔は {PROMPT_INTERVAL_MIN_SEC:.0f}〜{PROMPT_INTERVAL_MAX_SEC:.0f} 秒前後・無言は 1〜6 秒）。\n"
+                + f"- 数分の無言を作らない（行の間隔は "
+                + f"{scene_pace_interval(profile)[0]:.0f}〜"
+                + f"{scene_pace_interval(profile)[1]:.0f} 秒前後）。\n"
                 + "- 増やすのは新しい行。8 秒以上あいた箇所へ、相手の言葉を受けた短い返事・問い返しを"
                 + "1〜2 行ずつ足す（**新しい話題を出さない**・別の話題へ移らない）。\n"
                 + "- 行を長くして埋めない。同じ台詞や別れの挨拶を言い直して行数を増やさない。\n"
@@ -2971,14 +3054,15 @@ def generate_raw_meta(
             retry_prompt = (
                 prompt
                 + "\n\n"
-                + timeline_hint(duration, start, end)
+                + timeline_hint(duration, start, end, profile=profile)
                 + "\n\n"
                 + hint_for(offset, previous_tail, previous_kind)
                 + extra_hint
                 + "\n\n【JSON の再指示】\n"
                 + "- 前回の応答は JSON として読めませんでした。説明やコードフェンスを付けず、"
                 + '{"sceneNote":...,"cast":...,"attributes":...,"lines":[...],"se":[...]} だけを返す。\n'
-                + f"- lines は {pacing_target(end - start)[0]} 行以上。t は {start:.0f}〜{end:.0f} 秒。"
+                + f"- lines は {pacing_target(end - start, profile)[0]} 行以上。"
+                + f"t は {start:.0f}〜{end:.0f} 秒。"
             )
             try:
                 parts[offset], model = call_gemini_any(retry_prompt, model, api_key)
@@ -3210,13 +3294,28 @@ def relationship_hint(cast_size: int, phone: bool = False) -> str:
     return "\n".join(lines)
 
 
-def eavesdrop_hint() -> str:
+def eavesdrop_hint(profile: str = "normal") -> str:
     """「聞き耳」の心理を、会話の設計に反映する。
 
     聞き手は店内の別の席にいて、会話に参加しない。自分宛てではない気楽さ、
     断片から情景を想像する余白、誰かがそばにいる薄い繋がりが心地よさになる。
     積み上げ・伏線・強いオチを作ると「作業用に流す」心地よさが壊れる。
+    `profile="quiet"`（深夜）は間隔を広げ、無言の範囲も長めにする。
     """
+    pace_min, pace_max, pace_hard_max = scene_pace_interval(profile)
+    silence_min = max(2, int(round(pace_min - 3)))
+    silence_max = max(silence_min + 1, int(round(pace_max - 2)))
+    # normal は従来の文言のまま（数字は同じ）。quiet だけ無言の範囲を広げる。
+    interval_line = (
+        f"声を張らず、行の間隔（1 行の頭から次の行の頭まで）を {pace_min:.0f}〜"
+        f"{pace_max:.0f} 秒前後（最大 {pace_hard_max:.0f} 秒）"
+        "に保ち、一定の間隔にしない（発話 2〜5 秒を引いた無言は 1〜6 秒）。"
+        if profile == "normal"
+        else f"声を張らず、行の間隔（1 行の頭から次の行の頭まで）を {pace_min:.0f}〜"
+        f"{pace_max:.0f} 秒前後（最大 {pace_hard_max:.0f} 秒）"
+        f"に保ち、一定の間隔にしない（発話 2〜5 秒を引いた無言は "
+        f"{silence_min}〜{silence_max} 秒）。"
+    )
     return "\n".join(
         [
             "【聞き耳の心理（この枠の方向性）】",
@@ -3229,9 +3328,7 @@ def eavesdrop_hint() -> str:
             "- 途中から聴いても、席を立って戻っても、置いていかれる感覚がない。"
             "前の話題を知らなくても分かる、その場かぎりの日常の話にする。",
             "- 聞き手が「意識を向ければ会話、逸らせば生活音」を行き来できるよう、"
-            f"声を張らず、行の間隔（1 行の頭から次の行の頭まで）を {PROMPT_INTERVAL_MIN_SEC:.0f}〜"
-            f"{PROMPT_INTERVAL_MAX_SEC:.0f} 秒前後（最大 {PROMPT_INTERVAL_HARD_MAX_SEC:.0f} 秒）"
-            "に保ち、一定の間隔にしない（発話 2〜5 秒を引いた無言は 1〜6 秒）。",
+            + interval_line,
             "- 話題は時間帯・人物・切り口で散らす。同じ話題の蒸し返しをしない。"
             "（例: 頼んだ飲み物 → 選んだ理由／好みの違い／相手とのズレ）",
         ]
@@ -3353,12 +3450,80 @@ def staging_hint(phone: bool = False) -> str:
     return "\n".join(lines)
 
 
-def sfx_hint(phone: bool = False, span: float = SLOT_DURATION_SEC) -> str:
-    """効果音の置き方（動作に紐づける・鳴ったら反応する・背景の淹れる音）。"""
-    low = max(1, int(round(span / 3600.0 * BREW_PER_HOUR[0])))
-    high = max(low + 1, int(round(span / 3600.0 * BREW_PER_HOUR[1])))
-    lines = [
-        "【効果音の置き方（唐突にしない）】",
+def scene_profile_hint(profile: str = "normal", span: float = SLOT_DURATION_SEC) -> str:
+    """時間帯の込み具合（normal / quiet）を、行数・間隔・効果音の数字で伝える。
+
+    `timeline_hint()` や `sfx_hint()` の数字と同じ出所（`scenario_quality`）を
+    使う。深夜（quiet）は「静かさ」を守ることを優先し、無理に会話を埋めさせない。
+    """
+    low, high = pacing_target(span, profile)
+    sfx_low, sfx_high = scene_sfx_per_hour(profile)
+    brew_low, brew_high = scene_brew_per_hour(profile)
+    pace_min, pace_max, _hard = scene_pace_interval(profile)
+    minutes = max(1, int(round(span / 60.0)))
+    span_sfx_low = max(1, int(round(span / 3600.0 * sfx_low)))
+    span_sfx_high = max(span_sfx_low + 1, int(round(span / 3600.0 * sfx_high)))
+    if profile == "quiet":
+        return "\n".join(
+            [
+                "【この枠の空気（深夜の静けさ）】",
+                "- 深夜の店内。客は少なく、声を張らない。隣の席の会話が"
+                "聞こえる程度の静けさで、笑い声も控えめにする。",
+                f"- 会話は {minutes} 分で {low}〜{high} 行。1 行の頭から次の行の頭まで"
+                f" {pace_min:.0f}〜{pace_max:.0f} 秒（平均 {scene_pace_mean(profile):.1f} 秒）。"
+                "沈黙を恐れず、間を長めに取る。行数を埋めるために話題を足さない。",
+                f"- 効果音は 1 時間に {sfx_low}〜{sfx_high} 個"
+                f"（{minutes} 分で {span_sfx_low}〜{span_sfx_high} 個）まで。"
+                "大きな音・金属音の連打・驚かせる音を置かない。",
+                f"- マスターがコーヒーを淹れる音（coffee_brew）は 1 時間に "
+                f"{brew_low}〜{brew_high} 回。静けさの一部として鳴らす。",
+                "- 静かさを「無音」で埋めず、カップを置く音・ページをめくる音・"
+                "椅子のきしみなど、小さな動作の音で空気を作る。",
+            ]
+        )
+    return "\n".join(
+        [
+            "【この枠の空気（ふつうの店内）】",
+            "- ふつうの時間帯。席の近くの会話が聞こえる程度のにぎわいがある。",
+            f"- 会話は {minutes} 分で {low}〜{high} 行。1 行の頭から次の行の頭まで"
+            f" {pace_min:.0f}〜{pace_max:.0f} 秒（平均 {scene_pace_mean(profile):.1f} 秒）。"
+            "行数を埋めるために話題を足さない。",
+            f"- 効果音は 1 時間に {sfx_low}〜{sfx_high} 個"
+            f"（{minutes} 分で {span_sfx_low}〜{span_sfx_high} 個）まで。"
+            "動作に紐づけて置く。",
+            f"- マスターがコーヒーを淹れる音（coffee_brew）は 1 時間に "
+            f"{brew_low}〜{brew_high} 回。",
+        ]
+    )
+
+
+def sfx_hint(
+    phone: bool = False,
+    span: float = SLOT_DURATION_SEC,
+    profile: str = "normal",
+) -> str:
+    """効果音の置き方（動作に紐づける・鳴ったら反応する・背景の淹れる音）。
+
+    `profile="quiet"`（深夜）は 1 時間 10〜15 個へ抑える。同じ台本でも
+    効果音が多いと「隣の席」ではなく「効果音の編集」に聞こえるため、
+    時間帯で密度を変える（`scenario_quality.SCENE_SFX_PER_HOUR`）。
+    """
+    sfx_low, sfx_high = scene_sfx_per_hour(profile)
+    brew_low, brew_high = scene_brew_per_hour(profile)
+    low = max(1, int(round(span / 3600.0 * brew_low)))
+    high = max(low + 1, int(round(span / 3600.0 * brew_high)))
+    # 30 分枠の個数は「1 時間あたり」を半分にした目安（端数は切り捨て）。
+    span_low = max(1, int(round(span / 3600.0 * sfx_low)))
+    span_high = max(span_low + 1, int(round(span / 3600.0 * sfx_high)))
+    lines = ["【効果音の置き方（唐突にしない）】"]
+    if profile == "quiet":
+        # 深夜だけ「1 時間あたり」の上限を名指しする（normal の文言は変えない）。
+        lines.append(
+            f"- この枠の効果音は 1 時間に {sfx_low}〜{sfx_high} 個"
+            f"（{span / 60:.0f} 分で {span_low}〜{span_high} 個）まで。"
+            "台詞より多く鳴らさない（音で尺を埋めない）。"
+        )
+    lines += [
         "- 効果音は動作に紐づける（置く・めくる・立つ・歩く・ドア）。思いつきで置かない。",
         "- 効果音を置いたら、直後の 1〜2 行で誰かが反応する（「今の、常連さんかな」"
         "「あ、すみません」）。反応させたくないなら、その効果音を置かない。"
@@ -3374,7 +3539,7 @@ def sfx_hint(phone: bool = False, span: float = SLOT_DURATION_SEC) -> str:
         f"- 退場の効果音（{' → '.join(EXIT_SFX)}）は枠の最後の 1 回だけ。"
         "15 分ごとの場面転換で店を出させない。退店の音のあとに新しい話題を出さない。",
         "- 同じ効果音を短い間に連続で置かない（金属音の連打は耳につく）。",
-        f"- {PROMPT_INTERVAL_MAX_SEC:.0f} 秒以上空く行間には、se の総数上限を超えない範囲で"
+        f"- {scene_pace_interval(profile)[1]:.0f} 秒以上空く行間には、se の総数上限を超えない範囲で"
         "間に効果音を 1 つ置く（無言が長く残る枠だけ。上限に達している枠は無言のままでよい）。",
         "- 客の動作の音は同じものに偏らせない（cup_put / chair_pull ばかりにしない）。"
         "場面に合えば typing（ノート PC のキーボード）・phone_tap（スマホ操作）・"
@@ -4128,21 +4293,29 @@ def template_duplicates(prompt: str) -> set[str]:
     }
 
 
-def align_span_numbers(prompt: str, span_sec: float) -> str:
+def align_span_numbers(prompt: str, span_sec: float, profile: str = "normal") -> str:
     """テンプレートに直書きされた 60 分前提の数字を、実際の尺に合わせる。
 
     テンプレートに「0〜3600 の絶対秒」「全体で 600 行前後」と直書きされていても、
     15〜20 分のデバッグ枠で 60 分ぶんの物量を要求しないよう、**行数の目標は
     尺から逆算**する（現行テンプレートは `{duration_sec}` を使うため置換は不要）。
+
+    `profile="quiet"`（深夜）は間隔・行数の目安を `SCENE_PACE_*` に合わせて
+    書き換える（テンプレートに normal の数字が残ると、そちらに引っ張られる）。
     """
     span = float(span_sec or 0.0)
     span_int = int(round(span))
     if span_int <= 0:
         return prompt
-    # 行数の目標は「自然なペース」（1 行 5〜9 秒）から逆算する。従来の
+    # 行数の目標は「自然なペース」（1 行 7.5〜9 秒）から逆算する。従来の
     # `density_target`（30 分 310〜340 行＝4〜8 秒）は詰まりすぎで、モデルが
     # 行数を合わせるために話題を撒いていた（実測 20261212-214546）。
-    pace_low, pace_high = pacing_target(span)
+    # 深夜（quiet）は 8〜11 秒へ広げる。
+    pace_low, pace_high = pacing_target(span, profile)
+    pace_min, pace_max, pace_hard_max = scene_pace_interval(profile)
+    pace_mean = scene_pace_mean(profile)
+    silence_min = max(2, int(round(pace_min - 3)))
+    silence_max = max(silence_min + 1, int(round(pace_max - 2)))
     out = prompt.replace("0〜3600 の絶対秒", f"0〜{span_int} の絶対秒")
     out = out.replace("（0〜3600）", f"（0〜{span_int}）")
     out = out.replace("0〜3600 目安", f"0〜{span_int} 目安")
@@ -4178,8 +4351,8 @@ def align_span_numbers(prompt: str, span_sec: float) -> str:
     out = re.sub(
         r"^- 台詞の量は.*$",
         f"- 台詞の量は行間で決まる（1 行の頭から次の行の頭まで "
-        f"{PACE_INTERVAL_MIN_SEC:.0f}〜{PACE_INTERVAL_MAX_SEC:.0f} 秒・"
-        f"平均 {LINE_GAP_TARGET_SEC:.1f} 秒）。{span_int} 秒なら "
+        f"{pace_min:.0f}〜{pace_max:.0f} 秒・"
+        f"平均 {pace_mean:.1f} 秒）。{span_int} 秒なら "
         f"{pace_low}〜{pace_high} 行が自然。行数の数字を名指しで合わせない"
         "（合わせるために間を詰めたり、話題を足したりしない）。",
         out,
@@ -4190,9 +4363,9 @@ def align_span_numbers(prompt: str, span_sec: float) -> str:
     # 「5〜9 秒」（`timeline_hint()`）が並び、モデルは緩い方を守ってしまう。
     out = re.sub(
         r"セリフ同士の間隔は\d+〜\d+秒前後（平均[\d.]+秒）を目安に、\d+〜\d+秒の範囲で",
-        f"セリフ同士の間隔は{PACE_INTERVAL_MIN_SEC:.0f}〜{PACE_INTERVAL_MAX_SEC:.0f}秒前後"
-        f"（平均{LINE_GAP_TARGET_SEC:.1f}秒）を目安に、"
-        f"{PACE_INTERVAL_MIN_SEC:.0f}〜{PROMPT_INTERVAL_HARD_MAX_SEC:.0f}秒の範囲で",
+        f"セリフ同士の間隔は{pace_min:.0f}〜{pace_max:.0f}秒前後"
+        f"（平均{pace_mean:.1f}秒）を目安に、"
+        f"{pace_min:.0f}〜{pace_hard_max:.0f}秒の範囲で",
         out,
     )
     # API の `metaContract.notes`（【注意】の節）も同じ間隔を書く。デプロイ済みの
@@ -4202,21 +4375,50 @@ def align_span_numbers(prompt: str, span_sec: float) -> str:
         r"\s*\d+〜\d+秒の範囲でテンポよくばらつかせる"
         r"（1 行の発話が 2〜5 秒あるので、無言は \d+〜\d+ 秒）",
         f"会話の間隔（1 行の頭から次の行の頭まで）は "
-        f"{PACE_INTERVAL_MIN_SEC:.0f}〜{PACE_INTERVAL_MAX_SEC:.0f} 秒"
-        f"（平均 {LINE_GAP_TARGET_SEC:.1f} 秒）を目安に、"
-        f"{PACE_INTERVAL_MIN_SEC:.0f}〜{PROMPT_INTERVAL_HARD_MAX_SEC:.0f} 秒の範囲で"
-        "テンポよくばらつかせる（1 行の発話が 2〜5 秒あるので、無言は 2〜7 秒）",
+        f"{pace_min:.0f}〜{pace_max:.0f} 秒"
+        f"（平均 {pace_mean:.1f} 秒）を目安に、"
+        f"{pace_min:.0f}〜{pace_hard_max:.0f} 秒の範囲で"
+        f"テンポよくばらつかせる（1 行の発話が 2〜5 秒あるので、"
+        f"無言は {silence_min}〜{silence_max} 秒）",
         out,
     )
     out = re.sub(
         r"会話の間隔（1 行の頭から次の行の頭まで）は\s*\d+〜\d+秒（平均[\d.]+秒）を目安に、"
         r"\s*\d+〜\d+秒の範囲で",
         f"会話の間隔（1 行の頭から次の行の頭まで）は "
-        f"{PACE_INTERVAL_MIN_SEC:.0f}〜{PACE_INTERVAL_MAX_SEC:.0f} 秒"
-        f"（平均 {LINE_GAP_TARGET_SEC:.1f} 秒）を目安に、"
-        f"{PACE_INTERVAL_MIN_SEC:.0f}〜{PROMPT_INTERVAL_HARD_MAX_SEC:.0f} 秒の範囲で",
+        f"{pace_min:.0f}〜{pace_max:.0f} 秒"
+        f"（平均 {pace_mean:.1f} 秒）を目安に、"
+        f"{pace_min:.0f}〜{pace_hard_max:.0f} 秒の範囲で",
         out,
     )
+    if profile == "quiet":
+        # テンプレート本文の効果音の個数も深夜用へ揃える（normal の文面は変えない）。
+        sfx_low, sfx_high = scene_sfx_per_hour(profile)
+
+        def span_count(seconds: float) -> tuple[int, int]:
+            low = max(1, int(round(seconds / 3600.0 * sfx_low)))
+            high = max(low + 1, int(round(seconds / 3600.0 * sfx_high)))
+            return low, high
+
+        sfx_20_low, sfx_20_high = span_count(1200.0)
+        sfx_30_low, sfx_30_high = span_count(1800.0)
+        out = re.sub(
+            r"1時間あたり\d+〜\d+個（20分・1200秒枠では\d+〜\d+個前後、"
+            r"30分・1800秒枠では\d+〜\d+個前後）",
+            f"1時間あたり{sfx_low}〜{sfx_high}個"
+            f"（20分・1200秒枠では{sfx_20_low}〜{sfx_20_high}個前後、"
+            f"30分・1800秒枠では{sfx_30_low}〜{sfx_30_high}個前後）",
+            out,
+        )
+        out = re.sub(
+            r"上限（1時間\d+個、30分\d+個、20分\d+個）",
+            f"上限（1時間{sfx_count_cap(3600.0, profile)}個、"
+            f"30分{sfx_count_cap(1800.0, profile)}個、"
+            f"20分{sfx_count_cap(1200.0, profile)}個）",
+            out,
+        )
+        out = out.replace("最初の3分は3個まで", "最初の3分は1個まで")
+        out = out.replace("3分以上効果音が空かない", "6分以上効果音が空かない")
     return out
 
 
@@ -4293,6 +4495,7 @@ def build_prompt(
     # リズムが一定）。台詞より先に構造を決めさせるため、キャスト・文体の直後に置く。
     span_sec = duration if duration else to_float(config.get("durationSec"), SLOT_DURATION_SEC)
     phone_slot = is_phone_slot(config)
+    profile = scene_profile_for(config)
 
     # base_prompt が新テンプレート（`{cast_blocks}` などを持つ）なら、ここで埋める。
     # 埋めないまま送るとモデルには `{cast_blocks}` の文字列だけが渡り、キャスト・
@@ -4333,7 +4536,12 @@ def build_prompt(
     if "plan" not in template_dup:
         sections.append(plan_hint(span_sec, phone_slot))
     sections.append(relationship_hint(len(cast), phone_slot))
-    sections.append(eavesdrop_hint())
+    # 時間帯の込み具合（normal / quiet）。quiet だけ、行数・間隔・効果音の
+    # 数字をここで一度まとめて渡し、下の各 hint と食い違わせない
+    # （normal は従来のプロンプトのままにする）。
+    if profile == "quiet":
+        sections.append(scene_profile_hint(profile, span_sec))
+    sections.append(eavesdrop_hint(profile))
     sections.append(rhythm_hint())
     sections.append(language_hint())
     # 地の文・店の外・作業開始・退店の動かし方（試聴レビュー 2026-12-07）。
@@ -4381,7 +4589,7 @@ def build_prompt(
     # 効果音のルールはキー一覧の直前に置く（どの音を・どこに・鳴ったら何をする）。
     # テンプレート側に【日本語と効果音】＋キー一覧があるときは重ねない。
     if "sfx" not in template_dup:
-        sections.append(sfx_hint(phone_slot, span_sec))
+        sections.append(sfx_hint(phone_slot, span_sec, profile))
         if sound_keys:
             sections.append(
                 f"【効果音キー（se[].sound はこの中からのみ）】\n{', '.join(sound_keys)}"
@@ -4394,13 +4602,13 @@ def build_prompt(
     if notes:
         sections.append("【注意】\n" + "\n".join(f"- {note}" for note in notes))
     if include_timeline and "timeline" not in template_dup:
-        sections.append(timeline_hint(span_sec))
+        sections.append(timeline_hint(span_sec, profile=profile))
     # 直置きの本文も D1 のテンプレートも、出力契約（説明文・コードフェンスなし）を
     # 自分で書いていれば重ねない。書いていなければ足す（版ずれで契約が抜けていても
     # 生成を止めない）。
     if "コードフェンスを付けない" not in prompt:
         sections.append(SYSTEM_HINTS)
-    joined = align_span_numbers("\n\n".join(sections), span_sec)
+    joined = align_span_numbers("\n\n".join(sections), span_sec, profile)
     leftover = unresolved_placeholders(joined)
     if leftover:
         print(
@@ -5574,6 +5782,7 @@ def fill_ambience_gaps(
     duration: float,
     voices: dict[str, dict] | None = None,
     phone: bool = False,
+    profile: str = "normal",
 ) -> tuple[list[dict], int, int]:
     """行が足りない枠の隙間へ「店内の気配」を置く（状態を変えない音だけ）。
 
@@ -5594,6 +5803,13 @@ def fill_ambience_gaps(
     """
     if not lines or duration <= 0 or phone:
         return se, 0, 0
+    # 隙間の埋め方は時間帯で変える（深夜は 30 秒未満をそのままにし、枠全体で 4 個まで）。
+    ambience = scene_ambience(profile)
+    gap_min = float(ambience["min_gap"])
+    gap_step = float(ambience["step"])
+    gap_edge = float(ambience["edge"])
+    max_per_gap = int(ambience["max_per_gap"])
+    max_per_slot = int(ambience["max_per_slot"])
     # 既存の「気配」は捨ててから置き直す（--from-meta の作り直しで二重に増やさない）
     base = [
         item
@@ -5631,7 +5847,7 @@ def fill_ambience_gaps(
         # 逆転した枠だけガードが外れ、閉めたドアのあとに気配が続く（実測
         # 2026-12-11: `door_close` 1743.8 秒のあと 1750.9 / 1768.9 / 1786.9）。
         # `closing < tail_start` のときは区間が空になり、下の
-        # `gap < AMBIENCE_GAP_MIN_SEC` で置かれない。
+        # `gap < gap_min` で置かれない。
         if closing < tail_end:
             windows[-1] = (tail_start, min(tail_end, closing))
 
@@ -5640,21 +5856,21 @@ def fill_ambience_gaps(
     short_gaps = 0
     for index, (gap_start, gap_end) in enumerate(windows):
         gap = gap_end - gap_start
-        if gap < AMBIENCE_GAP_MIN_SEC:
+        if gap < gap_min:
             continue
         # 最後の行のあとの無言は「退店の余韻」なので、ショートの候補に数えない
         # （数えると、埋め終わった枠でも「2 分以上の隙間が残っています」と出る）。
         if gap >= SHORT_EPISODE_GAP_SEC and index < len(windows) - 1:
             short_gaps += 1
-        low = gap_start + AMBIENCE_GAP_EDGE_SEC
-        high = gap_end - AMBIENCE_GAP_EDGE_SEC
+        low = gap_start + gap_edge
+        high = gap_end - gap_edge
         if high <= low:
             continue
-        wanted = int((high - low) // AMBIENCE_GAP_STEP_SEC) + 1
-        for step in range(min(wanted, AMBIENCE_GAP_MAX_PER_GAP)):
-            if len(added) >= AMBIENCE_GAP_MAX_PER_SLOT:
+        wanted = int((high - low) // gap_step) + 1
+        for step in range(min(wanted, max_per_gap)):
+            if len(added) >= max_per_slot:
                 break
-            at = round(low + step * AMBIENCE_GAP_STEP_SEC, 2)
+            at = round(low + step * gap_step, 2)
             # 既存の効果音・行と重ねない（同じ秒に鳴ると「音が固まった」と聞こえる）
             if any(abs(at - other) < 3.0 for other in busy):
                 continue
@@ -5686,30 +5902,47 @@ SFX_COUNT_CAP_ANCHORS: tuple[tuple[float, int], ...] = (
     (1800.0, 20),
     (3600.0, 36),
 )
+# 深夜（quiet）は 1 時間 10〜15 個（`SCENE_SFX_PER_HOUR`）に合わせて上限を下げる。
+# 20 分 5・30 分 7・60 分 15。`SFX_COUNT_CAP_ANCHORS` は normal の別名として残す。
+SFX_COUNT_CAP_ANCHORS_BY_PROFILE: dict[str, tuple[tuple[float, int], ...]] = {
+    "normal": SFX_COUNT_CAP_ANCHORS,
+    "quiet": (
+        (1200.0, 5),
+        (1800.0, 7),
+        (3600.0, 15),
+    ),
+}
 SFX_COUNT_MIN = 8  # 20 分未満の短い枠でも最低限は残す（ドア・食器の音）
+SFX_COUNT_MIN_BY_PROFILE = {"normal": SFX_COUNT_MIN, "quiet": 4}
 # 台詞からこれ以上離れた効果音は「場面に紐づいていない」ので、上限を超えたとき先に落とす
 SFX_FAR_FROM_LINE_SEC = 8.0
 
 
-def sfx_count_cap(duration: float) -> int:
-    """枠の長さに対する効果音の総数上限（20 分 14・30 分 20・60 分 36）。"""
+def sfx_count_cap(duration: float, profile: str = "normal") -> int:
+    """枠の長さに対する効果音の総数上限（normal: 20 分 14・30 分 20・60 分 36）。
+
+    深夜（quiet）は 1 時間 10〜15 個に合わせて下げる（20 分 5・30 分 7・60 分 15）。
+    """
+    name = normalize_scene_profile(profile)
+    anchors = SFX_COUNT_CAP_ANCHORS_BY_PROFILE.get(
+        name, SFX_COUNT_CAP_ANCHORS_BY_PROFILE["normal"]
+    )
+    floor = SFX_COUNT_MIN_BY_PROFILE.get(name, SFX_COUNT_MIN)
     span = max(0.0, to_float(duration, 0.0))
     if span <= 0:
-        return SFX_COUNT_CAP_ANCHORS[-1][1]
-    first_sec, first_cap = SFX_COUNT_CAP_ANCHORS[0]
+        return anchors[-1][1]
+    first_sec, first_cap = anchors[0]
     if span <= first_sec:
-        return max(SFX_COUNT_MIN, int(round(first_cap * span / first_sec)))
-    for (a_sec, a_cap), (b_sec, b_cap) in zip(
-        SFX_COUNT_CAP_ANCHORS, SFX_COUNT_CAP_ANCHORS[1:]
-    ):
+        return max(floor, int(round(first_cap * span / first_sec)))
+    for (a_sec, a_cap), (b_sec, b_cap) in zip(anchors, anchors[1:]):
         if span <= b_sec:
             ratio = (span - a_sec) / (b_sec - a_sec)
             return int(round(a_cap + (b_cap - a_cap) * ratio))
-    return SFX_COUNT_CAP_ANCHORS[-1][1]
+    return anchors[-1][1]
 
 
 def cap_sfx_count(
-    lines: list[dict], se: list[dict], duration: float
+    lines: list[dict], se: list[dict], duration: float, profile: str = "normal"
 ) -> tuple[list[dict], int]:
     """効果音が上限を超えたら、聞こえ方の薄いものから落とす。
 
@@ -5721,7 +5954,7 @@ def cap_sfx_count(
     戻り値は (se, 落とした数)。並びは時刻順に直す。
     """
     items = [item for item in (se or []) if isinstance(item, dict)]
-    cap = sfx_count_cap(duration)
+    cap = sfx_count_cap(duration, profile)
     overflow = len(items) - cap
     if overflow <= 0:
         return items, 0
@@ -6222,8 +6455,14 @@ def fill_short_episodes(
         print("[WARN] ショートエピソードを差し込めませんでした（この枠は薄いまま配信します）")
         return meta, 0
     # 差し込んだ小話の内部（行間）も含めて、20 秒以上の無言を気配で埋め直す
+    profile = scene_profile_for(config)
     se, ambience_added, short_left = fill_ambience_gaps(
-        lines, se, span, voices, phone=is_phone_slot(config)
+        lines,
+        se,
+        span,
+        voices,
+        phone=is_phone_slot(config),
+        profile=profile,
     )
     if ambience_added:
         print(f"[INFO] 差し込み後の環境音 ambience={ambience_added}")
@@ -6234,10 +6473,10 @@ def fill_short_episodes(
         )
     # 小話の入退店の音と気配を足したぶん、総数の上限をもう一度見る
     # （`normalize_meta()` で絞ったあとに差し込むため）
-    se, sfx_dropped = cap_sfx_count(lines, se, span)
+    se, sfx_dropped = cap_sfx_count(lines, se, span, profile=profile)
     if sfx_dropped:
         print(
-            f"[INFO] 差し込み後の効果音を上限 {sfx_count_cap(span)} 個へ絞りました "
+            f"[INFO] 差し込み後の効果音を上限 {sfx_count_cap(span, profile)} 個へ絞りました "
             f"dropped={sfx_dropped} se={len(se)}"
         )
     print(
@@ -6320,7 +6559,9 @@ def bump_voice_speeds(voices: dict[str, dict], factor: float) -> dict[str, dict]
     return bumped
 
 
-def log_audit(slot: str, audit: dict, retry: bool = False) -> None:
+def log_audit(
+    slot: str, audit: dict, retry: bool = False, profile: str = "normal"
+) -> None:
     """検査結果を 1 行で出す（セリフ本文は出さない）。"""
     print(
         f"[INFO] slot={slot} stage=audit speech={audit['speech_sec']:.0f}s"
@@ -6328,10 +6569,10 @@ def log_audit(slot: str, audit: dict, retry: bool = False) -> None:
         f" longest_gap={audit['longest_gap']:.0f}s"
         + (" retry=1" if retry else "")
     )
-    if audit["coverage"] < COVERAGE_MIN_RATIO:
+    if audit["coverage"] < coverage_min(profile):
         print(
             f"[WARN] slot={slot} stage=audit coverage={audit['coverage'] * 100:.1f}%"
-            f" < {COVERAGE_MIN_RATIO * 100:.0f}%（発話が少なすぎます）"
+            f" < {coverage_min(profile) * 100:.0f}%（発話が少なすぎます）"
         )
     if audit["longest_gap"] > LONG_GAP_WARN_SEC:
         print(
@@ -6345,13 +6586,16 @@ def log_audit(slot: str, audit: dict, retry: bool = False) -> None:
         )
 
 
-def coverage_hint(audit: dict, min_lines: int, duration: float) -> str:
+def coverage_hint(
+    audit: dict, min_lines: int, duration: float, profile: str = "normal"
+) -> str:
     """TTS 後の実測値から台本の作り直しを指示する（--retake-on-audio 用）。"""
     return (
         "\n\n【再指示（合成した音声が薄すぎた）】\n"
         f"- 前回は {audit['lines']} 行・発話 {audit['speech_sec']:.0f} 秒で、"
         f"{duration:.0f} 秒の枠に対して会話が少なすぎました"
-        f"（目安 {COVERAGE_MIN_RATIO * 100:.0f}% に対して {audit['coverage'] * 100:.1f}%）。\n"
+        f"（目安 {coverage_min(profile) * 100:.0f}% に対して "
+        f"{audit['coverage'] * 100:.1f}%）。\n"
         f"- {min_lines} 行以上に増やし、無音の間隔が {int(LONG_GAP_WARN_SEC)} 秒を超えないようにする。\n"
         "- 相槌・独り言・情景のつぶやきも 1 行として数え、t は枠全体へ均等に置く。"
     )
@@ -7426,6 +7670,7 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
     duration = duration_sec if duration_sec and duration_sec > 0 else to_float(
         config.get("durationSec"), SLOT_DURATION_SEC
     )
+    profile = scene_profile_for(config)
 
     raw_cast = raw.get("cast")
     cast_ids = [item for item in raw_cast if isinstance(item, str)] if isinstance(raw_cast, list) else []
@@ -7571,12 +7816,17 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
     # 詰めきれずに残った 20 秒以上の無言は、店内の気配（状態を変えない音）で埋める。
     # 2 分以上残った箇所は本来ショートエピソードを入れるので、数えて知らせる。
     se, ambience_added, short_gaps = fill_ambience_gaps(
-        lines, se, duration, voice_map(config), phone=is_phone_slot(config)
+        lines,
+        se,
+        duration,
+        voice_map(config),
+        phone=is_phone_slot(config),
+        profile=profile,
     )
     if ambience_added:
         print(
             f"[INFO] 隙間の環境音を置きました ambience={ambience_added} "
-            f"（20 秒以上の無言に 15〜20 秒間隔）"
+            f"（{scene_ambience(profile)['min_gap']:.0f} 秒以上の無言に気配）"
         )
     if short_gaps:
         print(
@@ -7609,10 +7859,10 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
         )
 
     # 効果音の総数を上限へ絞る（`fill_ambience_gaps()` が足した気配から先に落とす）
-    se, sfx_dropped = cap_sfx_count(lines, se, duration)
+    se, sfx_dropped = cap_sfx_count(lines, se, duration, profile=profile)
     if sfx_dropped:
         print(
-            f"[INFO] 効果音を上限 {sfx_count_cap(duration)} 個へ絞りました "
+            f"[INFO] 効果音を上限 {sfx_count_cap(duration, profile)} 個へ絞りました "
             f"dropped={sfx_dropped} se={len(se)}"
         )
 
@@ -7669,18 +7919,24 @@ def summarize_validate_errors(messages: list[str]) -> str:
     return ",".join(f"{key}:{value}" for key, value in sorted(categories.items()))
 
 
-def is_meta_dense(count: int, coverage: float, min_lines: int) -> bool:
-    """行数と推定発話量が、無音だらけにならない水準か。"""
-    return count >= min_lines and coverage >= COVERAGE_MIN_RATIO
+def is_meta_dense(
+    count: int,
+    coverage: float,
+    min_lines: int,
+    profile: str = "normal",
+) -> bool:
+    """行数と推定発話量が、無音だらけにならない水準か（下限は時間帯で変わる）。"""
+    return count >= min_lines and coverage >= coverage_min(profile)
 
 
-def is_thin_script(count: object, duration: float) -> bool:
+def is_thin_script(count: object, duration: float, profile: str = "normal") -> bool:
     """行数が目安（`density_target` の下限）の `THIN_SCRIPT_RATIO` 未満か。
 
     「ほぼ無音の枠」を通知・ログで明示するための判定（配信は止めない）。
     30 分枠なら目安 310 行・しきい値 155 行（2026-12-13 に 4〜8 秒/行へ詰めた
     ため。それ以前の目安 250 行・しきい値 125 行ではない）。2026-12-13 の 21:00
     （27 行）や、中盤の別れラリーを落としたあとの 22:00（110 行）が該当する。
+    深夜（quiet）は `SCENE_THIN_FLOOR_RATIO`（0.4）へ下げる（30 分 124 行）。
     件数が読めないときは False（誤検知しない）。
     """
     try:
@@ -7690,8 +7946,7 @@ def is_thin_script(count: object, duration: float) -> bool:
     span = to_float(duration, 0.0)
     if lines <= 0 or span <= 0:
         return False
-    floor, _ceiling = density_target(span)
-    return lines < floor * THIN_SCRIPT_RATIO
+    return lines < thin_floor(span, profile)
 
 
 def is_script_too_dense(count: object, duration: float) -> bool:
@@ -7735,7 +7990,9 @@ def scene_note_names_pair(note: str) -> bool:
     return any(term in text for term in PAIR_SCENE_TERMS)
 
 
-def script_quality_blockers(meta: dict, duration: float) -> list[str]:
+def script_quality_blockers(
+    meta: dict, duration: float, profile: str = "normal"
+) -> list[str]:
     """作り直す価値のある「締め・組の運びの崩れ」を集める（セリフ本文は含めない）。
 
     `resolve_meta()` の試行ループで **1 回だけ**作り直す判断に使う。行数・発話量
@@ -7852,9 +8109,11 @@ def script_quality_blockers(meta: dict, duration: float) -> list[str]:
         )
     # 行数が目安の半分未満＝ほぼ無音の枠。TTS の時間を使う前に 1 度だけ厚くする
     # （実測 2026-12-13T21:00 は 27 行。30 分枠の目安は 310 行）。
-    if is_thin_script(len(lines), duration):
-        floor, _ceiling = density_target(duration)
-        blockers.append(f"行数が {len(lines)} 行で目安 {floor} 行の半分未満（ほぼ無音）")
+    if is_thin_script(len(lines), duration, profile):
+        blockers.append(
+            f"行数が {len(lines)} 行で「ほぼ無音」の下限 "
+            f"{thin_floor(duration, profile)} 行未満（ほぼ無音）"
+        )
     # 組（顔ぶれ）が入れ替わるのに合図の音が無い＝聞き手に「誰が座っているか」が
     # 分からない。`present` が無い台本も喋っているペアの変化で見る（`group_blocks()`）。
     swaps = group_swap_findings(lines, se)
@@ -7947,8 +8206,16 @@ def validate_meta_file(
     min_lines: int | None = None,
     cast_gender: str | None = None,
     phone: bool = False,
+    profile: str = "normal",
 ) -> None:
-    cmd = [sys.executable, str(VALIDATE_SCRIPT), "--meta", str(meta_path)]
+    cmd = [
+        sys.executable,
+        str(VALIDATE_SCRIPT),
+        "--meta",
+        str(meta_path),
+        "--scene-profile",
+        profile,
+    ]
     if ng_words:
         cmd += ["--ng-words", ng_words]
     if min_lines:
@@ -8169,6 +8436,7 @@ def prepare_audio(
     duration: float,
     speed_fix: bool = True,
     readings: dict[str, str] | None = None,
+    profile: str = "normal",
 ) -> tuple[dict[int, "np.ndarray"], dict[int, float], dict, dict[str, dict]]:
     """TTS → 速さの検査 →（遅ければ speedScale を上げて TTS だけやり直す）。
 
@@ -8179,7 +8447,7 @@ def prepare_audio(
     samples = {index: wav_to_mono_int16(wavs[index], sample_rate) for index in sorted(wavs)}
     durations = {index: item.size / float(sample_rate) for index, item in samples.items()}
     audit = audit_speech(lines, durations, duration, voices)
-    log_audit(slot, audit)
+    log_audit(slot, audit, profile=profile)
 
     if speed_fix and speed_is_slow(audit):
         factor = min(SPEED_STEP_MAX, SPEECH_RATE_TARGET_CPS / max(audit["cps"], 0.1))
@@ -8604,11 +8872,12 @@ def resolve_meta(
     plan_kind = str((config.get("plan") or {}).get("kind") or "")
     generated_source = "theme" if plan_kind == "theme" else "script" if plan_kind == "script" else "llm"
     duration = to_float(args.max_seconds, 0.0) or to_float(config.get("durationSec"), SLOT_DURATION_SEC)
-    # 検査（警告）と追記の判断は、どちらも自然なペース（1 行 5〜9 秒）の目安を使う。
-    # 旧 `density_target()`（30 分 310〜340 行）は 4〜8 秒時代の詰めた目安で、
-    # 5〜9 秒へ移したあとに 200〜240 行の正常な台本まで「310 行未満」と警告していた。
-    # 310 行は「ほぼ無音」の判定（`is_thin_script()` の半分）にだけ残す。
-    pace_min, pace_max = pacing_target(duration)
+    # 検査（警告）と追記の判断は、どちらも自然なペース（normal は 1 行 7.5〜9 秒）の
+    # 目安を使う。旧 `density_target()`（30 分 310〜340 行）は 4〜8 秒時代の詰めた
+    # 目安で、5〜9 秒へ移したあとに 200〜240 行の正常な台本まで「310 行未満」と
+    # 警告していた。310 行は「ほぼ無音」の判定（`is_thin_script()`）にだけ残す。
+    profile = scene_profile_for(config)
+    pace_min, pace_max = pacing_target(duration, profile)
     min_lines = pace_min
     cast_gender = cast_gender_arg(config)
     voices = voice_map(config)
@@ -8625,6 +8894,7 @@ def resolve_meta(
             min_lines=min_lines,
             cast_gender=cast_gender,
             phone=phone_slot,
+            profile=profile,
         )
         return meta
 
@@ -8732,6 +9002,7 @@ def resolve_meta(
                     dense_hint,
                     episode_list,
                     cast_size=len(config.get("cast") or []),
+                    profile=profile,
                 ),
                 config,
                 args.max_seconds,
@@ -8764,6 +9035,7 @@ def resolve_meta(
                 model,
                 api_key,
                 validate=write_and_validate,
+                profile=profile,
             )
             if top_up_added:
                 print(f"[INFO] 追記で {top_up_added} 行を足しました")
@@ -8780,10 +9052,14 @@ def resolve_meta(
                     duration,
                     voices,
                     phone=phone_slot,
+                    profile=profile,
                 )
                 if se_refilled != se_before:
                     se_refilled, _ = cap_sfx_count(
-                        list(meta.get("lines") or []), se_refilled, duration
+                        list(meta.get("lines") or []),
+                        se_refilled,
+                        duration,
+                        profile=profile,
                     )
                     if se_refilled != se_before:
                         meta = write_and_validate(dict(meta, se=se_refilled))
@@ -8797,7 +9073,10 @@ def resolve_meta(
                 # 足したぶんは上限を超えうる（`door_bell` は `cap_sfx_count()` が
                 # 落とさない音なので、気配のほうを絞って数に収める）。
                 capped_se, _ = cap_sfx_count(
-                    list(meta.get("lines") or []), group_se, duration
+                    list(meta.get("lines") or []),
+                    group_se,
+                    duration,
+                    profile=profile,
                 )
                 meta = write_and_validate(dict(meta, se=capped_se))
                 print(
@@ -8837,7 +9116,9 @@ def resolve_meta(
         # 行数が足りていても「締めが崩れている」枠は聞き苦しい（別れの挨拶の
         # 寄せ集め・退店後の再開・周期ループ）。1 回だけ指示を足して作り直す。
         # Gemini の無料枠が残り少ないときは作り直さない（`gemini_quota_tight()`）。
-        blockers = [] if quality_retried else script_quality_blockers(meta, duration)
+        blockers = (
+            [] if quality_retried else script_quality_blockers(meta, duration, profile)
+        )
         if blockers and count < pace_min:
             # 行数が足りない枠は、まず行数を増やす（全体の作り直しは 3〜6 回の
             # 呼び出しを使うわりに行数が増えない。追記のほうが 1 回で 60 行前後）。
@@ -8869,13 +9150,13 @@ def resolve_meta(
                 dense_hint = base_hint + quality_retry_hint(blockers)
                 time.sleep(3 * attempt)
                 continue
-        if is_meta_dense(count, est_coverage, pace_min):
+        if is_meta_dense(count, est_coverage, pace_min, profile):
             # ここが publish の最終ゲート。`blockers` は作り直しの**きっかけ**で、
             # 作り直しの残りが無い・クォータが苦しい・1 人枠の独白などは
             # そのまま return していた（実測 2026-12-14T07:30 / 08:30 は
             # 部分的な組の増減に合図が無いまま、08:00 は 1 人の独白のまま
             # 公開された）。構造の崩れが残る台本は音声を作らずに失敗させる。
-            final_blockers = script_quality_blockers(meta, duration)
+            final_blockers = script_quality_blockers(meta, duration, profile)
             if final_blockers:
                 raise GenerateError(
                     "quality_blocked", " / ".join(final_blockers)
@@ -8884,10 +9165,10 @@ def resolve_meta(
         short_by: list[str] = []
         if count < pace_min:
             short_by.append(f"lines={count}/{pace_min}")
-        if est_coverage < COVERAGE_MIN_RATIO:
+        if est_coverage < coverage_min(profile):
             short_by.append(
                 f"est_coverage={est_coverage * 100:.1f}%"
-                f" < {COVERAGE_MIN_RATIO * 100:.0f}%"
+                f" < {coverage_min(profile) * 100:.0f}%"
             )
         print(
             f"[WARN] 会話量が不足しています {' / '.join(short_by)}"
@@ -8917,7 +9198,7 @@ def resolve_meta(
         meta, count, est_coverage = best_valid
         # 厚さだけでは公開しない。締め・組・独白の崩れが残るなら失敗させる
         # （publish の最終ゲート。上の return と同じ）。
-        final_blockers = script_quality_blockers(meta, duration)
+        final_blockers = script_quality_blockers(meta, duration, profile)
         if final_blockers:
             raise GenerateError("quality_blocked", " / ".join(final_blockers))
         meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -8970,6 +9251,8 @@ def rebuild_from_archive(args: argparse.Namespace, api: "InternalApi") -> int:
     # 読み辞書は D1 の上書き（slot-script が返す）＋既定。復元でも同じ読みになる。
     readings = merge_readings(data.get("readings"))
     duration_span = float(meta.get("durationSec") or data.get("durationSec") or 0.0)
+    # 復元でも、発話量の警告は枠の時間帯（深夜は 6%）に合わせる。
+    profile = scene_profile_for({"slot": slot})
     samples_by_index, durations, _audit, _voices = prepare_audio(
         engine=engine,
         lines=lines,
@@ -8981,6 +9264,7 @@ def rebuild_from_archive(args: argparse.Namespace, api: "InternalApi") -> int:
         duration=duration_span,
         speed_fix=False,
         readings=readings,
+        profile=profile,
     )
     retimed_lines, retimed_se, moved, overlapped = retime_timeline(
         lines,
@@ -9150,7 +9434,12 @@ def main(argv: list[str] | None = None) -> int:
         if not slot:
             raise GenerateError("config_failed", "slot を特定できません")
         delivery = config.get("delivery") or {}
-        print(f"[INFO] slot={slot} stage=config attempts={config.get('attempts')}")
+        # 時間帯の込み具合（normal / quiet）。生成・検査・音声の警告で同じ値を使う。
+        profile = scene_profile_for(config)
+        print(
+            f"[INFO] slot={slot} stage=config attempts={config.get('attempts')}"
+            f" scene_profile={profile}"
+        )
 
         if config.get("alreadyGenerated"):
             print(f"[INFO] slot={slot} status=skip already_generated")
@@ -9245,10 +9534,11 @@ def main(argv: list[str] | None = None) -> int:
         # 行数が目安の半分未満（ほぼ無音）なら、通知だけでなく Actions のログにも残す
         # （Discord を見落としても `status=thin` で検索できるようにする）。
         meta_duration = to_float(meta.get("durationSec"), 0.0) or SLOT_DURATION_SEC
-        if is_thin_script(len(meta.get("lines") or []), meta_duration):
+        if is_thin_script(len(meta.get("lines") or []), meta_duration, profile):
             print(
                 f"[WARN] slot={slot} status=thin lines={len(meta.get('lines') or [])}"
-                f"（目安 {density_target(meta_duration)[0]} 行）。このまま配信します"
+                f"（「ほぼ無音」の下限 {thin_floor(meta_duration, profile)} 行）。"
+                "このまま配信します"
             )
         # 生成後の偏り（sceneNote のテンプレ化・季節語の寄り）を件数だけで記録する
         warn_scenario_quality(meta, config)
@@ -9285,7 +9575,9 @@ def main(argv: list[str] | None = None) -> int:
         duration_span = float(meta.get("durationSec") or 0.0)
         # 音声の聞き直し（--retake-on-audio）で作り直すときも、追記と同じ
         # 自然なペース（200〜240 行）を求める（310 行を頼むと 5〜9 秒契約とずれる）。
-        min_lines, _max_lines = pacing_target(duration_span or SLOT_DURATION_SEC)
+        min_lines, _max_lines = pacing_target(
+            duration_span or SLOT_DURATION_SEC, profile
+        )
 
         # TTS → 実測の検査 →（遅ければ speedScale を上げて TTS だけやり直す）。
         # --retake-on-audio のときだけ、それでも会話量が足りない場合に台本を作り直す
@@ -9303,12 +9595,13 @@ def main(argv: list[str] | None = None) -> int:
                 duration=duration_span,
                 speed_fix=not args.no_speed_fix,
                 readings=readings,
+                profile=profile,
             )
             if not (
                 args.retake_on_audio
                 and not args.from_meta
                 and retakes < 1
-                and audit["coverage"] < COVERAGE_MIN_RATIO
+                and audit["coverage"] < coverage_min(profile)
             ):
                 break
             retakes += 1
@@ -9317,7 +9610,10 @@ def main(argv: list[str] | None = None) -> int:
                 f" coverage={audit['coverage'] * 100:.1f}% → 台本を作り直します"
             )
             meta, source, _topic_window = resolve_meta(
-                args, config, work, extra_hint=coverage_hint(audit, min_lines, duration_span)
+                args,
+                config,
+                work,
+                extra_hint=coverage_hint(audit, min_lines, duration_span, profile),
             )
             write_meta_copies(meta)
             save = save_script(meta, source)
