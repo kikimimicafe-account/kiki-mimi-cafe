@@ -33,6 +33,12 @@
  *      書けるのは `gemini` / `ollama` とモデル名だけで、任意の環境変数は書かせない。
  *      `scripts/generate.py` と `scripts/debug_track.py` が同じ `.env` を読むので、
  *      画面で切り替えると**手元の作り溜め（generate.py）にもそのまま効く**。
+ *  10) 配信キューの「作成」（`POST /local/generate`）だけは GitHub Actions を起こす。
+ *      `hourly-generate.yml` に `slot` を渡して 1 本だけ生成させる（在庫の判定はしない）。
+ *      使うのは `.env` / `.dev.vars` の `GITHUB_DISPATCH_TOKEN`
+ *      （Fine-grained PAT / 対象リポジトリ / Actions: Read and write）。
+ *      値は画面へ返さない（`/local/status` は「設定済みか」とリポジトリ名だけ）。
+ *      自動生成の停止中はワークフロー側（`should_skip_generation.py`）がスキップする。
  *
  *   npm run admin:local          # admin.bat からも起動できる
  *   node scripts/admin_local.mjs --port 8790
@@ -59,6 +65,27 @@ const DEBUG_RUN_TIMEOUT_MS = 15 * 60 * 1000;
 /** 画面に返すログの末尾（失敗したときの手がかり） */
 const DEBUG_LOG_TAIL = 4000;
 const PROXY_TIMEOUT_MS = 20_000;
+/** 「作成」の本文（`{slot}` だけ）の上限 */
+const MAX_GENERATE_BODY_BYTES = 8 * 1024;
+/** 同じ枠の二度押し（連打）を止める時間 */
+const DISPATCH_DEDUPE_MS = 30 * 1000;
+/** 枠は 30 分刻み（配信は 30 分枠） */
+export const SLOT_MINUTES = 30;
+/** 「作成」で起こす GitHub Actions（`hourly-generate.yml` の workflow_dispatch） */
+const GITHUB_API = 'https://api.github.com';
+const GITHUB_TIMEOUT_MS = 15_000;
+const GITHUB_USER_AGENT = 'kiki-mimi-cafe-admin-local';
+/** 既定のリポジトリ・ワークフロー・ブランチ（worker の wrangler.toml と同じ） */
+const DEFAULT_GITHUB_REPO = 'kikimimicafe-account/kiki-mimi-cafe';
+const DEFAULT_GITHUB_WORKFLOW = 'hourly-generate.yml';
+const DEFAULT_GITHUB_REF = 'main';
+const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const GITHUB_WORKFLOW_PATTERN = /^[A-Za-z0-9_.-]+\.ya?ml$/;
+const GITHUB_REF_PATTERN = /^[A-Za-z0-9_./-]+$/;
+/** JST の枠（`YYYY-MM-DDTHH:00` / `:30`） */
+const SLOT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):(00|30)$/;
+/** 予約・生成を受け付ける上限（API の 31 日と揃える） */
+const SLOT_MAX_AHEAD_MS = 31 * 24 * 60 * 60 * 1000;
 
 /** 画面の URL（末尾スラッシュ・拡張子あり・なし） */
 const ADMIN_PATHS = new Set(['/', '/admin', '/admin/', '/admin.html']);
@@ -161,6 +188,13 @@ export function readLocalConfig({ root = ROOT, env = process.env } = {}) {
   }
   if (!productionHost) productionHost = 'kikimimi.lifewarelab.com';
 
+  // 配信キューの「作成」が起こす GitHub Actions の設定（値は画面へ返さない）。
+  // トークンは Fine-grained PAT（対象リポジトリ / Actions: Read and write）。
+  const githubToken = pick('GITHUB_DISPATCH_TOKEN');
+  const githubRepo = pick('GITHUB_REPO').value || DEFAULT_GITHUB_REPO;
+  const githubWorkflow = pick('GITHUB_WORKFLOW').value || DEFAULT_GITHUB_WORKFLOW;
+  const githubRef = pick('GITHUB_REF').value || DEFAULT_GITHUB_REF;
+
   const port = Number(env.ADMIN_LOCAL_PORT || 0) || DEFAULT_PORT;
   return {
     token: token.value,
@@ -174,6 +208,12 @@ export function readLocalConfig({ root = ROOT, env = process.env } = {}) {
     // デバッグの台本生成が設定を読みに行く先（URL だけ。トークンは返さない）
     debugSiteBaseUrl,
     debugSiteLocal,
+    // 配信キューの「作成」（`POST /local/generate`）用。トークンの値は返さない
+    githubDispatchToken: githubToken.value,
+    githubDispatchSource: githubToken.source,
+    githubRepo,
+    githubWorkflow,
+    githubRef,
   };
 }
 
@@ -214,6 +254,79 @@ export function injectProxyFlag(html) {
   if (!adminScript.test(source)) return source;
   const flag = '<script src="./js/local-proxy.js"></script>';
   return source.replace(adminScript, (tag) => `${flag}\n  ${tag}`);
+}
+
+/**
+ * JST の枠 `YYYY-MM-DDTHH:00` / `:30` → epoch ms。読めなければ null。
+ * 端末のタイムゾーンは使わない（`18:00` は常に JST の 18:00）。
+ */
+export function slotStartMs(value) {
+  const matched = SLOT_PATTERN.exec(String(value ?? '').trim());
+  if (!matched) return null;
+  const [, year, month, day, hour, minute] = matched.map(Number);
+  const ms = Date.UTC(year, month - 1, day, hour, minute) - 9 * 60 * 60 * 1000;
+  // 2 月 31 日のような繰り上がりを弾く（JST の壁時計に戻して一致を見る）
+  const jst = new Date(ms + 9 * 60 * 60 * 1000);
+  if (jst.getUTCFullYear() !== year || jst.getUTCMonth() !== month - 1 || jst.getUTCDate() !== day) {
+    return null;
+  }
+  return ms;
+}
+
+/**
+ * 配信キューの「作成」から受けた枠を検証する。
+ * 終わった枠（開始 + 30 分 <= いま）は作り直せない・31 日より先も受け付けない。
+ */
+export function validateGenerateSlot(slot, nowMs = Date.now()) {
+  const value = String(slot ?? '').trim();
+  const startMs = slotStartMs(value);
+  if (startMs === null) return { ok: false, error: 'invalid_slot' };
+  if (nowMs >= startMs + SLOT_MINUTES * 60 * 1000) return { ok: false, error: 'slot_in_past' };
+  if (startMs - nowMs > SLOT_MAX_AHEAD_MS) return { ok: false, error: 'slot_too_far' };
+  return { ok: true, slot: value, startMs };
+}
+
+/**
+ * GitHub API のパスに埋める値（リポジトリ・ワークフロー・ブランチ）を検証する。
+ * 壊れた値（空白・スラッシュの混入）で別のリポジトリを叩かないよう、形を確かめる。
+ */
+export function resolveGithubTarget(config = {}) {
+  const repo = String(config.githubRepo ?? '').trim() || DEFAULT_GITHUB_REPO;
+  const workflow = String(config.githubWorkflow ?? '').trim() || DEFAULT_GITHUB_WORKFLOW;
+  const ref = String(config.githubRef ?? '').trim() || DEFAULT_GITHUB_REF;
+  if (!GITHUB_REPO_PATTERN.test(repo)) return null;
+  if (!GITHUB_WORKFLOW_PATTERN.test(workflow)) return null;
+  if (!GITHUB_REF_PATTERN.test(ref)) return null;
+  return { repo, workflow, ref };
+}
+
+/**
+ * `POST /local/generate` が GitHub へ送るリクエスト（`hourly-generate.yml` の
+ * workflow_dispatch・`slot` 付き）。トークンはヘッダにだけ入れる
+ * （URL・本文・ログには出さない）。
+ */
+export function buildGithubDispatch(config = {}, slot) {
+  const target = resolveGithubTarget(config);
+  if (!target) return { ok: false, error: 'github_config_invalid' };
+  const token = String(config.githubDispatchToken ?? '').trim();
+  if (!token) return { ok: false, error: 'github_token_missing' };
+  return {
+    ok: true,
+    slot,
+    url: `${GITHUB_API}/repos/${target.repo}/actions/workflows/${target.workflow}/dispatches`,
+    init: {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: 'application/vnd.github+json',
+        'content-type': 'application/json',
+        'x-github-api-version': '2022-11-28',
+        'user-agent': GITHUB_USER_AGENT,
+      },
+      body: JSON.stringify({ ref: target.ref, inputs: { slot } }),
+      signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+    },
+  };
 }
 
 /* ---------------------------------------------------------
@@ -646,6 +759,18 @@ export async function startAdminServer(options = {}) {
   /** `/local/llm` が読む環境変数と Ollama の疎通（テストから差し替えられる） */
   const llmEnv = options.llmEnv && typeof options.llmEnv === 'object' ? options.llmEnv : process.env;
   const llmFetch = typeof options.llmFetch === 'function' ? options.llmFetch : undefined;
+  /**
+   * 配信キューの「作成」: GitHub Actions を起こすトークンと fetch。
+   * テストから差し替えられる（実ネットワークに出ない）。
+   */
+  const hasOptionGithubToken = typeof options.githubToken === 'string';
+  const githubToken = hasOptionGithubToken
+    ? options.githubToken.trim()
+    : String(config.githubDispatchToken ?? '').trim();
+  const dispatchFetch = typeof options.dispatchFetch === 'function' ? options.dispatchFetch : fetch;
+  const githubTarget = resolveGithubTarget(config);
+  /** 同じ枠の二度押し（30 秒以内）を 429 にする。成功したときだけ記録する */
+  const recentDispatches = new Map();
   const requestedPort = Number.isInteger(options.port)
     ? options.port
     : Number(config.port || DEFAULT_PORT);
@@ -697,6 +822,14 @@ export async function startAdminServer(options = {}) {
       return sendJson(res, 200, await readLlmStatus({ root, env: llmEnv, fetchImpl: llmFetch }));
     }
 
+    // 5a-3) 配信キューの「作成」: GitHub Actions（hourly-generate.yml）を 1 本だけ起こす
+    if (url.pathname === '/local/generate') {
+      if (req.method !== 'POST') {
+        return sendJson(res, 405, { ok: false, error: 'method_not_allowed' }, { allow: 'POST' });
+      }
+      return runGenerate(req, res);
+    }
+
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       return sendJson(res, 405, { ok: false, error: 'method_not_allowed' }, { allow: 'GET, HEAD' });
     }
@@ -717,6 +850,12 @@ export async function startAdminServer(options = {}) {
         // 「古い配信を見ている」ことに画面で気づけるようにする（URL だけ。トークンは返さない）。
         debugSiteBaseUrl: String(config.debugSiteBaseUrl || ''),
         debugSiteLocal: config.debugSiteLocal === true,
+        // 配信キューの「作成」が使えるか（GITHUB_DISPATCH_TOKEN の有無だけ。値・桁数は返さない）。
+        // リポジトリ名・ワークフロー名・ブランチは秘密ではないので、押した後の表示に使う。
+        githubDispatchConfigured: Boolean(githubToken),
+        githubRepo: githubTarget ? githubTarget.repo : '',
+        githubWorkflow: githubTarget ? githubTarget.workflow : '',
+        githubRef: githubTarget ? githubTarget.ref : '',
       });
     }
     if (ADMIN_PATHS.has(url.pathname)) {
@@ -824,6 +963,110 @@ export async function startAdminServer(options = {}) {
       });
     }
     return sendJson(res, 200, { ...result, log: logTail });
+  }
+
+  /**
+   * 配信キューの「作成」（`POST /local/generate`）。
+   *
+   * 画面からは `{slot}`（JST の `YYYY-MM-DDTHH:00` / `:30`）だけを受け取り、
+   * `hourly-generate.yml` を `slot` 付きで 1 本起こす。在庫の判定はしない
+   * （押した人の意図を優先。自動生成の停止中はワークフロー側がスキップする）。
+   * 成功は 204（本文なし）なので、画面には枠とリポジトリ名だけを返す。
+   */
+  async function runGenerate(req, res) {
+    let body;
+    try {
+      body = await readBody(req, MAX_GENERATE_BODY_BYTES);
+    } catch {
+      return sendJson(res, 413, { ok: false, error: 'payload_too_large' });
+    }
+    let payload;
+    try {
+      payload = JSON.parse(body.toString('utf8') || '{}');
+    } catch {
+      payload = null;
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return sendJson(res, 400, { ok: false, error: 'invalid_json' });
+    }
+    const checked = validateGenerateSlot(payload.slot);
+    if (!checked.ok) {
+      return sendJson(res, checked.error === 'slot_too_far' ? 422 : 400, {
+        ok: false,
+        error: checked.error,
+      });
+    }
+    if (!githubToken) {
+      return sendJson(res, 503, {
+        ok: false,
+        error: 'github_token_missing',
+        hint:
+          '.env / .dev.vars の GITHUB_DISPATCH_TOKEN を設定してください' +
+          '（Fine-grained PAT / 対象リポジトリ / Actions: Read and write）',
+      });
+    }
+    const request = buildGithubDispatch(
+      { ...config, githubDispatchToken: githubToken },
+      checked.slot
+    );
+    if (!request.ok) {
+      return sendJson(res, 500, { ok: false, error: request.error });
+    }
+
+    const now = Date.now();
+    const last = recentDispatches.get(checked.slot) || 0;
+    if (now - last < DISPATCH_DEDUPE_MS) {
+      const waitSec = Math.ceil((DISPATCH_DEDUPE_MS - (now - last)) / 1000);
+      return sendJson(
+        res,
+        429,
+        { ok: false, error: 'dispatch_too_frequent', retryAfter: waitSec },
+        { 'retry-after': String(waitSec) }
+      );
+    }
+
+    let upstream;
+    try {
+      upstream = await dispatchFetch(request.url, request.init);
+    } catch (error) {
+      const timedOut = Boolean(error && (error.name === 'TimeoutError' || error.name === 'AbortError'));
+      log(`[admin-local] 生成の発火に失敗: ${error && error.name ? error.name : 'error'}`);
+      return sendJson(res, 502, { ok: false, error: timedOut ? 'github_timeout' : 'github_unreachable' });
+    }
+    const httpStatus = Number(upstream.status) || 0;
+    if (httpStatus < 200 || httpStatus >= 300) {
+      // 本文は読まない（トークンや内部情報を画面へ流さない）
+      log(`[admin-local] 生成の発火に失敗: slot=${checked.slot} http=${httpStatus}`);
+      const error =
+        httpStatus === 401 || httpStatus === 403
+          ? 'github_unauthorized'
+          : httpStatus === 404
+            ? 'github_not_found'
+            : httpStatus === 422
+              ? 'github_unprocessable'
+              : 'github_dispatch_failed';
+      return sendJson(res, 502, { ok: false, error, httpStatus });
+    }
+
+    recentDispatches.set(checked.slot, now);
+    // 古い記録は捨てる（Map が伸び続けない）
+    for (const [slot, at] of recentDispatches) {
+      if (now - at >= DISPATCH_DEDUPE_MS) recentDispatches.delete(slot);
+    }
+    log(
+      `[admin-local] 生成を発火: slot=${checked.slot} repo=${githubTarget ? githubTarget.repo : '-'}` +
+        ` workflow=${githubTarget ? githubTarget.workflow : '-'}`
+    );
+    return sendJson(res, 200, {
+      ok: true,
+      dispatched: true,
+      slot: checked.slot,
+      repo: githubTarget ? githubTarget.repo : '',
+      workflow: githubTarget ? githubTarget.workflow : '',
+      ref: githubTarget ? githubTarget.ref : '',
+      // 画面が「あと何分でできるか」を出せるように（実測 6〜12 分）
+      note: '生成は 6〜12 分かかります。60 秒ごとの自動更新で状態が変わります',
+    });
   }
 
   /**
@@ -1057,6 +1300,11 @@ async function main() {
     result.tokenLoaded
       ? `  トークン : ${config.tokenSource || '環境変数'} から読み込み（画面には出しません）`
       : '  トークン : 未設定（.env / .dev.vars の INTERNAL_TOKEN を入れてください）'
+  );
+  console.log(
+    config.githubDispatchToken
+      ? `  作成ボタン: 使えます（${config.githubRepo} / ${config.githubWorkflow} を 1 本起こします）`
+      : '  作成ボタン: GITHUB_DISPATCH_TOKEN が未設定（配信キューの「作成」は使えません）'
   );
   console.log(
     config.debugGeminiKey

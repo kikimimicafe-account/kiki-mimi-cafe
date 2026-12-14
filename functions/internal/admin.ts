@@ -122,6 +122,10 @@ interface LogRow {
   status: string;
   is_sponsor: number;
   r2_mp3_key: string | null;
+  /** 失敗の理由（1 語。quality_blocked / gemini_* / tts_*）。成功時は null */
+  error_code?: string | null;
+  /** どの検査で落ちたか（失敗時のみ・1 行）。古い DB では列が無いので任意 */
+  error_detail?: string | null;
 }
 
 /** 台本・音声があるかだけを見る行（存在確認用） */
@@ -275,6 +279,10 @@ export interface AdminState {
     label: string;
     /** broadcast_logs.status（行が無ければ null） */
     logStatus: 'pending' | 'done' | 'failed' | null;
+    /** 失敗の理由（1 語。quality_blocked / gemini_* / tts_*）。成功・未生成は null */
+    errorCode: string | null;
+    /** どの検査で落ちたか（1 行・最大 300 文字）。無ければ null */
+    errorDetail: string | null;
     isSponsor: boolean;
     /** 音声（mp3）が用意できている＝停止・休止が明けたらすぐ配信できる */
     ready: boolean;
@@ -407,11 +415,7 @@ async function buildState(env: Env): Promise<AdminState> {
   const generation = await readGeneration(env);
 
   const [logs, plansInRange, sponsors, plans, generated] = await Promise.all([
-    env.DB.prepare(
-      'SELECT slot, status, is_sponsor, r2_mp3_key FROM broadcast_logs WHERE slot >= ? AND slot <= ?'
-    )
-      .bind(currentSlot, lastSlot)
-      .all<LogRow>(),
+    readLogRows(env, currentSlot, lastSlot),
     env.DB.prepare(
       'SELECT target_slot, kind, theme, brief, script_text, message, pr_label, is_active, note, updated_at ' +
         'FROM slot_plans WHERE is_active = 1 AND target_slot >= ? AND target_slot <= ?'
@@ -436,7 +440,7 @@ async function buildState(env: Env): Promise<AdminState> {
   ]);
 
   const logBySlot = new Map<string, LogRow>();
-  for (const row of logs.results ?? []) logBySlot.set(row.slot, row);
+  for (const row of logs) logBySlot.set(row.slot, row);
   const planBySlot = new Map<string, PlanDbRow>();
   for (const row of plansInRange.results ?? []) planBySlot.set(row.target_slot, row);
   const sponsorSlots = new Set<string>((sponsors.results ?? []).map((row) => row.target_slot));
@@ -480,6 +484,9 @@ async function buildState(env: Env): Promise<AdminState> {
         startMs: slotStartMs(slot),
         label: jstSlotLabel(slot),
         logStatus,
+        // 落ちた理由（管理画面の「生成失敗」の横に出す。成功時は null）
+        errorCode: logStatus === 'failed' ? (log?.error_code ?? null) : null,
+        errorDetail: logStatus === 'failed' ? (log?.error_detail ?? null) : null,
         isSponsor,
         // done = 生成とアップロードが終わっている（案件枠は固定 MP3 なので常に用意済み）
         ready: isSponsor || logStatus === 'done',
@@ -511,6 +518,31 @@ async function buildState(env: Env): Promise<AdminState> {
       updatedAt: row.updated_at ?? null,
     })),
   };
+}
+
+/**
+ * 窓の枠の台帳を読む（`error_code` / `error_detail` つき）。
+ * `error_detail` は 2026-12-14 に足した列なので、まだ足していない DB でも
+ * 管理画面が 500 にならないよう、読めなければ従来の列だけで読み直す
+ * （画面は理由を「不明」として出す）。
+ */
+async function readLogRows(env: Env, fromSlot: string, toSlot: string): Promise<LogRow[]> {
+  try {
+    const result = await env.DB.prepare(
+      'SELECT slot, status, is_sponsor, r2_mp3_key, error_code, error_detail ' +
+        'FROM broadcast_logs WHERE slot >= ? AND slot <= ?'
+    )
+      .bind(fromSlot, toSlot)
+      .all<LogRow>();
+    return result.results ?? [];
+  } catch {
+    const fallback = await env.DB.prepare(
+      'SELECT slot, status, is_sponsor, r2_mp3_key FROM broadcast_logs WHERE slot >= ? AND slot <= ?'
+    )
+      .bind(fromSlot, toSlot)
+      .all<LogRow>();
+    return fallback.results ?? [];
+  }
 }
 
 /** currentSlot から count 枠ぶんの枠文字列（JST の正時） */

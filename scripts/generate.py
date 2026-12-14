@@ -77,6 +77,7 @@ import urllib.request
 import wave
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from difflib import SequenceMatcher
 from pathlib import Path
 
 try:
@@ -96,6 +97,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     AMBIENCE_SFX_LABELS,
     EVERGREEN_TOPICS,
     EXIT_ANNOUNCE_TERMS,
+    EXIT_DEPARTURE_WINDOW_SEC,
     EXIT_LINGER_DROP_MAX,
     EXIT_DOOR_CLOSE_SFX,
     EXIT_DOOR_BELL_SFX,
@@ -110,8 +112,12 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     LAST_LINE_MAX_RATIO,
     last_line_allowed_ratio,
     MEAL_MIN_GAP_SEC,
+    NEAR_DUPLICATE_MIN_CHARS,
+    NEAR_DUPLICATE_RATIO,
+    NEAR_DUPLICATE_WINDOW_SEC,
     OUTSIDE_SCENE_TERMS,
     REPEATED_TOPIC_TERMS,
+    SAME_SPEAKER_RUN_BLOCK_LINES,
     SCENE_NOTE_SIMILARITY_MAX,
     SCENE_PROFILES,
     SEASON_PHRASE,
@@ -136,6 +142,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     exit_resume_findings,
     exit_tail_trailing_findings,
     first_appearance_cue_findings,
+    forbidden_season_terms,
     farewell_cluster_findings,
     farewell_greeting_findings,
     farewell_loop_findings,
@@ -148,6 +155,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     is_pause_text,
     last_line_ratio_findings,
     long_gap_findings,
+    long_sentence_findings,
     meal_pacing_findings,
     merge_readings,
     missing_sfx_label_findings,
@@ -160,11 +168,15 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     near_duplicate_findings,
     normalize_line,
     normalize_scene_profile,
+    off_topic_errand_findings,
+    off_topic_errand_term,
     pause_silence_sec,
     premises_findings,
     proofread_slot,
     repeated_line_findings,
     repeated_scene_phrases,
+    same_speaker_near_duplicate_findings,
+    same_speaker_run_findings,
     scene_ambience,
     scene_brew_per_hour,
     scene_coverage_min,
@@ -175,13 +187,16 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     scene_profile as resolve_scene_profile,
     scene_sfx_per_hour,
     scene_thin_floor_ratio,
+    season_mismatch_findings,
     season_term_count,
     self_answer_findings,
     sfx_fit_finding,
     sfx_fit_label,
     solo_address_findings,
     speaker_not_in_present_findings,
+    starts_with_pause_lead,
     starts_with_topic_term,
+    stray_door_bell_findings,
     strip_scene_annotations,
     switch_pause_findings,
     tail_pause_findings,
@@ -194,9 +209,9 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     trim_tail_pauses,
 )
 
-# v4 プロンプトの差し込み口（{calendar_context} / {daylight_hint} / {topic_card} /
-# {avoid_terms}）。日付・明るさの誤認と話題の使い回しを、生成前の事実で防ぐ。
-# どちらも標準ライブラリだけで動く純粋関数（ネットワーク・D1 不要）。
+# v4 プロンプトの差し込み口（{calendar_context} / {daylight_hint} / {weather_hint} /
+# {topic_card} / {avoid_terms}）。日付・明るさ・天気の誤認と話題の使い回しを、
+# 生成前の事実で防ぐ。どれも標準ライブラリだけで動く純粋関数（ネットワーク・D1 不要）。
 from pick_topic import (  # noqa: E402  (scripts/ を sys.path に足した後に読み込む)
     append_history,
     avoid_terms_text,
@@ -209,6 +224,7 @@ from slot_context import (  # noqa: E402
     calendar_context,
     daylight_hint,
     parse_slot,
+    weather_hint,
 )
 
 
@@ -445,10 +461,14 @@ DENSE_SCRIPT_RATIO = 1.25
 SE_FLOOD_MIN_COUNT = 20  # これ以上あるうえで台詞と同数以上なら「音で尺を埋めた」
 QUALITY_RETRY_REPEAT_COUNT = 6  # 同じ一文がこれ以上なら作り直す（3〜5 回は自然）
 QUALITY_RETRY_MONOLOGUE_LINES = 12  # 同じ話者がこれ以上続いたら独白とみなす
-# 話題が毎行入れ替わる「散らばり」を作り直しに回す長さ。8 行は警告だけにし、
-# 20 行（実測 2026-12-14 の 06:30 は 27 行）から失敗させる。1 回の作り直しで
-# 直らないときに枠を落とすため、明確に崩れた長さだけをゲートにする。
-TOPIC_SCATTER_BLOCK_RUN = 20
+# 話題が毎行入れ替わる「散らばり」を作り直しに回す長さ。
+# 2026-12-14 に 20 行で入れたが、公開済み 40 本を測ると**通っていた台本でも
+# 20 行に届く**（18:30=21 / 19:00=20 / 19:30=14。隣の行が内容語を共有しないのは
+# 自然な返事でも普通に起きる）。20 行のままだと 40 本中 17 本が落ち、
+# 20:00 枠は 3 回続けて quality_blocked になった（ゲートの較正ミス）。
+# 06:30 の実測（パン屋と電車が交互に 47 行）は捕まえたまま、通常の会話を
+# 落とさない 40 行にする（40 本中 fail 17 → 2）。
+TOPIC_SCATTER_BLOCK_RUN = 40
 # 出演が 1 人の枠で sceneNote が「二人」になっていないかを見る語
 PAIR_SCENE_TERMS = ("二人", "２人", "2人", "ふたり", "2 人")
 # 1 つの会話に同時に居る人数の上限（UI の「隣のテーブル」も 4 名まで）
@@ -1001,6 +1021,11 @@ def build_alert_message(
     # 1 モデルの 503 で止まったのか、全モデルで駄目だったのかを通知だけで切り分ける。
     if err.detail.startswith("全モデルで失敗") or err.code in code_labels:
         lines.append(f"・詳細: {err.detail.splitlines()[0][:200]}")
+    # quality_blocked は「どの検査で落ちたか」を通知に出す（台本本文は含まれない）。
+    # 失敗時は r2_log_key が null のままなので、これが無いと原因は Actions の
+    # ログを開くまで分からない（2026-12-14 の 20:00 は 3 回続けて code だけだった）。
+    elif err.code == "quality_blocked" and err.detail:
+        lines.append(f"・詳細: {err.detail.splitlines()[0][:300]}")
     if kind in labels:
         if stopped:
             lines.append(f"・自動停止: 臨時休業へ切り替え（解除予定 {to_jst_label(until)}）")
@@ -1912,6 +1937,9 @@ def timeline_hint(
         f"（{span:.0f} 秒なら {low}〜{high} 行が自然。行数より間と話の続きを優先する）。",
         f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字（平均 {LINE_CHARS_TYPICAL} 文字・発話 2〜5 秒）。"
         "長い独白や説明台詞を作らず、短い掛け合いで進める。",
+        "- 1 行は 1〜2 文まで。1 文目で直前の行に必ず応答し（受け・感想・聞き返し）、"
+        "2 文目は 1 文目の補足・共感・展開にとどめる"
+        "（3 文以上・2 文目で別の話題に飛ばさない）。",
         "- 1 語だけの相槌（「はい。」「うん。」「そう。」）は 1 往復に 1 行まで。"
         f"短い行を続けず、相手の言葉を受けて {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字で返す"
         "（別れの挨拶も 1 人 1 行だけ）。",
@@ -1922,13 +1950,15 @@ def timeline_hint(
         "（【効果音の置き方】の個数）を超えない範囲で、間に効果音を 1 つ置く"
         "（無音を効果音で埋める。上限に達している枠は無言のままでよい）。",
         "- 「間」は「……」だけの行ではなく、`t` の間隔と効果音で作る。"
-        "「……」だけの行は書かない（記号で行数を作らない）。",
+        "「……」だけの行は書かない（記号で行数を作らない。話題を切り替える行は行頭に"
+        "「……」を付けてよい）。",
         f"- 最初の行は {start + 5:.0f}〜{start + 15:.0f} 秒、最後の行は "
         f"{end - 45:.0f}〜{end - 10:.0f} 秒あたりに置く"
         "（最後の一言が終わったあとは、退店の効果音と静かな余韻だけにする）。",
         "- 話題は範囲の中で **1 つ**。切り替えてよいのは範囲内で 1 回まで。"
         "**A→B→A の話題ピンポン**（別の話題を出して、すぐ元の話題へ戻る）をしない。"
-        "切り替えでも長く黙らない。",
+        "切り替えるときは行頭に「……」（例：「……それでね、」）を付け、"
+        "前の話題と関連する話題へ移る。切り替えでも長く黙らない。",
         "- 話が尽きたら、新しい話題を足さず、同じ話題の具体（場面・物・相手の言葉・"
         "昔の出来事）へ戻る（話題そのものを往復させない）。会話の往復（相手の返事・相槌）は必ず入れるが、"
         "同じ台詞を言い直して尺を埋めない。",
@@ -2517,6 +2547,8 @@ def top_up_prompt(
         "（se・sceneNote は返さない）。",
         f"- 返す行数: **{want} 行**（{want} 行に満たない場合は、書けるだけ返す）。",
         f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字。",
+        "- 1 行は 1〜2 文まで。1 文目で直前の行に応答し、"
+        "2 文目は 1 文目の補足・共感・展開にとどめる（3 文以上にしない）。",
         "- 上の区間を**それぞれ 1 本の会話**として埋める（区間ごとに、示した行数まで。"
         "1 つの区間だけに固めない）。",
         "- 1 行ごとに会話を進める（問いかけ・相手の返事・相手の言葉を受けた具体）。"
@@ -2821,6 +2853,7 @@ def fill_line_gaps(
     api_key: str,
     validate=None,
     profile: str = "normal",
+    config: dict | None = None,
 ) -> tuple[dict, int]:
     """行数が足りない台本を、追記 → 整形の順で `TOP_UP_PASSES` 周まで厚くする。
 
@@ -2865,7 +2898,7 @@ def fill_line_gaps(
                 if validate:
                     meta = validate(meta)
         # 追記が要らなかった 1 周目でも、生成直後の整形は必ず通す
-        meta, repaired = reapply_line_repairs(meta, duration)
+        meta, repaired = reapply_line_repairs(meta, duration, config=config)
         if repaired:
             print(f"[INFO] 追記のあとに整形をやり直しました（{repaired} 行）")
             if validate:
@@ -3023,7 +3056,8 @@ def generate_raw_meta(
                 + "- 増やすのは新しい行。8 秒以上あいた箇所へ、相手の言葉を受けた短い返事・問い返しを"
                 + "1〜2 行ずつ足す（**新しい話題を出さない**・別の話題へ移らない）。\n"
                 + "- 行を長くして埋めない。同じ台詞や別れの挨拶を言い直して行数を増やさない。\n"
-                + "- 「……」だけの行は書かない（間は `t` の間隔と効果音で作る）。\n"
+                + "- 「……」だけの行は書かない（間は `t` の間隔と効果音で作る。話題を切り替える行は行頭に「……」を付けてよい）。\n"
+                + "- 1 行は 1〜2 文まで。1 文目で直前の行に応答し、2 文目はその補足・共感・展開にとどめる。\n"
                 + "- 会話の往復（相手の返事）を必ず入れ、全体の JSON を省略せずに返す。"
             )
             if gemini_slot_budget_exhausted():
@@ -3713,6 +3747,32 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             f"[WARN] season_phrase_lines={phrase_lines} > {SEASON_PHRASE_LINES_MAX}"
             "（飲み物の言い回しが繰り返されています）"
         )
+    # 冬の夜明け前に「春」の語が混ざっていないか（季節感の食い違い）。
+    season = config.get("season") if isinstance(config.get("season"), dict) else None
+    season_mismatches = season_mismatch_findings(
+        lines, season, config.get("slot") or ""
+    )
+    if season_mismatches:
+        first = season_mismatches[0]
+        print(
+            f"[WARN] season_mismatch={len(season_mismatches)}"
+            f"（t={to_float(first.get('t'), 0.0):.0f} の「{first.get('term')}」。"
+            "冬の夜明け前に春の語は使わない）"
+        )
+    # 家事・買い物・靴の話が、枠のお題に無いまま混ざっていないか。
+    requested = slot_requested_text(config)
+    errands = [
+        item
+        for item in off_topic_errand_findings(lines)
+        if str(item.get("term") or "") not in requested
+    ]
+    if errands:
+        first = errands[0]
+        print(
+            f"[WARN] off_topic_errand={len(errands)}"
+            f"（t={to_float(first.get('t'), 0.0):.0f} に枠のお題と関係のない"
+            "家事・買い物・靴の話が混ざっています）"
+        )
 
     duration = to_float(meta.get("durationSec"), SLOT_DURATION_SEC)
 
@@ -3756,6 +3816,15 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
         print(
             f"[WARN] topic={first['word']} lines={first['lines']}"
             f"（枠全体で同じ語が繰り返されています。1 つの話題は 8〜10 分で着地させる）"
+        )
+
+    # 入店・退店の合図になっていない `door_bell` が残っていないか。
+    stray_bells = stray_door_bell_findings(lines, meta.get("se") or [])
+    if stray_bells:
+        first = stray_bells[0]
+        print(
+            f"[WARN] stray_door_bell={len(stray_bells)}"
+            f"（t={to_float(first.get('t'), 0.0):.0f} のベルが入退店の合図になっていません）"
         )
 
     # 退店した組が同じ枠で会話を再開していないか（チャンク境界の名残）
@@ -3835,6 +3904,35 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             f"[WARN] near_duplicate={len(duplicates)}（t={float(first['prev_t']):.0f} と"
             f" t={float(first['t']):.0f} が類似 {float(first['ratio']):.2f}。"
             "同じことを言い直さない）"
+        )
+
+    # 同じ役の行の重複（同じ話者が続けて話す・直前と同じことを言い直す）。
+    # 1 人枠（話者が 1 人だけ）は同じ話者が続くのが成立条件なので対象外。
+    same_runs = same_speaker_run_findings(lines)
+    if same_runs:
+        longest = max(same_runs, key=lambda item: int(item["lines"]))
+        print(
+            f"[WARN] same_speaker_run={len(same_runs)}（t={to_float(same_runs[0]['t'], 0.0):.0f} から"
+            f" 最長 {int(longest['lines'])} 行: t={to_float(longest['t'], 0.0):.0f}）。"
+            "同じ役の行を重複させない（2 人以上の枠は 1 行ごとに話者を交代する・1 人枠は除く）"
+        )
+    same_duplicates = same_speaker_near_duplicate_findings(lines)
+    if same_duplicates:
+        first = same_duplicates[0]
+        print(
+            f"[WARN] same_speaker_near_duplicate={len(same_duplicates)}（t="
+            f"{to_float(first['prev_t'], 0.0):.0f} と t={to_float(first['t'], 0.0):.0f} が"
+            f" 同じ役で類似 {float(first['ratio']):.2f}）。同じ役が同じことを言い直さない"
+        )
+
+    # 1 行に 3 文以上（v15: 1 行は 1〜2 文まで。2 文目は 1 文目の補足・共感・展開）。
+    long_lines = long_sentence_findings(lines)
+    if long_lines:
+        first = long_lines[0]
+        print(
+            f"[WARN] line_sentences={len(long_lines)}（t={to_float(first['t'], 0.0):.0f} の"
+            f" 1 行が {int(first['sentences'])} 文）。1 行は 1〜2 文までにし、"
+            "2 文目は 1 文目の補足・感想にとどめる"
         )
 
     # A→B→A の話題ピンポン（2 行前と同じ話題へ戻り、1 行前とは別の話題）。
@@ -4100,6 +4198,8 @@ TEMPLATE_PLACEHOLDERS: tuple[str, ...] = (
     # v4（2026-12-11）で追加された差し込み口。日付・明るさ・本題・避ける語。
     "calendar_context",
     "daylight_hint",
+    # v16（2026-12-15）で追加。東京の決定的な架空天気（今日・この枠・過去7日）。
+    "weather_hint",
     "topic_card",
     "avoid_terms",
 )
@@ -4241,6 +4341,22 @@ def daylight_text(config: dict, span_sec: float) -> str:
     )
 
 
+def weather_text(config: dict, span_sec: float) -> str:
+    """`{weather_hint}`（東京の今日・この枠・過去7日の天気。実 API 不要）。"""
+    moment = slot_moment(config)
+    if moment is None:
+        return (
+            "【今日の天気・気温の前提】\n"
+            "- 枠の日付が読めない。天気・気温を断定して書かない。"
+        )
+    return weather_hint(
+        moment.date(),
+        moment.hour,
+        moment.minute,
+        max(0.0, float(span_sec or 0.0)) / 60.0,
+    )
+
+
 def topic_picks(config: dict, span_sec: float = 0.0) -> list[dict]:
     """この枠の本題（グループ数 + 予備）。同じ枠なら毎回同じ話題になる。"""
     season = config.get("season") if isinstance(config.get("season"), dict) else {}
@@ -4329,6 +4445,8 @@ def fill_template_placeholders(
         # v4: 日付・明るさ・本題・避ける語（テンプレートが持っているときだけ置換される）
         "{calendar_context}": calendar_context_text(config),
         "{daylight_hint}": daylight_text(config, span_sec),
+        # v16: 東京の決定的な架空天気（今日・この枠・過去7日）
+        "{weather_hint}": weather_text(config, span_sec),
         "{topic_card}": topic_card_text(config, span_sec, request_topic),
         "{avoid_terms}": avoid_terms_for(config),
     }
@@ -5598,7 +5716,11 @@ def gap_plan_for_pair(
         low, high, floor = (*GAP_SEC_PAUSE_EDGE, 1.0)
     elif _starts_with(text, THINKING_PREFIXES) or prev_text.rstrip().endswith(("…", "‥")):
         low, high, floor = (*GAP_SEC_THINKING, 3.0)
-    elif starts_with_topic_term(text) or _starts_with(text, TOPIC_SWITCH_PREFIXES):
+    elif (
+        starts_with_topic_term(text)
+        or starts_with_pause_lead(text)
+        or _starts_with(text, TOPIC_SWITCH_PREFIXES)
+    ):
         low, high, floor = (*GAP_SEC_TOPIC_SWITCH, 2.6)
     elif _starts_with(text, BACKCHANNEL_PREFIXES) and (
         effective_chars(text) <= GAP_BACKCHANNEL_CHARS_MAX
@@ -5641,11 +5763,12 @@ def _beat_topic_switch_gaps(
     if not gaps:
         return gaps
     # gaps[i] は lines[i] と lines[i+1] の間。切り替えは「次の行」で判定する
-    # （`gap_plan_for_pair()` と同じく、行頭の定型句だけを見る）。
+    # （`gap_plan_for_pair()` と同じく、行頭の定型句か行頭「……」を見る）。
     marks = [
         index
         for index in range(len(gaps))
         if starts_with_topic_term(lines[index + 1].get("text"))
+        or starts_with_pause_lead(lines[index + 1].get("text"))
     ]
     if not marks:
         return gaps
@@ -6334,7 +6457,9 @@ def build_short_episode_prompt(
         "- 動作や情景の説明だけの行（「〜する。」「〜しながら。」）は書かない"
         "（必ず発話にする）。",
         f"- 行数は {low}〜{high} 行。t は**この範囲の先頭からの相対秒**（0〜{span:.0f}）で書く。",
-        f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字（発話 2〜5 秒）。"
+        f"- 1 行は {LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字（発話 2〜5 秒）。",
+        "- 1 行は 1〜2 文まで。1 文目で直前の行に応答し、"
+        "2 文目は 1 文目の補足・共感・展開にとどめる（3 文以上にしない）。",
         f"間隔は {PROMPT_INTERVAL_MIN_SEC:.0f}〜{PROMPT_INTERVAL_MAX_SEC:.0f} 秒前後"
         f"（{PROMPT_INTERVAL_HARD_MAX_SEC:.0f} 秒を超えない）。",
         f"- 最初の行は {min(6.0, span * 0.05):.0f} 秒あたり、最後の行は "
@@ -6343,7 +6468,7 @@ def build_short_episode_prompt(
         "（ドア・ベル・椅子・足音・食器の気配は不要）。se は必要な音だけ 0〜2 個。",
         "- 締めの挨拶で終わらせない（「お疲れ様でした」「またね」「おやすみ」を最後の行にしない）。"
         "退店の一言（「ごちそうさま」「じゃあ、また」）で終える。",
-        "- 「……」だけの行は書かない（間は `t` の間隔と効果音で作る）。同じ台詞を言い直して尺を埋めない。",
+        "- 「……」だけの行は書かない（間は `t` の間隔と効果音で作る。話題を切り替える行は行頭に「……」を付けてよい）。同じ台詞を言い直して尺を埋めない。",
         "- 出力は "
         '{"lines":[{"t":0,"speaker_id":"...","text":"..."}],"se":[...]} だけ。'
         "sceneNote / cast / attributes は返さない（説明文・コードフェンスも付けない）。",
@@ -7389,7 +7514,248 @@ def trim_monologue_runs(
     return kept, len(drop)
 
 
-def reapply_line_repairs(meta: dict, duration: float) -> tuple[dict, int]:
+def slot_requested_text(config: dict | None) -> str:
+    """枠のお題・概要・追記指示を 1 つの文字列にまとめる。"""
+    if not isinstance(config, dict):
+        return ""
+    parts = [str(config.get("theme") or ""), str(config.get("brief") or "")]
+    prompt = config.get("config")
+    if isinstance(prompt, dict):
+        parts.extend(
+            str(prompt.get(key) or "") for key in ("theme", "brief", "scriptText")
+        )
+    return "\n".join(part for part in parts if part)
+
+
+def trim_near_duplicates(
+    lines: list[dict],
+    window: float = NEAR_DUPLICATE_WINDOW_SEC,
+    ratio: float = NEAR_DUPLICATE_RATIO,
+    min_chars: int = NEAR_DUPLICATE_MIN_CHARS,
+) -> tuple[list[dict], int]:
+    """近い時刻にほぼ同じ台詞が続く行を落とす（後ろを落とす）。
+
+    `near_duplicate_findings()` と同じ物差し（正規化後の文字列が一致、または
+    `SequenceMatcher` の類似度が `ratio` 以上・`min_chars` 文字以上）。
+    """
+    if not lines or window <= 0:
+        return lines, 0
+    threshold = min(1.0, max(0.0, float(ratio)))
+    min_len = max(1, int(min_chars))
+    kept: list[dict] = []
+    recent: list[tuple[float, str]] = []
+    removed = 0
+    for line in lines:
+        if not isinstance(line, dict):
+            kept.append(line)
+            continue
+        text = str(line.get("text") or "").strip()
+        bare = normalize_line(text) if text and not is_pause_text(text) else ""
+        when = to_float(line.get("t"), 0.0)
+        if len(bare) >= min_len:
+            recent = [item for item in recent if when - item[0] <= window]
+            duplicate = any(
+                bare == prev_bare
+                or SequenceMatcher(None, bare, prev_bare, autojunk=False).ratio()
+                >= threshold
+                for _prev_t, prev_bare in recent
+            )
+            if duplicate:
+                removed += 1
+                continue
+            recent.append((when, bare))
+        kept.append(line)
+    return (kept, removed) if removed else (lines, 0)
+
+
+def trim_off_topic_errands(
+    lines: list[dict], requested: str = ""
+) -> tuple[list[dict], int]:
+    """枠のお題に無い家事・買い物・靴の行を落とす。
+
+    お題（`requested`）に同じ語が含まれるときは、その語の行を残す。
+    """
+    allowed = str(requested or "")
+    kept: list[dict] = []
+    removed = 0
+    for line in lines:
+        text = str(line.get("text") or "") if isinstance(line, dict) else ""
+        term = off_topic_errand_term(text)
+        if term and term not in allowed:
+            removed += 1
+            continue
+        kept.append(line)
+    return (kept, removed) if removed else (lines, 0)
+
+
+def trim_season_mismatch_lines(
+    lines: list[dict], config: dict | None
+) -> tuple[list[dict], int]:
+    """冬の夜明け前に「春」の語が入った行を落とす。"""
+    if not isinstance(config, dict):
+        return lines, 0
+    season = config.get("season")
+    forbidden = forbidden_season_terms(
+        season if isinstance(season, dict) else None,
+        config.get("slot") or "",
+    )
+    if not forbidden:
+        return lines, 0
+    kept: list[dict] = []
+    removed = 0
+    for line in lines:
+        text = str(line.get("text") or "") if isinstance(line, dict) else ""
+        if any(term in text for term in forbidden):
+            removed += 1
+            continue
+        kept.append(line)
+    return (kept, removed) if removed else (lines, 0)
+
+
+EXIT_SEQUENCE_SOUNDS: tuple[str, ...] = (
+    "chair_pull",
+    "footsteps",
+    "door_open",
+    "door_close",
+)
+EXIT_SEQUENCE_LEAD_SEC = 0.8  # 最後の台詞が終わってから椅子を引くまで
+EXIT_SEQUENCE_STEP_SEC = 2.0  # 椅子 → 足音 → ドア の間隔
+EXIT_SEQUENCE_BUSY_GAP_SEC = 1.5  # 既存の効果音と重ねない間隔
+
+
+def repair_exit_sequence(
+    lines: list[dict],
+    se: list[dict],
+    duration: float,
+    voices: dict | None = None,
+) -> tuple[list[dict], int]:
+    """終盤の退店を「最後の台詞 → 椅子 → 足音 → ドア」の順に組み直す。
+
+    実測 2026-12-15 の 3 枠は、`chair_pull` が最後の台詞より前（04:30 は
+    1742.34 秒の椅子に 1742.79 秒の台詞、03:30 は椅子・足音そのものが無い）
+    だったり、`door_close` が無い（04:00）ままだった。ここでは終盤
+    （`EXIT_DOOR_TAIL_SEC`）の椅子・足音・ドアを一度外し、最後の台詞が終わった
+    直後へ `chair_pull → footsteps → door_open（元にあれば） → door_close` を
+    置き直す。
+
+    枠の途中のドアや、最後の台詞より後ろの `door_bell`（別の組の入れ替わり）が
+    ある枠は触らない。戻り値は (se, 足した数)。
+    """
+    if not lines or duration <= 0:
+        return se, 0
+    span = max(1.0, to_float(duration, 0.0))
+    tail_start = span - EXIT_DOOR_TAIL_SEC
+    spoken = [
+        (to_float(line.get("t"), 0.0), line)
+        for line in lines
+        if isinstance(line, dict) and not is_pause_text(line.get("text"))
+    ]
+    if not spoken:
+        return se, 0
+    last_t, last_line = max(spoken, key=lambda row: row[0])
+    if last_t < tail_start:
+        return se, 0
+    items = [item for item in (se or []) if isinstance(item, dict)]
+    if any(
+        str(item.get("sound") or "") == EXIT_DOOR_BELL_SFX
+        and to_float(item.get("t"), 0.0) > last_t + 0.05
+        for item in items
+    ):
+        return se, 0
+    line_end = last_t + max(0.0, estimate_line_sec(last_line, voices))
+    limit = max(1.0, span - 1.0)
+    existing_flow = [
+        (to_float(item.get("t"), 0.0), str(item.get("sound") or ""))
+        for item in items
+        if str(item.get("sound") or "") in EXIT_SEQUENCE_SOUNDS
+        and to_float(item.get("t"), 0.0) >= tail_start
+    ]
+    flow_sounds = [sound for _at, sound in existing_flow]
+    close_times = [at for at, sound in existing_flow if sound == EXIT_DOOR_CLOSE_SFX]
+    close_t = max(close_times) if close_times else None
+    if (
+        close_t is not None
+        and close_t <= limit
+        and close_t > last_t + 0.05
+        and min(at for at, _sound in existing_flow) >= last_t - 0.05
+        and "chair_pull" in flow_sounds
+        and "footsteps" in flow_sounds
+        and "door_close" in flow_sounds
+        and flow_sounds.index("chair_pull") < flow_sounds.index("footsteps")
+        and flow_sounds.index("footsteps") < flow_sounds.index("door_close")
+        and all(
+            any(
+                sound == name
+                and close_t - EXIT_DEPARTURE_WINDOW_SEC <= at < close_t - 0.05
+                for at, sound in existing_flow
+            )
+            for name in ("chair_pull", "footsteps")
+        )
+    ):
+        return se, 0
+    drop_ids: set[int] = set()
+    for index, item in enumerate(items):
+        at = to_float(item.get("t"), 0.0)
+        sound = str(item.get("sound") or "")
+        if at >= tail_start and sound in EXIT_SEQUENCE_SOUNDS:
+            drop_ids.add(index)
+        elif at > line_end and sound not in EXIT_DOOR_FAMILY:
+            # 台詞が終わったあとの気配は、組み直す退店の音と重なるので落とす
+            drop_ids.add(index)
+    base = [item for index, item in enumerate(items) if index not in drop_ids]
+    sequence = ["chair_pull", "footsteps"]
+    if any(sound == "door_open" for _at, sound in existing_flow):
+        sequence.append("door_open")
+    sequence.append("door_close")
+    busy = [to_float(item.get("t"), 0.0) for item in base]
+    earliest_flow = min((at for at, _sound in existing_flow), default=line_end)
+    at = round(max(line_end, earliest_flow) + EXIT_SEQUENCE_LEAD_SEC, 2)
+    built: list[dict] = []
+    for sound in sequence:
+        while at <= limit and any(
+            abs(at - other) < EXIT_SEQUENCE_BUSY_GAP_SEC for other in busy
+        ):
+            at = round(at + 0.5, 2)
+        if at > limit:
+            break
+        built.append({"t": at, "sound": sound})
+        busy.append(at)
+        at = round(at + EXIT_SEQUENCE_STEP_SEC, 2)
+    if len(built) != len(sequence):
+        return se, 0
+    rebuilt = sorted(base + built, key=lambda item: to_float(item.get("t"), 0.0))
+    return rebuilt, len(built)
+
+
+def prune_stray_door_bells(
+    lines: list[dict], se: list[dict]
+) -> tuple[list[dict], int]:
+    """合図になっていない `door_bell` を落とす（`stray_door_bell_findings()` 準拠）。"""
+    items = list(se or [])
+    findings = stray_door_bell_findings(
+        lines, [item for item in items if isinstance(item, dict)]
+    )
+    if not findings:
+        return items, 0
+    drop_ids: set[int] = set()
+    for finding in findings:
+        target = to_float(finding.get("t"), 0.0)
+        for index, item in enumerate(items):
+            if index in drop_ids or not isinstance(item, dict):
+                continue
+            if (
+                str(item.get("sound") or "") == EXIT_DOOR_BELL_SFX
+                and abs(to_float(item.get("t"), 0.0) - target) < 0.06
+            ):
+                drop_ids.add(index)
+                break
+    kept = [item for index, item in enumerate(items) if index not in drop_ids]
+    return kept, len(drop_ids)
+
+
+def reapply_line_repairs(
+    meta: dict, duration: float, config: dict | None = None
+) -> tuple[dict, int]:
     """追記・小話のあとに、行を落とす整形をやり直す（落とした行数を返す）。
 
     `normalize_meta()` の整形（中盤の別れラリー・退店の予告・締めの挨拶ループ）は
@@ -7413,20 +7779,28 @@ def reapply_line_repairs(meta: dict, duration: float) -> tuple[dict, int]:
     meta_se = meta.get("se")
     se_before = list(meta_se) if isinstance(meta_se, list) else []
     se = [item for item in se_before if isinstance(item, dict)]
+    lines, near = trim_near_duplicates(lines)
+    lines, errand = trim_off_topic_errands(lines, slot_requested_text(config))
+    lines, season = trim_season_mismatch_lines(lines, config)
     lines, mid = compress_mid_farewell_rallies(lines, se, duration)
     lines, linger = repair_exit_linger(lines, se, duration)
     lines, loop = trim_farewell_loop(lines, duration)
     lines, se, tail_drop, tail_add = trim_after_exit_door(lines, se, duration)
     lines, mono = trim_monologue_runs(lines)
-    removed = mid + linger + loop + tail_drop + mono
+    exit_seq = 0
+    stray = 0
+    if config is not None:
+        se, exit_seq = repair_exit_sequence(lines, se, duration)
+        se, stray = prune_stray_door_bells(lines, se)
+    removed = mid + linger + loop + tail_drop + mono + near + errand + season
     # 行は同じでも se だけ変わった（ドアの後ろの効果音を落とした等）ときも保存する。
     se_changed = 0 if se == se_before else 1
-    if not removed and not tail_add and not se_changed:
+    if not removed and not tail_add and not exit_seq and not stray and not se_changed:
         return meta, 0
     out = dict(meta)
     out["lines"] = lines
     out["se"] = se
-    return out, removed + tail_add + se_changed
+    return out, removed + tail_add + exit_seq + stray + se_changed
 
 
 def ensure_exit_door_close(
@@ -7836,6 +8210,11 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
     lines.sort(key=lambda line: line["t"])
     # 括弧書きの演出・読みを落とし、「……」の連続を 1 行にまとめる。
     lines = clean_dialogue_lines(lines, duration)
+    # 近い時刻の言い直し・枠のお題に無い家事/買い物/靴の話・冬の夜明け前の
+    # 「春」の語を落とす（検知は scenario_quality.py と同じ語彙）。
+    lines, near_dropped = trim_near_duplicates(lines)
+    lines, errand_dropped = trim_off_topic_errands(lines, slot_requested_text(config))
+    lines, season_dropped = trim_season_mismatch_lines(lines, config)
 
     se_raw = raw.get("se")
     se: list[dict] = []
@@ -7901,6 +8280,9 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
         or tail_pauses
         or exit_door_added
         or labels_fixed
+        or near_dropped
+        or errand_dropped
+        or season_dropped
     ):
         print(
             f"[INFO] scenario repair sfx_fit={sfx_fixed} sfx_silent={sfx_silent} "
@@ -7908,7 +8290,8 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
             f"exit_linger={linger_dropped} "
             f"farewell_loop={farewell_loop_dropped} sfx_cue={cue_moves} "
             f"tail_pause={tail_pauses} exit_door={exit_door_added} "
-            f"sfx_label={labels_fixed}"
+            f"sfx_label={labels_fixed} near_dup={near_dropped} "
+            f"off_topic={errand_dropped} season_mismatch={season_dropped}"
         )
 
     lines, se, spread_scale = spread_timeline(lines, se, duration)
@@ -7949,6 +8332,10 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
             "（環境音だけでは持たない。ショートエピソードの差し込み対象）"
         )
 
+    # 終盤の退店を「最後の台詞 → 椅子 → 足音 → ドア」に組み直す（時刻確定後）。
+    se, exit_sequence_added = repair_exit_sequence(
+        lines, se, duration, voice_map(config)
+    )
     # 閉めたドアのあとに残った台詞・効果音を落とす（時刻が確定した後＝ここが最後）。
     # `exit_door_findings()` は「閉まる音があるか」しか見ないため、位置が逆転した
     # 枠はここで直す。行の時刻は動かさない（並べ直すと全体がずれる）。
@@ -7971,6 +8358,14 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
         print(
             f"[INFO] 組の入れ替わりに入店の音を足しました group_cue={swap_cues} "
             f"se={len(se)}"
+        )
+    # 合図になっていない入店ベル（組の入れ替わりでも椅子・足音の近くでもない
+    # `door_bell`）を落とす（`ensure_group_swap_cues()` が足した合図は残る）。
+    se, stray_bells = prune_stray_door_bells(lines, se)
+    if exit_sequence_added or stray_bells:
+        print(
+            f"[INFO] 退店の合図を整えました exit_sequence={exit_sequence_added} "
+            f"stray_bell={stray_bells} se={len(se)}"
         )
 
     # 効果音の総数を上限へ絞る（`fill_ambience_gaps()` が足した気配から先に落とす）
@@ -8121,18 +8516,12 @@ def script_quality_blockers(
     if not lines or duration <= 0:
         return []
     blockers: list[str] = []
-    # 中盤のラリーは `compress_mid_farewell_rallies()` が機械的に落とすが、
-    # 落としきれない（会話が戻らない・ドア音が近い）ときは作り直す。
-    door_ts = [
-        to_float(item.get("t"), 0.0)
-        for item in se
-        if item.get("sound") in EXIT_DOOR_FAMILY
-    ]
-
-    def near_door(at: float) -> bool:
-        # `mid_farewell_drop_rows()` と同じ範囲で見る（片方だけが守ると、
-        # 機械では落とせない塊で毎回作り直しになる）。
-        return mid_farewell_guarded(at, door_ts)
+    # 中盤の別れラリーは `compress_mid_farewell_rallies()` が機械的に落とす。
+    # 落としきれない塊も、2026-12-14 の較正で**作り直しの対象からは外した**
+    # （公開済み 40 本のうち 14 本が「枠の途中で別れの挨拶が 4〜6 行」で落ちた。
+    # 4 行の「お疲れ様でした」は自然会話でも出るうえ、機械で落とせない塊を
+    # 作り直させると枠が埋まらない）。`warn_script_quality()` の
+    # `[WARN] farewell_cluster` には残るので、見たいときはログで追える。
 
     clusters = farewell_cluster_findings(lines, limit=5, duration=duration)
     tails = [
@@ -8145,20 +8534,6 @@ def script_quality_blockers(
         blockers.append(
             f"締めの {FAREWELL_CLUSTER_WINDOW_SEC:.0f} 秒に別れの挨拶が"
             f" {int(first['lines'])} 行（{int(first['terms'])} 種類）並んでいる"
-        )
-    mids = [
-        item
-        for item in clusters
-        if item.get("level") == "warn"
-        and item.get("scope") == "mid"
-        and not near_door(to_float(item.get("t"), 0.0))
-    ]
-    if mids:
-        first = mids[0]
-        blockers.append(
-            f"枠の途中（t={to_float(first['t'], 0.0):.0f}）で別れの挨拶が"
-            f" {int(first['lines'])} 行（{int(first['terms'])} 種類）並んでいる"
-            "（退店していないのに別れている）"
         )
     if farewell_resume_findings(lines, se):
         blockers.append("別れの挨拶のあとに同じ組が会話を再開している")
@@ -8200,6 +8575,24 @@ def script_quality_blockers(
     repeats = repeated_line_findings(lines, limit=1)
     if repeats and int(repeats[0].get("count") or 0) >= QUALITY_RETRY_REPEAT_COUNT:
         blockers.append(f"同じ一文を {int(repeats[0]['count'])} 回繰り返している")
+    # 同じ役の行の重複（同じ話者が 4 行以上続く・直前とほぼ同じ言い直し）。
+    # 2 連は日常的に起きるので作り直しにしない（WARN だけ）。1 人枠は対象外。
+    same_runs = same_speaker_run_findings(
+        lines, min_lines=SAME_SPEAKER_RUN_BLOCK_LINES, limit=1
+    )
+    if same_runs:
+        first = same_runs[0]
+        blockers.append(
+            f"t={to_float(first['t'], 0.0):.0f} から同じ役が {int(first['lines'])} 行"
+            "続けて話している（1 行ごとに話者を交代する。1 人枠は除く）"
+        )
+    same_duplicates = same_speaker_near_duplicate_findings(lines, limit=1)
+    if same_duplicates:
+        first = same_duplicates[0]
+        blockers.append(
+            f"t={to_float(first['prev_t'], 0.0):.0f} と t={to_float(first['t'], 0.0):.0f} で"
+            "同じ役がほぼ同じ台詞を言い直している（直前の行と同じ内容・言い回しを書かない）"
+        )
     # 2 人以上の枠で同じ人が長く喋り続ける＝会話が独白になっている
     # （実測 2026-12-12T23:30 は 1 人で 109 行続き、地の文のような行が並んだ）。
     monologues = monologue_findings(
@@ -8324,6 +8717,10 @@ def quality_retry_hint(blockers: list[str]) -> str:
         "- 効果音で尺を埋めない。SE は台詞の半分以下（30 分枠で 20 個まで）、"
         "台詞の無い区間を 20〜60 秒に 1 つ置く程度にする。\n"
         "- 同じ一文を 3 回以上繰り返さない。行数を増やすときは新しい話題・小さな出来事で増やす。\n"
+        "- 同じ役の行を重複させない。2 人以上の枠では同じ話者が 2 行以上続けて話さない"
+        "（1 行ごとに話者を交代し、直前の行を受けて自分の言葉で返す）。"
+        "直前の行と同じ内容・同じ結論・語尾だけ変えた言い直しも書かない"
+        "（1 人枠は同じ話者が続いてよい。同じ内容の繰り返しは書かない）。\n"
         "- 一度「帰ろう」「お会計」と言ったら、そのまま退店まで運ぶ。"
         "退店のあとに同じ組の会話を再開しない（別の客は可）。\n"
         "- 退店は door_open → footsteps → door_close の順で閉めて終える"
@@ -9182,6 +9579,7 @@ def resolve_meta(
                 api_key,
                 validate=write_and_validate,
                 profile=profile,
+                config=config,
             )
             if top_up_added:
                 print(f"[INFO] 追記で {top_up_added} 行を足しました")
@@ -9539,11 +9937,12 @@ def handle_failure(
     # 復元（--rebuild）の失敗で、配信中の枠を failed に落とさない
     if api is not None and slot and not args.no_complete and not args.rebuild:
         try:
-            api.post(
-                "complete-slot",
-                {"slot": slot, "status": "failed", "errorCode": err.code},
-                timeout=30.0,
-            )
+            # detail も残す（どの検査で落ちたか）。失敗時は R2 のログを上げないので、
+            # ここが無いと D1 には code しか残らず、原因を後から追えない。
+            payload: dict = {"slot": slot, "status": "failed", "errorCode": err.code}
+            if err.detail:
+                payload["errorDetail"] = err.detail[:300]
+            api.post("complete-slot", payload, timeout=30.0)
         except Exception:  # 失敗通知自体の失敗は握りつぶす
             pass
 
@@ -9612,6 +10011,14 @@ def main(argv: list[str] | None = None) -> int:
 
         if config.get("alreadyGenerated"):
             print(f"[INFO] slot={slot} status=skip already_generated")
+            return 0
+
+        # 直近の quality_blocked で待ち時間中の枠しか空きが無いとき。
+        # 同じ枠を作り直しても同じ検査で落ちるので、この回は何も作らない
+        # （next-slot-config が retryBlocked: true を返す。管理画面の「作成」は
+        # 枠を明示するので、この待ち時間は効かない）。
+        if config.get("retryBlocked"):
+            print(f"[INFO] slot={slot} status=skip retry_blocked")
             return 0
 
         # 自動生成の停止（管理画面の「自動生成を止める」= system_configs.generation_paused、

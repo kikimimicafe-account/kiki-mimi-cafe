@@ -290,6 +290,10 @@ def main() -> int:
     )
     check("「……」だけの行を書かせない", "「……」だけの行は書かない" in hint, True)
     check("同じ台詞の言い直しを禁じる", "同じ台詞を言い直して尺を埋めない" in hint, True)
+    # 2026-12-15 (v15): 1 行 1〜2 文・直前の行への応答・切り替えは行頭「……」。
+    check("1 行は 1〜2 文まで", "1 行は 1〜2 文まで" in hint, True)
+    check("直前の行に必ず応答させる", "直前の行に必ず応答" in hint, True)
+    check("切り替えは行頭「……」", "行頭に「……」" in hint, True)
     # 分割生成では「その範囲だけ」を作らせる
     part = timeline_hint(3600.0, 900.0, 1800.0)
     check("範囲を絶対秒で指定", "t は 900〜1800 秒に置く" in part, True)
@@ -689,6 +693,16 @@ def main() -> int:
     check(
         "間: 「そう言えば」（漢字）も話題転換",
         gap_target_for_pair(normal, kanji_switch) >= SWITCH_PAUSE_MIN_GAP_SEC,
+        True,
+    )
+    # 2026-12-15 (v15): 話題の切り替えは行頭「……」（例：「……それでね、」）でもよい。
+    pause_lead_switch = {
+        "speaker_id": "b",
+        "text": "……それでね、大掃除の話なんだけど。",
+    }
+    check(
+        "間: 行頭「……」の切り替えも話題転換として間をとる",
+        gap_target_for_pair(normal, pause_lead_switch) >= SWITCH_PAUSE_MIN_GAP_SEC,
         True,
     )
     # 行数が多く予算が詰まった枠でも、話題の切り替えの間だけは 6 秒を割らない

@@ -31,6 +31,7 @@ import {
   LLM_OLLAMA_DEFAULT_MODEL,
   LLM_OLLAMA_DEFAULT_URL,
   applyLlmBlock,
+  buildGithubDispatch,
   hostnameOf,
   injectProxyFlag,
   isLoopbackAddress,
@@ -40,8 +41,11 @@ import {
   readLlmSettings,
   readLlmStatus,
   readLocalConfig,
+  resolveGithubTarget,
   saveLlmSettings,
+  slotStartMs,
   startAdminServer,
+  validateGenerateSlot,
   validateLlmChoice,
 } from './admin_local.mjs';
 
@@ -113,7 +117,7 @@ const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kikimimi-admin-'));
 fs.writeFileSync(path.join(tmpRoot, '.dev.vars'), 'INTERNAL_TOKEN=dev-token\n', 'utf8');
 fs.writeFileSync(
   path.join(tmpRoot, '.env'),
-  'INTERNAL_TOKEN=env-file-token\nADMIN_UPSTREAM=https://example.test\n',
+  'INTERNAL_TOKEN=env-file-token\nADMIN_UPSTREAM=https://example.test\nGITHUB_DISPATCH_TOKEN=env-gh-token\n',
   'utf8'
 );
 {
@@ -135,11 +139,103 @@ fs.writeFileSync(
   eq('ADMIN_LOCAL_PORT で変えられる', config.port, 8790);
 }
 {
+  const config = readLocalConfig({ root: tmpRoot, env: {} });
+  eq('GITHUB_DISPATCH_TOKEN を .env から読む（作成ボタン用）', config.githubDispatchToken, 'env-gh-token');
+  eq('出どころも返す', config.githubDispatchSource, '.env');
+  eq('リポジトリの既定は worker と同じ', config.githubRepo, 'kikimimicafe-account/kiki-mimi-cafe');
+  eq('ワークフローの既定', config.githubWorkflow, 'hourly-generate.yml');
+  eq('ブランチの既定', config.githubRef, 'main');
+}
+{
+  const config = readLocalConfig({
+    root: tmpRoot,
+    env: {
+      GITHUB_DISPATCH_TOKEN: 'shell-gh-token',
+      GITHUB_REPO: 'o/r',
+      GITHUB_WORKFLOW: 'w.yml',
+      GITHUB_REF: 'dev',
+    },
+  });
+  eq('環境変数の作成用トークンが最優先', config.githubDispatchToken, 'shell-gh-token');
+  eq('出どころは「環境変数」', config.githubDispatchSource, '環境変数');
+  eq('GITHUB_REPO も環境変数から', config.githubRepo, 'o/r');
+  eq('GITHUB_WORKFLOW も環境変数から', config.githubWorkflow, 'w.yml');
+  eq('GITHUB_REF も環境変数から', config.githubRef, 'dev');
+}
+{
   const emptyRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kikimimi-admin-empty-'));
   const config = readLocalConfig({ root: emptyRoot, env: {} });
   eq('設定が無ければトークンは空', config.token, '');
   eq('中継先の既定は本番ホスト', config.upstream, 'https://kikimimi.lifewarelab.com');
+  eq('作成用トークンも空', config.githubDispatchToken, '');
   fs.rmSync(emptyRoot, { recursive: true, force: true });
+}
+
+/* --- 3b. 配信キューの「作成」（枠の検証・GitHub への発火） --- */
+{
+  const nowJst18 = Date.UTC(2026, 11, 14, 9, 0); // 2026-12-14 18:00 JST
+  eq('枠（JST 18:00）を epoch ms に', slotStartMs('2026-12-14T18:00'), nowJst18);
+  eq('枠（JST 18:30）を epoch ms に', slotStartMs('2026-12-14T18:30'), nowJst18 + 30 * 60 * 1000);
+  eq('30 分刻みでない枠は読めない', slotStartMs('2026-12-14T18:15'), null);
+  eq('存在しない日付は読めない（2 月 31 日）', slotStartMs('2026-02-31T18:00'), null);
+  eq('終わった枠は slot_in_past', validateGenerateSlot('2026-12-14T17:30', nowJst18).error, 'slot_in_past');
+  eq(
+    '始まったばかりの枠は作れる（終わっていなければよい）',
+    validateGenerateSlot('2026-12-14T18:00', nowJst18).ok,
+    true
+  );
+  eq(
+    '31 日より先は slot_too_far',
+    validateGenerateSlot('2027-01-20T18:00', nowJst18).error,
+    'slot_too_far'
+  );
+  eq('壊れた枠は invalid_slot', validateGenerateSlot('2026-12-14 18:00', nowJst18).error, 'invalid_slot');
+}
+{
+  const built = buildGithubDispatch(
+    {
+      githubRepo: 'owner/repo',
+      githubWorkflow: 'hourly-generate.yml',
+      githubRef: 'main',
+      githubDispatchToken: 'gh-token',
+    },
+    '2026-12-14T18:30'
+  );
+  eq(
+    'GitHub の dispatches URL を組み立てる',
+    built.url,
+    'https://api.github.com/repos/owner/repo/actions/workflows/hourly-generate.yml/dispatches'
+  );
+  const body = JSON.parse(built.init.body);
+  eq('枠を inputs.slot で渡す（hourly-generate.yml が --slot で使う）', body.inputs.slot, '2026-12-14T18:30');
+  eq('ブランチを ref で渡す', body.ref, 'main');
+  check(
+    'トークンは Authorization ヘッダだけ（URL・本文に出さない）',
+    built.init.headers.authorization === 'Bearer gh-token' &&
+      !built.init.body.includes('gh-token') &&
+      !built.url.includes('gh-token')
+  );
+  eq(
+    'トークンが無ければ github_token_missing',
+    buildGithubDispatch({ githubRepo: 'owner/repo' }, '2026-12-14T18:30').error,
+    'github_token_missing'
+  );
+  eq(
+    '壊れたリポジトリ名は github_config_invalid',
+    buildGithubDispatch({ githubRepo: 'owner/repo/extra', githubDispatchToken: 'x' }, '2026-12-14T18:30').error,
+    'github_config_invalid'
+  );
+  eq(
+    '壊れたワークフロー名も github_config_invalid',
+    buildGithubDispatch({ githubWorkflow: 'hourly-generate.sh', githubDispatchToken: 'x' }, '2026-12-14T18:30').error,
+    'github_config_invalid'
+  );
+  eq(
+    '壊れたブランチ名も github_config_invalid',
+    buildGithubDispatch({ githubRef: 'main?x=1', githubDispatchToken: 'x' }, '2026-12-14T18:30').error,
+    'github_config_invalid'
+  );
+  eq('値が空なら既定に戻す', resolveGithubTarget({}).repo, 'kikimimicafe-account/kiki-mimi-cafe');
 }
 
 /* --- 4. サーバーの振る舞い（上流はスタブ） --- */
@@ -303,6 +399,154 @@ function requestSafe(method, targetPath, options) {
   eq('未設定なら読み込み元は空', noTokenStatus.tokenSource, '');
   await noToken.close();
   fs.rmSync(emptyRoot, { recursive: true, force: true });
+}
+/* --- 4a-3. 配信キューの「作成」（POST /local/generate） --- */
+/** JST の 30 分枠（いまから offsetMin 分以上先の最初の枠） */
+function futureSlot(offsetMin = 120) {
+  const step = 30 * 60 * 1000;
+  const jstMs = Date.now() + 9 * 60 * 60 * 1000 + offsetMin * 60 * 1000;
+  const at = new Date(Math.ceil(jstMs / step) * step);
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${at.getUTCFullYear()}-${pad(at.getUTCMonth() + 1)}-${pad(at.getUTCDate())}T${pad(at.getUTCHours())}:${pad(
+    at.getUTCMinutes()
+  )}`;
+}
+
+/** `POST /local/generate` を 1 往復（本文はそのまま送る） */
+function postGenerate(port, payload, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const body = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: '/local/generate',
+        headers: { host: `127.0.0.1:${port}`, 'content-type': 'application/json', ...headers },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () =>
+          resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') })
+        );
+      }
+    );
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+{
+  const seen = [];
+  const maker = await startAdminServer({
+    root: ROOT,
+    port: 0,
+    token: 'server-token',
+    upstream: 'http://127.0.0.1:9',
+    config: readLocalConfig({ root: ROOT, env: {} }),
+    githubToken: 'gh-token',
+    dispatchFetch: async (url, init) => {
+      seen.push({ url, init });
+      return { status: 204 };
+    },
+    log: () => {},
+  });
+  const makerStatus = await fetch(`http://127.0.0.1:${maker.port}/local/status`).then((res) => res.json());
+  eq('作成用トークンの有無を返す', makerStatus.githubDispatchConfigured, true);
+  check('作成用トークンの値は返さない', !JSON.stringify(makerStatus).includes('gh-token'));
+  eq('リポジトリ名は画面の表示に使える', makerStatus.githubRepo, 'kikimimicafe-account/kiki-mimi-cafe');
+
+  const slot = futureSlot();
+  const created = await postGenerate(maker.port, { slot });
+  eq('作成は 200', created.status, 200);
+  const createdBody = JSON.parse(created.body);
+  eq('作成した枠を返す', createdBody.slot, slot);
+  eq('GitHub を 1 回だけ起こす', seen.length, 1);
+  eq('inputs.slot で枠を渡す', JSON.parse(seen[0].init.body).inputs.slot, slot);
+  check('Authorization はサーバー側で付ける', /^Bearer /.test(seen[0].init.headers.authorization || ''));
+  check('応答にトークンを載せない', !created.body.includes('gh-token'), created.body);
+
+  const again = await postGenerate(maker.port, { slot });
+  eq('同じ枠の二度押しは 429', again.status, 429);
+  check('429 の理由は dispatch_too_frequent', again.body.includes('dispatch_too_frequent'), again.body);
+  check('429 は retry-after を返す', Number(again.headers['retry-after']) > 0, again.headers['retry-after']);
+  eq('二度押しでは GitHub を起こさない', seen.length, 1);
+
+  const past = await postGenerate(maker.port, { slot: '2020-01-01T09:00' });
+  eq('終わった枠は 400', past.status, 400);
+  check('理由は slot_in_past', past.body.includes('slot_in_past'), past.body);
+
+  const broken = await postGenerate(maker.port, { slot: '2026-12-14 18:00' });
+  eq('壊れた枠は 400', broken.status, 400);
+  check('理由は invalid_slot', broken.body.includes('invalid_slot'), broken.body);
+
+  const tooFar = await postGenerate(maker.port, { slot: futureSlot(40 * 24 * 60) });
+  eq('31 日より先は 422', tooFar.status, 422);
+  check('理由は slot_too_far', tooFar.body.includes('slot_too_far'), tooFar.body);
+
+  const brokenJson = await postGenerate(maker.port, 'not-json');
+  eq('壊れた JSON は 400', brokenJson.status, 400);
+  check('理由は invalid_json', brokenJson.body.includes('invalid_json'), brokenJson.body);
+
+  eq('GET は 405（作成は POST だけ）', (await fetch(`http://127.0.0.1:${maker.port}/local/generate`)).status, 405);
+  await maker.close();
+}
+{
+  // トークン未設定 → 503。画面は「作成」を押したときに案内を出す（画面自体は動く）
+  const noGithub = await startAdminServer({
+    root: ROOT,
+    port: 0,
+    token: 'server-token',
+    upstream: 'http://127.0.0.1:9',
+    config: readLocalConfig({ root: ROOT, env: {} }),
+    githubToken: '',
+    dispatchFetch: async () => ({ status: 204 }),
+    log: () => {},
+  });
+  const status = await fetch(`http://127.0.0.1:${noGithub.port}/local/status`).then((res) => res.json());
+  eq('未設定なら githubDispatchConfigured=false', status.githubDispatchConfigured, false);
+  eq('未設定なら作成は 503', (await postGenerate(noGithub.port, { slot: futureSlot() })).status, 503);
+  await noGithub.close();
+}
+{
+  // GitHub が拒否 → 502 に読み替える（本文は流さない）
+  const rejected = [];
+  const denyServer = await startAdminServer({
+    root: ROOT,
+    port: 0,
+    token: 'server-token',
+    upstream: 'http://127.0.0.1:9',
+    config: readLocalConfig({ root: ROOT, env: {} }),
+    githubToken: 'gh-token',
+    dispatchFetch: async () => ({ status: 401 }),
+    log: (line) => rejected.push(line),
+  });
+  const denied = await postGenerate(denyServer.port, { slot: futureSlot() });
+  eq('GitHub 401 は 502', denied.status, 502);
+  check('理由は github_unauthorized', denied.body.includes('github_unauthorized'), denied.body);
+  check('GitHub の本文は流さない', !denied.body.includes('gh-token') && !denied.body.includes('Bad credentials'));
+  check('サーバーのログにもトークンを出さない', !rejected.join('\n').includes('gh-token'));
+  await denyServer.close();
+
+  const timeoutServer = await startAdminServer({
+    root: ROOT,
+    port: 0,
+    token: 'server-token',
+    upstream: 'http://127.0.0.1:9',
+    config: readLocalConfig({ root: ROOT, env: {} }),
+    githubToken: 'gh-token',
+    dispatchFetch: async () => {
+      const error = new Error('timed out');
+      error.name = 'TimeoutError';
+      throw error;
+    },
+    log: () => {},
+  });
+  const timedOut = await postGenerate(timeoutServer.port, { slot: futureSlot() });
+  eq('時間切れは 502', timedOut.status, 502);
+  check('理由は github_timeout', timedOut.body.includes('github_timeout'), timedOut.body);
+  await timeoutServer.close();
 }
 {
   eq('HEAD は本文を返さない', (await request('HEAD', '/')).body, '');

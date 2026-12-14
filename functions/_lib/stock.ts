@@ -46,7 +46,23 @@ export interface StockCandidate {
   status: string | null;
   /** slot_plans.kind（is_active = 1 の行だけ。無ければ null） */
   planKind: string | null;
+  /**
+   * 直近の失敗（`quality_blocked`）から `QUALITY_RETRY_COOLDOWN_MIN` 分が
+   * 経っていない枠。同じ台本をもう一度作っても同じ検査で落ちるので、いまは
+   * 作り直さず別の枠を埋める（2026-12-14 の 20:00 は 1 時間に 3 回続けて
+   * 同じ枠で落ち、その間ほかの枠が空いたままだった）。
+   * 台帳を読めないとき（未指定）は false と同じ扱い。
+   */
+  retryBlocked?: boolean;
 }
+
+/**
+ * `quality_blocked` で落ちた枠を作り直すまでの間隔（分）。
+ * 生成 1 本は 6〜12 分・入口は 30 分に 2 回なので、1 時間あければ
+ * 「一時的な崩れ」は拾い直せて、「毎回同じ所で落ちる枠」で埋まらない。
+ * 管理画面の「作成」は枠を明示するので、この待ち時間は効かない（手で押せる）。
+ */
+export const QUALITY_RETRY_COOLDOWN_MIN = 60;
 
 /**
  * `system_configs.generation_stock_slots` の値を深さに変換する。
@@ -86,7 +102,12 @@ export interface StockSummary {
   readyCount: number;
   /** 窓のうち、まだ用意できていない枠（古い順） */
   missingSlots: string[];
-  /** 次に作るべき枠（＝missingSlots の先頭）。全部そろっていれば null */
+  /** 欠けているうち、直近の失敗で作り直しを待っている枠（`retryBlocked`） */
+  blockedSlots: string[];
+  /**
+   * 次に作るべき枠（＝missingSlots のうち retryBlocked でない先頭）。
+   * 全部そろっている／欠けはすべて待ち時間中なら null
+   */
   nextSlotToBuild: string | null;
 }
 
@@ -109,20 +130,25 @@ export function summarizeStock(
   const ordered = [...candidates]
     .sort((a, b) => (a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0))
     .slice(0, safeDepth);
-  const missingSlots = ordered.filter((candidate) => !isStockSlotReady(candidate)).map((c) => c.slot);
+  const missing = ordered.filter((candidate) => !isStockSlotReady(candidate));
+  const blockedSlots = missing.filter((candidate) => candidate.retryBlocked).map((c) => c.slot);
   return {
-    readyCount: ordered.length - missingSlots.length,
-    missingSlots,
-    nextSlotToBuild: missingSlots[0] ?? null,
+    readyCount: ordered.length - missing.length,
+    missingSlots: missing.map((c) => c.slot),
+    blockedSlots,
+    nextSlotToBuild: missing.find((candidate) => !candidate.retryBlocked)?.slot ?? null,
   };
 }
 
 /**
  * 窓のうち、生成が要る一番早い枠を返す（純粋関数・単体テスト対象）。
  *
+ * `retryBlocked`（直近の `quality_blocked`）の枠は飛ばす。飛ばした枠は
+ * `missingSlots` に残るので、在庫の数え方は変わらない。
+ *
  * @param candidates 窓の枠（順序は不問。slot の昇順に直してから見る）
  * @param depth 見る枠数（`parseStockDepth` と同じ丸め）
- * @returns 生成する枠。窓が全部そろっていれば null
+ * @returns 生成する枠。作る枠が無ければ null
  */
 export function pickStockSlot(
   candidates: readonly StockCandidate[],

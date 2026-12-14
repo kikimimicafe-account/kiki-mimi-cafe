@@ -657,6 +657,54 @@ def is_pause_text(text: object) -> bool:
     return bool(PAUSE_TEXT_RE.match(str(text or "")))
 
 
+# 行頭（括弧・空白を除く）の「……」は話題の切り替えの目印（v15）。
+# 記号だけの行は v5 以降も書かせない（間は `t` と効果音で作る）。
+PAUSE_LEAD_RE = re.compile(r"^[\s　「『（(【*]*[…‥]")
+# 1 行に置いてよい文の数（v15: 1 行 2 文まで。2 文目は 1 文目の補足・共感・展開）。
+MAX_SENTENCES_PER_LINE = 2
+_SENTENCE_END_RE = re.compile(r"[。！？!?]+")
+
+
+def starts_with_pause_lead(text: object) -> bool:
+    """行頭（括弧・空白を除く）が「……」で始まるか（話題の切り替えの目印）。"""
+    return bool(PAUSE_LEAD_RE.match(str(text or "")))
+
+
+def sentence_count(text: object) -> int:
+    """台詞の文の数（「。」「！」「？」で区切って数える）。「……」だけの行は 0。"""
+    body = str(text or "").strip()
+    if not body or is_pause_text(body):
+        return 0
+    return len([part for part in _SENTENCE_END_RE.split(body) if part.strip()])
+
+
+def long_sentence_findings(
+    lines: list[dict],
+    max_sentences: int = MAX_SENTENCES_PER_LINE,
+    limit: int = 4,
+) -> list[dict[str, object]]:
+    """1 行に 3 文以上入っている行を返す（`[{"t", "sentences"}]`・早い順）。
+
+    v15 のプロンプトは「1 行は 1〜2 文まで。1 文目で直前の行に必ず応答し、
+    2 文目は 1 文目の補足・共感・展開にとどめる（3 文以上は書かない）」。
+    2 文までは会話として自然なので警告しない。本文は返さない（ログに会話を出さない）。
+    """
+    found: list[dict[str, object]] = []
+    for line in sorted(
+        (item for item in (lines or []) if isinstance(item, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    ):
+        count = sentence_count(line.get("text"))
+        if count <= max_sentences:
+            continue
+        found.append(
+            {"t": round(to_sec(line.get("t")), 1), "sentences": count}
+        )
+        if len(found) >= limit:
+            break
+    return found
+
+
 # 店の外・移動中の描写（聞き手は店内の席にいる）
 OUTSIDE_SCENE_TERMS: tuple[str, ...] = (
     "外の風",
@@ -1148,6 +1196,88 @@ SEASON_TERMS: tuple[str, ...] = (
     "金木犀",
     "秋刀魚",
 )
+
+# 12〜2 月の夜明け前（0〜5 時台）に「春」を先取りする語を書かない。
+# 実測 2026-12-15 の 04:00 は「春に向かう時期」「春物のコート」「芽吹く頃」が
+# 並び、冬の深夜の空気と食い違っていた（03:30 / 04:30 にも「春」「桜」が 1 行）。
+WINTER_PREDAWN_FORBIDDEN_TERMS: tuple[str, ...] = (
+    "春物",
+    "春服",
+    "春先",
+    "芽吹",
+    "桜",
+    "新緑",
+    "春",
+)
+
+
+def _slot_hour_month(slot: object) -> tuple[int | None, int | None]:
+    """`2026-12-15T04:00` から (時, 月) を取り出す（読めなければ None）。"""
+    match = re.match(
+        r"\s*(\d{4})-(\d{1,2})-\d{1,2}[T ](\d{1,2}):",
+        str(slot or ""),
+    )
+    if not match:
+        return None, None
+    return int(match.group(3)), int(match.group(2))
+
+
+def forbidden_season_terms(
+    season: dict | None = None, slot: object = ""
+) -> tuple[str, ...]:
+    """その枠で使わない季節語を返す（いまは冬の夜明け前の「春」だけ）。"""
+    month: int | None = None
+    if isinstance(season, dict):
+        try:
+            month = int(season.get("month"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            month = None
+    hour, slot_month = _slot_hour_month(slot)
+    if month is None:
+        month = slot_month
+    if hour is None:
+        return ()
+    if month in (12, 1, 2) and 0 <= hour < 6:
+        return WINTER_PREDAWN_FORBIDDEN_TERMS
+    return ()
+
+
+def season_mismatch_findings(
+    lines: list[dict],
+    season: dict | None = None,
+    slot: object = "",
+    limit: int = 10,
+) -> list[dict[str, object]]:
+    """冬の夜明け前に「春」の語が混ざっていないかを返す。
+
+    戻り値は `[{"t", "term", "sample"}]`（早い順・`limit` 件まで）。
+    `sample` は 12 文字まで（ログに全文を出さない方針）。
+    """
+    forbidden = forbidden_season_terms(season, slot)
+    if not forbidden:
+        return []
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    found: list[dict[str, object]] = []
+    for line in rows:
+        text = str(line.get("text") or "").strip()
+        if not text or is_pause_text(text):
+            continue
+        term = next((word for word in forbidden if word in text), "")
+        if not term:
+            continue
+        found.append(
+            {
+                "t": round(to_sec(line.get("t")), 1),
+                "term": term,
+                "sample": text[:12],
+            }
+        )
+        if len(found) >= limit:
+            break
+    return found
 
 # sceneNote で実際に繰り返された書き出し（D1 実測 2026-12-06〜07: 16 枠中
 # 「温かい飲み物」10・「静かなカフェ」9・「冬」10）。テンプレ化を避ける。
@@ -2706,6 +2836,91 @@ def ensure_group_swap_cues(
 
 
 # ---------------------------------------------------------------
+# 合図になっていない入店ベル（`door_bell`）の取りこぼし
+# ---------------------------------------------------------------
+# 実測 2026-12-15 の 03:30 は 2 人の組が最後まで居るのに `door_bell` が 6 回
+# （417.8 / 687.7 / 930.1 / 1213.9 / 1457.8 / 1701.6 秒）鳴っていた。組の
+# 入れ替わりでも椅子・足音の近くでもないベルは「誰かが入ってきた」と誤解させ、
+# 退店の締めにも被る。ここでは「本物の合図」だけを残し、それ以外を返す。
+DOOR_BELL_MOTION_WINDOW_SEC = 20.0  # 椅子・足音の近くなら入店の合図
+DOOR_BELL_MIN_GAP_SEC = 25.0  # この間隔より近いベルは重複
+DOOR_BELL_OPENING_SEC = 30.0  # 枠の冒頭は最初の入店として残す
+
+
+def stray_door_bell_findings(
+    lines: list[dict],
+    se: list[dict],
+    limit: int = 20,
+) -> list[dict[str, object]]:
+    """入店・退店の合図になっていない `door_bell` を返す。
+
+    残すのは ①枠の冒頭 30 秒以内 ②椅子（`chair_pull`）・足音（`footsteps`）の
+    前後 20 秒以内 ③組（顔ぶれ）が入れ替わる行の直前 30 秒以内（`group_blocks()`
+    の境界）だけ。残したベル同士が 25 秒以内なら後ろを重複として落とす。
+
+    戻り値は `[{"t", "sound", "reason"}]`（`reason` は `stray` / `duplicate`）。
+    """
+    effects = sorted(
+        (
+            (to_sec(item.get("t")), item)
+            for item in (se or [])
+            if isinstance(item, dict)
+        ),
+        key=lambda row: row[0],
+    )
+    bells = [
+        (at, item)
+        for at, item in effects
+        if str(item.get("sound") or "") == EXIT_DOOR_BELL_SFX
+    ]
+    if not bells:
+        return []
+    motion = [
+        at
+        for at, item in effects
+        if str(item.get("sound") or "") in ("chair_pull", "footsteps")
+    ]
+    boundaries: list[float] = []
+    blocks = group_blocks(lines) if lines else []
+    for index in range(1, len(blocks)):
+        previous = blocks[index - 1]
+        current = blocks[index]
+        if previous.get("members") != current.get("members"):
+            boundaries.append(to_sec(current.get("start")))
+    found: list[dict[str, object]] = []
+    kept_times: list[float] = []
+    for at, _item in bells:
+        keep = (
+            at <= DOOR_BELL_OPENING_SEC
+            or any(abs(at - other) <= DOOR_BELL_MOTION_WINDOW_SEC for other in motion)
+            or any(
+                boundary - GROUP_SWAP_SFX_WINDOW_SEC
+                <= at
+                <= boundary + GROUP_SWAP_CUE_LEAD_SEC
+                for boundary in boundaries
+            )
+        )
+        reason = ""
+        if not keep:
+            reason = "stray"
+        elif any(abs(at - previous) < DOOR_BELL_MIN_GAP_SEC for previous in kept_times):
+            reason = "duplicate"
+        if reason:
+            found.append(
+                {
+                    "t": round(at, 1),
+                    "sound": EXIT_DOOR_BELL_SFX,
+                    "reason": reason,
+                }
+            )
+            if len(found) >= limit:
+                break
+        else:
+            kept_times.append(at)
+    return found
+
+
+# ---------------------------------------------------------------
 # 同じモチーフ（話題の型）を別の組でもう一度やっていないか
 # ---------------------------------------------------------------
 # 実測 2026-12-12 のデバッグ 2 本は、1 枠の中で「片付け・引き出し・小物」「靴・歩幅」
@@ -3392,7 +3607,81 @@ def self_answer_findings(
     return found
 
 
-NEAR_DUPLICATE_WINDOW_SEC = 20.0  # これ以内にほぼ同じ台詞が出たら「言い直し」
+# ---------------------------------------------------------------
+# 家事・買い物・靴の話が脈絡なく差し込まれていないか
+# ---------------------------------------------------------------
+# 実測 2026-12-15 の 3 枠は、カフェの会話の途中に「大掃除」「洗濯」「買い物」
+# 「靴を履き替えるタイミング」が別の会話と交互に混ざり、どちらの話も追えなく
+# なっていた（03:30 の 953〜1046 秒、04:00 の 194〜1706 秒、04:30 の 1038〜1289 秒）。
+# 枠のお題（`theme` / `brief`）に同じ語があるときは落とさない（`generate.py` 側で
+# 判断する）。ここでは語の検出だけを行う。
+OFF_TOPIC_ERRAND_TERMS: tuple[str, ...] = (
+    "大掃除",
+    "掃除",
+    "洗濯",
+    "窓拭き",
+    "断捨離",
+    "雑巾",
+    "ふきん",
+    "買い物",
+    "買い出し",
+    "ショッピング",
+    "靴",
+    "履き替え",
+    "おろしたて",
+    "おろすタイミング",
+    "新しい箱",
+    "歩幅",
+    "地面の硬さ",
+    "準備用品",
+    "リストアップ",
+    "年末の仕事",
+    "生活の基本",
+    "片付け",
+)
+
+
+def off_topic_errand_term(text: object) -> str:
+    """家事・買い物・靴の語があればその語を返す（無ければ空文字）。"""
+    value = str(text or "")
+    if not value:
+        return ""
+    for term in OFF_TOPIC_ERRAND_TERMS:
+        if term in value:
+            return term
+    return ""
+
+
+def off_topic_errand_findings(
+    lines: list[dict], limit: int = 10
+) -> list[dict[str, object]]:
+    """家事・買い物・靴の語を含む行を返す（早い順・`limit` 件まで）。"""
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    found: list[dict[str, object]] = []
+    for line in rows:
+        text = str(line.get("text") or "").strip()
+        if not text or is_pause_text(text):
+            continue
+        term = off_topic_errand_term(text)
+        if not term:
+            continue
+        found.append(
+            {
+                "t": round(to_sec(line.get("t")), 1),
+                "term": term,
+            }
+        )
+        if len(found) >= limit:
+            break
+    return found
+
+
+# 45 秒に広げた（2026-12-15 の 03:30 は 397.4 秒と 419.3 秒＝22 秒差の完全一致が
+# 20 秒の窓から外れ、同じ説明を 2 回言っていた）。
+NEAR_DUPLICATE_WINDOW_SEC = 45.0  # これ以内にほぼ同じ台詞が出たら「言い直し」
 NEAR_DUPLICATE_RATIO = 0.82  # 正規化した文字列の類似度
 NEAR_DUPLICATE_MIN_CHARS = 10  # 短い相槌は対象外
 
@@ -3423,7 +3712,7 @@ def near_duplicate_findings(
     span = max(0.0, float(window_sec))
     threshold = min(1.0, max(0.0, float(ratio)))
     min_len = max(1, int(min_chars))
-    recent: list[tuple[float, str, str]] = []
+    recent: list[tuple[float, str, str, str]] = []
     found: list[dict[str, object]] = []
     for line in rows:
         text = str(line.get("text") or "").strip()
@@ -3432,9 +3721,10 @@ def near_duplicate_findings(
         bare = normalize_line(text)
         if len(bare) < min_len:
             continue
+        speaker = str(line.get("speaker_id") or "").strip()
         at = to_sec(line.get("t"))
         recent = [item for item in recent if at - item[0] <= span]
-        for prev_t, prev_bare, _prev_text in reversed(recent):
+        for prev_t, prev_bare, _prev_text, prev_speaker in reversed(recent):
             score = (
                 1.0
                 if bare == prev_bare
@@ -3448,13 +3738,142 @@ def near_duplicate_findings(
                     "prev_t": round(prev_t, 1),
                     "ratio": round(score, 3),
                     "sample": text[:12],
+                    "speaker": speaker,
+                    "same_speaker": bool(speaker and speaker == prev_speaker),
                 }
             )
             break
-        recent.append((at, bare, text))
+        recent.append((at, bare, text, speaker))
         if len(found) >= limit:
             break
     return found
+
+
+# 同じ役の行の重複（2026-12-15 の指示「同じ役が行を重複させない」）。
+# 2 人以上の枠では同じ話者が 2 行以上続けて話さない。1 人枠（独白・電話・
+# 店内の気配中心）は同じ話者が続くのが成立条件なので対象外。
+# 実測（2026-12-15 の 06:00 / 05:30 / 05:00）は 2 連が 14〜47 回あり、
+# 2 連だけで作り直すとほぼ全枠が落ちる。WARN は 2 連から、作り直しの
+# ブロッカーは 4 連以上と「同じ役の近重複」に寄せる。
+SAME_SPEAKER_RUN_MIN_LINES = 2
+SAME_SPEAKER_RUN_BLOCK_LINES = 4
+
+
+def spoken_speakers(lines: list[dict]) -> set[str]:
+    """台詞を話している話者 id の集合（`……` だけの行は数えない）。"""
+    return {
+        str(line.get("speaker_id") or "").strip()
+        for line in (lines or [])
+        if isinstance(line, dict)
+        and str(line.get("text") or "").strip()
+        and not is_pause_text(line.get("text"))
+        and str(line.get("speaker_id") or "").strip()
+    }
+
+
+def _line_present_key(line: dict) -> tuple[str, ...]:
+    """`present` を比較用のタプルにする（無ければ空）。"""
+    present = line.get("present")
+    if not isinstance(present, list):
+        return ()
+    return tuple(str(item) for item in present if isinstance(item, str) and item)
+
+
+def same_speaker_run_findings(
+    lines: list[dict],
+    min_lines: int = SAME_SPEAKER_RUN_MIN_LINES,
+    limit: int = 10,
+) -> list[dict[str, object]]:
+    """同じ話者が続けて話している連続を返す（1 人枠・独白は空を返す）。
+
+    「同じ役が行を重複させない」の検査。`……` だけの行は数えない。
+    `present` が変わる行（組の入れ替わり）で連続を切る。
+    話者が 1 人しか居ない枠は、同じ話者が続くのが成立条件なので対象外。
+
+    戻り値は `[{"t", "last_t", "lines", "speaker"}]`（早い順・`limit` 件まで）。
+    """
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    if len(spoken_speakers(rows)) <= 1:
+        return []
+    threshold = max(2, int(min_lines))
+    found: list[dict[str, object]] = []
+    run_speaker = ""
+    run_start = 0.0
+    run_last = 0.0
+    run_lines = 0
+    run_present: tuple[str, ...] = ()
+
+    def flush() -> None:
+        if run_lines >= threshold and run_speaker:
+            found.append(
+                {
+                    "t": round(run_start, 1),
+                    "last_t": round(run_last, 1),
+                    "lines": run_lines,
+                    "speaker": run_speaker,
+                }
+            )
+
+    for line in rows:
+        text = str(line.get("text") or "").strip()
+        if not text or is_pause_text(text):
+            continue
+        speaker = str(line.get("speaker_id") or "").strip()
+        if not speaker:
+            continue
+        present = _line_present_key(line)
+        when = to_sec(line.get("t"))
+        if present and run_present and present != run_present:
+            # 組の入れ替わり。別の組の最初の一言を「同じ役の連続」にしない。
+            flush()
+            run_lines = 0
+            run_speaker = ""
+        if run_lines and speaker == run_speaker:
+            run_lines += 1
+            run_last = when
+        else:
+            flush()
+            run_speaker = speaker
+            run_start = when
+            run_last = when
+            run_lines = 1
+        if present:
+            run_present = present
+        if len(found) >= limit:
+            return found[:limit]
+    flush()
+    return found[:limit]
+
+
+def same_speaker_near_duplicate_findings(
+    lines: list[dict],
+    window_sec: float = NEAR_DUPLICATE_WINDOW_SEC,
+    ratio: float = NEAR_DUPLICATE_RATIO,
+    min_chars: int = NEAR_DUPLICATE_MIN_CHARS,
+    limit: int = 5,
+) -> list[dict[str, object]]:
+    """同じ役が直前とほぼ同じ台詞を言い直している箇所を返す。
+
+    `near_duplicate_findings()` の結果のうち、同じ `speaker_id` のものだけを返す。
+    話者が 1 人しか居ない枠（1 人枠・独白）は対象外。
+    """
+    rows = [line for line in (lines or []) if isinstance(line, dict)]
+    if len(spoken_speakers(rows)) <= 1:
+        return []
+    return [
+        item
+        for item in near_duplicate_findings(
+            rows,
+            window_sec=window_sec,
+            ratio=ratio,
+            min_chars=min_chars,
+            limit=max(len(rows), 1),
+        )
+        if item.get("same_speaker")
+    ][:limit]
 
 
 def repeated_line_findings(
@@ -4192,6 +4611,10 @@ def switch_pause_findings(
             continue
         at = to_sec(line.get("t"))
         if at in seen:
+            continue
+        # v15: 切り替えの行そのものが行頭「……」で始まっていれば、その記号が
+        # 「間」の目印（記号だけの行は書かず、行頭に付ける形へ揃えた）。
+        if starts_with_pause_lead(text):
             continue
         window = rows[max(0, index - SWITCH_PAUSE_WINDOW_LINES) : index]
         pauses = sum(1 for item in window if is_pause_text(item.get("text")))

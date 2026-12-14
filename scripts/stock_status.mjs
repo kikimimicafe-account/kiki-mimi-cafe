@@ -76,10 +76,21 @@ if (asJson) {
   process.exit(0);
 }
 
-const mark = (row) => (row.ready ? 'そろっている' : row.status === 'pending' ? '準備中' : 'なし');
+const mark = (row) =>
+  row.ready
+    ? 'そろっている'
+    : row.retryBlocked
+      ? '待ち（作り直し）'
+      : row.status === 'pending'
+        ? '準備中'
+        : 'なし';
 console.log(`いまの枠 : ${data.currentSlot}（${data.now}）`);
 console.log(`在庫の深さ: ${data.stockDepth} 枠 / そろっている: ${data.readyCount} 枠`);
 console.log(`次に作る枠: ${data.nextSlotToBuild ?? '（不要）'} / action=${data.action}`);
+// 直近の quality_blocked から 60 分は作り直さない枠（欠けには数えるが飛ばす）
+if (Array.isArray(data.blockedSlots) && data.blockedSlots.length) {
+  console.log(`作り直し待ち（quality_blocked）: ${data.blockedSlots.join(', ')}`);
+}
 if (data.generationPaused) {
   console.log(`自動生成は停止中（解除予定: ${data.generationHoldUntil ?? '手動停止'}）`);
 }

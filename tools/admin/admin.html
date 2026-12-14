@@ -130,6 +130,17 @@
     .badge.failed { border-color: var(--error); color: var(--error); }
     .badge.plan { border-color: var(--primary); color: var(--primary); }
     .badge.empty { color: var(--on-surface-variant); }
+    /* 生成失敗の理由（どの検査で落ちたか）。1 行に切り、全文は title で読む */
+    .fail-detail {
+      max-width: 260px;
+      margin-top: 4px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 12px;
+      color: var(--error);
+    }
+    .fail-detail[hidden] { display: none; }
     tr.current-row td { background: rgba(255, 183, 120, 0.07); }
     .progress {
       margin-top: 6px;
@@ -359,7 +370,8 @@
       <!-- 3. 配信キュー（30 分ごとに消化していく並び） -->
       <section class="card" id="queue-card" aria-labelledby="queue-heading">
         <h2 id="queue-heading">配信キュー</h2>
-        <p class="lead">いまの枠から 24 時間ぶん（30 分 × 48 枠）を上から順に消化します（現在の枠は経過バー付き）。テーマ・台本・休止の予約と、24 時間より先の予約も同じ並びに入ります。各行の「台本」で中身を読み、「編集」で予約を直し、「消去」で作り直せます。60 秒ごとに自動で読み直します。</p>
+        <p class="lead">いまの枠から 24 時間ぶん（30 分 × 48 枠）を上から順に消化します（現在の枠は経過バー付き）。テーマ・台本・休止の予約と、24 時間より先の予約も同じ並びに入ります。各行の「台本」で中身を読み、「編集」で予約を直し、「消去」で作り直せます。台本がまだ無い枠は「作成」で、その場で生成を 1 本だけ起こせます（毎時 10/40 分の自動生成を待たずに埋め直すとき）。60 秒ごとに自動で読み直します。</p>
+        <p class="hint" id="queue-create-note">「作成」は admin.bat から開いたときだけ使えます（.env の GITHUB_DISPATCH_TOKEN が必要）。</p>
         <p class="hint" id="queue-slot-warn" hidden></p>
         <table>
           <thead>

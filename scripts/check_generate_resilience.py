@@ -788,6 +788,103 @@ def main() -> int:
     )
     check("整形は落とした行数を返す", tail_count, 1)
 
+    # 近い時刻の言い直し（45 秒窓）を落とす。前の行は残す。
+    near_lines = [
+        {"t": 0.0, "speaker_id": "a", "text": "今日は寒いですね。"},
+        {"t": 397.4, "speaker_id": "a", "text": "冬の朝は空気が澄んでいて気持ちがいいですね。"},
+        {"t": 419.3, "speaker_id": "b", "text": "冬の朝は空気が澄んでいて気持ちがいいですね。"},
+    ]
+    near_kept, near_dropped = generate.trim_near_duplicates(near_lines)
+    check("整形は近い言い直しを落とす", near_dropped, 1)
+    check("整形は言い直しの前を残す", [line["t"] for line in near_kept], [0.0, 397.4])
+
+    # 枠のお題に無い家事・買い物・靴の話を落とす（お題にある語は残す）。
+    errand_lines = [
+        {"t": 0.0, "speaker_id": "a", "text": "コーヒーがおいしいですね。"},
+        {"t": 10.0, "speaker_id": "b", "text": "まずは大掃除から始めましょう。"},
+        {"t": 20.0, "speaker_id": "a", "text": "靴を履き替えるタイミングを迷います。"},
+    ]
+    errand_kept, errand_dropped = generate.trim_off_topic_errands(errand_lines)
+    check("整形はお題に無い家事の話を落とす", errand_dropped, 2)
+    check(
+        "整形はお題に無い家事の行を残さない",
+        [line["t"] for line in errand_kept],
+        [0.0],
+    )
+    allowed_kept, allowed_dropped = generate.trim_off_topic_errands(
+        errand_lines, "年末の大掃除の話"
+    )
+    check("整形はお題にある家事の話を残す", allowed_dropped, 1)
+    check(
+        "整形はお題にある大掃除を残す",
+        [line["t"] for line in allowed_kept],
+        [0.0, 10.0],
+    )
+
+    # 冬の夜明け前に混ざった「春」の語を落とす（昼間は触らない）。
+    season_lines = [
+        {"t": 0.0, "speaker_id": "a", "text": "朝の風が冷たいですね。"},
+        {"t": 10.0, "speaker_id": "b", "text": "春物のコートで出かけましょう。"},
+    ]
+    season_dawn_kept, season_dawn_dropped = generate.trim_season_mismatch_lines(
+        season_lines, {"slot": "2026-12-15T04:00"}
+    )
+    check("整形は夜明け前の春の語を落とす", season_dawn_dropped, 1)
+    check(
+        "整形は夜明け前の春の行を残さない",
+        [line["t"] for line in season_dawn_kept],
+        [0.0],
+    )
+    check(
+        "整形は昼間の春の語を残す",
+        generate.trim_season_mismatch_lines(
+            season_lines, {"slot": "2026-12-15T13:00"}
+        )[1],
+        0,
+    )
+
+    # 終盤の退店を「最後の台詞 → 椅子 → 足音 → ドア」に組み直す。
+    exit_lines = [
+        {"t": 0.0, "speaker_id": "a", "text": "こんにちは。"},
+        {"t": 1742.8, "speaker_id": "b", "text": "ありがとうございました。"},
+    ]
+    exit_se = [
+        {"t": 1705.2, "sound": "coffee_brew"},
+        {"t": 1742.34, "sound": "chair_pull"},
+        {"t": 1747.6, "sound": "footsteps"},
+        {"t": 1748.2, "sound": "door_close"},
+    ]
+    repaired_se, exit_added = generate.repair_exit_sequence(
+        exit_lines, exit_se, 1800.0
+    )
+    flow = [item for item in repaired_se if item["sound"] != "coffee_brew"]
+    check("整形は退店の合図を 3 つ組み直す", exit_added, 3)
+    check(
+        "整形は退店を椅子→足音→ドアの順にする",
+        [item["sound"] for item in flow],
+        ["chair_pull", "footsteps", "door_close"],
+    )
+    check(
+        "整形は退店の合図を最後の台詞より後ろへ置く",
+        all(item["t"] > 1742.8 for item in flow),
+        True,
+    )
+
+    # 合図になっていない入店ベルを落とす（冒頭は残す）。
+    bell_lines = [{"t": 0.0, "speaker_id": "a", "text": "こんにちは。"}]
+    bell_se = [
+        {"t": 20.0, "sound": "door_bell"},
+        {"t": 300.0, "sound": "door_bell"},
+        {"t": 400.0, "sound": "cup_put"},
+    ]
+    bell_kept, bell_dropped = generate.prune_stray_door_bells(bell_lines, bell_se)
+    check("整形は合図になっていないベルを落とす", bell_dropped, 1)
+    check(
+        "整形は冒頭のベルと気配を残す",
+        [(item["t"], item["sound"]) for item in bell_kept],
+        [(20.0, "door_bell"), (400.0, "cup_put")],
+    )
+
     # 追記の目標は「整形で削られるぶん」を見越して上に取る（`top_up_goal()`）。
     # smoke-37 は 207 行まで追記したあと整形で 197 行になり、目標 200 を割ったまま
     # 全体の作り直しへ進んで 102 行まで落ちた。
@@ -804,6 +901,44 @@ def main() -> int:
     fill_goals: list[int] = []
     fill_grow = [30]
     validated: list[int] = []
+    # 追記のテスト用の台詞。近い間隔の言い直し（`trim_near_duplicates`）に
+    # 落とされないよう、12 種類の文を順に使う。
+    fill_texts = (
+        "窓の外は静かで、遠くに電車の音が聞こえます。",
+        "カップの縁から湯気がゆっくり立ちのぼっていますね。",
+        "昔の音楽の話になると、どうしても熱が入ってしまいます。",
+        "昨日の夜はよく眠れなくて、朝が早かったんです。",
+        "本棚の奥にしまった写真のことを思い出しました。",
+        "雨の日の匂いというのは、なぜか落ち着きますよね。",
+        "この席は照明がちょうどよくて、長居したくなります。",
+        "手帳の書き方を変えてから、予定を忘れなくなりました。",
+        "旅先で食べた料理の味が、今でも忘れられません。",
+        "温かい飲み物のありがたさが、この頃は身にしみます。",
+        "店の角に置かれた鉢植えが、少しずつ大きくなりました。",
+        "古い時計の針の音が、部屋の静けさを引き立てています。",
+    )
+
+    def fill_text(index: int) -> str:
+        return f"{fill_texts[index % len(fill_texts)]}（{index}）"
+
+    # 追記側は既存の台詞と別の文にする（同じ時刻帯に重なるため）。
+    append_texts = (
+        "棚の上のレコードは、子どもの頃の記憶につながっています。",
+        "店員さんが豆を挽く音が、カウンターの向こうから届きます。",
+        "帰り道に寄る公園のベンチは、意外と居心地がいいんです。",
+        "友人から借りた小説の続きが、どうしても気になっています。",
+        "上着を出すか迷うくらい、朝晩の気温が下がりました。",
+        "写真を撮るのが好きな人は、光の向きをよく見ていますね。",
+        "電車の待ち時間に読む短い記事が、ちょうどいい気分転換になります。",
+        "机の引き出しから出てきた切符が、旅の記録を思い出させます。",
+        "夜更けの通りは車の数も少なくて、歩いていて気持ちがいいです。",
+        "甘いものを控えているのに、ショーケースの前で足が止まります。",
+        "植物に水をやる時間は、一日の中で静かなひとときです。",
+        "手紙を書くのは久しぶりで、言葉を選ぶのに時間がかかります。",
+    )
+
+    def append_text(index: int) -> str:
+        return f"{append_texts[index % len(append_texts)]}（{index}）"
 
     def fake_fill_top_up(
         meta_: dict,
@@ -823,7 +958,7 @@ def main() -> int:
             {
                 "t": round(1200.0 + index * 5, 2),
                 "speaker_id": "calm_woman" if index % 2 == 0 else "young_man",
-                "text": f"追加で、{index} 番目の話をしておきます。",
+                "text": append_text(index),
             }
             for index in range(grow)
         ]
@@ -838,7 +973,7 @@ def main() -> int:
                 {
                     "t": round(step * (index + 1), 2),
                     "speaker_id": "young_man" if index % 2 == 0 else "calm_woman",
-                    "text": f"今日の話の続きで、{index} 番目の返事をしておきます。",
+                    "text": fill_text(index),
                 }
                 for index in range(count)
             ],
@@ -1206,6 +1341,27 @@ def main() -> int:
     )
     check("unexpected alert shows reason", "想定外のエラー" in unexpected_alert, True)
     check("unexpected alert hides traceback", "Traceback" in unexpected_alert, False)
+    # 失敗の理由も complete-slot へ送る（失敗時は R2 のログを上げないので、
+    # これが無いと D1 には 1 語の code しか残らない）。
+    check(
+        "unexpected failure keeps the reason",
+        "TimeoutError" in str(fake_api.posts[0][1].get("errorDetail") or ""),
+        True,
+    )
+    # quality_blocked は「どの検査で落ちたか」まで通知に出す（2026-12-14 の 20:00 は
+    # code だけで 3 回続けて止まり、原因は Actions のログを開くまで分からなかった）。
+    quality_alert = generate.build_alert_message(
+        "2026-12-14T20:00",
+        generate.GenerateError(
+            "quality_blocked",
+            "t=0 から 21 行、隣の行と話題がつながっていない（1〜2 行おきに別の話題へ飛んでいる）",
+        ),
+        "error",
+        False,
+        "",
+    )
+    check("quality alert shows the blocker", "隣の行と話題がつながっていない" in quality_alert, True)
+    check("quality alert keeps the code", "quality_blocked" in quality_alert, True)
 
     # プールの全モデルが日次上限に達したときだけ「臨時休業」へ切り替える
     # （1 モデル尽きても他で生成を続けるので、その場合は handle_failure まで来ない）
@@ -2112,7 +2268,115 @@ def main() -> int:
         check("v7 farewell example dayo", "お気をつけて" in v4_prompt, True)
         check("v7 farewell per person", "**各人物につき1回ずつまで**" in v4_prompt, True)
         check("v7 farewell cluster cap", "締めの最後の2分半に別れの挨拶を5行以上並べない" in v4_prompt, True)
+        # 2026-12-15 (v15): 1 行 1〜2 文・直前の行への応答・切り替えは行頭「……」。
+        check("v15 sentence cap", "1行は1〜2文" in v4_prompt, True)
+        check("v15 reply to previous", "1文目で直前の行に必ず応答する" in v4_prompt, True)
+        check(
+            "v15 pause lead only on switch",
+            "話題を切り替える行の行頭に付ける形だけにする" in v4_prompt,
+            True,
+        )
+        check("v15 related topic switch", "前の話題と関連する話題へ移る" in v4_prompt, True)
         check("v4 switch cap 3", "「そういえば」「ところで」で始めるのだけに頼らない" in v4_prompt, True)
+        # v16（2026-12-15）: 東京の決定的な架空天気。実 API・クォータなしで、同じ日付なら
+        # 再生成しても「今日」の天気は変わらない。テンプレートへ差し込まれ、数字は出さず、
+        # 日付が読めない枠では天気・気温を断定しない。天気は背景（主役にしない）ルールも持つ。
+        check(
+            "v16 weather placeholder whitelisted",
+            "weather_hint" in generate.TEMPLATE_PLACEHOLDERS,
+            True,
+        )
+        weather_block = generate.weather_text(v4_config, 1200.0)
+        check(
+            "v16 weather header",
+            weather_block.startswith(
+                "【今日の天気・気温の前提（東京・数字は台詞に出さない）】"
+            ),
+            True,
+        )
+        check("v16 weather today line", "- 今日: " in weather_block, True)
+        check(
+            "v16 weather this slot line",
+            "- この枠（12:00 開始）: " in weather_block,
+            True,
+        )
+        check(
+            "v16 weather past week line",
+            "- 過去7日（参照用・必要なときだけ最大1回）: " in weather_block,
+            True,
+        )
+        check("v16 weather hides temperature numbers", "℃" not in weather_block, True)
+        check(
+            "v16 weather filled in prompt",
+            "【今日の天気・気温の前提（東京・数字は台詞に出さない）】" in v4_prompt,
+            True,
+        )
+        check(
+            "v16 weather rule in prompt",
+            "天気・気温: 上の【今日の天気・気温の前提】に従い" in v4_prompt,
+            True,
+        )
+        check(
+            "v16 weather light background rule",
+            "天気・気温は背景として軽く触れる程度にし、1枠で1〜2往復まで"
+            in v4_prompt,
+            True,
+        )
+        check(
+            "v16 weather past week once rule",
+            "過去7日の天気は、必要なときだけ最大1回触れ、毎枠振り返らない"
+            in v4_prompt,
+            True,
+        )
+        check(
+            "v16 cloudy slot bans sun imagery",
+            "この枠は日差しが出ない前提。朝日・日差し・影・星の表現は書かない"
+            in weather_block,
+            True,
+        )
+        weather_evening = generate.weather_text(
+            dict(v4_config, slot="2026-12-11T22:00"), 1200.0
+        )
+        today_noon = [
+            line for line in weather_block.splitlines() if line.startswith("- 今日: ")
+        ]
+        today_evening = [
+            line
+            for line in weather_evening.splitlines()
+            if line.startswith("- 今日: ")
+        ]
+        check(
+            "v16 weather today line stable across slots",
+            today_noon == today_evening and len(today_noon) == 1,
+            True,
+        )
+        fallback_weather = generate.weather_text(dict(v4_config, slot=""), 1200.0)
+        check(
+            "v16 weather fallback withholds claim",
+            "枠の日付が読めない。天気・気温を断定して書かない。" in fallback_weather,
+            True,
+        )
+        check(
+            "v16 weather fallback has no today claim",
+            "- 今日: " in fallback_weather,
+            False,
+        )
+        fallback_config = dict(old_config, slot="")
+        fallback_config["config"] = dict(
+            old_config["config"],
+            basePrompt="【天気】\n{weather_hint}\n",
+        )
+        fallback_prompt = generate.build_prompt(fallback_config, duration=1200.0)
+        check(
+            "v16 weather fallback prompt no placeholder",
+            generate.unresolved_placeholders(fallback_prompt),
+            [],
+        )
+        check(
+            "v16 weather fallback fills prompt",
+            "枠の日付が読めない。天気・気温を断定して書かない。" in fallback_prompt,
+            True,
+        )
         # v10: 「30 分で話題が次々変わる」対策。本題 1 つ＋切り替え 1 回へ絞り、
         # 「話題は多くても 3 つ」を外す（3 つ並べると 1 つあたり 10 分で総ざらいになる）。
         check("v10 single main topic", "**話題は本題1つ**" in v4_prompt, True)
@@ -2895,14 +3159,17 @@ def main() -> int:
             "いいね、楽しみにしてる。",
         ],
     )
+    # 中盤のラリーは機械的に落とすが、**作り直しの対象にはしない**（2026-12-14 の
+    # 較正）。公開済み 40 本のうち 14 本が「枠の途中で別れの挨拶が 4〜6 行」で
+    # 落ちており、4 行の「お疲れ様でした」は自然会話でも出る。警告（ログ）だけ残す。
     check(
-        "mid farewell blocks the rally",
+        "mid farewell warns but does not block the rally",
         [
             item
             for item in generate.script_quality_blockers({"lines": rally_lines, "se": []}, 1800.0)
             if "枠の途中" in item
         ],
-        ["枠の途中（t=60）で別れの挨拶が 8 行（8 種類）並んでいる（退店していないのに別れている）"],
+        [],
     )
     # ドア音（本物の入れ替わり）が近い塊は落とさない＝ブロッカーも出さない
     door_se = [{"t": 80.0, "sound": "door_close"}]
@@ -3042,6 +3309,13 @@ def main() -> int:
         "水彩", "掃除", "料理", "旅行", "写真", "音楽", "読書", "映画", "庭仕事",
         "盆栽", "陶芸", "登山", "将棋", "華道", "茶道", "書道", "編物", "刺繍",
         "鉄道", "模型", "絵画",
+        # ゲートのしきい値（40 行）を超える長さを作るための続き（隣の行と重ならない語）。
+        # `topic_words()` が内容語を拾えない短い語（「釣り」「器」など）は使わない
+        # （内容語が空の行は連続を切るので、散らばりにならない）。
+        "自転車", "天体観測", "昆虫", "ヨガ", "ランニング", "手帳", "地図",
+        "コーヒー", "パン焼き", "漬物", "味噌", "古着", "アクセサリー",
+        "パズル", "ボードゲーム", "カメラ", "レコード", "演劇", "園芸", "水槽",
+        "パスタ", "紅茶",
     ]
 
     def scatter_lines(count: int) -> list[dict]:
@@ -3060,15 +3334,29 @@ def main() -> int:
         [
             item
             for item in generate.script_quality_blockers(
-                {"lines": scatter_lines(21), "se": [], "cast": [{"id": "a"}, {"id": "b"}]},
+                {"lines": scatter_lines(41), "se": [], "cast": [{"id": "a"}, {"id": "b"}]},
                 1800.0,
             )
             if "隣の行と話題" in item
         ],
         [
-            "t=0 から 20 行、隣の行と話題がつながっていない"
+            "t=0 から 40 行、隣の行と話題がつながっていない"
             "（1〜2 行おきに別の話題へ飛んでいる）"
         ],
+    )
+    # 20 行でゲートしていた頃は、公開済みの台本でも 40 本中 17 本が落ちた
+    # （18:30=21 行 / 19:00=20 行 / 19:30=14 行）。通っていた長さは通す。
+    check(
+        "quality blockers allow a 21-line topic scatter (was blocked at 20)",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {"lines": scatter_lines(21), "se": [], "cast": [{"id": "a"}, {"id": "b"}]},
+                1800.0,
+            )
+            if "隣の行と話題" in item
+        ],
+        [],
     )
     check(
         "quality blockers allow a short topic scatter",
@@ -3081,6 +3369,111 @@ def main() -> int:
             if "隣の行と話題" in item
         ],
         [],
+    )
+    # しきい値を 20 行へ戻すと、また公開済みの台本が散らばりだけで落ちる
+    # （2026-12-14 の 20:00 枠は 3 回続けて quality_blocked になった）。
+    check(
+        "scatter threshold stays calibrated (>= 40 lines)",
+        generate.TOPIC_SCATTER_BLOCK_RUN >= 40,
+        True,
+    )
+    # --- 同じ役の行の重複（同じ話者が続けて話す・言い直し）--------------------
+    # 実測 2026-12-15 の 06:00 は同じ役の言い直しが 5 組・4 連が 1 回あった。
+    # 2 連は日常的に起きる（16〜55 回/枠）のでブロッカーにしない。1 人枠は対象外。
+    same_run_lines = [
+        {"t": 0.0, "speaker_id": "a", "text": "今日は寒いですね。"},
+        {"t": 7.0, "speaker_id": "a", "text": "マフラーを巻いてきました。"},
+        {"t": 14.0, "speaker_id": "a", "text": "手袋も出しました。"},
+        {"t": 21.0, "speaker_id": "a", "text": "朝は特に冷えます。"},
+        {"t": 28.0, "speaker_id": "b", "text": "そうですね。"},
+    ]
+    check(
+        "quality blockers flag a 4-line same-speaker run",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {"lines": same_run_lines, "se": [], "cast": [{"id": "a"}, {"id": "b"}]},
+                1800.0,
+            )
+            if "同じ役が" in item
+        ],
+        [
+            "t=0 から同じ役が 4 行続けて話している"
+            "（1 行ごとに話者を交代する。1 人枠は除く）"
+        ],
+    )
+    check(
+        "quality blockers allow a 2-line same-speaker run",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {
+                    "lines": same_run_lines[:2] + [same_run_lines[-1]],
+                    "se": [],
+                    "cast": [{"id": "a"}, {"id": "b"}],
+                },
+                1800.0,
+            )
+            if "同じ役が" in item
+        ],
+        [],
+    )
+    check(
+        "quality blockers flag a same-speaker near duplicate",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {
+                    "lines": [
+                        {
+                            "t": 16.0,
+                            "speaker_id": "a",
+                            "text": "この席で眺めていると、遠い世界のことのように思えてくる。",
+                        },
+                        {
+                            "t": 23.0,
+                            "speaker_id": "a",
+                            "text": "この席で眺めていると、遠い世界のことのように思える",
+                        },
+                        {"t": 30.0, "speaker_id": "b", "text": "そうですね。"},
+                    ],
+                    "se": [],
+                    "cast": [{"id": "a"}, {"id": "b"}],
+                },
+                1800.0,
+            )
+            if "言い直している" in item
+        ],
+        [
+            "t=16 と t=23 で同じ役がほぼ同じ台詞を言い直している"
+            "（直前の行と同じ内容・言い回しを書かない）"
+        ],
+    )
+    check(
+        "quality blockers exempt a 1-person slot from same-speaker runs",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {
+                    "lines": [
+                        {"t": 0.0, "speaker_id": "a", "text": "今日は寒いですね。"},
+                        {"t": 7.0, "speaker_id": "a", "text": "マフラーを巻いてきました。"},
+                        {"t": 14.0, "speaker_id": "a", "text": "手袋も出しました。"},
+                        {"t": 21.0, "speaker_id": "a", "text": "朝は特に冷えます。"},
+                    ],
+                    "se": [],
+                    "cast": [{"id": "a"}],
+                },
+                1800.0,
+            )
+            if "同じ役が" in item or "言い直している" in item
+        ],
+        [],
+    )
+    check(
+        "quality retry hint mentions same-speaker duplication",
+        "同じ役の行を重複させない" in generate.quality_retry_hint(["x"]),
+        True,
     )
     check(
         "quality retry hint mentions narration",

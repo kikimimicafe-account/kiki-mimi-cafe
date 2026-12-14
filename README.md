@@ -1406,6 +1406,7 @@ npm run dev     # http://localhost:8788
   | --- | --- |
   | 在庫が欠けている（`action=dispatch`） | 実行中（queued / in_progress）の run が無ければ起こす |
   | 在庫が満ちている（`action=skip_full`） | 何もしない（ランナーも Gemini も消費しない） |
+  | 欠けはあるが作り直し待ち（`action=skip_blocked`） | 何もしない（直近の `quality_blocked` から 60 分。同じ枠を作り直さない） |
   | 自動生成の停止中（`action=skip_paused`） | 何もしない |
   | 在庫の読み取りに失敗 | 何もしない（誤爆より沈黙。5 分ごとの見張りが次回拾う） |
   | 実行中の確認に失敗 | 起こす（在庫優先。二重生成は `concurrency` が直列化） |
@@ -1435,12 +1436,32 @@ npm run dev     # http://localhost:8788
   npm run cron:tail                         # {"event":"cron_dispatch",...} が 15 分ごとに出る
   ```
 
-  - `cron:tail` の `reason` が `stock_full` なら正常（在庫が満ちている）、`dispatch` は在庫を埋めた回、`run_in_progress` は GitHub 側がまだ動いている回です。
+  - `cron:tail` の `reason` が `stock_full` なら正常（在庫が満ちている）、`dispatch` は在庫を埋めた回、`run_in_progress` は GitHub 側がまだ動いている回です。`retry_blocked` は「欠けはあるが、直近に `quality_blocked` で落ちた枠の待ち時間中（60 分）」で、**同じ枠を作り直さずに待つ**回です。
   - Worker は**公開ルートを持ちません**（`wrangler.toml` に `route` / `zone_id` を書かない）。入口は cron だけです。
   - ログに出すのは枠・理由・HTTP ステータスだけ。トークンと応答本文は出しません。
   - GitHub 側の cron（`:10` / `:25` / `:40` / `:55`）は**保険として残します**。二重に発火しても、窓が満ちている回は `alreadyGenerated` で数分で終わります。
   - 在庫の深さは D1 の `generation_stock_slots`（本番は 2026-12-14 から `6`＝3 時間）。`generate-dispatch.yml` と `:10/:25/:40/:55` の cron で、薄い間は 30 分に 2 本以上積み、満ちたら消費量（2 枠/時）に戻ります。
   - **手動で起こすときの注意**: GitHub は同じ `concurrency` グループで「待機中（pending）」を 1 本しか持てず、2 本目を積むと**古い待機が cancelled** になります（2026-12-13 に実際に踏みました）。復旧でまとめて起こすときは、`gh run list --workflow=hourly-generate.yml` で `in_progress` / `pending` が消えたのを確認してから 1 本ずつ足してください。
+  - **自動生成が止まったときの切り分け**: `hourly-generate` の run 履歴（Actions か GitHub API）で `event=schedule` の本数を見ると GitHub 側の取りこぼしが分かります（2026-12-14 は 16:51 JST 以降 schedule が 1 本も作られず、`generate-dispatch.yml` の 5 分見張りも 3 回/7 時間、`workflow_run` の連鎖も止まりました。GitHub の status は「Operational」のままでした）。
+    `workflow_dispatch` の run も止まったら Cloudflare Worker 側です。`npm run cron:tail` の `httpStatus` が 401/403 なら `GITHUB_DISPATCH_TOKEN`（PAT）の期限切れ・権限不足、ログが 15 分ごとに出ないなら cron トリガーの外れを疑って `npm run cron:deploy` をやり直します。
+    切り分けがつくまでの埋め直しは `admin.bat` の「作成」で 1 枠ずつ行います（`npm run stock:status` で欠けている枠を確認）。
+    **run は動いているのに失敗している**ときは、D1 の `broadcast_logs.error_code` を見ると理由が 1 語で分かります
+    （`quality_blocked` = 台本の品質ゲートで意図的に失敗、`gemini_*` = クォータ・モデル、`tts_*` = 音声）。
+    `npx wrangler d1 execute kiki-mimi --remote --command "SELECT slot, status, error_code, error_detail, completed_at FROM broadcast_logs WHERE status='failed' ORDER BY slot DESC LIMIT 10"`。
+    `error_detail` には**どの検査で落ちたか**（`quality_blocked` の理由）が 1 行で入ります。同じ内容は Discord の「生成停止」通知の `・詳細:` にも出ます
+    （失敗した枠は R2 のログを上げないので、`r2_log_key` は null のままです）。
+    **同じ枠が 60 分以内に作り直されない**のは意図した動きです（`_lib/stock.ts` の `QUALITY_RETRY_COOLDOWN_MIN`）。
+    直近に `quality_blocked` で落ちた枠は「欠け」に数えたまま飛ばし、次の枠を埋めます（`/internal/stock-status` の `action=skip_blocked`・`blockedSlots`）。
+    手で今すぐ作り直したいときは `admin.bat` の「作成」（枠を明示するので待ち時間は効きません）。
+    `error_detail` 列は 2026-12-14 に足したので、古い DB では
+    `npx wrangler d1 execute kiki-mimi --remote --command "ALTER TABLE broadcast_logs ADD COLUMN error_detail TEXT"` が 1 回だけ必要です。
+
+  - **品質ゲートの較正（2026-12-14）**: `quality_blocked` が続いた原因は GitHub の停止ではなく**ゲートの誤検知**でした。
+    `scripts/generate.py` の `TOPIC_SCATTER_BLOCK_RUN` が 20 行で、公開済みの台本 40 本を測ると **32 本が落ちる**状態でした
+    （20:00 枠は 3 回続けて同じ枠で落ち、その間ほかの枠が空いたまま）。**40 行**へ上げ（散らばりだけの判定は 40 本中 17 → 2）、
+    **枠の途中の別れの挨拶**（`枠の途中（t=…）で別れの挨拶が 4〜6 行`）は警告だけにしました（14 本が該当）。
+    40 本で **32 → 22 本**。残る 22 本は本物の崩れです（同じ話者が 61〜92 行続く独白・「帰ろう」と言ったのに退店していない・
+    同じ一文を 12 回・1 人枠なのに電話の効果音が無い・ト書きの混入・散らばり 40/47 行など）。**これらは作り直し→それでも駄目なら枠を落とします**（空の枠は「準備中」になります）。
 
 ### Gemini 無料枠の配分（`GEMINI_MODEL_POOL`）
 
@@ -1858,7 +1879,25 @@ mp3 の実体（サイズ・sha256・実測長）と行ごとの TTS 文字を�
 - **配信キュー**: いまの枠から 24 時間ぶんを上から順に並べる（いまの枠は経過バーと「残り◯分」、次以降は「あと◯時間◯分」）。
   テーマ・台本・休止の予約と 24 時間より先の予約も同じ並びに入り、時間が来た枠から消えて自然に消化されていく。
   各行の右端から **台本**（生成済みの本文を読む・コピー・`.txt` 保存）／**編集**（予約内容をフォームへ写す）／
-  **取消**（予約を消す）／**消去**（未来の枠の台本と音声を消して「準備中」に戻し、次の生成で作り直す）ができる。
+  **取消**（予約を消す）／**消去**（未来の枠の台本と音声を消して「準備中」に戻し、次の生成で作り直す）／
+  **作成**（台本がまだ無い枠の生成を、その場で 1 本だけ起こす）ができる。
+- **「生成失敗」の理由を出す**: 失敗した枠のバッジの下に `error_detail`（どの検査で落ちたか。例:
+  `t=814 から 40 行、隣の行と話題がつながっていない（…）`）を 1 行で出します（長い場合は末尾を省略し、全文は title）。
+  理由が空なら `error_code`、それも無ければ「理由は不明（旧版の失敗）」。`error_detail` は `complete-slot` が
+  失敗時だけ書き、成功時は null です（`broadcast_logs.error_detail`。列が無い古い DB でも画面は 500 にならず、
+  `admin.ts` の `readLogRows()` が従来の列だけで読み直します）。
+- **「作成」＝落ちた枠の埋め直し**: 自動生成が遅れた・落ちた枠や、`消去` した枠を、毎時 10/40 分を待たずに作り直す。
+  `admin.bat` の中継が GitHub Actions の `hourly-generate.yml` を `slot` 付きで `workflow_dispatch` する
+  （`scripts/admin_local.mjs` の `POST /local/generate`）。必要なのは `.env` / `.dev.vars` の
+  **`GITHUB_DISPATCH_TOKEN`**（Fine-grained PAT / 対象 `kikimimicafe-account/kiki-mimi-cafe` / **Actions: Read and write**）だけで、
+  未設定でも画面は開き、押したときに案内が出る［トークンは起動時に読むので、追加・差し替えのあとは
+  `admin.bat` を Ctrl+C で閉じて起動し直す］。トークンは画面に出さず、`Authorization` ヘッダにだけ付ける。
+  在庫の判定はしない（押した人の意図を優先）が、**自動生成の停止中はワークフロー側がスキップする**ので先に再開する。
+  同じ枠の二度押しは 30 秒だけ 429（`retry-after`）で止める。リポジトリ・ワークフロー・ブランチを変えるときは
+  `GITHUB_REPO` / `GITHUB_WORKFLOW` / `GITHUB_REF`（既定は `kikimimicafe-account/kiki-mimi-cafe` / `hourly-generate.yml` / `main`）。
+  画面の案内が**「ローカル中継が古いままです（/local/generate がありません）」**なら、`admin.bat` を起動したまま
+  コードを更新した状態（中継が `POST /local/generate` を知らない＝押しても 405）。`admin.bat` を Ctrl+C で止めて
+  起動し直す（画面だけ新しくなって中継が古いと、ボタンは出るのに反応しないように見える）。
 - **停止（公開ページの停止）**: 停止（再開予定は JST で入力。**未定**も選べる）／解除／再開予定だけ更新。メッセージは空なら既定文。
   **止めている間も生成は続く**ので、解除すれば用意済みの枠からすぐ開く（`maintenance_mode` は `/api/current` の `status` と告知だけを変える）。
 - **シナリオの自動生成の停止**: 同じカードの「自動生成を止める／再開する」で、**公開は止めずに台本の生成だけ**を止める

@@ -28,6 +28,8 @@ interface CompleteSlotRequest {
   isSponsor?: unknown;
   durationSec?: unknown;
   errorCode?: unknown;
+  /** 失敗の理由（どの検査で落ちたか）。台本本文は含めない。最大 300 文字 */
+  errorDetail?: unknown;
 }
 
 const CAST_ID_PATTERN = /^[a-z0-9_]{1,40}$/;
@@ -57,12 +59,15 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
   // 復元（--rebuild）を通すため。新規の生成は 1800 秒で届く。
   const durationSec = toBoundedInt(body.durationSec, 60, 3600);
   const errorCode = normalizeErrorCode(body.errorCode);
+  // 失敗の理由（quality_blocked のときの検査名など）。本文は生成側で入れないが、
+  // 念のため 1 行に潰して長さを切る（通知・D1・管理画面の表示を壊さない）。
+  const errorDetail = normalizeErrorDetail(body.errorDetail);
 
   try {
     await env.DB.prepare(
       'INSERT INTO broadcast_logs ' +
-        '(slot, cast_ids, r2_mp3_key, r2_meta_key, r2_log_key, is_sponsor, status, duration_sec, error_code, completed_at) ' +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')) " +
+        '(slot, cast_ids, r2_mp3_key, r2_meta_key, r2_log_key, is_sponsor, status, duration_sec, error_code, error_detail, completed_at) ' +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')) " +
         'ON CONFLICT(slot) DO UPDATE SET ' +
         'cast_ids = CASE WHEN excluded.cast_ids <> \'[]\' THEN excluded.cast_ids ELSE broadcast_logs.cast_ids END, ' +
         'is_sponsor = CASE WHEN excluded.is_sponsor = 1 THEN 1 ELSE broadcast_logs.is_sponsor END, ' +
@@ -72,6 +77,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
         'r2_log_key = COALESCE(excluded.r2_log_key, broadcast_logs.r2_log_key), ' +
         'duration_sec = COALESCE(excluded.duration_sec, broadcast_logs.duration_sec), ' +
         'error_code = excluded.error_code, ' +
+        'error_detail = excluded.error_detail, ' +
         "completed_at = datetime('now')"
     )
       .bind(
@@ -83,7 +89,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
         isSponsor,
         status,
         durationSec,
-        errorCode
+        errorCode,
+        errorDetail
       )
       .run();
 
@@ -126,4 +133,15 @@ function normalizeErrorCode(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim().slice(0, 64);
   return /^[a-z0-9_.-]*$/i.test(trimmed) && trimmed ? trimmed : null;
+}
+
+/**
+ * 失敗の理由（1 行・最大 300 文字）。
+ * 改行を潰して 1 行にするのは、Discord 通知・管理画面の表・D1 のどれでも
+ * 途中で切れずに読めるようにするため（本文は生成側が入れない）。
+ */
+function normalizeErrorDetail(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const text = value.replace(/\s+/g, ' ').trim().slice(0, 300);
+  return text || null;
 }

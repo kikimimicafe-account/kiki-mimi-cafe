@@ -296,9 +296,105 @@ eq(
 eq('予約が無い枠は hasPlan=false', queue[0].hasPlan, false);
 eq('予約の種類を持ち回る（取消の確認に使う）', queue[3].planKind, 'rest');
 eq(
+  '生成の成否を持ち回る（「作成」の可否に使う）',
+  queue.map((row) => row.logStatus ?? '-').join(','),
+  'done,pending,-,failed,-'
+);
+check(
+  '未生成の未来枠は「作成」を出せる',
+  A.canCreateSlot({ started: false, hasGenerated: false, ready: false, planKind: null, logStatus: null, isSponsor: false })
+);
+check('生成中の枠は「作成」を出さない（二重になる）', !A.canCreateSlot({ logStatus: 'pending' }));
+check('台本がある枠は「作成」を出さない（消してから作る）', !A.canCreateSlot({ hasGenerated: true }));
+check('音声がある枠は「作成」を出さない', !A.canCreateSlot({ ready: true }));
+check('始まった枠は「作成」を出さない', !A.canCreateSlot({ started: true }));
+check('休止の枠は「作成」を出さない', !A.canCreateSlot({ planKind: 'rest' }));
+check('案件の枠は「作成」を出さない', !A.canCreateSlot({ isSponsor: true }));
+// 古い `admin.bat`（`/local/generate` を知らない中継）は `/local/status` に
+// `githubDispatchConfigured` を返さない。画面はその差で「起動し直し」を案内する。
+check('古い中継（フラグ無し）を見分ける', A.localGenerateKnown({ ok: true, tokenConfigured: true }) === false);
+check(
+  '新しい中継（フラグあり・トークン未設定）も見分ける',
+  A.localGenerateKnown({ ok: true, githubDispatchConfigured: false }) === true
+);
+check('状態を読めなかった（null）ときは「知らない」と返す', A.localGenerateKnown(null) === false);
+eq(
   '24 時間より先の予約は台本の有無を持たない',
   `${queue[4].hasPlan}/${queue[4].hasGenerated}`,
   'true/false'
+);
+
+// 生成失敗の理由（error_code / error_detail）を画面に出す。失敗時は R2 のログが
+// 残らないので、これが無いと管理画面では「生成失敗」としか分からない。
+const failQueue = A.queueRows({
+  nowMs: qBase,
+  slots: [
+    {
+      slot: '2026-12-08T09:00',
+      startMs: qBase,
+      label: '12月8日 09:00',
+      ready: false,
+      logStatus: 'failed',
+      errorCode: 'quality_blocked',
+      errorDetail:
+        't=814 から 40 行、隣の行と話題がつながっていない（1〜2 行おきに別の話題へ飛んでいる）' +
+        '／同じ話者が 92 行続けている（会話が独白になっている）' +
+        '／同じ一文を 12 回繰り返している（締めの挨拶で尺を増やしている）',
+      isSponsor: false,
+      plan: null,
+    },
+    {
+      slot: '2026-12-08T09:30',
+      startMs: qBase + 30 * 60 * 1000,
+      label: '12月8日 09:30',
+      ready: false,
+      logStatus: 'failed',
+      errorCode: 'gemini_quota_day',
+      errorDetail: null,
+      isSponsor: false,
+      plan: null,
+    },
+    {
+      slot: '2026-12-08T10:00',
+      startMs: qBase + 60 * 60 * 1000,
+      label: '12月8日 10:00',
+      ready: false,
+      logStatus: 'failed',
+      isSponsor: false,
+      plan: null,
+    },
+    {
+      slot: '2026-12-08T10:30',
+      startMs: qBase + 90 * 60 * 1000,
+      label: '12月8日 10:30',
+      ready: true,
+      logStatus: 'done',
+      errorCode: null,
+      errorDetail: null,
+      isSponsor: false,
+      plan: null,
+    },
+  ],
+  plans: [],
+});
+check(
+  '生成失敗の理由（error_detail）を出す',
+  failQueue[0].failure.includes('隣の行と話題がつながっていない'),
+  failQueue[0].failure
+);
+check(
+  '長い理由は 1 行に切る（全文は title で読む）',
+  failQueue[0].failure.length <= 91 && failQueue[0].failure.endsWith('…'),
+  failQueue[0].failure
+);
+eq('理由が無ければ code を出す', failQueue[1].failure, 'gemini_quota_day');
+eq('理由も code も無ければ「不明」と出す', failQueue[2].failure, '理由は不明（旧版の失敗）');
+eq('成功した枠には失敗の理由を出さない', failQueue[3].failure, '');
+check(
+  '画面は失敗の理由を描く（fail-detail）',
+  /fail-detail/.test(read('tools/admin/admin.js')) &&
+    /item\.failure/.test(read('tools/admin/admin.js')) &&
+    /\.fail-detail/.test(read('tools/admin/admin.html'))
 );
 
 // 枠の長さはサーバーの値を使う（古いサーバー＝60 分枠でも残り時間が狂わない）
@@ -374,6 +470,19 @@ check(
     /script_text = excluded\.script_text/.test(apiSource)
 );
 check('台本の長さを制限する', /const MAX_SCRIPT_TEXT_LEN = 2000;/.test(apiSource));
+// 生成失敗の理由（error_code / error_detail）を枠の一覧に載せる。error_detail は
+// 2026-12-14 に足した列なので、古い DB でも 500 にならないよう読み直しを持つ。
+check(
+  '失敗の理由（error_code / error_detail）を読んで返す',
+  /SELECT slot, status, is_sponsor, r2_mp3_key, error_code, error_detail/.test(apiSource) &&
+    /errorCode: logStatus === 'failed'/.test(apiSource) &&
+    /errorDetail: logStatus === 'failed'/.test(apiSource)
+);
+check(
+  'error_detail 列が無い古い DB でも読める（従来の列で読み直す）',
+  /async function readLogRows/.test(apiSource) &&
+    /SELECT slot, status, is_sponsor, r2_mp3_key FROM broadcast_logs/.test(apiSource)
+);
 check(
   '消去は始まった枠・案件枠を受け付けない',
   /'slot_started'/.test(apiSource) && /'sponsor_slot'/.test(apiSource)
@@ -454,6 +563,23 @@ check(
     /id="queue-script-block"/.test(html) &&
     /id="queue-script-copy"/.test(html) &&
     /id="queue-script-save"/.test(html)
+);
+check(
+  '配信キューの「作成」はローカル中継の /local/generate を叩く（admin.bat のときだけ）',
+  /canCreateSlot\(item\)/.test(adminJs) &&
+    adminJs.includes("'/local/generate'") &&
+    /githubDispatchConfigured/.test(adminJs) &&
+    /POST \/local\/generate/.test(adminJs)
+);
+check(
+  '「作成」の案内に GITHUB_DISPATCH_TOKEN を書く（未設定でも画面は開く）',
+  /GITHUB_DISPATCH_TOKEN/.test(html) && /GITHUB_DISPATCH_TOKEN/.test(adminJs)
+);
+check(
+  '古いローカル中継（/local/generate が無い）は起動し直しを案内する',
+  /RELAY_STALE_TEXT/.test(adminJs) &&
+    /admin\.bat を Ctrl\+C で止めて/.test(adminJs) &&
+    /error\.status === 404 \|\| error\.status === 405/.test(adminJs)
 );
 check(
   'JS を相対パスで読み込む（ローカル配信が /js/* を差し替える）',

@@ -84,6 +84,20 @@ check(
   probe({ body: JSON.stringify({ ok: true, action: 'skip_paused', nextSlotToBuild: '2026-12-13T12:30' }) }),
   { action: 'skip', reason: 'generation_paused', slot: null }
 );
+// quality_blocked の待ち時間中（欠けはあるが作り直さない）
+check(
+  '作り直しの待ち時間中（action=skip_blocked）→ 起こさない',
+  probe({
+    body: JSON.stringify({
+      ok: true,
+      action: 'skip_blocked',
+      missingSlots: ['2026-12-13T12:30'],
+      blockedSlots: ['2026-12-13T12:30'],
+      nextSlotToBuild: null,
+    }),
+  }),
+  { action: 'skip', reason: 'retry_blocked', slot: null }
+);
 check('GITHUB_DISPATCH_TOKEN 未設定 → 起こさない', probe({ hasGithubToken: false }), {
   action: 'skip',
   reason: 'missing_github_token',
@@ -137,6 +151,10 @@ const parityProbes = [
   ['欠け', base],
   ['満ちている', { ...base, body: JSON.stringify({ ok: true, action: 'skip_full', nextSlotToBuild: null }) }],
   ['停止中', { ...base, body: JSON.stringify({ ok: true, action: 'skip_paused', nextSlotToBuild: '2026-12-13T12:30' }) }],
+  [
+    '作り直しの待ち時間中',
+    { ...base, body: JSON.stringify({ ok: true, action: 'skip_blocked', nextSlotToBuild: null }) },
+  ],
   ['認証エラー', { ...base, httpStatus: 401, body: '' }],
   ['壊れた JSON', { ...base, body: '<html>' }],
 ];
@@ -218,8 +236,11 @@ sourceCheck(
 );
 sourceCheck('応答は no-store', /NO_STORE/.test(endpoint));
 sourceCheck(
-  'action の 3 値を返す',
-  /'skip_paused'/.test(endpoint) && /'dispatch'/.test(endpoint) && /'skip_full'/.test(endpoint)
+  'action の 4 値を返す',
+  /'skip_paused'/.test(endpoint) &&
+    /'dispatch'/.test(endpoint) &&
+    /'skip_full'/.test(endpoint) &&
+    /'skip_blocked'/.test(endpoint)
 );
 sourceCheck(
   '在庫の読み取り失敗は 503（「全部欠け」と誤って答えない）',

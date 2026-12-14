@@ -41,6 +41,7 @@ fs.writeFileSync(path.join(OUT, 'package.json'), JSON.stringify({ type: 'commonj
 
 const require = createRequire(import.meta.url);
 const {
+  QUALITY_RETRY_COOLDOWN_MIN,
   STOCK_DEPTH_DEFAULT,
   STOCK_DEPTH_MAX,
   isStockSlotReady,
@@ -112,7 +113,12 @@ check('テーマ予約は生成する', isStockSlotReady({ slot: 'a', status: nu
 const window2 = stockWindow('2026-12-10T18:00', 2);
 const window3 = stockWindow('2026-12-10T18:00', 3);
 const window6 = stockWindow('2026-12-10T18:00', 6);
-const row = (slot, status = null, planKind = null) => ({ slot, status, planKind });
+const row = (slot, status = null, planKind = null, retryBlocked = false) => ({
+  slot,
+  status,
+  planKind,
+  retryBlocked,
+});
 
 /* --- 5. 窓から 1 枠を選ぶ（1 回の実行で 1 枠） --- */
 // 2 枠とも未生成 → 一番早い枠（次の枠）
@@ -200,6 +206,37 @@ check(
   '2026-12-10T19:00'
 );
 
+/* --- 6b. quality_blocked の枠は作り直さず、別の枠を埋める --- */
+// 2026-12-14 の 20:00 は 1 時間に 3 回続けて同じ枠で落ち、その間ほかの枠が
+// 空いたままだった。直近の失敗から QUALITY_RETRY_COOLDOWN_MIN 分（60 分）は
+// 同じ枠を作り直さず、次の枠を埋める。
+check('作り直しの待ち時間は 60 分', QUALITY_RETRY_COOLDOWN_MIN, 60);
+check(
+  '待ち時間中の枠は飛ばして次の枠を埋める',
+  pickStockSlot([row(window2[0], 'failed', null, true), row(window2[1])]),
+  '2026-12-10T19:00'
+);
+check(
+  '待ち時間中でも「欠け」には数える（在庫の数え方は変えない）',
+  summarizeStock([row(window2[0], 'failed', null, true), row(window2[1], 'done')]),
+  {
+    readyCount: 1,
+    missingSlots: ['2026-12-10T18:30'],
+    blockedSlots: ['2026-12-10T18:30'],
+    nextSlotToBuild: null,
+  }
+);
+check(
+  '待ち時間が明けた枠は作り直す（窓に残っていれば）',
+  pickStockSlot([row(window2[0], 'failed', null, false), row(window2[1], 'done')]),
+  '2026-12-10T18:30'
+);
+check(
+  '待ち時間中の枠しか無ければ何も作らない（同じ枠を繰り返さない）',
+  pickStockSlot(window2.map((slot) => row(slot, 'failed', null, true))),
+  null
+);
+
 /* --- 7. Actions 停止後の復旧は「次の枠」から（窓を 1 枠ずらさない） --- */
 // 11:50（11:30 枠の放送中）に「いまの枠」を渡すと、窓は 12:00 から始まる。
 check('窓の先頭は次の枠（12:00）', stockWindow('2026-12-13T11:30')[0], '2026-12-13T12:00');
@@ -223,17 +260,21 @@ const sourceCheck = (label, ok) => {
   }
 };
 
-const stockCall = 'pickStockSlotForRequest(env, slotFromMs(Date.now()), stockDepth)';
+const stockCall = 'stockSummaryForRequest(env, slotFromMs(Date.now()), stockDepth)';
 sourceCheck('深さは system_configs.generation_stock_slots から読む', /generation_stock_slots/.test(source));
 sourceCheck('先読みは「枠の指定なし」だけに効かせる', /!\s*askedSlot\s*&&\s*!\s*dryRun/.test(source));
 sourceCheck('応答に stockDepth を返す', /stockDepth\s*,/.test(source));
 sourceCheck('窓の先頭は「次の枠」（いまの枠を渡す＝1 枠ずらさない）', source.includes(stockCall));
 sourceCheck(
   '次の枠（requested）を渡していない（渡すと窓が 1 枠ずれて次の枠を飛ばす）',
-  !/pickStockSlotForRequest\(\s*env\s*,\s*requested\s*,/.test(source)
+  !/stockSummaryForRequest\(\s*env\s*,\s*requested\s*,/.test(source)
 );
 sourceCheck('先読みは休止枠の早期返却より前（休止枠でも次の枠を埋める）',
   source.indexOf(stockCall) >= 0 && source.indexOf(stockCall) < source.indexOf("status: 'paused'"));
+sourceCheck(
+  '待ち時間中の枠だけなら retryBlocked を返す（同じ枠を作り直さない）',
+  /retryBlocked:\s*true/.test(source)
+);
 
 /* --- 9. 窓の集計（/internal/stock-status・Cloudflare Cron の判定材料） --- */
 // 外から「あと何枠そろっているか」を見るための集計。用意済みの基準は
@@ -245,7 +286,7 @@ check(
     row('2026-12-13T12:30', 'done'),
     row('2026-12-13T13:00', null, 'rest'),
   ]),
-  { readyCount: 2, missingSlots: [], nextSlotToBuild: null }
+  { readyCount: 2, missingSlots: [], blockedSlots: [], nextSlotToBuild: null }
 );
 check(
   '欠けている枠を古い順に返す',
@@ -253,13 +294,19 @@ check(
   {
     readyCount: 0,
     missingSlots: ['2026-12-13T12:30', '2026-12-13T13:00'],
+    blockedSlots: [],
     nextSlotToBuild: '2026-12-13T12:30',
   }
 );
 check(
   '1 枠だけ欠けている（在庫 1 枠）',
   summarizeStock([row('2026-12-13T12:30', 'done'), row('2026-12-13T13:00')]),
-  { readyCount: 1, missingSlots: ['2026-12-13T13:00'], nextSlotToBuild: '2026-12-13T13:00' }
+  {
+    readyCount: 1,
+    missingSlots: ['2026-12-13T13:00'],
+    blockedSlots: [],
+    nextSlotToBuild: '2026-12-13T13:00',
+  }
 );
 check(
   '深さより多い枠が渡されても深さで切る',
@@ -271,11 +318,12 @@ check(
     ],
     2
   ),
-  { readyCount: 2, missingSlots: [], nextSlotToBuild: null }
+  { readyCount: 2, missingSlots: [], blockedSlots: [], nextSlotToBuild: null }
 );
 check('pending は用意済みに数えない', summarizeStock([row('2026-12-13T12:30', 'pending')]), {
   readyCount: 0,
   missingSlots: ['2026-12-13T12:30'],
+  blockedSlots: [],
   nextSlotToBuild: '2026-12-13T12:30',
 });
 check('nextSlotToBuild は pickStockSlot と一致する', summarizeStock([row('a'), row('b', 'done')]).nextSlotToBuild, pickStockSlot([row('a'), row('b', 'done')]));

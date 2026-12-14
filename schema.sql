@@ -113,13 +113,20 @@ CREATE TABLE IF NOT EXISTS broadcast_logs (
   status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'done', 'failed')),
   attempts      INTEGER NOT NULL DEFAULT 0,
   duration_sec  INTEGER,
-  error_code    TEXT,
+  error_code    TEXT,                                   -- quality_blocked / gemini_* / tts_* など 1 語のコード
+  error_detail  TEXT,                                   -- 失敗の理由（どの検査で落ちたか。最大 300 文字）
   created_at    TEXT NOT NULL DEFAULT (datetime('now')),
   completed_at  TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_broadcast_logs_created ON broadcast_logs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_broadcast_logs_status ON broadcast_logs (status, created_at DESC);
+
+-- 既存 DB に後から列を足す場合（SQLite に ADD COLUMN IF NOT EXISTS は無いため手動実行）
+--   ALTER TABLE broadcast_logs ADD COLUMN error_detail TEXT;
+--   2026-12-14: quality_blocked の理由（どの検査で落ちたか）を残すために追加。
+--   失敗時は r2_log_key が null なので、これが無いと D1 には 1 語の code しか残らない。
+
 
 -- ------------------------------------------------------------
 -- 台本アーカイブ（生成した会話脚本そのもの）

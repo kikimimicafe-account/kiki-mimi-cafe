@@ -329,6 +329,19 @@
     forbidden_origin: 'この画面のオリジンからは操作できません（admin.bat から開き直してください）',
     host_not_allowed: 'ローカル中継は 127.0.0.1 / localhost からのみ使えます',
     local_only: 'ローカル中継は、この PC からだけ使えます',
+    // 配信キューの「作成」（POST /local/generate）
+    github_token_missing:
+      'GITHUB_DISPATCH_TOKEN が未設定です（.env に入れて admin.bat を起動し直してください）',
+    github_config_invalid: '中継の GitHub 設定が不正です（GITHUB_REPO / GITHUB_WORKFLOW / GITHUB_REF）',
+    github_unauthorized:
+      'GitHub のトークンが拒否されました（GITHUB_DISPATCH_TOKEN の権限 = Actions: Read and write を確認してください）',
+    github_not_found: 'ワークフローが見つかりません（GITHUB_REPO / GITHUB_WORKFLOW を確認してください）',
+    github_unprocessable: 'この枠は GitHub に受け付けられませんでした（枠の指定を確認してください）',
+    github_timeout: 'GitHub の応答がありませんでした。少し置いて再度お試しください',
+    github_unreachable: 'GitHub に届きませんでした（通信環境を確認してください）',
+    github_dispatch_failed: 'GitHub Actions を起こせませんでした（少し置いて再度お試しください）',
+    dispatch_too_frequent:
+      'たった今この枠の生成を開始しました。数分待ってから、この行の状態を確認してください',
   };
 
   /** エラーコード（HTTP ステータスも見る）→ 表示文 */
@@ -429,6 +442,8 @@
       label: slot.label || slot.slot,
       tone,
       statusText,
+      /** 落ちた理由（生成失敗のときだけ。1 行に切って出し、全文は title で読む） */
+      failure: failureText(slot),
       planText,
       note,
       progress,
@@ -438,12 +453,42 @@
       planKind: plan ? plan.kind : null,
       /** 台本がある（「台本」で読む・「消去」で作り直す） */
       hasGenerated: slot.hasGenerated === true,
+      /** 生成の成否（pending / failed / done / null）。「作成」の可否に使う */
+      logStatus: slot.logStatus || null,
       /** もう始まっている枠か（消去・編集の可否を出すのに使う） */
       started: Boolean(startMs) && nowMs >= startMs,
       startMs,
       ready: slot.ready === true,
       isSponsor: slot.isSponsor === true,
     };
+  }
+
+  /**
+   * 生成失敗の理由（`/local/status` の `errorCode` / `errorDetail`）。
+   * 1 行に切って出す（`error_detail` は生成側で 300 文字に切ってあるが、
+   * 古い中継・古い DB では空なので、そのときは code だけ・無ければ「不明」）。
+   */
+  function failureText(slot) {
+    if (!slot || slot.logStatus !== 'failed') return '';
+    const detail = typeof slot.errorDetail === 'string' ? slot.errorDetail.trim() : '';
+    const code = typeof slot.errorCode === 'string' ? slot.errorCode.trim() : '';
+    const text = detail || code;
+    if (!text) return '理由は不明（旧版の失敗）';
+    const oneLine = text.replace(/\s+/g, ' ');
+    return oneLine.length > 90 ? `${oneLine.slice(0, 90)}…` : oneLine;
+  }
+
+  /**
+   * 行の「作成」を出してよいか（まだ台本が無い・始まっていない・案件/休止でない）。
+   * 押せるかどうかは、ローカル中継と GITHUB_DISPATCH_TOKEN の有無も見る（画面側）。
+   */
+  function canCreateSlot(item) {
+    if (!item || item.started) return false;
+    if (item.isSponsor || item.ready || item.hasGenerated) return false;
+    if (item.planKind === 'rest') return false;
+    // いま生成が走っている枠は、押しても二重になるので出さない
+    if (item.logStatus === 'pending') return false;
+    return true;
   }
 
   /**
@@ -479,6 +524,7 @@
         planKind: plan.kind || null,
         // 24 時間より先の枠は API が台本の有無を返さない（生成前なので無い扱い）
         hasGenerated: false,
+        logStatus: null,
         started: false,
         startMs: 0,
         ready: false,
@@ -859,6 +905,8 @@
     describeStatus,
     durationText,
     queueRows,
+    canCreateSlot,
+    localGenerateKnown,
     slotMsOf,
     slotWarning,
     timecode,
@@ -925,6 +973,7 @@
     queueBody: byId('queue-rows'),
     queueEmpty: byId('queue-empty'),
     queueSlotWarn: byId('queue-slot-warn'),
+    queueCreateNote: byId('queue-create-note'),
     queueScriptBlock: byId('queue-script-block'),
     queueScriptNote: byId('queue-script-note'),
     queueScriptOutput: byId('queue-script-output'),
@@ -1188,10 +1237,56 @@
       state.localStatus = null;
     }
     renderTokenStatus();
+    renderCreateNote();
     // 起動先（プレイヤー）の既定が来たら「デバッグ」タブの欄へ入れる
     fillDebugOrigin();
     renderDebugConfigSite();
     return state.localStatus;
+  }
+
+  /**
+   * ローカル中継が「作成」を知っているか（`/local/status` に `githubDispatchConfigured` があるか）。
+   *
+   * `admin.bat` を起動したままコードを更新すると、画面だけ新しくなって中継は古いまま
+   * （`POST /local/generate` が 405）になる。ボタンが無反応に見えるのはこのとき。
+   */
+  function localGenerateKnown(status) {
+    if (!status) return false;
+    return Object.prototype.hasOwnProperty.call(status, 'githubDispatchConfigured');
+  }
+
+  /** 古い `admin.bat`（`/local/generate` が無い）を開いたときの案内 */
+  const RELAY_STALE_TEXT =
+    'ローカル中継が古いままです（/local/generate がありません）。' +
+    'admin.bat を Ctrl+C で止めて、起動し直してください。';
+
+  /**
+   * 配信キューの「作成」が使えるかを 1 行で出す（`/local/status` の真偽だけ。値は出さない）。
+   * 未設定でも画面は動く（押したときに案内が出る）。
+   */
+  function renderCreateNote() {
+    if (!ui.queueCreateNote) return;
+    if (LOCAL_PROXY !== true) {
+      ui.queueCreateNote.textContent = '「作成」は admin.bat（ローカル中継）から開いたときだけ使えます。';
+      return;
+    }
+    const status = state.localStatus;
+    if (!localGenerateKnown(status)) {
+      ui.queueCreateNote.textContent = status
+        ? RELAY_STALE_TEXT
+        : 'ローカル中継の状態を読めませんでした。admin.bat を起動し直してから画面を開き直してください。';
+      return;
+    }
+    if (status.githubDispatchConfigured === true) {
+      const where = [status.githubRepo, status.githubWorkflow].filter(Boolean).join(' / ');
+      ui.queueCreateNote.textContent =
+        `「作成」が使えます（GitHub Actions${where ? `: ${where}` : ''}）。` +
+        '台本がまだ無い枠の行に出ます。押すと生成を 1 本起こします（6〜12 分）。' +
+        '自動生成を止めている間は作られません。';
+      return;
+    }
+    ui.queueCreateNote.textContent =
+      '「作成」を使うには .env の GITHUB_DISPATCH_TOKEN（Fine-grained PAT / Actions: Read and write）を入れて、admin.bat を起動し直してください。';
   }
 
   /**
@@ -1313,6 +1408,14 @@
         badge.className = `badge${item.tone && item.tone !== 'empty' ? ` ${item.tone}` : ''}`;
         badge.textContent = item.statusText;
         statusCell.appendChild(badge);
+        if (item.failure) {
+          const fail = document.createElement('div');
+          fail.className = 'fail-detail';
+          fail.textContent = item.failure;
+          // 切った全文は title で読めるようにする（コピーもできる）
+          fail.title = item.failure;
+          statusCell.appendChild(fail);
+        }
         if (typeof item.progress === 'number') {
           const bar = document.createElement('div');
           bar.className = 'progress';
@@ -1382,6 +1485,13 @@
     // 消して作り直す: 台本があり、まだ始まっていない枠だけ
     if (item.hasGenerated && !item.started && !item.isSponsor) {
       add('消去', `${item.label} の台本と音声を消して作り直す`, () => discardQueueScript(item));
+    }
+    // いま作る: 台本がまだ無い枠だけ。押すと GitHub Actions の生成を 1 本起こす
+    // （毎時 10/40 分の自動生成を待たずに、消した枠・落ちた枠を埋め直す）。
+    if (canCreateSlot(item)) {
+      add('作成', `${item.label} をいま生成する（GitHub Actions を 1 本起こす）`, () =>
+        createQueueScript(item)
+      );
     }
     return cell;
   }
@@ -1473,6 +1583,7 @@
     syncPlanFields();
     updatePlanHint();
     syncGenerationButtons();
+    renderCreateNote();
   }
 
 
@@ -2179,6 +2290,80 @@
     }
     const name = scriptFileName([current.script]);
     if (downloadText(name, current.text)) setResult(`台本を保存しました（${name}）`);
+  }
+
+  /**
+   * 行の「作成」: その枠の生成を GitHub Actions で 1 本だけ起こす（`POST /local/generate`）。
+   *
+   * 毎時 10/40 分の自動生成を待たずに、消した枠・落ちた枠を**いま**埋め直すためのもの。
+   * 在庫の判定はサーバー側でしない（押した人の意図を優先）。自動生成の停止中は
+   * ワークフロー側がスキップするので、先に再開してもらう。
+   */
+  async function createQueueScript(item) {
+    if (state.busy) return;
+    if (LOCAL_PROXY !== true) {
+      showError('「作成」は admin.bat（ローカル中継）から開いたときだけ使えます');
+      return;
+    }
+    // 画面を開いたまま `admin.bat` を起動し直した場合に備え、押した時点で状態を読み直す
+    await loadLocalStatus();
+    const status = state.localStatus;
+    if (!localGenerateKnown(status)) {
+      showError(
+        status
+          ? RELAY_STALE_TEXT
+          : 'ローカル中継の状態を読めませんでした。admin.bat を起動し直してからお試しください'
+      );
+      return;
+    }
+    if (status.githubDispatchConfigured !== true) {
+      showError(
+        '.env の GITHUB_DISPATCH_TOKEN（Fine-grained PAT / Actions: Read and write）を入れて、admin.bat を起動し直してください'
+      );
+      return;
+    }
+    const generation = (state.data && state.data.generation) || {};
+    if (generation.paused === true || generation.blocked === true) {
+      showError('自動生成が停止中です。先に「自動生成を再開する」を押してから作成してください');
+      return;
+    }
+    const message =
+      `${item.label} の台本と音声を、いまから作り直します。\n` +
+      'GitHub Actions の生成を 1 本だけ起こします（6〜12 分かかります）。\n' +
+      'よろしいですか？';
+    if (!confirm(message)) return;
+    clearError();
+    setBusy(true);
+    setResult(`${item.label} の生成を GitHub Actions に要求しています…`);
+    try {
+      const response = await fetch('/local/generate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({ slot: item.slot }),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data || data.ok !== true) {
+        const code = data && typeof data.error === 'string' ? data.error : '';
+        throw new AdminError(code, response.status);
+      }
+      // 行の状態（生成中など）をすぐ読み直す。GitHub 側の反映には数分かかるので、
+      // ここで変わらなくても焦らず 60 秒ごとの自動更新に任せる。
+      await load();
+      setResult(
+        `${item.label} の生成を開始しました（${data.repo || ''} / ${data.workflow || ''}）。` +
+          'できあがると、この行が「生成中」→「待機」に変わります（60 秒ごとに自動更新）。'
+      );
+    } catch (error) {
+      if (error.status === 404 || error.status === 405) {
+        // 中継が古い（`/local/generate` を知らない）。トークンの有無より先に伝える。
+        showError(RELAY_STALE_TEXT);
+      } else {
+        showError(errorText(error.code, error.status));
+      }
+    } finally {
+      setBusy(false);
+    }
   }
 
   /** 行の「消去」: 台本と音声を消して、次の生成で作り直させる（未来の枠だけ） */

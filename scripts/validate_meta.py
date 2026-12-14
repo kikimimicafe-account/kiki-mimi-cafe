@@ -73,6 +73,9 @@ from scenario_quality import (  # noqa: E402
     proofread_slot,
     repeated_line_findings,
     repeated_scene_phrases,
+    long_sentence_findings,
+    same_speaker_near_duplicate_findings,
+    same_speaker_run_findings,
     scene_brew_per_hour,
     scene_sfx_per_hour,
     season_term_count,
@@ -202,8 +205,8 @@ BACKCHANNEL_TERMS = (
     "たしかに",
 )
 BACKCHANNEL_RUN_LIMIT = 2  # 3 連続から警告（2 連続までは自然）
-# 「……」だけの行（間）の最低数
-MIN_PAUSES = 3
+# v5（2026-12-12）で「……」だけの行は書かせない方針へ変えたため、最低数の
+# 要求（旧 MIN_PAUSES = 3）は外した。上限・連続の警告だけを残す。
 # 「帰る宣言」が早すぎないか（枠のこの割合より前に出たら警告）。
 # 語の一覧は scripts/scenario_quality.py の EXIT_ANNOUNCE_TERMS を共有する
 # （generate.py のプロンプトと同じ語で見る）。
@@ -808,8 +811,6 @@ def main() -> int:
             run_term, run_len = "", 0  # 同じ連続で何度も出さない
 
     pauses = sum(1 for text in line_texts if is_pause_text(text))
-    if line_texts and pauses < MIN_PAUSES:
-        warnings.append(f"「……」だけの行が {pauses} 行（1 枠に {MIN_PAUSES} 回以上ほしい）")
     if line_texts and duration > 0:
         max_pauses = max(
             3, int(round(PAUSE_LINES_PER_HOUR_MAX * duration / 3600.0))
@@ -1106,6 +1107,41 @@ def main() -> int:
         warnings.append(
             f"短い間にほぼ同じ台詞が {len(duplicates)} 組あります（{detail}）。"
             "同じことを言い直さず、相手の言葉を受けて進める"
+        )
+
+    # --- 同じ役の行の重複（同じ話者が続けて話す・言い直し）------------------
+    # 1 人枠（話者が 1 人だけ）は同じ話者が続くのが成立条件なので対象外。
+    same_runs = same_speaker_run_findings(lint_lines)
+    if same_runs:
+        detail = ", ".join(
+            f"t={float(item['t']):.0f}（{int(item['lines'])} 行・{item['speaker']}）"
+            for item in same_runs[:3]
+        )
+        warnings.append(
+            f"同じ役が続けて話しています（{detail}）。2 人以上の枠では 1 行ごとに"
+            "話者を交代する（1 人枠は除く）"
+        )
+    same_duplicates = same_speaker_near_duplicate_findings(lint_lines)
+    if same_duplicates:
+        detail = ", ".join(
+            f"t={float(item['prev_t']):.0f}→{float(item['t']):.0f}"
+            for item in same_duplicates[:3]
+        )
+        warnings.append(
+            f"同じ役がほぼ同じ台詞を言い直しています（{detail}）。"
+            "直前の行と同じ内容・言い回しを繰り返さない"
+        )
+
+    # --- 1 行に 3 文以上（v15: 1 行は 1〜2 文まで）---------------------------
+    long_sentences = long_sentence_findings(lint_lines)
+    if long_sentences:
+        detail = ", ".join(
+            f"t={float(item['t']):.0f}（{int(item['sentences'])} 文）"
+            for item in long_sentences[:3]
+        )
+        warnings.append(
+            f"1 行に 3 文以上入っている行があります（{detail}）。"
+            "1 行は 1〜2 文までにし、2 文目は 1 文目の補足・共感・展開にとどめる"
         )
 
     # --- 同じ話者が自分の問いに自分で答えている -----------------------------

@@ -18,6 +18,7 @@ from scenario_quality import (
     NEAR_DUPLICATE_RATIO,
     QUIET_END_HOUR,
     QUIET_START_HOUR,
+    SAME_SPEAKER_RUN_BLOCK_LINES,
     apply_readings,
     align_scene_note_cast,
     align_scene_note_premises,
@@ -49,6 +50,7 @@ from scenario_quality import (
     katakana_only_readings,
     last_line_ratio_findings,
     long_gap_findings,
+    long_sentence_findings,
     meal_pacing_findings,
     merge_readings,
     missing_sfx_label_findings,
@@ -59,6 +61,7 @@ from scenario_quality import (
     natural_sfx_label,
     near_duplicate_findings,
     normalize_scene_profile,
+    off_topic_errand_findings,
     outdoor_scene_findings,
     parse_readings,
     pause_silence_sec,
@@ -67,6 +70,8 @@ from scenario_quality import (
     proofread_issues,
     repeated_line_findings,
     repeated_scene_phrases,
+    same_speaker_near_duplicate_findings,
+    same_speaker_run_findings,
     scene_ambience,
     scene_brew_per_hour,
     scene_coverage_min,
@@ -78,13 +83,17 @@ from scenario_quality import (
     scene_profile,
     scene_sfx_per_hour,
     scene_thin_floor_ratio,
+    season_mismatch_findings,
     season_term_count,
     self_answer_findings,
+    sentence_count,
     sfx_cue,
     sfx_fit_finding,
     sfx_label_findings,
     solo_address_findings,
     speaker_not_in_present_findings,
+    starts_with_pause_lead,
+    stray_door_bell_findings,
     switch_pause_findings,
     switch_term_in_head,
     tail_pause_findings,
@@ -1858,6 +1867,52 @@ check(
     1,
 )
 
+# 2026-12-15 (v15): 1 行は 1〜2 文まで・話題の切り替えは行頭「……」。
+# 記号だけの行は禁止のまま（間は `t` と効果音で作る）。
+check("sentence_count 1 文", sentence_count("今日は寒いね。"), 1)
+check("sentence_count 2 文", sentence_count("今日は寒いね。手袋してきた。"), 2)
+check("sentence_count 句点なしは 1 文", sentence_count("そういえば、大掃除の話なんだけど"), 1)
+check("sentence_count 「……」だけの行は 0", sentence_count("……"), 0)
+check("sentence_count ！？は 1 つの区切り", sentence_count("えっ！？"), 1)
+three_sentences = [
+    {"t": 0.0, "text": "今日は寒いね。"},
+    {"t": 10.0, "text": "そうだね。朝から冷える。手袋してきたよ。"},
+    {"t": 20.0, "text": "……それでね、大掃除の話。"},
+]
+check(
+    "long_sentence 3 文の行を拾う",
+    [(item["t"], item["sentences"]) for item in long_sentence_findings(three_sentences)],
+    [(10.0, 3)],
+)
+check(
+    "long_sentence 2 文以前は警告しない",
+    long_sentence_findings([three_sentences[0], three_sentences[2]]),
+    [],
+)
+check(
+    "starts_with_pause_lead 行頭の「……」",
+    [
+        starts_with_pause_lead("……それでね、大掃除の話。"),
+        starts_with_pause_lead("「……そうだね。」"),
+    ],
+    [True, True],
+)
+check(
+    "starts_with_pause_lead 文中の「……」は対象外",
+    [
+        starts_with_pause_lead("あのさ……ちょっといい？"),
+        starts_with_pause_lead("……"),
+    ],
+    [False, True],
+)
+# 5.9 秒の無言では警告する切り替えも、行頭に「……」があれば間として認める
+switch_lead = [
+    {"t": 0.0, "text": "今日は寒いね。"},
+    {"t": 6.0, "text": "手袋してきた。"},
+    {"t": 11.9, "text": "……そういえば、大掃除の話。"},
+]
+check("switch_pause 行頭「……」の切り替えは間として認める", switch_pause_findings(switch_lead), [])
+
 # 22. 席の回転（同じ組が 20 分を超えて居続けない）
 one_group = [
     {"t": float(minute * 60), "text": "……。", "present": ["young_man", "young_woman"]}
@@ -2842,6 +2897,233 @@ check(
         )
     ],
     [(8.0, 0.0, 1.0)],
+)
+check(
+    "near_duplicate 22 秒差の完全一致も拾う（45 秒の窓）",
+    [
+        (item["t"], item["prev_t"])
+        for item in near_duplicate_findings(
+            [
+                {"t": 397.4, "text": "冬の朝は空気が澄んでいて気持ちがいいですね。"},
+                {"t": 419.3, "text": "冬の朝は空気が澄んでいて気持ちがいいですね。"},
+            ]
+        )
+    ],
+    [(419.3, 397.4)],
+)
+
+# 21b. 同じ役の行の重複（同じ話者が続けて話す・言い直し。1 人枠は対象外）
+check(
+    "near_duplicate 同じ話者なら same_speaker=True",
+    [
+        (item["same_speaker"], item["speaker"])
+        for item in near_duplicate_findings(
+            [
+                {"t": 0.0, "speaker_id": "a", "text": "今日は少し冷えますね。"},
+                {"t": 8.0, "speaker_id": "a", "text": "今日は少し冷えますよね。"},
+            ]
+        )
+    ],
+    [(True, "a")],
+)
+check(
+    "near_duplicate 別の話者なら same_speaker=False",
+    [
+        item["same_speaker"]
+        for item in near_duplicate_findings(
+            [
+                {"t": 0.0, "speaker_id": "a", "text": "今日は少し冷えますね。"},
+                {"t": 8.0, "speaker_id": "b", "text": "今日は少し冷えますよね。"},
+            ]
+        )
+    ],
+    [False],
+)
+check(
+    "same_speaker_run 2 連を返す",
+    same_speaker_run_findings(
+        [
+            {"t": 0.0, "speaker_id": "a", "text": "今日は寒いですね。"},
+            {"t": 7.0, "speaker_id": "a", "text": "マフラーを巻いてきました。"},
+            {"t": 14.0, "speaker_id": "b", "text": "それはいいですね。"},
+        ]
+    ),
+    [{"t": 0.0, "last_t": 7.0, "lines": 2, "speaker": "a"}],
+)
+check(
+    "same_speaker_run 交互なら返さない",
+    same_speaker_run_findings(
+        [
+            {"t": 0.0, "speaker_id": "a", "text": "今日は寒いですね。"},
+            {"t": 7.0, "speaker_id": "b", "text": "そうですね。"},
+        ]
+    ),
+    [],
+)
+check(
+    "same_speaker_run 「……」を挟んでも連続として数える",
+    [
+        (item["t"], item["lines"])
+        for item in same_speaker_run_findings(
+            [
+                {"t": 0.0, "speaker_id": "a", "text": "今日は寒いですね。"},
+                {"t": 3.0, "speaker_id": "a", "text": "……"},
+                {"t": 7.0, "speaker_id": "a", "text": "マフラーを巻いてきました。"},
+                {"t": 14.0, "speaker_id": "b", "text": "そうですか。"},
+            ]
+        )
+    ],
+    [(0.0, 2)],
+)
+check(
+    "same_speaker_run 1 人枠は返さない",
+    same_speaker_run_findings(
+        [
+            {"t": 0.0, "speaker_id": "a", "text": "もしもし、今大丈夫？"},
+            {"t": 6.0, "speaker_id": "a", "text": "ちょっと聞いてくれる？"},
+        ]
+    ),
+    [],
+)
+check(
+    "same_speaker_run 組の入れ替わり（present 変化）で連続を切る",
+    same_speaker_run_findings(
+        [
+            {"t": 0.0, "speaker_id": "b", "present": ["a", "b"], "text": "そろそろ行きましょうか。"},
+            {"t": 7.0, "speaker_id": "a", "present": ["a", "b"], "text": "そうですね、また来ます。"},
+            {"t": 900.0, "speaker_id": "a", "present": ["a", "c"], "text": "お待たせしました。"},
+            {"t": 907.0, "speaker_id": "c", "present": ["a", "c"], "text": "こちらこそ。"},
+        ]
+    ),
+    [],
+)
+check(
+    "same_speaker_run 2 連はブロッカー閾値（4 行）に届かない",
+    same_speaker_run_findings(
+        [
+            {"t": 0.0, "speaker_id": "a", "text": "今日は寒いですね。"},
+            {"t": 7.0, "speaker_id": "a", "text": "マフラーを巻いてきました。"},
+            {"t": 14.0, "speaker_id": "b", "text": "そうですね。"},
+        ],
+        min_lines=SAME_SPEAKER_RUN_BLOCK_LINES,
+    ),
+    [],
+)
+check(
+    "same_speaker_run 4 連はブロッカー閾値で返す",
+    [
+        (item["t"], item["lines"])
+        for item in same_speaker_run_findings(
+            [
+                {"t": 0.0, "speaker_id": "a", "text": "今日は寒いですね。"},
+                {"t": 7.0, "speaker_id": "a", "text": "マフラーを巻いてきました。"},
+                {"t": 14.0, "speaker_id": "a", "text": "手袋も出しました。"},
+                {"t": 21.0, "speaker_id": "a", "text": "朝は特に冷えます。"},
+                {"t": 28.0, "speaker_id": "b", "text": "そうですね。"},
+            ],
+            min_lines=SAME_SPEAKER_RUN_BLOCK_LINES,
+        )
+    ],
+    [(0.0, 4)],
+)
+check(
+    "same_speaker_near_duplicate 同じ役の言い直しを返す",
+    [
+        (item["prev_t"], item["t"], item["same_speaker"])
+        for item in same_speaker_near_duplicate_findings(
+            [
+                {
+                    "t": 16.0,
+                    "speaker_id": "a",
+                    "text": "この席で眺めていると、遠い世界のことのように思えてくる。",
+                },
+                {
+                    "t": 23.0,
+                    "speaker_id": "a",
+                    "text": "この席で眺めていると、遠い世界のことのように思える",
+                },
+                {"t": 30.0, "speaker_id": "b", "text": "そうですね。"},
+            ]
+        )
+    ],
+    [(16.0, 23.0, True)],
+)
+check(
+    "same_speaker_near_duplicate 別の役の似た台詞は返さない",
+    same_speaker_near_duplicate_findings(
+        [
+            {"t": 0.0, "speaker_id": "a", "text": "今日は少し冷えますね。"},
+            {"t": 8.0, "speaker_id": "b", "text": "今日は少し冷えますよね。"},
+        ]
+    ),
+    [],
+)
+check(
+    "same_speaker_near_duplicate 1 人枠は返さない",
+    same_speaker_near_duplicate_findings(
+        [
+            {"t": 0.0, "speaker_id": "a", "text": "今日は少し冷えますね。"},
+            {"t": 8.0, "speaker_id": "a", "text": "今日は少し冷えますよね。"},
+        ]
+    ),
+    [],
+)
+check(
+    "season_mismatch 冬の夜明け前に春の語を返す",
+    [
+        (item["t"], item["term"])
+        for item in season_mismatch_findings(
+            [
+                {"t": 10.0, "text": "春物のコートで出かけましょう。"},
+                {"t": 20.0, "text": "朝の風が冷たいですね。"},
+            ],
+            None,
+            "2026-12-15T04:00",
+        )
+    ],
+    [(10.0, "春物")],
+)
+check(
+    "season_mismatch 昼間は春の語を返さない",
+    season_mismatch_findings(
+        [{"t": 10.0, "text": "春物のコートで出かけましょう。"}],
+        None,
+        "2026-12-15T13:00",
+    ),
+    [],
+)
+check(
+    "off_topic_errand 家事・買い物・靴の語を返す",
+    [
+        (item["t"], item["term"])
+        for item in off_topic_errand_findings(
+            [
+                {"t": 10.0, "text": "まずは大掃除から始めましょう。"},
+                {"t": 20.0, "text": "コーヒーがおいしいですね。"},
+                {"t": 30.0, "text": "靴を履き替えるタイミングを迷います。"},
+            ]
+        )
+    ],
+    [(10.0, "大掃除"), (30.0, "靴")],
+)
+check(
+    "stray_door_bell 合図の無いベルを返す",
+    [
+        (item["t"], item["reason"])
+        for item in stray_door_bell_findings(
+            [{"t": 0.0, "speaker_id": "a", "text": "こんにちは。"}],
+            [{"t": 300.0, "sound": "door_bell"}],
+        )
+    ],
+    [(300.0, "stray")],
+)
+check(
+    "stray_door_bell 冒頭のベルは残す",
+    stray_door_bell_findings(
+        [{"t": 0.0, "speaker_id": "a", "text": "こんにちは。"}],
+        [{"t": 20.0, "sound": "door_bell"}],
+    ),
+    [],
 )
 
 # 22. 退店が「最後の一言 → 椅子 → 足音 → ドア」になっているか（警告のみ）

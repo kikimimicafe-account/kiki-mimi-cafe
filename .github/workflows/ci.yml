@@ -202,7 +202,7 @@ jobs:
       - name: デバッグの台本（テキストの往復・直置き・キーの優先順位）のセルフテスト
         run: python scripts/check_debug_track.py
 
-      - name: 枠の日付・行事・明るさ（{calendar_context} / {daylight_hint}）のセルフテスト
+      - name: 枠の日付・行事・明るさ・天気（{calendar_context} / {daylight_hint} / {weather_hint}）のセルフテスト
         run: python scripts/slot_context.py --selftest
 
       - name: 本題の抽選・履歴（{topic_card} / {avoid_terms}）のセルフテスト
