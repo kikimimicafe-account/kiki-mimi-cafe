@@ -81,6 +81,11 @@ function makeDb(rows = []) {
 
 const base = 'https://example.test/internal/gemini-usage';
 const auth = { authorization: `Bearer ${TOKEN}` };
+// テストの日付は実行日（JST）に追従させる。固定日にすると API の許容範囲
+// （JST の今日から ±MAX_DATE_SKEW_DAYS 日）を超えた日に 400 になり、CI が日付で落ちる。
+const todayKey = new Date(Date.now() + 9 * 60 * 60 * 1000)
+  .toISOString()
+  .slice(0, 10);
 
 async function call(request, env) {
   const response = await onRequest({ request, env });
@@ -130,12 +135,6 @@ async function call(request, env) {
   check('GET は usage_date を渡す', db.statements[0].args[0], res.body.date);
   check('GET は no-store', res.headers.get('cache-control'), 'no-store, max-age=0');
 
-  // 固定日（2026-12-11）は実行日によって「古すぎる日付」になり、CI が日付で
-  // 落ちていた（2026-12-14 に 3 日前となり 400）。API の許容範囲（JST の今日から
-  // ±MAX_DATE_SKEW_DAYS 日）内の今日を使い、実行日に依存させない。
-  const todayKey = new Date(Date.now() + 9 * 60 * 60 * 1000)
-    .toISOString()
-    .slice(0, 10);
   const dated = await call(
     new Request(`${base}?date=${todayKey}`, { headers: auth }),
     { DB: makeDb([]), INTERNAL_TOKEN: TOKEN }
@@ -158,8 +157,8 @@ async function call(request, env) {
   const db = makeDb();
   const env = { DB: db, INTERNAL_TOKEN: TOKEN };
   const payload = {
-    date: '2026-12-12',
-    slot: '2026-12-12T08:00',
+    date: todayKey,
+    slot: `${todayKey}T08:00`,
     usage: {
       'gemini-3.5-flash-lite': { calls: 5, promptTokens: 12000, outputTokens: 3000 },
       'gemini-3.1-flash-lite': { calls: 3, promptTokens: 9000, outputTokens: 2000 },
@@ -184,10 +183,10 @@ async function call(request, env) {
     'POST は calls を加算する',
     /calls = gemini_usage_daily\.calls \+ excluded\.calls/.test(db.statements[0].sql)
   );
-  check('POST は日付を渡す', db.statements[0].args[0], '2026-12-12');
+  check('POST は日付を渡す', db.statements[0].args[0], todayKey);
   check('POST はモデル名を渡す', db.statements[0].args[1], 'gemini-3.5-flash-lite');
   check('POST は回数を渡す', db.statements[0].args[2], 5);
-  check('POST は枠を渡す', db.statements[0].args[5], '2026-12-12T08:00');
+  check('POST は枠を渡す', db.statements[0].args[5], `${todayKey}T08:00`);
 }
 
 /* --- 4. POST の入力検証（台帳を汚させない） --- */
@@ -202,23 +201,23 @@ async function call(request, env) {
       { DB: makeDb(), INTERNAL_TOKEN: TOKEN }
     );
 
-  check('usage が無いと 400', (await post({ date: '2026-12-12' })).body.error, 'invalid_usage');
+  check('usage が無いと 400', (await post({ date: todayKey })).body.error, 'invalid_usage');
   check(
     'usage が空だと 400',
-    (await post({ date: '2026-12-12', usage: {} })).body.error,
+    (await post({ date: todayKey, usage: {} })).body.error,
     'empty_usage'
   );
   check(
     '架空のモデル名は 400',
-    (await post({ date: '2026-12-12', usage: { 'Gemini 3.5': { calls: 1 } } })).body.error,
+    (await post({ date: todayKey, usage: { 'Gemini 3.5': { calls: 1 } } })).body.error,
     'invalid_model'
   );
   check(
     '枠の形式違いは 400',
     (
       await post({
-        date: '2026-12-12',
-        slot: '2026-12-12T08:15',
+        date: todayKey,
+        slot: `${todayKey}T08:15`,
         usage: { 'gemini-3.5-flash-lite': { calls: 1 } },
       })
     ).body.error,
@@ -235,7 +234,7 @@ async function call(request, env) {
     'モデルが多すぎると 400',
     (
       await post({
-        date: '2026-12-12',
+        date: todayKey,
         usage: Object.fromEntries(
           Array.from({ length: 13 }, (_, i) => [`gemini-3.${i}-flash-lite`, { calls: 1 }])
         ),
@@ -246,7 +245,7 @@ async function call(request, env) {
 
   // 巨大な値は上限で頭打ち・負値は 0 として捨てる
   const clamped = await post({
-    date: '2026-12-12',
+    date: todayKey,
     usage: { 'gemini-3.5-flash-lite': { calls: 999999, promptTokens: -5, outputTokens: 0 } },
   });
   check('巨大な回数は上限で丸める', clamped.body.added['gemini-3.5-flash-lite'].calls, 2000);
@@ -256,7 +255,7 @@ async function call(request, env) {
     '全部 0 は書かない',
     (
       await post({
-        date: '2026-12-12',
+        date: todayKey,
         usage: { 'gemini-3.5-flash-lite': { calls: 0, promptTokens: 0, outputTokens: 0 } },
       })
     ).body.error,
