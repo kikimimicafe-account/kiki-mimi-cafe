@@ -1778,9 +1778,9 @@ switch_ellipsis = [
     {"t": 11.9, "text": "……そういえば、さっきね。"},
 ]
 check(
-    "switch_pause 「……」から始まる切り替えも拾う",
+    "switch_pause 行頭「……」は間の目印として警告しない",
     [(item["kind"], item["pauses"]) for item in switch_pause_findings(switch_ellipsis)],
-    [("topic", 0)],
+    [],
 )
 switch_paused = [
     {"t": 0.0, "text": "今日は寒いね。"},
