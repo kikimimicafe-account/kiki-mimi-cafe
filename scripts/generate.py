@@ -2912,7 +2912,7 @@ def generate_raw_meta(
                     )
                 print(
                     f"[INFO] gemini {label} 再生成 lines={count}/{ask_floor}"
-                    f"（{'不足のまま' if count < floor else '下限は解消'}）"
+                    f"（{'不足のまま' if count < pace_floor else '下限は解消'}）"
                 )
         parts.append(raw)
         previous_tail = chunk_tail(raw)
@@ -2944,7 +2944,7 @@ def generate_raw_meta(
                 + "\n\n【JSON の再指示】\n"
                 + "- 前回の応答は JSON として読めませんでした。説明やコードフェンスを付けず、"
                 + '{"sceneNote":...,"cast":...,"attributes":...,"lines":[...],"se":[...]} だけを返す。\n'
-                + f"- lines は {density_target(end - start)[0]} 行以上。t は {start:.0f}〜{end:.0f} 秒。"
+                + f"- lines は {pacing_target(end - start)[0]} 行以上。t は {start:.0f}〜{end:.0f} 秒。"
             )
             try:
                 parts[offset], model = call_gemini_any(retry_prompt, model, api_key)
@@ -7732,6 +7732,21 @@ def script_quality_blockers(meta: dict, duration: float) -> list[str]:
             blockers.append(
                 f"出演が 1 人なのに居ない相手へ呼びかけている（{solos[0]['term']} など）"
             )
+        # 1 人枠は電話の相手（声は無い）と話す枠だけ。電話の効果音も「もしもし」も
+        # 無いのに 1 人で長く喋るのは、店内の独白で会話が成立していない
+        # （実測 2026-12-14T08:00 は出演 1 人・電話の効果音なし・同じ人が 116 行。
+        # 既存の `solo_address_findings()` は「隣の席の方」への呼びかけを拾えず、
+        # `monologue_findings()` は 1 人枠を対象外にしていたため素通りした）。
+        phone_cues = any(
+            str(item.get("sound") or "") in ("phone_vibrate", "phone_tap")
+            for item in se
+            if isinstance(item, dict)
+        )
+        opening = "".join(str(line.get("text") or "") for line in lines[:3])
+        if not phone_cues and "もしもし" not in opening:
+            blockers.append(
+                "出演が 1 人なのに電話の効果音・通話の書き出しが無い（独白で会話が成立していない）"
+            )
     # 効果音が台詞と同じくらいある＝台詞を書かずに音で尺を埋めている
     # （実測 2026-12-13T21:00 は 27 行 / SFX 26。聞こえ方はほぼ無音）。
     if len(se) >= SE_FLOOD_MIN_COUNT and len(se) * 2 >= len(lines):
@@ -7801,8 +7816,10 @@ def quality_retry_hint(blockers: list[str]) -> str:
         "（「ごちそうさま」「ありがとう」「また来ます」「お気をつけて」「さようなら」程度で終える）。\n"
         "- 別れの挨拶は枠の最後に 1 回だけ。「お疲れ様」「失礼します」「おやすみなさい」"
         "「またね」を中盤で言わない（言ったあとに会話を続けると、退店して戻ってきたように聞こえる）。\n"
-        "- 1 人だけの枠は相手の声を書かない。sceneNote も「一人」で書き、"
-        "相手の返事（「〜？」「そうだね」）を同じ話者の行に割り当てず、独白と間で運ぶ。"
+        "- 1 人枠は**電話**として書く。冒頭 3 行以内に「もしもし」を入れ、"
+        "`se` に `phone_vibrate` か `phone_tap` を 1 つ置く。sceneNote も"
+        "「席で誰と電話しているか」が分かる 1 文にする（店内の独白にしない）。"
+        "相手の声・返事は書かず、間だけ空ける。"
         "「ねえ、先輩」「君も」「あなたは」のような居ない相手への呼びかけも書かない。\n"
         "- 動作の説明（「カップを丁寧に受け皿へと戻す。」「伝票を端に寄せる。」"
         "「〜と歩き出す。」など）はセリフにしない。動作は効果音と `t` の間隔で伝え、"
@@ -8490,11 +8507,12 @@ def resolve_meta(
     plan_kind = str((config.get("plan") or {}).get("kind") or "")
     generated_source = "theme" if plan_kind == "theme" else "script" if plan_kind == "script" else "llm"
     duration = to_float(args.max_seconds, 0.0) or to_float(config.get("durationSec"), SLOT_DURATION_SEC)
-    # 検査（警告）は従来の密度の目安、追記の判断は自然なペースの目安で行う。
-    # 追記は「いまの話題の続き」を頼むが、回数が増えるほど話題の島が増えるため、
-    # 従来の 310 行ではなく 200 行（30 分）を下回ったときだけ走らせる。
-    min_lines, _max_lines = density_target(duration)
+    # 検査（警告）と追記の判断は、どちらも自然なペース（1 行 5〜9 秒）の目安を使う。
+    # 旧 `density_target()`（30 分 310〜340 行）は 4〜8 秒時代の詰めた目安で、
+    # 5〜9 秒へ移したあとに 200〜240 行の正常な台本まで「310 行未満」と警告していた。
+    # 310 行は「ほぼ無音」の判定（`is_thin_script()` の半分）にだけ残す。
     pace_min, pace_max = pacing_target(duration)
+    min_lines = pace_min
     cast_gender = cast_gender_arg(config)
     voices = voice_map(config)
     phone_slot = is_phone_slot(config)
@@ -8747,6 +8765,16 @@ def resolve_meta(
                 time.sleep(3 * attempt)
                 continue
         if is_meta_dense(count, est_coverage, pace_min):
+            # ここが publish の最終ゲート。`blockers` は作り直しの**きっかけ**で、
+            # 作り直しの残りが無い・クォータが苦しい・1 人枠の独白などは
+            # そのまま return していた（実測 2026-12-14T07:30 / 08:30 は
+            # 部分的な組の増減に合図が無いまま、08:00 は 1 人の独白のまま
+            # 公開された）。構造の崩れが残る台本は音声を作らずに失敗させる。
+            final_blockers = script_quality_blockers(meta, duration)
+            if final_blockers:
+                raise GenerateError(
+                    "quality_blocked", " / ".join(final_blockers)
+                )
             return meta, generated_source, topic_window
         short_by: list[str] = []
         if count < pace_min:
@@ -8782,6 +8810,11 @@ def resolve_meta(
     if best_valid is not None:
         # 最後の試行が契約エラーでも、検証を通った最も厚い meta を採用する。
         meta, count, est_coverage = best_valid
+        # 厚さだけでは公開しない。締め・組・独白の崩れが残るなら失敗させる
+        # （publish の最終ゲート。上の return と同じ）。
+        final_blockers = script_quality_blockers(meta, duration)
+        if final_blockers:
+            raise GenerateError("quality_blocked", " / ".join(final_blockers))
         meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         print(
             f"[WARN] 会話量が不足したまま採用します lines={count}"
@@ -9145,7 +9178,9 @@ def main(argv: list[str] | None = None) -> int:
         if raw_readings:
             print(f"[INFO] slot={slot} stage=tts readings={len(readings)}")
         duration_span = float(meta.get("durationSec") or 0.0)
-        min_lines, _max_lines = density_target(duration_span or SLOT_DURATION_SEC)
+        # 音声の聞き直し（--retake-on-audio）で作り直すときも、追記と同じ
+        # 自然なペース（200〜240 行）を求める（310 行を頼むと 5〜9 秒契約とずれる）。
+        min_lines, _max_lines = pacing_target(duration_span or SLOT_DURATION_SEC)
 
         # TTS → 実測の検査 →（遅ければ speedScale を上げて TTS だけやり直す）。
         # --retake-on-audio のときだけ、それでも会話量が足りない場合に台本を作り直す

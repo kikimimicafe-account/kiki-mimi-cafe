@@ -978,11 +978,46 @@ check(
     ensure_group_swap_cues(swap_lines, fixed_se, 600.0),
     (fixed_se, 0),
 )
-# 1 人が加わるだけ（椅子で足りる）は入店のベルを足さない
+# 1 人が加わるだけ（椅子で足りる）は、入店のベルではなく椅子の音を足す。
+# 2026-12-14T08:30 は 24:08 に 1 人が加わったのに合図が無く、`group_swap=1`
+# のまま公開された（`present` の変化は検出できていた）。
+join_se, join_count = ensure_group_swap_cues(join_lines, [], 600.0)
 check(
-    "group_swap 修復は途中参加に足さない",
-    ensure_group_swap_cues(join_lines, [], 600.0)[1],
-    0,
+    "group_swap 修復は途中参加に椅子を足す",
+    (join_count, [item.get("sound") for item in join_se]),
+    (1, ["chair_pull"]),
+)
+check(
+    "group_swap 修復は途中参加の警告を消す",
+    group_swap_findings(join_lines, join_se),
+    [],
+)
+# 途中退席は**前の組の最後の台詞の側**に足音を置く（次の組まで間が空く枠）。
+leave_lines = [
+    {"t": 0.0, "present": ["a", "b"], "speaker_id": "a", "text": "今日は寒いね。"},
+    {"t": 20.0, "present": ["a", "b"], "speaker_id": "b", "text": "手が冷たいね。"},
+    {"t": 40.0, "present": ["a", "b"], "speaker_id": "a", "text": "コートを出そう。"},
+    {"t": 60.0, "present": ["a", "b"], "speaker_id": "b", "text": "そろそろ出そう。"},
+    {"t": 300.0, "present": ["a"], "speaker_id": "a", "text": "静かになったね。"},
+    {"t": 320.0, "present": ["a"], "speaker_id": "a", "text": "本を読もう。"},
+    {"t": 340.0, "present": ["a"], "speaker_id": "a", "text": "窓際は暖かい。"},
+    {"t": 360.0, "present": ["a"], "speaker_id": "a", "text": "もう少し居よう。"},
+]
+leave_se, leave_count = ensure_group_swap_cues(leave_lines, [], 600.0)
+check(
+    "group_swap 修復は途中退席に足音を足す",
+    (leave_count, [item.get("sound") for item in leave_se]),
+    (1, ["footsteps"]),
+)
+check(
+    "group_swap 修復は退席の音を前の組の側へ置く",
+    round(float(leave_se[0]["t"]), 1) if leave_se else None,
+    61.0,
+)
+check(
+    "group_swap 修復は途中退席の警告を消す",
+    group_swap_findings(leave_lines, leave_se),
+    [],
 )
 # 既存の音と重なるときは前へずらす（同じ秒に鳴らさない）
 busy_se = [{"t": 298.5, "sound": "cup_put"}, {"t": 297.0, "sound": "cup_stir"}]

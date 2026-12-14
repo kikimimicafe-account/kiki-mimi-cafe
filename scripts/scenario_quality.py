@@ -2305,13 +2305,33 @@ def group_swap_findings(
         removed = before - after
         if not added and not removed:
             continue
-        # 全員入れ替え（前の組と共通のメンバーが居ない）は入店の音を要求する
+        # 全員入れ替え（前の組と共通のメンバーが居ない）は入店の音を要求する。
+        # 退席だけのときは、**前の組の最後の台詞の側**に足音があるかを見る
+        # （新しい組の最初の行の直前だけを見ると、60 秒後に次の組が始まる枠で
+        # 「退出の合図が無い」を見落とす。実測 2026-12-14T07:30 は 17:40 に
+        # 女性が消え、17:52 から男性の 30 行が続いた）。
         swap = bool(added and removed and not (before & after))
         at = to_sec(current["start"])
-        names = ENTRY_SFX if swap else CHANGE_SFX
-        hit = sounds_between(
-            at - GROUP_SWAP_SFX_WINDOW_SEC, at + GROUP_SWAP_SFX_GRACE_SEC, names
-        )
+        prev_end = to_sec(previous["end"])
+        if swap:
+            names = ENTRY_SFX
+            window_start, window_end = (
+                at - GROUP_SWAP_SFX_WINDOW_SEC,
+                at + GROUP_SWAP_SFX_GRACE_SEC,
+            )
+        elif removed and not added:
+            names = CHANGE_SFX
+            window_start, window_end = (
+                prev_end - GROUP_SWAP_SFX_WINDOW_SEC,
+                prev_end + GROUP_SWAP_SFX_GRACE_SEC,
+            )
+        else:
+            names = CHANGE_SFX
+            window_start, window_end = (
+                at - GROUP_SWAP_SFX_WINDOW_SEC,
+                at + GROUP_SWAP_SFX_GRACE_SEC,
+            )
+        hit = sounds_between(window_start, window_end, names)
         if hit:
             continue
         found.append(
@@ -2321,7 +2341,8 @@ def group_swap_findings(
                 "removed": len(removed),
                 "swap": swap,
                 "sfx": hit,
-                "gap": round(at - to_sec(previous["end"]), 1),
+                "gap": round(at - prev_end, 1),
+                "prev_end": round(prev_end, 1),
             }
         )
         if len(found) >= limit:
@@ -2335,19 +2356,18 @@ def ensure_group_swap_cues(
     duration: float = 0.0,
     limit: int = 8,
 ) -> tuple[list[dict], int]:
-    """合図の音の無い「組の全員入れ替え」へ入店の音を足す（決定的な修復）。
+    """合図の音の無い「組の変化」へ音を足す（決定的な修復）。
 
-    `group_swap_findings()` が見つけた**全員入れ替え**（前の組と共通のメンバーが
-    居ない）へ、新しい組の最初の行の `GROUP_SWAP_CUE_LEAD_SEC` 秒前に
-    `door_bell`（`ENTRY_SFX[0]`）を置く。1 人が加わるだけの増減は対象外
-    （椅子の音で足りるので、ベルの使い回しを増やさない）。
+    `group_swap_findings()` が見つけた組の変化へ、種類に応じた音を置く:
 
-    2026-12-13 の 30 分デバッグ smoke-32 は、範囲の指示で**組を名指し**した
-    ことで本編とショートの受け渡しは正しくなった（`組=` のログと実際の話者が
-    一致）が、ショートの範囲が**入店の合図を置かなかった**ため `group_swap=2`
-    （t=456.9 / 1095.4・前後 22.9 / 44.1 秒に音なし）が残った。合図はプロンプトで
-    頼むだけでは落ちるので、組の変化が確定している箇所（＝実際に喋る顔ぶれが
-    入れ替わっている箇所）へ音だけを機械的に足す。
+    - **全員入れ替え**（前の組と共通のメンバーが居ない）:
+      新しい組の最初の行の `GROUP_SWAP_CUE_LEAD_SEC` 秒前に `door_bell`。
+    - **途中参加**（added のみ）: 最初の行の直前に `chair_pull`（椅子を引く音）。
+    - **途中退席**（removed のみ）: **前の組の最後の台詞の 1 秒後**に `footsteps`。
+      新しい組の最初の行の直前だけを見ると、退席から次の組まで間が空く枠で
+      合図を置けない（実測 2026-12-14T07:30 は 17:40 に女性が消え、17:52 から
+      男性の 30 行が続いた。`present` の変化は正しいが、`door_bell` だけを
+      全員入れ替えに限定していたため `group_swap=1` が残った）。
 
     台詞の時刻は動かさない（`se` を返すだけ）。既に窓の中に音がある箇所は
     `group_swap_findings()` が返さないため、2 回かけても増えない
@@ -2356,23 +2376,29 @@ def ensure_group_swap_cues(
     には置かない。
     """
     items = [dict(item) for item in (se or []) if isinstance(item, dict)]
-    swaps = [
-        item
-        for item in group_swap_findings(lines, items, limit=max(1, limit))
-        if item.get("swap")
-    ]
-    if not swaps:
+    issues = group_swap_findings(lines, items, limit=max(1, limit))
+    if not issues:
         return items, 0
     span = max(0.0, to_sec(duration))
     busy = [to_sec(item.get("t")) for item in items]
     added = 0
-    for item in swaps:
+    for item in issues:
         at = to_sec(item.get("t"))
-        lead = GROUP_SWAP_CUE_LEAD_SEC
+        if item.get("swap"):
+            sound = ENTRY_SFX[0]
+            base = at - GROUP_SWAP_CUE_LEAD_SEC
+            direction = -1
+        elif int(item.get("added") or 0) > 0:
+            sound = "chair_pull"
+            base = at - GROUP_SWAP_CUE_LEAD_SEC
+            direction = -1
+        else:
+            sound = "footsteps"
+            base = to_sec(item.get("prev_end")) + 1.0
+            direction = 1
         placed: float | None = None
         for _try in range(GROUP_SWAP_CUE_TRIES):
-            candidate = round(at - lead, 2)
-            lead += GROUP_SWAP_CUE_STEP_SEC
+            candidate = round(base + direction * GROUP_SWAP_CUE_STEP_SEC * _try, 2)
             if candidate < 0.0:
                 continue
             if span and candidate > span - 1.0:
@@ -2383,7 +2409,7 @@ def ensure_group_swap_cues(
             break
         if placed is None:
             continue
-        items.append({"t": placed, "sound": ENTRY_SFX[0]})
+        items.append({"t": placed, "sound": sound})
         busy.append(placed)
         added += 1
     if added:

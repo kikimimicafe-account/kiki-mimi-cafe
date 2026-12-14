@@ -2781,9 +2781,59 @@ def main() -> int:
         ],
         [],
     )
+    # 1 人枠は電話の相手（声は無い）と話す枠だけ。電話の効果音も「もしもし」も
+    # 無ければ、店内の独白で会話が成立していない（実測 2026-12-14T08:00 は
+    # 出演 1 人・電話の効果音なし・同じ人が 116 行のまま公開された）。
+    check(
+        "quality blockers flag a solo monologue without a phone",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {"lines": solo_lines, "se": [], "cast": [{"id": "a"}]}, 1800.0
+            )
+            if "電話の効果音" in item
+        ],
+        ["出演が 1 人なのに電話の効果音・通話の書き出しが無い（独白で会話が成立していない）"],
+    )
+    check(
+        "quality blockers accept a solo phone call",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {
+                    "lines": solo_lines,
+                    "se": [{"t": 5.0, "sound": "phone_vibrate"}],
+                    "cast": [{"id": "a"}],
+                },
+                1800.0,
+            )
+            if "電話の効果音" in item
+        ],
+        [],
+    )
+    check(
+        "quality blockers ignore a phone-less scene with two cast members",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {"lines": solo_lines, "se": [], "cast": [{"id": "a"}, {"id": "b"}]}, 1800.0
+            )
+            if "電話の効果音" in item
+        ],
+        [],
+    )
     check(
         "quality retry hint mentions narration",
         "動作の説明" in generate.quality_retry_hint(["x"]),
+        True,
+    )
+    check(
+        "quality retry hint makes a solo slot a phone call",
+        (
+            "電話" in generate.quality_retry_hint(["x"])
+            and "もしもし" in generate.quality_retry_hint(["x"])
+            and "phone_vibrate" in generate.quality_retry_hint(["x"])
+        ),
         True,
     )
     check(
