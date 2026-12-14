@@ -267,8 +267,11 @@ jobs:
       # GitHub の schedule / workflow_run は混雑時に落ちる・遅れるため、生成の
       # 連鎖をここでも作る（30分に2本以上を積む）。自分自身の run は
       # IGNORE_RUN_ID で実行中判定から外す。在庫が満ちていれば数秒で終わる。
+      # quality_blocked（その枠だけが品質ゲートで落ちた失敗）は、同じ枠を stock の
+      # 待ち時間が飛ばすので、失敗直後でも次の未生成枠へ連鎖させる（止めると
+      # 次の枠が schedule 頼みになり詰まる）。他の失敗では連鎖させない。
       - name: 在庫が欠けていれば次の生成を起こす
-        if: success() && env.SKIP_GENERATE != '1' && (inputs.slot || '') == '' && (inputs.rebuild || '') != '1'
+        if: (success() || (failure() && env.QUALITY_BLOCKED == '1')) && env.SKIP_GENERATE != '1' && (inputs.slot || '') == '' && (inputs.rebuild || '') != '1'
         env:
           SITE_BASE_URL: ${{ vars.SITE_BASE_URL || secrets.SITE_BASE_URL }}
           INTERNAL_TOKEN: ${{ secrets.INTERNAL_TOKEN }}

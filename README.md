@@ -1452,6 +1452,7 @@ npm run dev     # http://localhost:8788
     （失敗した枠は R2 のログを上げないので、`r2_log_key` は null のままです）。
     **同じ枠が 60 分以内に作り直されない**のは意図した動きです（`_lib/stock.ts` の `QUALITY_RETRY_COOLDOWN_MIN`）。
     直近に `quality_blocked` で落ちた枠は「欠け」に数えたまま飛ばし、次の枠を埋めます（`/internal/stock-status` の `action=skip_blocked`・`blockedSlots`）。
+    生成ステップが `quality_blocked` で失敗した直後も、`QUALITY_BLOCKED=1` をワークフローへ渡して次の未生成枠へ連鎖します（同じ枠は待ち時間で飛ばすので、失敗のたびに連鎖が止まって次の枠が詰まるのを防ぎます）。`quality_blocked` 以外の失敗では連鎖しません。
     手で今すぐ作り直したいときは `admin.bat` の「作成」（枠を明示するので待ち時間は効きません）。
     `error_detail` 列は 2026-12-14 に足したので、古い DB では
     `npx wrangler d1 execute kiki-mimi --remote --command "ALTER TABLE broadcast_logs ADD COLUMN error_detail TEXT"` が 1 回だけ必要です。

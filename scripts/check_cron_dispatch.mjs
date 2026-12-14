@@ -319,6 +319,17 @@ sourceCheck(
   '生成ジョブは自分自身を実行中に数えない（IGNORE_RUN_ID）',
   /IGNORE_RUN_ID:\s*\$\{\{\s*github\.run_id\s*\}\}/.test(workflow)
 );
+const generateSource = fs.readFileSync(path.join(ROOT, 'scripts/generate.py'), 'utf8');
+sourceCheck(
+  'quality_blocked の失敗直後も次の枠へ連鎖する（他枠は stock の待ち時間が飛ばす）',
+  /failure\(\)\s*&&\s*env\.QUALITY_BLOCKED\s*==\s*'1'/.test(workflow)
+);
+sourceCheck(
+  'QUALITY_BLOCKED は quality_blocked かつ D1 に failed を書けたときだけ立てる',
+  /slot_marked_failed[\s\S]{0,900}err\.code == "quality_blocked"[\s\S]{0,200}set_github_env\("QUALITY_BLOCKED", "1"\)/.test(
+    generateSource
+  )
+);
 
 if (failed > 0) {
   console.log(`\ncron dispatch checks failed (${failed})`);

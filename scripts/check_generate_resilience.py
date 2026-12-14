@@ -38,6 +38,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1362,6 +1363,90 @@ def main() -> int:
     )
     check("quality alert shows the blocker", "隣の行と話題がつながっていない" in quality_alert, True)
     check("quality alert keeps the code", "quality_blocked" in quality_alert, True)
+
+    # quality_blocked は「その枠だけが落ちた」失敗。D1 に failed を書けたら
+    # ワークフローへ QUALITY_BLOCKED=1 を渡し、失敗直後でも次の未生成枠へ連鎖させる。
+    # 他の失敗・dry-run・D1 へ書けない場合は渡さない（同じ失敗を繰り返さない）。
+    class BrokenApi(FakeApi):
+        def post(self, endpoint: str, payload: dict, timeout: float = 60.0) -> dict:
+            raise RuntimeError("D1 unavailable")
+
+    with tempfile.TemporaryDirectory(prefix="check-env-") as env_dir:
+        env_file = Path(env_dir) / "github_env"
+        env_file.write_text("", encoding="utf-8")
+        gh_env_backup = generate.os.environ.get("GITHUB_ENV")
+        generate.os.environ["GITHUB_ENV"] = str(env_file)
+        try:
+            quality_api = FakeApi()
+            quality_args = generate.parse_args([])
+            quality_args.no_notify = True
+            quality_code = generate.handle_failure(
+                quality_args,
+                quality_api,  # type: ignore[arg-type]
+                "2026-12-14T20:00",
+                generate.GenerateError("quality_blocked", "散らばり"),
+            )
+            check("quality_blocked failure exit", quality_code, 1)
+            check(
+                "quality_blocked marks slot failed",
+                quality_api.posts[0][1].get("errorCode"),
+                "quality_blocked",
+            )
+            check(
+                "quality_blocked tells workflow to keep chaining",
+                "QUALITY_BLOCKED=1" in env_file.read_text(encoding="utf-8"),
+                True,
+            )
+
+            env_file.write_text("", encoding="utf-8")
+            other_args = generate.parse_args([])
+            other_args.no_notify = True
+            generate.handle_failure(
+                other_args,
+                FakeApi(),  # type: ignore[arg-type]
+                "2026-12-14T20:00",
+                generate.GenerateError("tts_failed", "engine down"),
+            )
+            check(
+                "other failure does not tell workflow to chain",
+                "QUALITY_BLOCKED" in env_file.read_text(encoding="utf-8"),
+                False,
+            )
+
+            env_file.write_text("", encoding="utf-8")
+            dry_args = generate.parse_args(["--dry-run"])
+            dry_args.no_notify = True
+            generate.handle_failure(
+                dry_args,
+                FakeApi(),  # type: ignore[arg-type]
+                "2026-12-14T20:00",
+                generate.GenerateError("quality_blocked", "散らばり"),
+            )
+            check(
+                "dry-run does not tell workflow to chain",
+                "QUALITY_BLOCKED" in env_file.read_text(encoding="utf-8"),
+                False,
+            )
+
+            env_file.write_text("", encoding="utf-8")
+            broken_args = generate.parse_args([])
+            broken_args.no_notify = True
+            generate.handle_failure(
+                broken_args,
+                BrokenApi(),  # type: ignore[arg-type]
+                "2026-12-14T20:00",
+                generate.GenerateError("quality_blocked", "散らばり"),
+            )
+            check(
+                "unrecorded failure does not tell workflow to chain",
+                "QUALITY_BLOCKED" in env_file.read_text(encoding="utf-8"),
+                False,
+            )
+        finally:
+            if gh_env_backup is None:
+                generate.os.environ.pop("GITHUB_ENV", None)
+            else:
+                generate.os.environ["GITHUB_ENV"] = gh_env_backup
 
     # プールの全モデルが日次上限に達したときだけ「臨時休業」へ切り替える
     # （1 モデル尽きても他で生成を続けるので、その場合は handle_failure まで来ない）

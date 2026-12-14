@@ -9935,6 +9935,7 @@ def handle_failure(
     # 失敗したときも、どのモデルに何回使ったかを残す（無料枠の残りの手がかり）
     log_gemini_usage("failed")
     # 復元（--rebuild）の失敗で、配信中の枠を failed に落とさない
+    slot_marked_failed = False
     if api is not None and slot and not args.no_complete and not args.rebuild:
         try:
             # detail も残す（どの検査で落ちたか）。失敗時は R2 のログを上げないので、
@@ -9943,8 +9944,21 @@ def handle_failure(
             if err.detail:
                 payload["errorDetail"] = err.detail[:300]
             api.post("complete-slot", payload, timeout=30.0)
+            slot_marked_failed = True
         except Exception:  # 失敗通知自体の失敗は握りつぶす
             pass
+
+    # quality_blocked は「その枠だけが品質ゲートで落ちた」失敗。D1 に failed を書けたら
+    # ワークフローへ QUALITY_BLOCKED=1 を渡し、失敗直後でも次の未生成枠へ連鎖させる
+    # （次枠は stock の 60 分待ち時間が飛ばすので、同じ枠を作り直さない）。
+    # クォータ・TTS・ネットワークなど環境全体に響く失敗では渡さない（同じ失敗を繰り返さない）。
+    if (
+        slot_marked_failed
+        and err.code == "quality_blocked"
+        and not args.dry_run
+        and not args.rebuild
+    ):
+        set_github_env("QUALITY_BLOCKED", "1")
 
     # クォータ枯渇は「毎分（次枠で自然回復）」と「日次（その日はもう無理）」で扱いを分ける。
     # `gemini_quota_day` は日次上限そのもの（本文に PerDay が無い場合もある）ので明示的に扱う。
