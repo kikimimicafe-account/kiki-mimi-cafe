@@ -130,11 +130,17 @@ async function call(request, env) {
   check('GET は usage_date を渡す', db.statements[0].args[0], res.body.date);
   check('GET は no-store', res.headers.get('cache-control'), 'no-store, max-age=0');
 
+  // 固定日（2026-12-11）は実行日によって「古すぎる日付」になり、CI が日付で
+  // 落ちていた（2026-12-14 に 3 日前となり 400）。API の許容範囲（JST の今日から
+  // ±MAX_DATE_SKEW_DAYS 日）内の今日を使い、実行日に依存させない。
+  const todayKey = new Date(Date.now() + 9 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 10);
   const dated = await call(
-    new Request(`${base}?date=2026-12-11`, { headers: auth }),
+    new Request(`${base}?date=${todayKey}`, { headers: auth }),
     { DB: makeDb([]), INTERNAL_TOKEN: TOKEN }
   );
-  check('GET は date を受け付ける', dated.body.date, '2026-12-11');
+  check('GET は date を受け付ける', dated.body.date, todayKey);
 
   for (const bad of ['2026-12-99', '2020-01-01', 'yesterday', '2026-12-11T00:00']) {
     const res2 = await call(
