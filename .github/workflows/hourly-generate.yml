@@ -6,8 +6,8 @@ name: Hourly generate
 # 6〜12 分かかる。1 枠先だけを作ると、生成が枠の頭をまたいだ時点でその枠が
 # 「準備中」のまま最大 30 分止まる。そこで /internal/next-slot-config が「窓
 # （いまの枠の次の枠から generation_stock_slots 枠）のうち未生成の一番早い枠」を
-# 返す。在庫が薄い間は、生成完了後の workflow_run と 5 分ごとの見張り
-# （generate-dispatch.yml）が次の 1 本を連鎖させるので、30 分に 2 本以上積める。
+# 返す。在庫が薄い間は、生成ジョブの最後（と generate-dispatch.yml の 5 分見張り/
+# workflow_run）が次の 1 本を連鎖させるので、30 分に 2 本以上積める。
 # 深さは system_configs.generation_stock_slots（既定 6・1 で従来の「次の枠」だけ）。
 #
 # 【重要】GitHub の schedule は混雑時に発火そのものが落ちる。本番の実測
