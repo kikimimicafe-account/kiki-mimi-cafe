@@ -115,6 +115,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     NEAR_DUPLICATE_MIN_CHARS,
     NEAR_DUPLICATE_RATIO,
     NEAR_DUPLICATE_WINDOW_SEC,
+    OUTDOOR_SCENE_TERMS,
     OUTSIDE_SCENE_TERMS,
     REPEATED_TOPIC_TERMS,
     SAME_SPEAKER_RUN_BLOCK_LINES,
@@ -440,7 +441,71 @@ TOP_UP_RESERVE_CALLS = 4
 # 話者だけでなく台詞の頭も渡さないと、追記が**別の話題**の行を書いてしまう
 # （実測 2026-12-13 の 30 分デバッグは、21 分続いた「静寂」の話の区間へ
 # 「ケーキ・満腹」の行が入り、同じ区間の中で 2 つの話題が交互になった）。
-TOP_UP_CONTEXT_CHARS = 20
+# 2026-12-15 の 30 分デバッグ（198 行中 159 行が追記）は、20 文字・直前 4 行
+# だけでは口調と話題の手がかりが足りず、office_man が途中でタメ口から敬語へ
+# 揺れ、夜道・読書会・片付けの別スレッドが混ざった。48 文字・直前 6 行へ広げる。
+TOP_UP_CONTEXT_CHARS = 48
+TOP_UP_CONTEXT_LINES = 6
+# 口調の見本として渡す、話者ごとの直近の台詞の行数（`top_up_prompt()`）。
+# 追記の行だけ不自然に敬語・タメ口が切り替わるのを抑える。
+TOP_UP_STYLE_LINES = 2
+# 追記の行として受け入れない「店外・移動」の語（`merge_top_up()`）。
+# base_prompt は店内のみを舞台にするが、追記は既存の流れから切り離されて
+# 生成されるため、夜道・帰り道・駅前の情景を持ち込みやすい（実測 2026-12-15 の
+# デバッグは追記から「夜道」「街の灯り」「読書会」が入り、元の会話と交互になった）。
+TOP_UP_OUTDOOR_TERMS = (
+    "夜道",
+    "帰り道",
+    "帰路",
+    "歩きながら",
+    "歩き出",
+    "歩いてきた",
+    "歩いてい",
+    "外へ出",
+    "外に出",
+    "店を出",
+    "路上",
+)
+# 追記の行として受け入れない「締め・別れ」の言い回し（`merge_top_up()`）。
+# `farewell_term()` の語彙だけでは「では、明日の朝にまた」「今日はお付き合い
+# くださり感謝します」のような偽の別れを拾えなかった（実測 2026-12-15 の t=823.5 /
+# 1504.3 はどちらも追記の行で、枠の途中に別れの挨拶が現れた）。
+TOP_UP_CLOSING_TERMS = (
+    "お付き合いくださ",
+    "お付き合いありがとう",
+    "今日はこのあたり",
+    "今日はこの辺で",
+    "今日はありがとうございました",
+)
+TOP_UP_CLOSING_RE = re.compile(
+    r"(?:では|じゃあ|それでは|それじゃあ)[、,]?\s*(?:また|明日|次の|これで|失礼)"
+)
+# 追記の行の敬語/タメ口を見分ける目安（`top_up_tone_mismatch()`）。
+# 話者ごとの既存の台詞から優勢な口調を決め、追記だけが反対の口調へ
+# 切り替わらないようにする（実測 2026-12-15: office_man はタメ口の本体へ
+# 追記だけ敬語が 88% 入り、別の枠では敬語の本体へ追記だけタメ口が 83% 入った）。
+TOP_UP_POLITE_RE = re.compile(
+    r"(?:です|ます|ました|ません|ましょう|でしょう|でしょうか|ですか|ますか|ですね|ますね|ですよ|ますよ|ございます|いたします|ください|くださる|おります|参ります|いらっしゃいます)"
+)
+TOP_UP_CASUAL_RE = re.compile(
+    r"(?:だよ|だね|だな|だろ|だぜ|だぞ|かい|かな|かも|じゃん|んだ|なんだ|ないか|よね|よな|だろう|してみる|してみよう|してみない|しよう|しようか|おこう|いこう|くるよ|あるよ|いいよ|大丈夫|そうだ|なのだ|のことだ|ってわけ|ものだ|はずだ|べきだ|んだよ|んだね|んだな|てる|てた|てるよ|てるね)"
+)
+# 口調の判定に必要な、話者ごとの既存行の最低数と優勢判定のしきい値。
+TOP_UP_STYLE_MIN_LINES = 3
+TOP_UP_STYLE_POLITE_RATIO = 0.6
+TOP_UP_STYLE_CASUAL_RATIO = 0.4
+# 追記で増やしてよい行数の上限（目標行数に対する割合）。追記は既存の会話の
+# 「隙間」を埋める仕組みで、元の生成が薄い枠を追記だけで埋めると、追記が
+# 別の話題を並べて混線する（実測 2026-12-15 は 198 行中 159 行＝約 80% が追記）。
+# 2026-12-15 の再計測では本体が 89〜131 行しか返らず、25% 上限だと整形後の
+# 下限（30 分で 155 行）に届かなかったため、上限を半分までに広げる。
+# それでも元の 80% より低く、本体が目安の半分未満なら追記せず作り直す
+# （`thin_raw_needs_rebuild()`）＋口調・店外・締めのフィルタで混線を抑える。
+TOP_UP_MAX_SHARE = 0.5
+# 生成本体が目安（`pace_min`）のこの割合を下回ったら、追記で埋めずに作り直す
+# （`resolve_meta()`）。50% 未満＝追記が本体の 2 倍以上になる状態で、追記の
+# 話題が本体を薄めて混線する（実測 2026-12-15: 本体 39 行へ追記 159 行）。
+TOP_UP_MIN_RAW_RATIO = 0.5
 # 追記の行を書いてよい話者の範囲（秒）。区間の前後に居ない人物の行は
 # `merge_top_up()` が捨てる（合図の音が無いまま組が入れ替わると、聞き手には
 # 「誰が座っているのか」が分からない。実測 2026-12-13 の 30 分デバッグは
@@ -2563,6 +2628,52 @@ def top_up_prompt(
     scene = str(meta.get("sceneNote") or "").strip()
     if scene:
         head.append(f"- 場面: {scene}")
+    # 人物ごとの直近の台詞を「口調の見本」として渡す。追記は既存の流れから
+    # 切り離されて生成されるため、これが無いと敬語/タメ口や一人称が途中で
+    # 揺れる（実測 2026-12-15 の office_man はタメ口→敬語へ変わった）。
+    style_rows: list[str] = []
+    tone_styles = speaker_tone_styles(lines, cast)
+    for speaker_id in cast[:4]:
+        candidates = [
+            item
+            for item in lines
+            if str(item.get("speaker_id") or "").strip() == speaker_id
+            and str(item.get("text") or "").strip()
+            and not is_pause_text(item.get("text"))
+            and not farewell_term(item.get("text"))
+        ]
+        # 優勢な口調が分かっている話者は、その口調の台詞だけを見本にする。
+        # 直近 2 行がたまたま反対の口調だと、追記が見本に引っ張られて揺れる
+        # （実測 2026-12-15: office_man の本体は敬語 69% なのに、直近の
+        # タメ口 2 行を渡した枠で追記が 83% タメ口になった）。
+        style = tone_styles.get(speaker_id)
+        if style == "polite":
+            styled = [item for item in candidates if top_up_polite_hit(item.get("text"))]
+            if styled:
+                candidates = styled
+        elif style == "casual":
+            styled = [
+                item for item in candidates if not top_up_polite_hit(item.get("text"))
+            ]
+            if styled:
+                candidates = styled
+        samples = candidates[-max(1, int(TOP_UP_STYLE_LINES)) :]
+        if not samples:
+            continue
+        sample_text = " / ".join(
+            f"「{str(item.get('text') or '').strip()[:TOP_UP_CONTEXT_CHARS]}」"
+            for item in samples
+        )
+        if style == "polite":
+            note = "（敬語寄り：です・ます調を保つ）"
+        elif style == "casual":
+            note = "（タメ口寄り：です・ます調へ切り替えない）"
+        else:
+            note = ""
+        style_rows.append(f"{speaker_id}: {sample_text}{note}")
+    if style_rows:
+        head.append("- 口調の見本（既存の話し方・敬語/タメ口・一人称を変えない）:")
+        head += [f"  - {row}" for row in style_rows]
     head += ["", "【入れてよい場所（この区間の中の絶対秒だけ）】"]
     # 区間の両端にいる話者と**その台詞の頭**を添える（追記の行が「前の話者の
     # 続き」になって同話者の連続・噛み合わない返事になるのを防ぐ。実測
@@ -2608,7 +2719,7 @@ def top_up_prompt(
             if to_float(item.get("t"), 0.0) < start
             and str(item.get("text") or "").strip()
             and not farewell_term(str(item.get("text") or ""))
-        ][-4:]
+        ][-max(1, int(TOP_UP_CONTEXT_LINES)) :]
         if prior:
             prior_text = " / ".join(
                 f"[{to_float(item.get('t'), 0.0):.0f}] {item.get('speaker_id')}: "
@@ -2656,6 +2767,18 @@ def top_up_prompt(
         "移らない（台本のどこかに出た別の話題を持ち込まない）。",
         "- 喋るのは、その区間の前後に居る人だけ（`前は …` / `次は …` の人物）。"
         "入店・席を譲る音が無いので**新しい人物を出さない**。",
+        # 2026-12-15 の 30 分デバッグ（追記 159 行）で出た崩れを抑える制約。
+        # base_prompt と同じ世界観・口調・本題の約束を、追記の指示にも明示する。
+        "- 舞台は常に「カフェ メアリー」の**店内のみ**。店外・帰り道・自宅・路上へ"
+        "場面を移さない（歩きながら・夜道・外出先の話にしない）。"
+        "窓の外は雨・灯り・人の気配の軽い言及までにとどめる。",
+        "- 人物ごとの口調（敬語かタメ口か・一人称・語尾）を変えない。上の"
+        "「口調の見本」と直前の行の話し方をそのまま引き継ぎ、区間の途中で"
+        "敬語とタメ口を切り替えない。",
+        "- **本題は 1 つだけ**。1 つの区間の中で別の話題・別の出来事を始めない"
+        "（前の行を受けて、いま出ている話題の具体だけを深掘りする）。",
+        "- 台本の別の場所に出た話題・小道具・フレーズ（散歩・読書会・片付けなど）を"
+        "この区間へ持ち込まない（既出の話題を繰り返さない）。",
     ]
     if len(cast) <= 1:
         # 1 人枠（電話・独り言）で「二人以上の掛け合い」を頼むと、居ない相手の返事を
@@ -2679,7 +2802,9 @@ def top_up_prompt(
             "区間の外の行への返事は書かない（ずっと前の行に答える行を作らない）。",
         ]
     head += [
-        "- 別れの挨拶・退店・締めの言葉は書かない（枠の最後で 1 回だけ）。",
+        "- 別れの挨拶・退店・締めの言葉は書かない（枠の最後で 1 回だけ）。"
+        "「では、明日」「また来ます」「お付き合いくださり感謝します」「今日はこのあたり」"
+        "のような締めの一言も書かない。",
         "- 「……」だけの行は書かない。同じ台詞の言い直しで行数を増やさない。",
         f"- t は上の区間の中へ {_fmt_sec(PROMPT_INTERVAL_MIN_SEC)}〜"
         f"{_fmt_sec(PROMPT_INTERVAL_MAX_SEC)} 秒おきに置く"
@@ -2727,6 +2852,88 @@ def keep_switch_pause_for_slot(
     return slot
 
 
+def top_up_polite_hit(text: object) -> bool:
+    """台詞が敬語寄りか（`です` / `ます` など）を返す。"""
+    return bool(TOP_UP_POLITE_RE.search(str(text or "")))
+
+
+def speaker_tone_styles(
+    lines: list[dict], cast: list[str]
+) -> dict[str, str]:
+    """話者ごとの優勢な口調（`polite` / `casual`）を返す。
+
+    追記（`source == "topup"`）は数えない。元の台本の台詞だけを見て、
+    追記が口調を変えたせいで判定が揺れないようにする。既存行が
+    `TOP_UP_STYLE_MIN_LINES` 未満の話者は判定しない（追記側の自由）。
+    """
+    styles: dict[str, str] = {}
+    for speaker_id in cast:
+        texts = [
+            str(item.get("text") or "").strip()
+            for item in lines
+            if isinstance(item, dict)
+            and str(item.get("speaker_id") or "").strip() == speaker_id
+            and item.get("source") != "topup"
+            and str(item.get("text") or "").strip()
+            and not is_pause_text(item.get("text"))
+        ]
+        if len(texts) < TOP_UP_STYLE_MIN_LINES:
+            continue
+        polite = sum(1 for text in texts if top_up_polite_hit(text))
+        ratio = polite / len(texts)
+        if ratio >= TOP_UP_STYLE_POLITE_RATIO:
+            styles[speaker_id] = "polite"
+        elif ratio <= TOP_UP_STYLE_CASUAL_RATIO:
+            styles[speaker_id] = "casual"
+    return styles
+
+
+def top_up_tone_mismatch(
+    speaker_id: object, text: object, styles: dict[str, str]
+) -> str:
+    """追記の行が話者の優勢な口調と食い違うなら、その口調名を返す。"""
+    style = styles.get(str(speaker_id or "").strip())
+    if not style:
+        return ""
+    body = str(text or "").strip()
+    if not body:
+        return ""
+    polite = top_up_polite_hit(body)
+    if style == "casual":
+        return "polite" if polite else ""
+    if polite:
+        return ""
+    return "casual" if TOP_UP_CASUAL_RE.search(body) else ""
+
+
+def top_up_disallowed_term(text: object) -> str:
+    """追記の行として受け入れない語を返す（無ければ空文字）。
+
+    追記は店内の会話の隙間を埋めるためのもの。店外・移動の情景、別れの挨拶・
+    締めの一言は追記から混ざりやすい（実測 2026-12-15 のデバッグは追記から
+    「夜道」「街の灯り」「読書会」が入り、t=823.5 / 1504.3 に偽の別れが現れた）。
+    """
+    body = str(text or "")
+    if not body or is_pause_text(body):
+        return ""
+    term = farewell_term(body) or mid_farewell_solo_term(body)
+    if term:
+        return term
+    for term in TOP_UP_OUTDOOR_TERMS:
+        if term in body:
+            return term
+    for term in OUTDOOR_SCENE_TERMS:
+        if term in body:
+            return term
+    match = TOP_UP_CLOSING_RE.search(body)
+    if match:
+        return match.group(0)
+    for term in TOP_UP_CLOSING_TERMS:
+        if term in body:
+            return term
+    return ""
+
+
 def merge_top_up(
     meta: dict,
     extra: dict,
@@ -2744,6 +2951,7 @@ def merge_top_up(
     merged = dict(meta)
     lines = [dict(item) for item in (meta.get("lines") or []) if isinstance(item, dict)]
     cast = [str(item) for item in (meta.get("cast") or []) if isinstance(item, str)]
+    tone_styles = speaker_tone_styles(lines, cast)
     seen = {_line_text_key(item.get("text")) for item in lines}
     times = [to_float(item.get("t"), 0.0) for item in lines]
     room = max(0, int(max_lines) - len(lines))
@@ -2810,6 +3018,8 @@ def merge_top_up(
         return count
 
     added: list[dict] = []
+    rejected = 0
+    tone_rejected = 0
     for item in extra.get("lines") or []:
         if room <= 0:
             break
@@ -2824,6 +3034,12 @@ def merge_top_up(
         if set(key) <= {"…"}:
             continue
         if cast and speaker_id not in cast:
+            continue
+        if top_up_disallowed_term(text):
+            rejected += 1
+            continue
+        if top_up_tone_mismatch(speaker_id, text, tone_styles):
+            tone_rejected += 1
             continue
         if when < 1.0 or when > duration - 1.0:
             continue
@@ -2852,6 +3068,7 @@ def merge_top_up(
                 "t": round(slot, 2),
                 "speaker_id": speaker,
                 "text": text,
+                "source": "topup",
             }
         )
         if starts_with_topic_term(text):
@@ -2859,6 +3076,10 @@ def merge_top_up(
         seen.add(key)
         times.append(slot)
         room -= 1
+    if rejected:
+        print(f"[INFO] 追記から店外・締めの行を {rejected} 行落としました")
+    if tone_rejected:
+        print(f"[INFO] 追記から口調の合わない行を {tone_rejected} 行落としました")
     merged["lines"] = sorted(lines + added, key=lambda item: to_float(item.get("t"), 0.0))
     return merged, len(added)
 
@@ -2872,6 +3093,7 @@ def top_up_script(
     api_key: str,
     rounds: int = TOP_UP_ROUNDS,
     profile: str = "normal",
+    max_add: int | None = None,
 ) -> dict:
     """行数が足りない台本へ、追加の行だけを `rounds` 回まで書き足す。
 
@@ -2879,11 +3101,17 @@ def top_up_script(
     37〜77 行しか返らない。作り直しでも直らないため、**台本全体の無言が長い区間**を
     名指しして追加行だけを書かせる（既存の流れは保つ）。1 回の応答は依頼の
     3 割ほどなので、足りなくなるまで繰り返す（呼び出しの天井で止まる）。
+
+    `max_add` を渡すと、この呼び出しで足してよい行数の合計を上限にする
+    （`fill_line_gaps()` が目標行数の `TOP_UP_MAX_SHARE` に制限するため）。
     """
+    budget = TOP_UP_LINES_MAX
+    if max_add is not None:
+        budget = min(budget, max(0, int(max_add)))
     for _round in range(max(0, int(rounds))):
         lines = [item for item in (meta.get("lines") or []) if isinstance(item, dict)]
         count = len(lines)
-        if count >= min_lines:
+        if count >= min_lines or budget <= 0:
             break
         if gemini_slot_budget_exhausted():
             print(
@@ -2906,7 +3134,7 @@ def top_up_script(
                 f"[INFO] 行数の追記はしません（埋められる間隔がありません lines={count}）"
             )
             break
-        want = min(TOP_UP_LINES_MAX, max(1, int(min_lines) - count))
+        want = min(budget, max(1, int(min_lines) - count))
         prompt = top_up_prompt(
             meta, duration, count, min_lines, max_lines, want, gaps, profile
         )
@@ -2920,12 +3148,14 @@ def top_up_script(
         # 追記の受け入れ上限は「枠の上限（max_lines）」ではなく**目標行数**。
         # 240 行まで受け入れると、不足 57 行に 80 行を足して 235 行になる
         # （実測 2026-12-14）。目標を超える追記は尺の水増しなので捨てる。
-        meta, added = merge_top_up(meta, extra, duration, min_lines, gaps)
+        # 受け入れ上限は「目標行数」と「この呼び出しで残っている追記枠」の小さい方。
+        meta, added = merge_top_up(meta, extra, duration, min(min_lines, count + want), gaps)
         returned = len([item for item in (extra.get("lines") or []) if isinstance(item, dict)])
         print(
             f"[INFO] gemini 追記 lines={count}→{count + added}"
             f"（追加 {added} 行 / 応答 {returned} 行・依頼 {want} 行）"
         )
+        budget -= added
         if added <= 0:
             break
     return meta
@@ -2962,26 +3192,49 @@ def fill_line_gaps(
     added = 0
     goal = top_up_goal(pace_min, pace_max)
     passes = max(1, int(TOP_UP_PASSES))
+    # 追記は「隙間埋め」の仕組み。目標行数の上限割合（`TOP_UP_MAX_SHARE`）を
+    # 超えて追記だけで膨らませると、追記が別の話題を持ち込んで混線する
+    # （実測 2026-12-15 は 198 行中 159 行が追記）。
+    max_add = max(0, int(round(goal * TOP_UP_MAX_SHARE)))
 
     def count(meta_: dict) -> int:
         return len([item for item in (meta_.get("lines") or []) if isinstance(item, dict)])
+
+    start_count = count(meta)
 
     for index in range(passes):
         lines_now = count(meta)
         if lines_now < goal:
             if index > 0 and gemini_slot_budget_exhausted():
                 break
+            remaining = max(0, max_add - added)
+            if remaining <= 0:
+                if index == 0:
+                    print(
+                        f"[INFO] 追記の上限に達しました（追加 {added}/{max_add} 行・"
+                        f"目標 {goal} 行の {TOP_UP_MAX_SHARE * 100:.0f}%）。"
+                        "残りは作り直しで補います"
+                    )
+                break
             if index == 0:
                 print(
-                    f"[INFO] 行数の追記へ（lines={lines_now}/{goal}・目安 {pace_min}）"
+                    f"[INFO] 行数の追記へ（lines={lines_now}/{goal}・目安 {pace_min}・"
+                    f"追記上限 {remaining} 行）"
                 )
             else:
                 print(
                     "[INFO] 整形で減ったぶんをもう一度追記します"
-                    f"（lines={lines_now}/{goal}・目安 {pace_min}）"
+                    f"（lines={lines_now}/{goal}・目安 {pace_min}・追記上限 {remaining} 行）"
                 )
             topped = top_up_script(
-                meta, duration, goal, pace_max, model, api_key, profile=profile
+                meta,
+                duration,
+                goal,
+                pace_max,
+                model,
+                api_key,
+                profile=profile,
+                max_add=remaining,
             )
             grew = count(topped) - lines_now
             if grew > 0:
@@ -2995,6 +3248,12 @@ def fill_line_gaps(
             print(f"[INFO] 追記のあとに整形をやり直しました（{repaired} 行）")
             if validate:
                 meta = validate(meta)
+        # 予算は「足した総数」ではなく、整形後に**残った実増分**で数え直す。
+        # 追記の末尾が次の既存行と同じ話者になり `merge_same_speaker_turns()` で
+        # まとめられると、足した行は台本に残らない。総数で予算を消費すると
+        # 2 周目に回せる残りが消え、実測 2026-12-15 は 68 行 + 追記 106 行の枠で
+        # 20 行がまとめられ、残り予算 8 行では下限 155 行に届かなかった。
+        added = max(0, count(meta) - start_count)
         if count(meta) >= pace_min or index + 1 >= passes:
             break
     return meta, added
@@ -8141,6 +8400,14 @@ def reapply_line_repairs(
     se_changed = 0 if se == se_before else 1
     if not removed and not tail_add and not exit_seq and not stray and not se_changed:
         return meta, 0
+    if removed:
+        print(
+            "[INFO] 整形の内訳"
+            f" near_dup={near} off_topic={errand + season + time_mismatch}"
+            f" bgm={bgm} mid_farewell={mid} exit_linger={linger}"
+            f" farewell_loop={loop} exit_tail={tail_drop}"
+            f" monologue={mono} same_speaker={same_merged} orphan={orphan}"
+        )
     out = dict(meta)
     out["lines"] = lines
     out["se"] = se
@@ -9759,6 +10026,22 @@ def resolve_ollama_model(args: argparse.Namespace, api_key: str) -> str:
     return model
 
 
+def thin_raw_needs_rebuild(
+    count: int, pace_min: int, attempt: int, attempts: int
+) -> bool:
+    """生成本体が薄すぎるとき、追記より全体の作り直しを優先するか。
+
+    `pace_min` の 50% 未満（`TOP_UP_MIN_RAW_RATIO`）しか無い台本は、追記で
+    埋めると追記のほうが本体より多くなり、別の話題が交互に混ざる（実測
+    2026-12-15 のデバッグは本体 39 行・追記 159 行）。最後の試行だけは
+    追記を許す（作り直しの機会が無いため）。
+    """
+    return (
+        attempt < max(1, int(attempts))
+        and int(count) < int(round(float(pace_min) * TOP_UP_MIN_RAW_RATIO))
+    )
+
+
 def resolve_meta(
     args: argparse.Namespace,
     config: dict,
@@ -9935,17 +10218,43 @@ def resolve_meta(
             # 回して**全体の作り直しの前に**戻す（smoke-37: 追記 207 → 整形 197 →
             # 作り直し 102 行。作り直しの 8 回が丸ごと無駄になった）。
             lines_before_gaps = len(meta.get("lines") or [])
-            meta, top_up_added = fill_line_gaps(
-                meta,
-                duration,
-                pace_min,
-                pace_max,
-                model,
-                api_key,
-                validate=write_and_validate,
-                profile=profile,
-                config=config,
+            # 生成本体が薄すぎる枠は、追記で埋めずに作り直す（追記が別の話題を
+            # 並べて混線するのを防ぐ）。作り直しの余力があるときだけ。
+            thin_raw = thin_raw_needs_rebuild(
+                lines_before_gaps, pace_min, attempt, attempts
             )
+            retry_affordable = (
+                attempt < attempts
+                and (
+                    llm_backend_is_ollama()
+                    or (
+                        not gemini_quota_tight()
+                        and gemini_slot_budget_left()
+                        >= len(episode_list) + TOP_UP_RESERVE_CALLS
+                    )
+                )
+            )
+            if thin_raw and retry_affordable:
+                print(
+                    "[WARN] 生成が薄すぎるため追記で埋めずに作り直します"
+                    f"（lines={lines_before_gaps}/{pace_min}・{attempt}/{attempts} 回目）"
+                )
+                meta, repaired = reapply_line_repairs(meta, duration, config=config)
+                if repaired:
+                    meta = write_and_validate(meta)
+                top_up_added = 0
+            else:
+                meta, top_up_added = fill_line_gaps(
+                    meta,
+                    duration,
+                    pace_min,
+                    pace_max,
+                    model,
+                    api_key,
+                    validate=write_and_validate,
+                    profile=profile,
+                    config=config,
+                )
             if top_up_added:
                 print(f"[INFO] 追記で {top_up_added} 行を足しました")
             # 追記は `lay_out_timeline()` の**あと**に走るため、足した行の `t` は

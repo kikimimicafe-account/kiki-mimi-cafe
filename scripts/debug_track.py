@@ -48,6 +48,8 @@
 `scenario` は台本テキストのほかに、**整形後の meta** を `.tmp/debug/latest.meta.json` に
 残す（テキストは `present`＝同時に居る顔ぶれを書かないため、組の入れ替わりの検査は
 meta でしか本番と同じにならない。`.tmp/audit31.py latest.meta.json` で監査する）。
+生成中のログ（`[INFO] gemini chunk=… lines=…` や `追記で N 行`）は
+`.tmp/debug/<日時>/generate.log` に残す（元の生成と追記の行数を後から測るため）。
 
 テキスト形式（`scenario` の出力＝`voice` の入力。手で直してよい）:
 
@@ -69,6 +71,7 @@ meta でしか本番と同じにならない。`.tmp/audit31.py latest.meta.json
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import re
 import secrets
@@ -117,6 +120,38 @@ class DebugTrackError(Exception):
         super().__init__(detail or code)
         self.code = code
         self.detail = detail
+
+
+class _TeeStream:
+    """コンソール出力を残したまま、同じ内容をログファイルにも書く。"""
+
+    def __init__(self, primary, log) -> None:
+        self._primary = primary
+        self._log = log
+
+    def write(self, data: str) -> int:
+        self._log.write(data)
+        return self._primary.write(data)
+
+    def flush(self) -> None:
+        self._log.flush()
+        self._primary.flush()
+
+    def __getattr__(self, name: str):
+        return getattr(self._primary, name)
+
+
+@contextlib.contextmanager
+def tee_stdout(path: Path):
+    """`print()` の内容を `path` にも保存する（デバッグの生成ログ用）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as log:
+        original = sys.stdout
+        sys.stdout = _TeeStream(original, log)
+        try:
+            yield
+        finally:
+            sys.stdout = original
 
 
 # =========================================================
@@ -479,18 +514,25 @@ def run_scenario(args: argparse.Namespace) -> dict:
         (WORK_ROOT / stamp / "prompt.txt").write_text(prompt_text, encoding="utf-8")
         (WORK_ROOT / "latest-prompt.txt").write_text(prompt_text, encoding="utf-8")
 
-    gen.start_gemini_budget()
-    meta, source, _window = gen.resolve_meta(gen_args, config, work, api_key=api_key)
-    gen.log_gemini_usage("debug")
-    # ここから先は本番（`generate.py` の main）と同じ検査を、同じ関数で出す。
-    # ログに残るのは件数だけ（セリフ本文は出さない）。
-    meta_duration = gen.to_float(meta.get("durationSec"), 0.0) or float(gen.SLOT_DURATION_SEC)
-    if gen.is_thin_script(len(meta.get("lines") or []), meta_duration):
-        print(
-            f"[WARN] status=thin lines={len(meta.get('lines') or [])}"
-            f"（目安 {gen.density_target(meta_duration)[0]} 行）"
+    # 生成中の `[INFO] gemini chunk=… lines=…` や `追記で N 行` を残す。
+    # これが無いと「元の生成が何行で、追記が何行か」を後から測れない
+    # （2026-12-15 のデバッグは latest.meta.json の `present` 有無から逆算した）。
+    log_path = WORK_ROOT / stamp / "generate.log"
+    with tee_stdout(log_path):
+        gen.start_gemini_budget()
+        meta, source, _window = gen.resolve_meta(gen_args, config, work, api_key=api_key)
+        gen.log_gemini_usage("debug")
+        # ここから先は本番（`generate.py` の main）と同じ検査を、同じ関数で出す。
+        # ログに残るのは件数だけ（セリフ本文は出さない）。
+        meta_duration = gen.to_float(meta.get("durationSec"), 0.0) or float(
+            gen.SLOT_DURATION_SEC
         )
-    gen.warn_scenario_quality(meta, config)
+        if gen.is_thin_script(len(meta.get("lines") or []), meta_duration):
+            print(
+                f"[WARN] status=thin lines={len(meta.get('lines') or [])}"
+                f"（目安 {gen.density_target(meta_duration)[0]} 行）"
+            )
+        gen.warn_scenario_quality(meta, config)
 
     text = format_scenario(meta, label=args.label or f"デバッグ {stamp}")
     scenario_path = WORK_ROOT / stamp / "scenario.txt"
@@ -516,6 +558,11 @@ def run_scenario(args: argparse.Namespace) -> dict:
 
     print(f"[INFO] scenario lines={len(meta.get('lines') or [])} source={source}")
     print(f"[INFO] saved {scenario_path}")
+    with log_path.open("a", encoding="utf-8") as log:
+        log.write(
+            f"[INFO] scenario lines={len(meta.get('lines') or [])} source={source}\n"
+            f"[INFO] saved {scenario_path}\n"
+        )
     return {
         "ok": True,
         "mode": "scenario",

@@ -597,6 +597,174 @@ def main() -> int:
         "返す行数: **17 行**" in top_up_calls[0],
         True,
     )
+    # 2026-12-15 のデバッグ（198 行中 159 行が追記・夜道/読書会/片付けが混線・
+    # office_man がタメ口→敬語）への対策。追記の指示にも世界観・口調・本題を明示する。
+    check(
+        "追記の指示は店内のみを守らせる",
+        "店内のみ" in top_up_calls[0]
+        and "店外・帰り道・自宅・路上へ" in top_up_calls[0]
+        and "窓の外は雨・灯り・人の気配の軽い言及まで" in top_up_calls[0],
+        True,
+    )
+    check(
+        "追記の指示は口調を固定する",
+        "口調の見本" in top_up_calls[0]
+        and "敬語とタメ口を切り替えない" in top_up_calls[0]
+        and "young_man: 「こんばんは。」" in top_up_calls[0],
+        True,
+    )
+    check(
+        "追記の指示は本題を 1 つに絞る",
+        "**本題は 1 つだけ**" in top_up_calls[0]
+        and "既出の話題を繰り返さない" in top_up_calls[0],
+        True,
+    )
+    check(
+        "追記の指示は偽の別れの言い回しを禁じる",
+        "「では、明日」「また来ます」" in top_up_calls[0]
+        and "お付き合いくださり感謝します" in top_up_calls[0],
+        True,
+    )
+    check("追記の文脈は 20 文字より広い", generate.TOP_UP_CONTEXT_CHARS >= 40, True)
+    check("追記の文脈は直前 6 行", generate.TOP_UP_CONTEXT_LINES, 6)
+
+    # 追記の行受け入れ検査（店外・移動・締めの一言を落とす）。
+    blocked_base = {
+        "sceneNote": "夜のカフェ",
+        "cast": ["young_man", "calm_woman"],
+        "lines": [
+            {"t": 0.0, "speaker_id": "young_man", "text": "こんばんは。"},
+            {"t": 60.0, "speaker_id": "calm_woman", "text": "静かですね。"},
+        ],
+        "se": [],
+    }
+    blocked, blocked_added = generate.merge_top_up(
+        blocked_base,
+        {
+            "lines": [
+                {"t": 20.0, "speaker_id": "young_man", "text": "夜道を歩いてきたところです。"},
+                {"t": 26.0, "speaker_id": "calm_woman", "text": "では、明日の朝にまた。"},
+                {"t": 32.0, "speaker_id": "young_man", "text": "今日はお付き合いくださり感謝します。"},
+                {"t": 38.0, "speaker_id": "calm_woman", "text": "駅前の灯りがきれいでしたね。"},
+                {"t": 44.0, "speaker_id": "calm_woman", "text": "豆の香りがしますね。"},
+            ]
+        },
+        120.0,
+        10,
+        [(0.0, 60.0)],
+    )
+    check("追記は店外・締めの行を落とす", blocked_added, 1)
+    check(
+        "追記は残した行に source を付ける",
+        any(
+            line.get("text") == "豆の香りがしますね。"
+            and line.get("source") == "topup"
+            for line in blocked["lines"]
+        ),
+        True,
+    )
+
+    # 話者ごとの優勢な口調と食い違う追記を落とす（2026-12-15 の実測:
+    # office_man は本体タメ口なのに追記だけ敬語 88%、別枠では逆に 83% タメ口）。
+    tone_base = {
+        "sceneNote": "夜のカフェ",
+        "cast": ["office_man", "young_man"],
+        "lines": [
+            {"t": 0.0, "speaker_id": "office_man", "text": "ああ、今日は寒いね。"},
+            {"t": 20.0, "speaker_id": "young_man", "text": "そうですね。雨が強いです。"},
+            {"t": 40.0, "speaker_id": "office_man", "text": "雨の音は落ち着くな。"},
+            {"t": 60.0, "speaker_id": "young_man", "text": "コーヒーが温かいですね。"},
+            {"t": 80.0, "speaker_id": "office_man", "text": "そうだね、ゆっくりしよう。"},
+            {"t": 100.0, "speaker_id": "young_man", "text": "店内は静かですね。"},
+        ],
+        "se": [],
+    }
+    tone_styles = generate.speaker_tone_styles(tone_base["lines"], tone_base["cast"])
+    check(
+        "優勢な口調を話者ごとに判定する",
+        tone_styles,
+        {"office_man": "casual", "young_man": "polite"},
+    )
+    check(
+        "敬語の本体にタメ口の追記は落とす",
+        generate.top_up_tone_mismatch(
+            "young_man", "そうだね、休もうか。", tone_styles
+        ),
+        "casual",
+    )
+    check(
+        "タメ口の本体に敬語の追記は落とす",
+        generate.top_up_tone_mismatch(
+            "office_man", "少し休みましょうか。", tone_styles
+        ),
+        "polite",
+    )
+    check(
+        "口調が一致する追記は通す",
+        generate.top_up_tone_mismatch(
+            "office_man", "少し休んでいこうか。", tone_styles
+        ),
+        "",
+    )
+    tone_prompt = generate.top_up_prompt(
+        tone_base, 120.0, 6, 20, 30, 4, [(20.0, 40.0)], profile="normal"
+    )
+    check(
+        "追記の見本に優勢な口調を明記する",
+        "office_man:" in tone_prompt
+        and "タメ口寄り：です・ます調へ切り替えない" in tone_prompt
+        and "young_man:" in tone_prompt
+        and "敬語寄り：です・ます調を保つ" in tone_prompt,
+        True,
+    )
+    tone_topped, tone_added = generate.merge_top_up(
+        tone_base,
+        {
+            "lines": [
+                {"t": 26.0, "speaker_id": "office_man", "text": "少し休んでいこうか。"},
+                {"t": 32.0, "speaker_id": "young_man", "text": "そうしましょう。"},
+                {"t": 66.0, "speaker_id": "office_man", "text": "お茶を頼みましょうか。"},
+            ]
+        },
+        120.0,
+        10,
+        [(20.0, 40.0), (60.0, 80.0)],
+    )
+    check("口調の合う追記だけ残す", tone_added, 2)
+    check(
+        "口調の合わない追記は入らない",
+        not any(
+            line.get("text") == "お茶を頼みましょうか。" for line in tone_topped["lines"]
+        ),
+        True,
+    )
+
+    # 追記の上限（`max_add`）を超えて足さない。
+    original_any_max = generate.call_gemini_any
+
+    def fake_top_up_many(prompt: str, model: str, api_key: str, retries: int = 3):
+        return (
+            {
+                "lines": [
+                    {
+                        "t": 12.0 + index * 4,
+                        "speaker_id": "young_man" if index % 2 == 0 else "calm_woman",
+                        "text": f"上限つきの相槌 {index} です。",
+                    }
+                    for index in range(10)
+                ]
+            },
+            "model",
+        )
+
+    try:
+        generate.call_gemini_any = fake_top_up_many  # type: ignore[assignment]
+        limited = generate.top_up_script(
+            base, 120.0, 20, 30, "model", "key", rounds=1, max_add=2
+        )
+    finally:
+        generate.call_gemini_any = original_any_max  # type: ignore[assignment]
+    check("追記は max_add を超えない", len(limited["lines"]) - len(base["lines"]), 2)
     # 全体の最終 4 行（別れの挨拶）を「直前」にすると、どの区間の追記も
     # 偽の別れになる。区間ごとの直前の流れを渡す。
     context_meta = {
@@ -1042,6 +1210,7 @@ def main() -> int:
     original_top_up = generate.top_up_script
     fill_calls: list[int] = []
     fill_goals: list[int] = []
+    fill_caps: list[int | None] = []
     fill_grow = [30]
     validated: list[int] = []
     # 追記のテスト用の台詞。近い間隔の言い直し（`trim_near_duplicates`）に
@@ -1092,8 +1261,10 @@ def main() -> int:
         api_key: str,
         rounds: int = generate.TOP_UP_ROUNDS,
         profile: str = "normal",
+        max_add: int | None = None,
     ) -> dict:
         fill_goals.append(int(min_lines))
+        fill_caps.append(max_add)
         grow = fill_grow[0]
         fill_calls.append(grow)
         out = dict(meta_)
@@ -1135,6 +1306,16 @@ def main() -> int:
             tall_meta(190), 1800.0, 200, 240, "model", "key", validate=fake_validate
         )
         check("追記の目標は整形ぶんを上乗せ", fill_goals[0], 212)
+        check(
+            "追記の上限は目標の割合ぶん",
+            fill_caps[0],
+            int(round(generate.top_up_goal(200, 240) * generate.TOP_UP_MAX_SHARE)),
+        )
+        check(
+            "追記の上限は本体の 80% より低い",
+            generate.TOP_UP_MAX_SHARE <= 0.5,
+            True,
+        )
         check("追記で届いたら 1 周で止める", len(fill_calls), 1)
         check("追記で足した行数を返す", added_lines, 30)
         check("追記のあとは保存・検証する", len(validated), 1)
@@ -1142,6 +1323,7 @@ def main() -> int:
         # 2) 届かなければ 2 周目を回す（`TOP_UP_PASSES`）
         fill_calls.clear()
         fill_goals.clear()
+        fill_caps.clear()
         validated.clear()
         fill_grow[0] = 4
         generate.fill_line_gaps(
@@ -1149,6 +1331,16 @@ def main() -> int:
         )
         check("届かないときは 2 周目を回す", len(fill_calls), 2)
         check("2 周目の目標も同じ", fill_goals[-1], 212)
+        check(
+            "2 周目の追記上限は残りぶん",
+            fill_caps[-1],
+            int(round(generate.top_up_goal(200, 240) * generate.TOP_UP_MAX_SHARE)) - 4,
+        )
+        # 3) 薄すぎる生成本体は、追記より作り直しを優先する
+        check("本体 39 行は作り直しを優先", generate.thin_raw_needs_rebuild(39, 200, 1, 2), True)
+        check("本体 120 行は追記してよい", generate.thin_raw_needs_rebuild(120, 200, 1, 2), False)
+        check("最終試行は追記を許す", generate.thin_raw_needs_rebuild(39, 200, 2, 2), False)
+        check("本体 39 行は目安の 50% 未満", generate.TOP_UP_MIN_RAW_RATIO, 0.5)
         # 3) もう十分に厚ければ追記を呼ばない（整形だけ通す）
         fill_calls.clear()
         fill_grow[0] = 30

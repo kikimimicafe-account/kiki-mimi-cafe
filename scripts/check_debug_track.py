@@ -146,6 +146,18 @@ def main() -> int:
         debug_track.parse_args(["scenario", "--prompt-timeline"]).prompt_timeline,
         True,
     )
+    # 生成中の `[INFO] gemini chunk=… lines=…` / `追記で N 行` を残す
+    # （2026-12-15 のデバッグはログが無く、latest.meta.json の present 有無から
+    #  元の生成と追記の行数を逆算した）。
+    with tempfile.TemporaryDirectory() as tmp:
+        log_path = Path(tmp) / "generate.log"
+        with debug_track.tee_stdout(log_path):
+            print("chunk=1 lines=39")
+        check(
+            "デバッグの生成ログを残す",
+            "chunk=1 lines=39" in log_path.read_text(encoding="utf-8"),
+            True,
+        )
 
     # ---------------------------------------------------------
     # 3.6 台本づくりは本番と同じ引数で走る（ネットワークに出ない）
@@ -196,6 +208,11 @@ def main() -> int:
         with tempfile.TemporaryDirectory() as tmp:
             debug_track.WORK_ROOT = Path(tmp)
             debug_track.run_scenario(debug_track.parse_args(["scenario"]))
+            check(
+                "run_scenario は generate.log を残す",
+                bool(list(Path(tmp).glob("*/generate.log"))),
+                True,
+            )
         args = captured["args"]
         check("尺は本番と同じく未指定（設定に任せる）", args.max_seconds, None)
         check("本番と同じ試行回数", args.llm_attempts, 2)
