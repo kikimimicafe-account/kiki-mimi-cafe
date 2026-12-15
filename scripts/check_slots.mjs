@@ -165,7 +165,7 @@ check('30 分の行数', density(1800), [310, 340]);
 /* --- 12. 生成契約（metaContract.notes）の間隔がコード側と揃っている --- */
 // プロンプトが名指しするのは `generate.py` の PACE_INTERVAL_MIN/MAX_SEC と
 // LINE_GAP_TARGET_SEC。`next-slot-config.ts` の注記だけ古い数字のまま残ると、
-// モデルは「3〜8 秒」で書いて機械側の検査（5〜9 秒）と食い違う。
+// モデルは「3〜8 秒」で書いて機械側の検査（5.5〜8.5 秒）と食い違う。
 const generateSrc = fs.readFileSync(path.join(ROOT, 'scripts/generate.py'), 'utf8');
 const numConst = (name) => {
   const m = generateSrc.match(new RegExp(`^${name} = ([0-9.]+)`, 'm'));
@@ -176,13 +176,19 @@ const paceMin = numConst('PACE_INTERVAL_MIN_SEC');
 const paceMax = numConst('PACE_INTERVAL_MAX_SEC');
 const paceAvg = numConst('LINE_GAP_TARGET_SEC');
 const nextSlotTs = fs.readFileSync(path.join(ROOT, 'functions/internal/next-slot-config.ts'), 'utf8');
-check('プロンプトの間隔（下限 / 上限 / 平均）', [paceMin, paceMax, paceAvg], [5, 9, 7.5]);
+check('プロンプトの間隔（下限 / 上限 / 平均）', [paceMin, paceMax, paceAvg], [5.5, 8.5, 7.5]);
 check(
   'metaContract.notes が同じ間隔を書く',
   nextSlotTs.includes(`${paceMin}〜${paceMax} 秒（平均 ${paceAvg.toFixed(1)} 秒）`),
   true
 );
 check('metaContract.notes に古い 3〜8 秒が残っていない', nextSlotTs.includes('3〜8 秒（平均 5.5 秒）'), false);
+check(
+  'metaContract.notes が上限と無言も同じ数字',
+  nextSlotTs.includes(`${paceMin}〜10 秒の範囲`) && nextSlotTs.includes('無言は 2〜6 秒'),
+  true
+);
+check('metaContract.notes に古い無言 2〜7 秒が残っていない', nextSlotTs.includes('無言は 2〜7 秒'), false);
 
 if (failed > 0) {
 

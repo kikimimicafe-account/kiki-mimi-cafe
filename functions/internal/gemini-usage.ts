@@ -7,9 +7,14 @@
  * 生成スクリプトは 1 実行ぶんの使用量しか数えられない（プロセスが毎回
  * 終わる）ため、**実行をまたいだ当日の合計**をここで持つ。
  *
- *   GET  ?date=YYYY-MM-DD  当日（省略時は JST の今日）の内訳を返す
+ *   GET  ?date=YYYY-MM-DD  当日（省略時は PT = America/Los_Angeles の今日）の内訳を返す
  *   POST { date, slot, usage: { model: { calls, promptTokens, outputTokens } } }
  *        加算（UPSERT）。同じモデルへ何度でも足せる。
+ *
+ * Gemini の日次クォータは **PT 深夜**（PST 08:00 UTC / PDT 07:00 UTC）に
+ * リセットされるため、日付キーも JST ではなく PT で数える。
+ * D1 には旧 JST キーの行が残っているので、衝突を避けるため保存時だけ
+ * `pt:YYYY-MM-DD` の接頭辞を付ける（API の date は `YYYY-MM-DD` のまま）。
  *
  * `scripts/generate.py` は GET で残りを見て、日次上限の
  * `GEMINI_DAY_RATIO`（既定 0.9）に達したモデルを候補から外す。
@@ -27,7 +32,7 @@ import {
   parseJsonBody,
   unauthorizedResponse,
 } from '../_lib/http';
-import { isValidSlot, jstDateKey } from '../_lib/time';
+import { isValidSlot, pacificDateKey } from '../_lib/time';
 import type { Env } from '../_lib/types';
 
 /** 1 回の POST で扱うモデルの上限（プール + フォールバックで足りる） */
@@ -39,8 +44,13 @@ const MAX_TOKENS = 10_000_000;
 /** モデル名（`gemini-3.5-flash-lite` / `gemini-flash-lite-latest-001` など） */
 const MODEL_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-/** 日付のずれを許す範囲（JST と UTC の境目・日付をまたぐ再送のため） */
+/** 日付のずれを許す範囲（PT と UTC の境目・日付をまたぐ再送のため） */
 const MAX_DATE_SKEW_DAYS = 2;
+/**
+ * D1 の `usage_date` に付ける接頭辞。
+ * 旧実装は JST の `YYYY-MM-DD` を保存していたため、その行と衝突させない。
+ */
+const PT_USAGE_KEY_PREFIX = 'pt:';
 
 interface UsageEntry {
   calls?: unknown;
@@ -67,16 +77,20 @@ interface ModelUsage {
   outputTokens: number;
 }
 
-function jstToday(): string {
-  return jstDateKey(Date.now());
+function pacificToday(): string {
+  return pacificDateKey(Date.now());
 }
 
+/** API の日付（PT の `YYYY-MM-DD`）→ D1 の `usage_date`（旧 JST 行と分けるキー） */
+function usageStorageKey(date: string): string {
+  return `${PT_USAGE_KEY_PREFIX}${date}`;
+}
 
 /** 日付キーとして妥当か（形式・実在する日付・今日から ±MAX_DATE_SKEW_DAYS 日） */
 function isValidDate(date: string): boolean {
   if (!DATE_RE.test(date)) return false;
   const target = Date.parse(`${date}T00:00:00Z`);
-  const today = Date.parse(`${jstToday()}T00:00:00Z`);
+  const today = Date.parse(`${pacificToday()}T00:00:00Z`);
   if (!Number.isFinite(target) || !Number.isFinite(today)) return false;
   // 2026-02-31 のような「実在しない日付」を弾く（Date.parse は繰り上げる）
   if (new Date(target).toISOString().slice(0, 10) !== date) return false;
@@ -105,14 +119,14 @@ function toModels(rows: UsageRow[]): Record<string, ModelUsage> {
 /** 当日の内訳（`scripts/generate.py fetch_gemini_day_usage` が読む） */
 async function readUsage(env: Env, request: Request): Promise<Response> {
   const url = new URL(request.url);
-  const date = (url.searchParams.get('date') || '').trim() || jstToday();
+  const date = (url.searchParams.get('date') || '').trim() || pacificToday();
   if (!isValidDate(date)) return errorResponse(400, 'invalid_date');
 
   const { results } = await env.DB.prepare(
     'SELECT model, calls, prompt_tokens, output_tokens FROM gemini_usage_daily ' +
       'WHERE usage_date = ? ORDER BY model'
   )
-    .bind(date)
+    .bind(usageStorageKey(date))
     .all<UsageRow>();
 
   const models = toModels(results || []);
@@ -130,7 +144,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
   if (request.method !== 'POST') return methodNotAllowed('GET, POST');
 
   const body = (await parseJsonBody<UsageRequest>(request)) ?? {};
-  const date = (typeof body.date === 'string' ? body.date.trim() : '') || jstToday();
+  const date = (typeof body.date === 'string' ? body.date.trim() : '') || pacificToday();
   if (!isValidDate(date)) return errorResponse(400, 'invalid_date');
 
   const slot = typeof body.slot === 'string' ? body.slot.trim() : '';
@@ -170,7 +184,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
           'output_tokens = gemini_usage_daily.output_tokens + excluded.output_tokens, ' +
           'last_slot = excluded.last_slot, ' +
           "updated_at = datetime('now')"
-      ).bind(date, model, calls, promptTokens, outputTokens, slot || null)
+      ).bind(usageStorageKey(date), model, calls, promptTokens, outputTokens, slot || null)
     );
   }
   if (!statements.length) return errorResponse(400, 'empty_usage');

@@ -92,7 +92,7 @@ TEXT_VERSION = "kikimimi-debug-scenario-v1"
 # 「本編 + ショート + 本編」の 3 範囲になり、分割・ヒント・行数の目安が別物になる
 # （＝本番と同じ耳で確かめられない）。短く試すときだけ `--minutes` で縮める。
 DEFAULT_MINUTES = int(gen.SLOT_DURATION_SEC // 60)
-# 30 分まで試せる（30 分枠の目安 = 310〜340 行（検査）／1 行 5〜9 秒（平均 7.5 秒）を耳で確かめるため）。
+# 30 分まで試せる（30 分枠の目安 = 310〜340 行（検査）／1 行 5.5〜8.5 秒（平均 7.5 秒）を耳で確かめるため）。
 # API 側の上限（`/internal/next-slot-config` の dryRun / `/internal/debug-track`）と揃える。
 MAX_MINUTES = 30
 MIN_DURATION_SEC = 60

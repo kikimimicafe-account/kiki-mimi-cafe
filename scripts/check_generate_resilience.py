@@ -34,6 +34,7 @@ AI を使わない決定的な処理だけにした。ここでは次の契約�
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -398,12 +399,12 @@ def main() -> int:
     check("sparse gap は内側だけ", generate.sparse_gaps(base["lines"], 120.0), [(6.0, 60.0)])
     extra = {
         "lines": [
-            {"t": 20.0, "speaker_id": "calm_woman", "text": "今日は冷えますね。"},
+            {"t": 20.0, "speaker_id": "young_man", "text": "今日は冷えますね。"},
             {"t": 26.0, "speaker_id": "ghost", "text": "知らない人です。"},
             {"t": 32.0, "speaker_id": "young_man", "text": "こんばんは"},
             {"t": 200.0, "speaker_id": "young_man", "text": "枠の外です。"},
             {"t": 38.0, "speaker_id": "young_man", "text": "……"},
-            {"t": 44.0, "speaker_id": "young_man", "text": "あったかいの、ください。"},
+            {"t": 44.0, "speaker_id": "calm_woman", "text": "あったかいの、ください。"},
         ]
     }
     topped, added = generate.merge_top_up(base, extra, 120.0, 10)
@@ -419,7 +420,7 @@ def main() -> int:
     # 無言の区間を渡すと、重なった `t` は区間の中へ寄せる（2 回目の追記が捨てられない）
     snapped, snapped_added = generate.merge_top_up(
         base,
-        {"lines": [{"t": 6.5, "speaker_id": "calm_woman", "text": "寄せてほしい一言です。"}]},
+        {"lines": [{"t": 6.5, "speaker_id": "young_man", "text": "寄せてほしい一言です。"}]},
         120.0,
         10,
         [(6.0, 60.0)],
@@ -444,17 +445,18 @@ def main() -> int:
         {
             "lines": [
                 {"t": 20.0, "speaker_id": "plain_woman", "text": "お腹、もう限界かな。"},
-                {"t": 30.0, "speaker_id": "calm_woman", "text": "静かな夜ですね。"},
+                {"t": 30.0, "speaker_id": "young_man", "text": "夜の空気が冷たいですね。"},
+                {"t": 36.0, "speaker_id": "calm_woman", "text": "静かな夜ですね。"},
             ]
         },
         120.0,
         10,
     )
-    check("追記は区間の前後に居ない人物を捨てる", kept_added, 1)
+    check("追記は区間の前後に居ない人物を捨てる", kept_added, 2)
     check(
         "追記は区間の前後に居る人物を残す",
         [item["speaker_id"] for item in kept["lines"]],
-        ["young_man", "calm_woman", "calm_woman", "young_man"],
+        ["young_man", "calm_woman", "young_man", "calm_woman", "young_man"],
     )
 
     # 追記は `lay_out_timeline()` の**あと**に走る。切り替えの直前に置くと 6 秒の
@@ -477,7 +479,7 @@ def main() -> int:
     }
     guarded, guarded_added = generate.merge_top_up(
         switch_base,
-        {"lines": [{"t": 36.0, "speaker_id": "calm_woman", "text": "冷えますね。"}]},
+        {"lines": [{"t": 36.0, "speaker_id": "young_man", "text": "冷えますね。"}]},
         120.0,
         10,
     )
@@ -502,7 +504,7 @@ def main() -> int:
             "lines": [
                 {
                     "t": 14.0,
-                    "speaker_id": "calm_woman",
+                    "speaker_id": "young_man",
                     "text": "そういえば、昨日の話なんだけど。",
                 }
             ]
@@ -549,8 +551,8 @@ def main() -> int:
         return (
             {
                 "lines": [
-                    {"t": 12.0 + index * 6,
-                     "speaker_id": "calm_woman" if index % 2 == 0 else "young_man",
+                    {"t": 12.0 + index * 4,
+                     "speaker_id": "young_man" if index % 2 == 0 else "calm_woman",
                      "text": f"追加の相槌 {index} です。"}
                     for index in range(10)
                 ]
@@ -696,7 +698,7 @@ def main() -> int:
     check("追記は閉めたドアのあとに足さない", door_added, 0)
     check("足さないときは台本を変えない", len(door_topped["lines"]), 2)
 
-    # 追記で同じ話者が続きすぎたら捨てる（1 人だけの独白を作らない）。
+    # 追記で同じ話者が続いたら捨てる（1 行ごとに話者を交代する）。
     run_base = {
         "sceneNote": "夜のカフェ",
         "cast": ["young_man", "calm_woman"],
@@ -720,8 +722,30 @@ def main() -> int:
         10,
         [(12.0, 90.0)],
     )
-    check("追記は同じ話者の連続を 4 行までにする", run_added, 1)
-    check("追記の連続を切ったあとも行は消さない", len(run_topped["lines"]), 5)
+    check("追記は同じ話者の連続を作らない", run_added, 0)
+    check("同じ話者だけの追記は足さない", len(run_topped["lines"]), 4)
+    alt_topped, alt_added = generate.merge_top_up(
+        run_base,
+        {
+            "lines": [
+                {"t": 20.0, "speaker_id": "calm_woman", "text": "いらっしゃいませ。"},
+                {"t": 26.0, "speaker_id": "young_man", "text": "香りがいいですね。"},
+            ]
+        },
+        120.0,
+        10,
+        [(12.0, 90.0)],
+    )
+    check("追記は交互なら足す", alt_added, 2)
+    check(
+        "追記は交互の並びを保つ",
+        [
+            (line["t"], line["speaker_id"])
+            for line in alt_topped["lines"]
+            if 15.0 <= line["t"] < 90.0
+        ],
+        [(20.0, "calm_woman"), (26.0, "young_man")],
+    )
 
     # 1 人枠の追記は「二人以上の掛け合い」を求めない（居ない相手の返事を書かせる）。
     solo_meta = {
@@ -769,6 +793,124 @@ def main() -> int:
         for index in range(20)
     ]
     check("1 人枠は独白を削らない", generate.trim_monologue_runs(solo_mono)[1], 0)
+
+    # 同じ役の連続行は 1 ターン = 1 行へまとめる（2 人以上の枠だけ）。
+    same_merged_lines = [
+        {"t": 0.0, "speaker_id": "a", "text": "今日は寒いですね。"},
+        {"t": 7.0, "speaker_id": "a", "text": "マフラーを巻いてきました。"},
+        {"t": 14.0, "speaker_id": "b", "text": "そうですね。"},
+    ]
+    merged_lines, merged_count = generate.merge_same_speaker_turns(same_merged_lines)
+    check("同じ役の連続は 1 行へまとめる", merged_count, 1)
+    check(
+        "まとめた行は先頭の t と台詞を残す",
+        [(line["t"], line["speaker_id"], line["text"]) for line in merged_lines],
+        [
+            (0.0, "a", "今日は寒いですね。マフラーを巻いてきました。"),
+            (14.0, "b", "そうですね。"),
+        ],
+    )
+    check(
+        "交互の会話はまとめない",
+        generate.merge_same_speaker_turns(
+            [
+                {"t": 0.0, "speaker_id": "a", "text": "今日は寒いですね。"},
+                {"t": 7.0, "speaker_id": "b", "text": "そうですね。"},
+            ]
+        )[1],
+        0,
+    )
+    check(
+        "1 人枠は同じ役の連続をまとめない",
+        generate.merge_same_speaker_turns(
+            [
+                {"t": 0.0, "speaker_id": "a", "text": "もしもし。"},
+                {"t": 7.0, "speaker_id": "a", "text": "今大丈夫？"},
+            ]
+        )[1],
+        0,
+    )
+    triple_lines, triple_merged = generate.merge_same_speaker_turns(
+        [
+            {"t": 0.0, "speaker_id": "a", "text": "今日は寒いですね"},
+            {"t": 7.0, "speaker_id": "a", "text": "マフラーを巻いてきました"},
+            {"t": 14.0, "speaker_id": "a", "text": "手袋も出しました"},
+            {"t": 21.0, "speaker_id": "b", "text": "そうですね。"},
+        ]
+    )
+    check("3 連も 1 行にまとめる", triple_merged, 2)
+    check(
+        "句点が無い行は句点を補ってつなぐ",
+        triple_lines[0]["text"],
+        "今日は寒いですね。マフラーを巻いてきました。手袋も出しました。",
+    )
+    pause_lines, pause_merged = generate.merge_same_speaker_turns(
+        [
+            {"t": 0.0, "speaker_id": "a", "text": "今日は寒いですね。"},
+            {"t": 7.0, "speaker_id": "a", "text": "……"},
+            {"t": 14.0, "speaker_id": "a", "text": "マフラーを巻いてきました。"},
+            {"t": 21.0, "speaker_id": "b", "text": "そうですね。"},
+        ]
+    )
+    check("間の行を挟んでも同じ役の連続をまとめる", pause_merged, 1)
+    check(
+        "まとめても間の行は残す",
+        [line["text"] for line in pause_lines],
+        ["今日は寒いですね。マフラーを巻いてきました。", "……", "そうですね。"],
+    )
+    long_line, long_merged = generate.merge_same_speaker_turns(
+        [
+            {"t": 0.0, "speaker_id": "a", "text": "あ" * 250 + "。"},
+            {"t": 7.0, "speaker_id": "a", "text": "い" * 250 + "。"},
+            {"t": 14.0, "speaker_id": "b", "text": "そうですね。"},
+        ]
+    )
+    check("長い連続もまとめる", long_merged, 1)
+    check("まとめた行は MAX_TEXT_LEN に収める", len(long_line[0]["text"]) <= generate.MAX_TEXT_LEN, True)
+    check("まとめた行は句点で終える", long_line[0]["text"].endswith("。"), True)
+    check(
+        "present が変わったらまとめない",
+        generate.merge_same_speaker_turns(
+            [
+                {
+                    "t": 0.0,
+                    "speaker_id": "a",
+                    "present": ["a", "b"],
+                    "text": "そろそろ行きましょうか。",
+                },
+                {
+                    "t": 900.0,
+                    "speaker_id": "a",
+                    "present": ["a", "c"],
+                    "text": "お待たせしました。",
+                },
+                {
+                    "t": 907.0,
+                    "speaker_id": "c",
+                    "present": ["a", "c"],
+                    "text": "こちらこそ。",
+                },
+            ]
+        )[1],
+        0,
+    )
+    merge_meta = {
+        "sceneNote": "夜のカフェ",
+        "cast": ["a", "b"],
+        "lines": [
+            {"t": 0.0, "speaker_id": "a", "text": "今日は寒いですね。"},
+            {"t": 7.0, "speaker_id": "a", "text": "マフラーを巻いてきました。"},
+            {"t": 14.0, "speaker_id": "b", "text": "そうですね。"},
+        ],
+        "se": [],
+    }
+    merged_meta, merge_repaired = generate.reapply_line_repairs(merge_meta, 1800.0)
+    check("整形は同じ役の連続をまとめる", merge_repaired, 1)
+    check(
+        "整形後の行は同じ役が続かない",
+        [line["speaker_id"] for line in merged_meta["lines"]],
+        ["a", "b"],
+    )
 
     # 整形は、追記のあとに残った「閉めたドアの後ろの台詞」も落とす。
     tail_meta = {
@@ -958,7 +1100,7 @@ def main() -> int:
         out["lines"] = list(meta_.get("lines") or []) + [
             {
                 "t": round(1200.0 + index * 5, 2),
-                "speaker_id": "calm_woman" if index % 2 == 0 else "young_man",
+                "speaker_id": "young_man" if index % 2 == 0 else "calm_woman",
                 "text": append_text(index),
             }
             for index in range(grow)
@@ -966,7 +1108,8 @@ def main() -> int:
         return out
 
     def tall_meta(count: int, duration: float = 1800.0) -> dict:
-        step = duration / (count + 1)
+        # 追記のモックが後ろ（1200 秒〜）へ交互に足せるよう、冒頭 65% に収める。
+        step = duration * 0.65 / (count + 1)
         return {
             "sceneNote": "夕方のカフェ",
             "cast": ["young_man", "calm_woman"],
@@ -1491,6 +1634,68 @@ def main() -> int:
         False,
     )
 
+    # Gemini の日次クォータ日は PT（America/Los_Angeles）。JST で数えると 17:00 JST
+    # （= PT 深夜）をまたいで別の日になり、日次上限の判定が実行時刻でずれる。
+    # 冬時間（PST, UTC-8）と夏時間（PDT, UTC-7）、DST 切替の前後を固定する。
+    utc = datetime.timezone.utc
+    pt_cases = (
+        # JST 2026-12-15 05:26（PT 2026-12-14 21:26）はまだ 12-14
+        (datetime.datetime(2026, 12, 15, 5, 26, tzinfo=utc), "2026-12-14"),
+        (datetime.datetime(2026, 12, 15, 7, 59, 59, tzinfo=utc), "2026-12-14"),
+        (datetime.datetime(2026, 12, 15, 8, 0, 0, tzinfo=utc), "2026-12-15"),
+        # JST 17:00 をまたいでも同じ PT 日付
+        (datetime.datetime(2026, 12, 15, 8, 30, 0, tzinfo=utc), "2026-12-15"),
+        # 夏時間は 07:00 UTC が PT 深夜
+        (datetime.datetime(2026, 7, 15, 6, 59, 59, tzinfo=utc), "2026-07-14"),
+        (datetime.datetime(2026, 7, 15, 7, 0, 0, tzinfo=utc), "2026-07-15"),
+        # 春の DST 入り（2026-03-08 10:00 UTC）後
+        (datetime.datetime(2026, 3, 9, 6, 59, 59, tzinfo=utc), "2026-03-08"),
+        (datetime.datetime(2026, 3, 9, 7, 0, 0, tzinfo=utc), "2026-03-09"),
+        # 秋の DST 明け（2026-11-01 09:00 UTC）後
+        (datetime.datetime(2026, 11, 1, 8, 59, 59, tzinfo=utc), "2026-11-01"),
+        (datetime.datetime(2026, 11, 2, 7, 59, 59, tzinfo=utc), "2026-11-01"),
+        (datetime.datetime(2026, 11, 2, 8, 0, 0, tzinfo=utc), "2026-11-02"),
+    )
+    for moment, expected in pt_cases:
+        check(
+            f"pacific_date_key {moment.isoformat()}",
+            generate.pacific_date_key(moment),
+            expected,
+        )
+    check("pacific_date_key now is YYYY-MM-DD", bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", generate.pacific_date_key())), True)
+
+    # 次に明けるのは次の PT 深夜 + 15 分（冬 08:15 UTC / 夏 07:15 UTC）
+    reset_cases = (
+        (
+            datetime.datetime(2026, 12, 15, 5, 26, tzinfo=utc),
+            "2026-12-15T08:15:00Z",
+        ),
+        (
+            datetime.datetime(2026, 12, 15, 8, 15, tzinfo=utc),
+            "2026-12-16T08:15:00Z",
+        ),
+        (
+            datetime.datetime(2026, 7, 15, 5, 0, tzinfo=utc),
+            "2026-07-15T07:15:00Z",
+        ),
+        # 春の DST 切替日: 翌日は夏時間なので 07:15 UTC
+        (
+            datetime.datetime(2026, 3, 8, 9, 0, tzinfo=utc),
+            "2026-03-09T07:15:00Z",
+        ),
+        # 秋の DST 切替日: 翌日は冬時間なので 08:15 UTC
+        (
+            datetime.datetime(2026, 11, 1, 8, 30, tzinfo=utc),
+            "2026-11-02T08:15:00Z",
+        ),
+    )
+    for moment, expected in reset_cases:
+        check(
+            f"next_quota_reset_iso {moment.isoformat()}",
+            generate.next_quota_reset_iso(moment.timestamp()),
+            expected,
+        )
+
     # 429 の本文から日次（PerDay）と毎分（PerMinute）を判別する。
     # 日次を毎分と読み違えると「待てば直る」と判断して同じ 429 を踏み直し、
     # 毎分を日次と読み違えると 1 時間で臨時休業にしてしまう。
@@ -1833,6 +2038,15 @@ def main() -> int:
         "gemini-3.5-flash-lite" in generate.gemini_call_chain("gemini-3.5-flash-lite"),
         True,
     )
+    # 実行の途中でも、この実行で使った 1 回を足した 450/500（90%）で外す
+    generate.reset_gemini_usage()
+    generate.touch_gemini_model("gemini-3.5-flash-lite")
+    generate.apply_gemini_day_usage()
+    check(
+        "day quota counts this run calls",
+        "gemini-3.5-flash-lite" in generate.gemini_call_chain("gemini-3.5-flash-lite"),
+        False,
+    )
 
     # 450/500（90%）で 3.5 を候補から外す → 残りは 3.1 だけで回る
     generate.reset_gemini_usage()
@@ -1889,7 +2103,11 @@ def main() -> int:
         sync_api.posts[0][1].get("slot") if sync_api.posts else "",
         "2026-12-12T08:00",
     )
-    check("usage sync date is jst", len(str(sync_api.posts[0][1].get("date"))) if sync_api.posts else 0, 10)
+    check(
+        "usage sync date is pacific",
+        sync_api.posts[0][1].get("date") if sync_api.posts else "",
+        generate.pacific_date_key(),
+    )
     generate.sync_gemini_usage(sync_api)
     check("usage sync skips unchanged", len(sync_api.posts), 1)
     generate.touch_gemini_model("gemini-3.5-flash-lite")
@@ -2335,14 +2553,34 @@ def main() -> int:
         check("v4 avoid keeps cafe words", "店の基本語彙は避けなくてよい" in v4_prompt, True)
         check("v4 caps duration", "（最大1200）" in v4_prompt, True)
         check("v4 no duplicate cast", v4_prompt.count("【登場人物】"), 0)
-        check("v4 interval 5-9", "5〜9秒前後" in v4_prompt, True)
-        # コード側の追記が古い数字を残すと、テンプレートの 5〜9 秒と食い違う
+        check("v4 interval 5.5-8.5", "5.5〜8.5秒前後" in v4_prompt, True)
+        # コード側の追記が古い数字を残すと、テンプレートの 5.5〜8.5 秒と食い違う
         # （同じプロンプトに 3〜8 秒・12〜20 秒が並んでいた）。テンプレート本文の
-        # 間隔も `align_span_numbers()` がコードの定数（5〜9 秒・平均 7.5 秒）へ揃える。
+        # 間隔も `align_span_numbers()` がコードの定数（5.5〜8.5 秒・平均 7.5 秒）へ揃える。
         check("v4 no stale interval", "15〜25 秒前後" in v4_prompt, False)
         check("v4 no old interval", "12〜20秒前後" in v4_prompt, False)
         check("v4 no stale 3-8 interval", "3〜8秒前後" in v4_prompt, False)
-        check("v4 hint interval matches", "5〜9 秒前後" in v4_prompt, True)
+        check("v4 hint interval matches", "5.5〜8.5 秒前後" in v4_prompt, True)
+        # API の metaContract.notes は数字の前後に空白がある（「平均 7.5 秒」）。
+        # テンプレート本文用の正規表現を流用すると一致せず、深夜でも normal の
+        # 間隔・無言のまま残るので、空白付きの表記も置換できることを固定する。
+        meta_note = (
+            "会話の間隔（1 行の頭から次の行の頭まで）は 5.5〜8.5 秒（平均 7.5 秒）を目安に、"
+            "5.5〜10 秒の範囲でテンポよくばらつかせる"
+            "（1 行の発話が 2〜5 秒あるので、無言は 2〜6 秒）。"
+        )
+        quiet_note = generate.align_span_numbers(meta_note, 1800.0, "quiet")
+        check("metaContract note quiet interval", "8.5〜10.5 秒（平均 9.5 秒）" in quiet_note, True)
+        check("metaContract note quiet silence", "無言は 6〜8 秒" in quiet_note, True)
+        check("metaContract note quiet hard max", "8.5〜13 秒の範囲" in quiet_note, True)
+        old_meta_note = (
+            "会話の間隔（1 行の頭から次の行の頭まで）は 5〜9 秒（平均 7.5 秒）を目安に、"
+            "5〜10 秒の範囲でテンポよくばらつかせる"
+            "（1 行の発話が 2〜5 秒あるので、無言は 2〜7 秒）。"
+        )
+        old_quiet_note = generate.align_span_numbers(old_meta_note, 1800.0, "quiet")
+        check("old metaContract note quiet interval", "8.5〜10.5 秒（平均 9.5 秒）" in old_quiet_note, True)
+        check("old metaContract note quiet silence", "無言は 6〜8 秒" in old_quiet_note, True)
         check("v4 no stale switch cap", "1 時間に 8 回まで" in v4_prompt, False)
         # 締めの形（v7）: 実測 2026-12-11 は「最後のドア音が door_bell のまま」「別れの
         # 挨拶が最後の 150 秒に 15 行・11 種類」「最後の台詞が 98.9%」。機械側の検査
@@ -2474,10 +2712,10 @@ def main() -> int:
         quiet_v4_prompt = generate.build_prompt(
             dict(v4_config, sceneProfile="quiet"), duration=1200.0
         )
-        check("quiet v4 interval 8-11", "8〜11秒前後" in quiet_v4_prompt, True)
+        check("quiet v4 interval 8.5-10.5", "8.5〜10.5秒前後" in quiet_v4_prompt, True)
         check(
-            "quiet v4 no stale 5-9 interval",
-            "5〜9秒前後" in quiet_v4_prompt,
+            "quiet v4 no stale 5.5-8.5 interval",
+            "5.5〜8.5秒前後" in quiet_v4_prompt,
             False,
         )
         check(
@@ -2506,7 +2744,7 @@ def main() -> int:
         check("v4 no outdoor talk allowed", "客が自分の行動として話すのは可" in v4_prompt, False)
         # 本文の「台詞の量は、1800秒（30分）あたり310〜340行…」は尺に合わせて行ごと
         # 書き換わる（20 分のデバッグ枠で 30 分ぶんの物量を要求しない）。書き換え後は
-        # 行数を名指しせず、自然なペース（1 行 5〜9 秒）の目安として添える。
+        # 行数を名指しせず、自然なペース（1 行 5.5〜8.5 秒）の目安として添える。
         pace_v4 = generate.pacing_target(1200.0)
         check(
             "v4 density scaled to span",
@@ -2518,7 +2756,7 @@ def main() -> int:
 
         # 30 分枠（デバッグの上限 1800 秒 = `scripts/debug_track.py --minutes 30`）でも
         # 同じ組み立てが通る（`{duration_sec}` が 1800 になり、「（最大3600）」も 1800 へ）。
-        # 本文の行数目安は尺から逆算した「自然なペース」（1 行 5〜9 秒・30 分 200〜240 行）
+        # 本文の行数目安は尺から逆算した「自然なペース」（1 行 5.5〜8.5 秒・30 分 200〜240 行）
         # に置き換わり、検査用の `density_target(1800)` = 310〜340 行とは別物になる。
         v4_half = generate.build_prompt(v4_config, duration=1800.0)
         check("v4 30min no placeholder", generate.unresolved_placeholders(v4_half), [])
@@ -2929,7 +3167,9 @@ def main() -> int:
     usage_src = usage_api.read_text(encoding="utf-8") if usage_api.is_file() else ""
     check("gemini-usage requires bearer", "isAuthorized(request, env)" in usage_src, True)
     check("gemini-usage increments", "ON CONFLICT (usage_date, model) DO UPDATE" in usage_src, True)
-    check("gemini-usage reads jst date", "jstDateKey" in usage_src, True)
+    check("gemini-usage reads pacific date", "pacificDateKey" in usage_src, True)
+    check("gemini-usage does not read jst date", "jstDateKey" in usage_src, False)
+    check("gemini-usage prefixes pt rows", "const PT_USAGE_KEY_PREFIX = 'pt:'" in usage_src, True)
     check("gemini-usage answers GET", "request.method === 'GET'" in usage_src, True)
 
     # --- 退店ドアより後ろの残り（2026-12-11 のデバッグ: `door_close` の 0.3 秒後に台詞）
@@ -3463,8 +3703,8 @@ def main() -> int:
         True,
     )
     # --- 同じ役の行の重複（同じ話者が続けて話す・言い直し）--------------------
-    # 実測 2026-12-15 の 06:00 は同じ役の言い直しが 5 組・4 連が 1 回あった。
-    # 2 連は日常的に起きる（16〜55 回/枠）のでブロッカーにしない。1 人枠は対象外。
+    # 2 連以上は `merge_same_speaker_turns()` でまとめるが、補修後に残ったら
+    # ブロッカーにする（プロンプトの「1 行ごとに話者を交代」と同じ線引き）。1 人枠は対象外。
     same_run_lines = [
         {"t": 0.0, "speaker_id": "a", "text": "今日は寒いですね。"},
         {"t": 7.0, "speaker_id": "a", "text": "マフラーを巻いてきました。"},
@@ -3488,7 +3728,7 @@ def main() -> int:
         ],
     )
     check(
-        "quality blockers allow a 2-line same-speaker run",
+        "quality blockers flag a 2-line same-speaker run",
         [
             item
             for item in generate.script_quality_blockers(
@@ -3501,7 +3741,10 @@ def main() -> int:
             )
             if "同じ役が" in item
         ],
-        [],
+        [
+            "t=0 から同じ役が 2 行続けて話している"
+            "（1 行ごとに話者を交代する。1 人枠は除く）"
+        ],
     )
     check(
         "quality blockers flag a same-speaker near duplicate",

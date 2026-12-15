@@ -230,11 +230,13 @@ CREATE INDEX IF NOT EXISTS idx_reading_issues_slot ON reading_issues (slot);
 --   `scripts/generate.py` はこれを見て、日次上限の 90%（GEMINI_DAY_RATIO）に
 --   達したモデルを候補から外す（例: 3.5-flash-lite が 450/500 になったら
 --   3.1-flash-lite だけで回す）。
---   usage_date は JST の YYYY-MM-DD（Gemini 側の日次リセットに合わせる）。
+--   usage_date は Gemini の日次リセットに合わせた PT（America/Los_Angeles）の日付。
+--   API は旧 JST キーの行と衝突させないため、保存時だけ `pt:YYYY-MM-DD` の
+--   接頭辞を付ける（旧 JST キーの行は新しい判定では読まない）。
 --   プロンプト本文は保存しない（回数とトークン数だけ）。
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS gemini_usage_daily (
-  usage_date    TEXT NOT NULL,                      -- JST の YYYY-MM-DD
+  usage_date    TEXT NOT NULL,                      -- PT の日付（API は pt:YYYY-MM-DD で保存）
   model         TEXT NOT NULL,                      -- 例: gemini-3.5-flash-lite
   calls         INTEGER NOT NULL DEFAULT 0,         -- 試行回数（失敗も含む）
   prompt_tokens INTEGER NOT NULL DEFAULT 0,

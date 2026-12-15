@@ -45,9 +45,10 @@ SCENE_PACE_LINE_SEC: dict[str, tuple[float, float]] = {
     "quiet": (8.0, 11.0),
 }
 # 1 行の頭から次の行の頭までの間隔（最小・最大・上限）。
+# 2026-12-15: 通常は最小 +0.5 / 最大 -0.5 秒へ絞り、上限は維持する。
 SCENE_PACE_INTERVAL: dict[str, tuple[float, float, float]] = {
-    "normal": (5.0, 9.0, 10.0),
-    "quiet": (8.0, 11.0, 13.0),
+    "normal": (5.5, 8.5, 10.0),
+    "quiet": (8.5, 10.5, 13.0),
 }
 SCENE_PACE_MEAN: dict[str, float] = {"normal": 7.5, "quiet": 9.5}
 # 効果音の密度（1 時間あたり）。quiet は「隣の席が静かすぎない」下限も下げる。
@@ -764,11 +765,18 @@ BGM_TERMS: tuple[str, ...] = (
     "店内のBGM",
     "店のBGM",
     "店内音楽",
+    "背景音楽",
+    "環境音楽",
+    "店内の音楽",
+    "店の音楽",
+    "店内に流れる",
+    "店に流れる",
     "店内の曲",
     "有線",
     "音楽が流れ",
     "曲が流れ",
     "流れている曲",
+    "流れている音楽",
     "かかっている曲",
     "曲調",
     "サントラ",
@@ -1278,6 +1286,60 @@ def season_mismatch_findings(
         if len(found) >= limit:
             break
     return found
+
+
+# 時間帯の食い違い（実測 2026-12-15T17:00 の 17:09 に「夜中の空気」）。
+# 季節の語（`season_mismatch_findings()`）と同じく、明るい時間帯に
+# 「夜中」「深夜」と書かない。`夜道` は冬の夕方以降なら成立するため入れない。
+NIGHT_TIME_TERMS: tuple[str, ...] = (
+    "夜中",
+    "深夜",
+    "真夜中",
+    "夜更け",
+    "深夜帯",
+)
+
+
+def time_of_day_mismatch_findings(
+    lines: list[dict],
+    slot: object = "",
+    limit: int = 10,
+) -> list[dict[str, object]]:
+    """昼〜夕方の枠に「夜中」「深夜」の語が混ざっていないかを返す。
+
+    戻り値は `[{"t", "term", "sample"}]`（早い順・`limit` 件まで）。
+    `sample` は 12 文字まで（ログに全文を出さない方針）。
+    """
+    match = re.match(r"^\d{4}-\d{2}-\d{2}[T ](\d{2})", str(slot or "").strip())
+    if not match:
+        return []
+    hour = int(match.group(1))
+    # 22 時〜翌 4 時台は「夜中」「深夜」が成立する。5〜21 時台だけを見る。
+    if hour >= 22 or hour < 5:
+        return []
+    rows = sorted(
+        (line for line in (lines or []) if isinstance(line, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    )
+    found: list[dict[str, object]] = []
+    for line in rows:
+        text = str(line.get("text") or "").strip()
+        if not text or is_pause_text(text):
+            continue
+        term = next((word for word in NIGHT_TIME_TERMS if word in text), "")
+        if not term:
+            continue
+        found.append(
+            {
+                "t": round(to_sec(line.get("t")), 1),
+                "term": term,
+                "sample": text[:12],
+            }
+        )
+        if len(found) >= limit:
+            break
+    return found
+
 
 # sceneNote で実際に繰り返された書き出し（D1 実測 2026-12-06〜07: 16 枠中
 # 「温かい飲み物」10・「静かなカフェ」9・「冬」10）。テンプレ化を避ける。
@@ -3508,7 +3570,7 @@ def align_scene_note_premises(note: object) -> tuple[str, str]:
 
 # 行間（無言）の上限。generate.py の `GAP_SEC_MAX` と同じ 30 秒
 # （`lay_out_timeline()` が役割ごとに配る間の上限。実測 10:00 枠は 39 行が約 94 秒
-# 間隔で 1 時間の半分以上が無音だった。2026-12-13 にセリフ同士の間隔は 5〜9 秒
+# 間隔で 1 時間の半分以上が無音だった。2026-12-13 にセリフ同士の間隔は 5.5〜8.5 秒
 # （平均 7.5 秒・最大 10 秒）になったが、ここは「放送が止まった」水準だけを拾う 30 秒のまま）。
 LINE_GAP_WARN_SEC = 30.0
 # これ以上の無言は環境音では持たない（ショートエピソードを入れる）。
@@ -3753,10 +3815,11 @@ def near_duplicate_findings(
 # 2 人以上の枠では同じ話者が 2 行以上続けて話さない。1 人枠（独白・電話・
 # 店内の気配中心）は同じ話者が続くのが成立条件なので対象外。
 # 実測（2026-12-15 の 06:00 / 05:30 / 05:00）は 2 連が 14〜47 回あり、
-# 2 連だけで作り直すとほぼ全枠が落ちる。WARN は 2 連から、作り直しの
-# ブロッカーは 4 連以上と「同じ役の近重複」に寄せる。
+# そのまま 2 連をブロッカーにするとほぼ全枠が落ちる。generate.py の
+# `merge_same_speaker_turns()` が生成直後と追記後に同じ役の連続を 1 行へまとめる
+# ので、補修後に残った 2 連以上をブロッカーにする（プロンプトの禁止と揃える）。
 SAME_SPEAKER_RUN_MIN_LINES = 2
-SAME_SPEAKER_RUN_BLOCK_LINES = 4
+SAME_SPEAKER_RUN_BLOCK_LINES = 2
 
 
 def spoken_speakers(lines: list[dict]) -> set[str]:
@@ -3777,6 +3840,93 @@ def _line_present_key(line: dict) -> tuple[str, ...]:
     if not isinstance(present, list):
         return ()
     return tuple(str(item) for item in present if isinstance(item, str) and item)
+
+
+# 返事の書き出し（「そうね」「うん」「ありがとう」など）。これで始まる行が
+# 同じ話者の直後にある＝相手の台詞を飛ばして自分で返事をした疑いが強い。
+# 実測 2026-12-15T17:00 の冒頭は女性が 2 行続き、2 行目が「そうね、…」だった。
+REPLY_OPENER_RE = re.compile(
+    r"^(?:"
+    r"そう(?:ね|だね|だよ|だな|そう|か|かな|なの|なんだ|ならない|言って|言われると|言ってもらえると|[、。])"
+    r"|うん|ううん|ええ|はい|いや|あぁ|ああ|あ[、っ]"
+    r"|ほんと|本当に(?:ね|そう)|たしかに|なるほど|ありがとう|ごめん"
+    r"|でも|じゃあ|それ素敵|それいい|だよね|だね|よね"
+    r"|そのまま|その調子|そうやって|そう思って|そう信じて"
+    r")"
+)
+# 相手の前提（提案・質問・不満）が無いと成立しない強い返答。前の行と内容語が
+# 1 つも重ならないときに「孤立した返事」とみなす（`orphan_reply_findings()`）。
+ORPHAN_REPLY_STRONG_RE = re.compile(
+    r"^(?:"
+    r"うん[、。]\s*(?:そうする|今度|今回は|じゃあ)"
+    r"|ううん"
+    r"|そうなんだよね"
+    r"|そうなのよ"
+    r"|そうそう"
+    r"|ほんとそれ"
+    r"|あ[、っ]\s*それいい"
+    r"|そうならないために"
+    r"|そのまま"
+    r"|そう思って"
+    r"|そう信じて"
+    r")"
+)
+
+
+def starts_with_reply_opener(text: object) -> bool:
+    """返事の書き出しで始まるか（同じ話者の連続から孤立返答を見分ける）。"""
+    return bool(REPLY_OPENER_RE.match(str(text or "").strip()))
+
+
+def orphan_reply_findings(
+    lines: list[dict], limit: int = 10
+) -> list[dict[str, object]]:
+    """相手の台詞が無いのに返事だけがある行（孤立返答）を返す。
+
+    次の 2 つを拾う（本文は返さない）:
+      - 同じ話者の直後なのに「そうね」「うん」「ありがとう」などで始まる行
+      - 別の話者でも、前提が要る強い返答（「ううん」「そうなのよ」など）で、
+        直前の行と内容語を 1 つも共有しない行
+
+    戻り値は `[{"t", "prev_t", "reason", "term"}]`（早い順・`limit` 件まで）。
+    """
+    rows = [
+        line
+        for line in sorted(
+            (item for item in (lines or []) if isinstance(item, dict)),
+            key=lambda item: to_sec(item.get("t")),
+        )
+        if str(line.get("text") or "").strip()
+        and not is_pause_text(line.get("text"))
+    ]
+    if len(spoken_speakers(rows)) <= 1:
+        return []
+    found: list[dict[str, object]] = []
+    previous: dict | None = None
+    for line in rows:
+        text = str(line.get("text") or "").strip()
+        speaker = str(line.get("speaker_id") or "").strip()
+        opener = REPLY_OPENER_RE.match(text)
+        if previous is not None and opener:
+            prev_speaker = str(previous.get("speaker_id") or "").strip()
+            prev_text = str(previous.get("text") or "").strip()
+            same_speaker = bool(speaker and speaker == prev_speaker)
+            shared = bool(topic_words(text) & topic_words(prev_text))
+            if same_speaker or (
+                not shared and ORPHAN_REPLY_STRONG_RE.match(text)
+            ):
+                found.append(
+                    {
+                        "t": round(to_sec(line.get("t")), 1),
+                        "prev_t": round(to_sec(previous.get("t")), 1),
+                        "reason": "same_speaker" if same_speaker else "missing_context",
+                        "term": opener.group(0)[:12],
+                    }
+                )
+                if len(found) >= limit:
+                    break
+        previous = line
+    return found
 
 
 def same_speaker_run_findings(

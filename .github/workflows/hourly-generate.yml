@@ -192,6 +192,7 @@ jobs:
           # 無料枠の負担分散。Variables 未設定でも 2 本プールで動く（`none` で 1 モデルに戻す）。
           GEMINI_MODEL_POOL: ${{ vars.GEMINI_MODEL_POOL || 'gemini-3.5-flash-lite,gemini-3.1-flash-lite' }}
           GEMINI_QUOTA_RATIO: ${{ vars.GEMINI_QUOTA_RATIO }}
+          GEMINI_DAY_RATIO: ${{ vars.GEMINI_DAY_RATIO }}
         run: |
           python scripts/generate.py --self-check
 
@@ -224,6 +225,8 @@ jobs:
           # 1 モデルに戻したいときは GEMINI_MODEL_POOL=none を設定する。
           GEMINI_MODEL_POOL: ${{ vars.GEMINI_MODEL_POOL || 'gemini-3.5-flash-lite,gemini-3.1-flash-lite' }}
           GEMINI_QUOTA_RATIO: ${{ vars.GEMINI_QUOTA_RATIO }}
+          # 本日の合計（D1 の PT 日付の台帳）が日次上限の何割で別モデルへ回すか（既定 0.9）。
+          GEMINI_DAY_RATIO: ${{ vars.GEMINI_DAY_RATIO }}
           GEMINI_PACE_FACTOR: ${{ vars.GEMINI_PACE_FACTOR }}
           GEMINI_SHORT_FILL_MAX: ${{ vars.GEMINI_SHORT_FILL_MAX }}
           # 1 枠で使ってよい Gemini 呼び出しの上限（未設定なら 20。0 で無制限）。

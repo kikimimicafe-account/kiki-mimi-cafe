@@ -75,6 +75,58 @@ export function jstDateKey(ms: number): string {
   return slotFromMs(ms).slice(0, 10);
 }
 
+/* ---------------------------------------------------------
+ * Gemini の日次クォータ日（太平洋時間 = America/Los_Angeles）
+ * ---------------------------------------------------------
+ * Gemini の日次クォータは PT 深夜（PST 08:00 UTC / PDT 07:00 UTC）に
+ * リセットされる。JST で日付を数えると 17:00 JST のリセットをまたいで
+ * 別の日として記録してしまうため、D1 の日次台帳は PT の日付で数える。
+ * 米国の夏時間ルール（2007 年以降）を直接計算し、Workers の ICU
+ * データ有無に依存させない。`scripts/generate.py` の `pacific_date_key`
+ * と同じ計算式に保つ。
+ * ------------------------------------------------------- */
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const PT_STANDARD_OFFSET_MS = -8 * 60 * 60 * 1000;
+const PT_DAYLIGHT_OFFSET_MS = -7 * 60 * 60 * 1000;
+
+/** その UTC 年における太平洋時間の夏時間期間（開始・終了とも UTC の ms）。 */
+function pacificDstBoundsMs(year: number): { start: number; end: number } {
+  // 3 月の第 2 日曜 02:00 PST = 10:00 UTC / 11 月の第 1 日曜 02:00 PDT = 09:00 UTC
+  const nthSundayUtc = (month: number, nth: number, hour: number): number => {
+    const first = Date.UTC(year, month - 1, 1, hour);
+    const weekday = new Date(first).getUTCDay(); // 0 = Sunday
+    const offsetDays = (7 - weekday) % 7;
+    return first + (offsetDays + (nth - 1) * 7) * DAY_MS;
+  };
+  return {
+    start: nthSundayUtc(3, 2, 10),
+    end: nthSundayUtc(11, 1, 9),
+  };
+}
+
+/** その時刻の太平洋時間オフセット（ms）。PST=-8h / PDT=-7h。 */
+function pacificOffsetMs(ms: number): number {
+  const year = new Date(ms).getUTCFullYear();
+  const { start, end } = pacificDstBoundsMs(year);
+  return ms >= start && ms < end ? PT_DAYLIGHT_OFFSET_MS : PT_STANDARD_OFFSET_MS;
+}
+
+/**
+ * Gemini の日次クォータ日（PT の `YYYY-MM-DD`）。
+ * 日次リセットは PT 深夜なので、JST の日付ではなくこちらで数える。
+ */
+export function pacificDateKey(ms: number): string {
+  const local = new Date(ms + pacificOffsetMs(ms));
+  return [
+    local.getUTCFullYear(),
+    '-',
+    pad2(local.getUTCMonth() + 1),
+    '-',
+    pad2(local.getUTCDate()),
+  ].join('');
+}
+
 /** 時間帯（プロンプトの場面設定・scene_note 用） */
 export type TimeOfDay = 'morning' | 'daytime' | 'evening' | 'night';
 

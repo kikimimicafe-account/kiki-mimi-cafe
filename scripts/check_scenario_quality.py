@@ -2998,16 +2998,19 @@ check(
     [],
 )
 check(
-    "same_speaker_run 2 連はブロッカー閾値（4 行）に届かない",
-    same_speaker_run_findings(
-        [
-            {"t": 0.0, "speaker_id": "a", "text": "今日は寒いですね。"},
-            {"t": 7.0, "speaker_id": "a", "text": "マフラーを巻いてきました。"},
-            {"t": 14.0, "speaker_id": "b", "text": "そうですね。"},
-        ],
-        min_lines=SAME_SPEAKER_RUN_BLOCK_LINES,
-    ),
-    [],
+    "same_speaker_run 2 連はブロッカー閾値で返す",
+    [
+        (item["t"], item["lines"])
+        for item in same_speaker_run_findings(
+            [
+                {"t": 0.0, "speaker_id": "a", "text": "今日は寒いですね。"},
+                {"t": 7.0, "speaker_id": "a", "text": "マフラーを巻いてきました。"},
+                {"t": 14.0, "speaker_id": "b", "text": "そうですね。"},
+            ],
+            min_lines=SAME_SPEAKER_RUN_BLOCK_LINES,
+        )
+    ],
+    [(0.0, 2)],
 )
 check(
     "same_speaker_run 4 連はブロッカー閾値で返す",
@@ -3258,8 +3261,8 @@ check(
 )
 check("scene pace normal", scene_pace_line_sec("normal"), (7.5, 9.0))
 check("scene pace quiet", scene_pace_line_sec("quiet"), (8.0, 11.0))
-check("scene interval normal", scene_pace_interval("normal"), (5.0, 9.0, 10.0))
-check("scene interval quiet", scene_pace_interval("quiet"), (8.0, 11.0, 13.0))
+check("scene interval normal", scene_pace_interval("normal"), (5.5, 8.5, 10.0))
+check("scene interval quiet", scene_pace_interval("quiet"), (8.5, 10.5, 13.0))
 check("scene mean normal", scene_pace_mean("normal"), 7.5)
 check("scene mean quiet", scene_pace_mean("quiet"), 9.5)
 check("scene sfx normal", scene_sfx_per_hour("normal"), (20, 60))
