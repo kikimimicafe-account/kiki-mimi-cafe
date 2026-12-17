@@ -1860,7 +1860,9 @@ FAREWELL_TERMS: tuple[str, ...] = (
     "失礼します",
     "お邪魔しました",
     "また来ます",
-    "ごちそうさま",
+    # 2026-12-17: 「ごちそうさま」は食事の終わりの言葉で、別れの挨拶ではない。
+    # 品質チェックの対象から外す（食事の場面で普通に出る語を「締めの挨拶」と
+    # 数えると、食べてから店内の会話へ戻るだけの枠まで作り直しになっていた）。
     "じゃあ、行きますか",
     "立ちますか",
     # 2026-12-11 追加。締めの一言なのに語彙に無く、別れの挨拶が素通りしていた
@@ -4196,7 +4198,15 @@ def farewell_greeting_findings(
     hours = max(1.0 / 6.0, to_sec(duration) / 3600.0)
     if total <= per_hour * hours and all(count <= max_same for count in counts.values()):
         return []
-    found = [{"term": term, "lines": count} for term, count in counts.items()]
+    # `total` / `limit` を付けるのは、失敗理由の文面で「同じ語を N 回」と
+    # 「短い台本で合計 N 回（上限 M 回）」を書き分けるため（2026-12-16:
+    # 8 分の台本で別々の挨拶が 2 回でも「「お気をつけて」を 1 回使っている」と
+    # 出て、何が上限超えなのか読めなかった）。既存の呼び出しは term/lines だけ見る。
+    allowed = per_hour * hours
+    found = [
+        {"term": term, "lines": count, "total": total, "limit": allowed}
+        for term, count in counts.items()
+    ]
     found.sort(key=lambda item: (-int(item["lines"]), str(item["term"])))
     return found[:limit]
 
@@ -4292,8 +4302,9 @@ def farewell_cluster_findings(
     最大回数。`level` は `"notice"`（締めが長い）か `"warn"`（作り直す価値がある）。
     本文は返さない（ログに会話を出さない方針）。
 
-    2 人が「ごちそうさま → ありがとう → また来ます → お気をつけて → さようなら」と
-    言う 5 行は自然なので、`notice` は 6 行/4 種類から、`warn` は 7 行/5 種類から。
+    2 人が「また来ます → お気をつけて → さようなら」と言う 3 行は自然なので、
+    `notice` は 6 行/4 種類から、`warn` は 7 行/5 種類から（「ごちそうさま」は
+    食事の終わりの言葉なので数えない）。
     `duration` を渡したときは、`scope="mid"`（枠の途中の偽の退店）は長さに関わらず
     `warn` にする（退店していないのに 6 行の別れを並べた時点で作り直す価値がある）。
 

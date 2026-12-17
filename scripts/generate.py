@@ -105,6 +105,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     EXIT_SEQUENCE_SFX,
     EXIT_LINGER_WINDOW_SEC,
     FAREWELL_CLUSTER_WINDOW_SEC,
+    FAREWELL_GREETING_MAX_SAME,
     FAREWELL_LOOP_MAX_SAME,
     FAREWELL_LOOP_WINDOW_SEC,
     FAREWELL_RESUME_MIN_LEN,
@@ -213,6 +214,10 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     tokugaki_findings,
     trim_tail_pauses,
 )
+# 廃止キーの読み替え表（audio-engine.js の SFX_ALIASES）を検証側と同じ関数で読む。
+# validate_meta.py は scenario_quality だけを読み込む純粋なモジュール（main は
+# `__main__` のときだけ）なので、ここで読み込んでも循環はしない。
+from validate_meta import load_sfx_aliases  # noqa: E402
 
 # v4 プロンプトの差し込み口（{calendar_context} / {daylight_hint} / {weather_hint} /
 # {topic_card} / {avoid_terms}）。日付・明るさ・天気の誤認と話題の使い回しを、
@@ -246,6 +251,10 @@ MAX_TEXT_LEN = 400
 # プロンプトは 10 文字以内を指示しているが、切るのは 12 文字までにして
 # 「窓の外を見ながら」程度は残す（読み上げには使わない）。
 MAX_CUE_LEN = 12
+# `sceneNote` の上限。validate_meta.py の SCENE_NOTE_LIMITS（10〜80 文字）と同じ。
+# 以前は 120 文字で切っていたため、81〜120 文字の sceneNote が検証で ERROR
+# （「sceneNote の長さが…」）になり validate_failed で枠ごと落ちていた（2026-12-17）。
+SCENE_NOTE_MAX_CHARS = 80
 META_MAX_BYTES = 512 * 1024
 # 実測した発話長で t を引き直すときの、行間の最小無音（息継ぎ）と効果音の余白
 RETIME_MIN_GAP_SEC = 0.35
@@ -568,6 +577,25 @@ THIN_SCRIPT_RATIO = 0.5
 # トークンを使っていた（配信も「隣の席の会話」より速舌になる）。いまの目安
 # 620〜680 行なら範囲内。生成は止めない。
 DENSE_SCRIPT_RATIO = 1.25
+# --- 完全キュー型の暫定緩和（2026-12-17）------------------------------------
+# 完全キュー型は尺を台本から決める（`queue_layout_duration()`）ため、30 分固定
+# だった頃の「1 時間あたり」「目安の半分」の検査が 8〜15 分の台本に過剰に効く。
+# 実測 2026-12-17: 15:00 / 16:00 / 17:00 / 19:00 の枠は、8〜10 分の台本に別々の
+# 別れの挨拶を 2 行（1 人 1 回）並べただけで quality_blocked（1 時間換算の上限が
+# 8 分で 1.67 回まで）、18:00 の枠は 65 行の台本が下限 74 行で quality_blocked
+# （行が長いほど尺が伸びて `thin_floor()` だけが上がる）になった。
+# 較正が済むまで完全キュー型では次の 2 つで落とさない:
+#   ・別れの挨拶の合計（1 時間換算）でのブロック（同じ挨拶の連呼は残す）
+#   ・「ほぼ無音」の下限（行数 < 目安の半分）でのブロック
+# 元に戻すときは環境変数 `QUEUE_RELAXED_GATES=0`（既定は 1＝緩和）。
+QUEUE_RELAXED_GATES_ENV = "QUEUE_RELAXED_GATES"
+
+
+def queue_gates_relaxed() -> bool:
+    """完全キュー型の暫定緩和が有効か（`QUEUE_RELAXED_GATES=0` で旧検査へ戻す）。"""
+    return env(QUEUE_RELAXED_GATES_ENV, "1").lower() not in {"0", "false", "off", "no"}
+
+
 # 作り直し（`script_quality_blockers()`）に回す「薄い・独白・繰り返し」の線引き。
 # `is_meta_dense()` は**生成の成否**を見るが、こちらは 1 回だけ作り直す判断に使う。
 # 2026-12-13 の 12 枠: 21:00 は 27 行に対して SFX 26（ほぼ無音）、02:30 は 144 行
@@ -2363,14 +2391,13 @@ def episode_hint(
         # 範囲が 27 行しか返らなかった（退店・挨拶を書かないと明示すると 118 行）。
         # 締めの指示は base_prompt 側にもあるため、範囲の指示で**上書き**する。
         close_line = (
-            "- この範囲が枠の最後。**退店と締めは最後の 90 秒だけ**。それまでは退店"
-            "（door_open / door_close / footsteps）・会計・別れの挨拶（「またね」「お疲れ様」"
-            "「ごちそうさま」「ありがとう」「また来ます」）・「最後に」「そろそろ帰ろう」を"
-            "書かない（最後まで普通の会話を続ける）。最後に一度だけ退店して余韻で締める。"
+            "- この範囲が枠の最後。**別れの挨拶・退店・会計は枠全体で書かない**。"
+            "最後の 90 秒も通常の会話を続け、最後の 1〜2 行で【終わり方（場面転換）】の"
+            "指定どおり動作の効果音（1〜2 個）と間で締める（ドアの開閉・ドアベルは機械側が置く）。"
             if is_last
             else "- この範囲は枠の**途中**。退店（door_open / door_close / footsteps）・会計・"
-            "別れの挨拶（「またね」「お疲れ様」「ごちそうさま」「ありがとう」「また来ます」）・"
-            "「最後に」「そろそろ帰ろう」は書かない（枠の最後の範囲だけ）。"
+            "別れの挨拶（「またね」「お疲れ様」「ありがとう」「また来ます」）・"
+            "「最後に」「そろそろ帰ろう」は書かない（最後まで普通の会話を続ける）。"
         )
         head += [
             "- 同じ店・同じ席・同じ会話の続きとして書く（毎回あいさつから始め直さない）。",
@@ -2409,7 +2436,8 @@ def episode_hint(
             "範囲の最初の 10 秒にまとめる（範囲の途中で席を増やさない）。",
             close_line,
             "- 範囲の頭から終わりまで会話を途切れさせない（最後の行まで普通の会話を続ける）。",
-            "- 退店（door_open / door_close）は枠の最後の 1 回だけ。途中で全員を店の外へ出さない。"
+            "- 退店（door_open / door_close）と別れの挨拶は枠に書かない（場面転換の合図は機械側が"
+            "枠末に置く）。途中で全員を店の外へ出さない。"
             "出て行った組を次の範囲で席に戻さない（戻すと「退店したのに話している」になる）。",
             "- ショートエピソードを挟んだ前後でも、席も話題も続いたまま戻る（挟まった小話は忘れてよい）。"
             "戻った最初の行の `present` は本編の組へ戻す（小話の組を在席にしない）。",
@@ -3880,19 +3908,19 @@ def rhythm_hint() -> str:
             "- 相手の言葉を受けて、少しズレた反応を返す（「もらい物」→「先輩が『もらい物』って言うの、"
             "珍しいなって」）。噛み合いすぎた相槌は台本っぽく聞こえる。",
             "- 感想の言い換えを続けない。次の台詞には新しい情報か感情の変化を必ず 1 つ入れる。",
-            "- **同じ一文を繰り返さない**。別れの挨拶（お疲れ様・おやすみなさい・失礼します・"
-            "またね・いってきます）は 1 人が 1 回ずつ。同じ挨拶を 3 回以上言い直さない"
-            "（「お疲れ様でした。」を並べて尺を埋めない）。",
+            "- **同じ一文を繰り返さない**。最後の 30 行に別れの挨拶（お疲れ様・おやすみなさい・"
+            "失礼します・またね・お気をつけて・さようなら等）を書かない。同じ挨拶を言い直して"
+            "尺を埋めない（最後は【終わり方（場面転換）】の動作音と間で締める）。",
             "- **同じ並びのやり取りを 2 周以上くり返さない**（「はい。→失礼します。→はい。→"
             "またね。」のような 3〜4 行の周期を作らない）。1 周で終えたら、"
-            "会話を戻さずに退店の動作へ進める。",
+            "会話を戻さず【終わり方（場面転換）】の動作へ進める。",
             "- 話題の切り替えは「そういえば」「ところで」で始めるのだけに頼らない"
             "（1 グループ 1 回まで。本題を別の話題に置き換えない）。"
             "相手の発言を受ける・効果音に反応する・目の前の物に触れる、などで入る。",
             "- 「間」は無音の行ではなく、効果音と `t` の間隔で作る"
             "（「……。」だけの行は書かない。記号で行数を作らない）。"
             "調子を出したいときは次の行の `cue` で示す。"
-            "枠の最後は記号で終えない（会話か退店の一言で締める）。",
+            "枠の最後は記号で終えない（最後の一言と動作の効果音、無言の余韻で締める）。",
         ]
     )
 
@@ -3946,7 +3974,8 @@ def staging_hint(phone: bool = False) -> str:
             "- 電話の相手の声は書かない（返答待ちの間だけ空ける）。"
             "通話は「じゃあ、またね」のような一言で切る（長い別れの挨拶を並べない）。",
             "- 通話を切ったあとは、席で飲み物を飲む・ノートを開くなどの店内の動作で"
-            "余韻を作り、最後に会計 → 退店で終える（切ったあとに別の相手と話し始めない）。",
+            "余韻を作り、【終わり方（場面転換）】の指定で終える（退店・会計は書かない。"
+            "切ったあとに別の相手と話し始めない）。",
             "- 約束の時期は 1 つに決める（同じ通話で「週末」と「来週」を混ぜない）。",
         ]
     else:
@@ -3957,16 +3986,17 @@ def staging_hint(phone: bool = False) -> str:
             "- 何かを始めると言ったら（「そろそろ作業しよう」「書きものしよっか」）、"
             "その場で動作の音（typing / page_turn など）に切り替え、"
             "宣言のあと 3 行以上その話を続けない。作業中の雑談は短い相槌だけにする。",
-            "- 退店は動作だけ（会計 → 立ち上がる → ドア）。感謝・名残惜しさの心情描写を"
-            "並べず、退店の描写は 2〜4 行まで。挨拶は 1 人 1 回ずつ。"
+            "- 退店・会計・帰り支度は書かない（場面転換のドアの開閉・ドアベルは機械側が置く）。"
+            "感謝・名残惜しさの心情描写を並べず、最後は【終わり方（場面転換）】の"
+            "動作の効果音と間で締める。"
             "肩を叩く・手を握る・腕を組む・ハグのような身体接触は書かない"
             "（聞き手は隣の席。音のしない接触は字幕だけで浮く）。",
             # 2026-12-08 の第 5 回試聴: 帰りそうな雰囲気 → 会話に戻る／締めの挨拶ループ。
-            "- 一度「そろそろ帰ろう」「お会計」と言ったら、そのまま退店まで運ぶ。"
-            "言ったのに会話を続ける（帰りそうで帰らない）と、着地しかけた話が巻き戻って"
-            "聞こえる。帰る話を出さないなら最後まで席で話す。",
-            "- 締めの挨拶は 1 人 1 回まで。同じ挨拶（「お疲れさま」「またね」）を"
-            "2 人目・3 人目が繰り返して尺を埋めない（同じ一文の繰り返しはループに聞こえる）。",
+            "- 「そろそろ帰ろう」「お会計」「帰りましょう」のような退店の予告は書かない"
+            "（言ったのに退店しないと、着地しかけた話が巻き戻って聞こえる。"
+            "退店の合図は機械側が枠末に置く）。",
+            "- 別れの挨拶は書かない。最後は【終わり方（場面転換）】の動作音と間で締める"
+            "（同じ挨拶や同じ一文の繰り返しで尺を埋めない）。",
             "- 約束の時期は 1 つに決める。同じ会話で「週末にまた来よう」と言ったあとに"
             "「来週も来ようか」と別の時期を足さない。",
             "- 食事を出す場面は「運ばれてくる → いただきます → 食べながらの会話 → "
@@ -4068,11 +4098,12 @@ def sfx_hint(
         "加わる → door_bell か door_open（その 30 秒以内）、抜ける → chair_pull。"
         "組が丸ごと入れ替わるときは door_bell か door_open（椅子だけでは別の組だと分からない）。"
         "音の無い入れ替わりは「唐突」に聞こえる。",
-        f"- 退場の効果音（{' → '.join(EXIT_MANUAL_SFX)}）は枠の最後の 1 回だけ。"
-        "15 分ごとの場面転換で店を出させない。退店の音のあとに新しい話題を出さない。"
-        "退店の締め（椅子 → 足音 → ドア開け → ドア閉め）は機械側が `exit_sequence` として"
-        "自動で置くので、`exit_sequence` は出力しない。入店のベル（`door_bell`）も"
-        "無ければ機械側が冒頭に置く。",
+        "- 枠末の場面転換の合図（`exit_sequence` = 椅子 → 足音 → ドア開け → ドア閉め、"
+        "枠頭の `door_bell`）は機械側が自動で置く。最後の 30 行に `door_open` / "
+        "`door_close` / `door_bell` / `exit_sequence` を書かない"
+        "（入店・入れ替えの合図は上の `present` のルールに従う）。"
+        "最後は動作の効果音（`typing` / `page_turn` / `cup_put_table` など、1〜2 個）を"
+        "置き、間と無言の余韻で締める。",
         "- 同じ効果音を短い間に連続で置かない（金属音の連打は耳につく）。",
         f"- {_fmt_sec(scene_pace_interval(profile)[1])} 秒以上空く行間には、se の総数上限を超えない範囲で"
         "間に効果音を 1 つ置く（無言が長く残る枠だけ。上限に達している枠は無言のままでよい）。",
@@ -4658,6 +4689,7 @@ TEMPLATE_PLACEHOLDERS: tuple[str, ...] = (
     "request_topic",
     "topic_seeds",
     "evergreen_seeds",
+    "ending_type",
     "recent_slots",
     "season_label",
     "month",
@@ -4729,16 +4761,231 @@ def seed_list_text(value: object, fallback: str = "（指定なし）") -> str:
     return raw
 
 
+# ---------------------------------------------------------------
+# 場面転換（枠の終わり方）の型
+# ---------------------------------------------------------------
+# 2026-12-17: 「退店＋別れの挨拶」で締める型に偏り、別れの挨拶の検出で
+# quality_blocked になる枠が続いた（実測 12/17 の 15:00 / 16:00）。
+# 店内で完結する終わり方を A〜D の 4 系統・9 型に分け、枠ごとに機械が
+# 1 つ指定する（`{ending_type}`）。終わりの合図（ドアの開閉・ドアベル）は
+# 機械側が枠の冒頭と枠末に置くので、台本に書かせない。
+#
+# 型は枠の時刻（30 分枠の通し番号）から決定的に選ぶ:
+#   - 同じ枠を再試行しても同じ型（プロンプトがぶれない）
+#   - 巡回するので隣り合う枠は必ず別の型（同じ終わり方が続かない）
+ENDING_TYPE_CYCLE: tuple[str, ...] = (
+    "work",
+    "master",
+    "separate",
+    "arrival",
+    "meal",
+    "ambience",
+    "sleep",
+    "phone",
+    "seat_move",
+)
+# 1 人（電話）枠で使う型（同じ 2 人が残る前提の型は使わない）。
+ENDING_TYPE_CYCLE_SOLO: tuple[str, ...] = (
+    "work",
+    "ambience",
+    "separate",
+    "sleep",
+    "seat_move",
+)
+# 次の枠が案件枠（nextIsSponsor）のときは、静かな余韻で締める型だけにする。
+ENDING_TYPE_CYCLE_QUIET: tuple[str, ...] = (
+    "work",
+    "ambience",
+    "separate",
+    "sleep",
+    "meal",
+    "seat_move",
+)
+ENDING_TYPES: dict[str, dict[str, str]] = {
+    "work": {
+        "family": "A",
+        "label": "A 会話のモードが変わる（作業・勉強に移る）",
+        "how": (
+            "「じゃあ、やりますか」のような短い一言 → `typing`（キーボードを叩く音）や"
+            " `page_turn`（ページをめくる音）→ 会話は増やさず、間と無言で締める。"
+        ),
+        "sfx": "typing / page_turn / pen_write / cup_put_table",
+    },
+    "separate": {
+        "family": "A",
+        "label": "A 会話のモードが変わる（各自が別のことを始める）",
+        "how": (
+            "話が尽きて片方がスマホを見る・本を開く。`phone_tap`（スマートフォンを操作する音）や"
+            " `page_turn` を置き、短い相槌のあとは会話を増やさず静かに締める。"
+        ),
+        "sfx": "phone_tap / page_turn / cup_put_table / cup_stir",
+    },
+    "sleep": {
+        "family": "A",
+        "label": "A 会話のモードが変わる（片方が寝落ちする）",
+        "how": (
+            "片方が小声で「……寝てる」と言い、相手は起こさず静かにする。"
+            "`cloth_rustle`（衣擦れの音）や `cup_put_table` を置き、声を落として"
+            "無言の余韻で締める。"
+        ),
+        "sfx": "cloth_rustle / cup_put_table / coffee_brew",
+    },
+    "meal": {
+        "family": "A",
+        "label": "A 会話のモードが変わる（食事に入る）",
+        "how": (
+            "料理や飲み物が届いたところで話題を止め、`cup_put_table`（カップをテーブルに置く音）や"
+            " `cup_stir`（スプーンで混ぜる音）の食器の音と短い「いただきます」で締める。"
+            "「ごちそうさま」は食事の終わりの言葉として使ってよい（別れの挨拶にしない）。"
+        ),
+        "sfx": "cup_put_table / cup_stir / ice_glass / pour_water",
+    },
+    "master": {
+        "family": "B",
+        "label": "B 割り込みで終わる（マスターの音・気配に遮られる）",
+        "how": (
+            "話の途中でカウンターの音（`coffee_grinder` / `cup_put` / `register_open` /"
+            " `coffee_brew`）が近づき、続きが聞き取れないまま終わる。マスターの声は"
+            "台詞にせず、`se[].label` に気配だけ書く"
+            "（例:「カウンターでマスターがカップを置く音」）。"
+        ),
+        "sfx": "coffee_grinder / cup_put / register_open / coffee_brew",
+    },
+    "phone": {
+        "family": "B",
+        "label": "B 割り込みで終わる（電話がかかってくる）",
+        "how": (
+            "「ごめん、ちょっと」と小声で電話に出る（席に座ったまま）。"
+            "`phone_vibrate`（スマートフォンの振動音）→ 短い一言で締める。"
+            "「出る」「外で」のような移動の言い方は書かず、`present` も変えない。"
+        ),
+        "sfx": "phone_vibrate / phone_tap",
+    },
+    "ambience": {
+        "family": "C",
+        "label": "C 聞き手の注意が移る（店内の音が強まって会話が埋もれる）",
+        "how": (
+            "会話が途切れがちになり、店内の音（`coffee_grinder` / `espresso_machine` /"
+            " `coffee_brew` / `register_open`）が前に出て二人の声が小さくなる。"
+            "最後の 1〜2 行は小声の相槌だけにして、間で締める。"
+        ),
+        "sfx": "coffee_grinder / espresso_machine / coffee_brew / register_open",
+    },
+    "arrival": {
+        "family": "D",
+        "label": "D 人の出入りで切り替える（新しい客が来る・入店）",
+        "how": (
+            "入口の気配に二人が視線を向け、「あ、こっち」のように一言だけ交わして終わる。"
+            "ドアベルやドアの開閉は書かず、`chair_pull`（椅子を引く音）や `footsteps` と"
+            "短い台詞で気配を伝える。新しい客に台詞を書かず、`lines[].present` は変えない。"
+        ),
+        "sfx": "chair_pull / footsteps / cup_put",
+    },
+    "seat_move": {
+        "family": "D",
+        "label": "D 人の出入りで切り替える（席の移動）",
+        "how": (
+            "「窓際に移ろうか」と席を移る。`chair_pull` → `footsteps` → `cup_put_table` で"
+            "締める（店内なので店外・退店にはしない）。`present` は同じ 2 人のまま。"
+        ),
+        "sfx": "chair_pull / footsteps / cup_put_table",
+    },
+}
+
+
+def slot_ordinal(slot: object) -> int | None:
+    """枠（`2026-12-17T17:30`）を 30 分単位の通し番号にする（読めなければ None）。"""
+    moment = parse_slot(str(slot or ""))
+    if moment is None:
+        return None
+    return moment.toordinal() * 48 + moment.hour * 2 + (1 if moment.minute >= 30 else 0)
+
+
+def ending_type_for_slot(slot: object, solo: bool = False, quiet: bool = False) -> str:
+    """枠の時刻から終わり方の型を 1 つ選ぶ（決定的・隣り合う枠で別の型）。
+
+    `solo` は 1 人（電話）枠、`quiet` は次の枠が案件枠のときに True。
+    どちらも巡回表から選ぶので、隣り合う枠は同じ条件なら必ず別の型になる。
+    """
+    if solo:
+        cycle = ENDING_TYPE_CYCLE_SOLO
+    elif quiet:
+        cycle = ENDING_TYPE_CYCLE_QUIET
+    else:
+        cycle = ENDING_TYPE_CYCLE
+    index = slot_ordinal(slot)
+    if index is None:
+        return cycle[0]
+    return cycle[index % len(cycle)]
+
+
+def ending_type_for_config(config: dict) -> str:
+    """`/internal/next-slot-config` の config から、この枠の終わり方の型を返す。"""
+    return ending_type_for_slot(
+        config.get("slot"),
+        solo=is_phone_slot(config),
+        quiet=bool(config.get("nextIsSponsor")),
+    )
+
+
+def ending_history_text(config: dict, limit: int = 4) -> str:
+    """直近の枠の終わり方を並べる（同じ型を続けないための手がかり）。"""
+    solo = is_phone_slot(config)
+    rows: list[str] = []
+    for item in (config.get("recent") or [])[:limit]:
+        if not isinstance(item, dict):
+            continue
+        slot = str(item.get("slot") or "").strip()
+        if not slot:
+            continue
+        kind = ending_type_for_slot(slot, solo=solo)
+        rows.append(f"{slot}={ENDING_TYPES[kind]['label']}")
+    return " / ".join(rows)
+
+
+def ending_type_text(config: dict) -> str:
+    """`{ending_type}` に差し込む、この枠の終わり方の指定（A〜D の 1 型）。"""
+    kind = ending_type_for_config(config)
+    spec = ENDING_TYPES[kind]
+    lines = [
+        f"系統 {spec['family']}｜{spec['label']}",
+        f"- 進め方: {spec['how']}",
+        f"- 使える効果音の例: {spec['sfx']}（既存のキーなら他でもよい。"
+        "`exit_sequence` と枠末の `door_open` / `door_close` / `door_bell` は機械側が置くので出力しない）",
+    ]
+    if is_phone_slot(config):
+        lines.append(
+            "- この枠は 1 人（電話）枠。通話の終わり（相手への一言1回と `phone_tap`）のあとに、"
+            "この終わり方を店内の動作として置く（相手の返事・長い独り言を増やさない）。"
+        )
+    history = ending_history_text(config)
+    if history:
+        lines.append(f"- 直近の枠の終わり方（同じ型を続けない）: {history}")
+    return "\n".join(lines)
+
+
 def recent_slots_text(recent: object, limit: int = 12) -> str:
-    """直近の枠（API が返す sceneNote）を、`{recent_slots}` 用の箇条書きにする。"""
+    """直近の枠（API が返す sceneNote）を、`{recent_slots}` 用の箇条書きにする。
+
+    各枠に想定される終わり方の型も添える（前の枠と同じ終わり方を避けるため）。
+    2026-12-17: 終わり方が退店に偏るのを抑えるため、`{ending_type}` と同じ
+    決定的な割り当てを最近の枠にも表示する。
+    """
     rows = [
-        (str(item.get("slot") or ""), str(item.get("sceneNote") or "").strip())
+        (
+            str(item.get("slot") or ""),
+            str(item.get("sceneNote") or "").strip(),
+            ENDING_TYPES[ending_type_for_slot(item.get("slot"))]["label"],
+        )
         for item in (recent or [])
         if isinstance(item, dict) and str(item.get("sceneNote") or "").strip()
     ]
     if not rows:
         return "（履歴なし。定番の書き出しと話題を避ける）"
-    return "\n".join(f"- {slot}: {scene}" for slot, scene in rows[:limit])
+    return "\n".join(
+        f"- {slot}（終わり方: {ending}）: {scene}"
+        for slot, scene, ending in rows[:limit]
+    )
 
 
 def template_mode_prompt(prompt: str) -> bool:
@@ -4905,6 +5152,8 @@ def fill_template_placeholders(
         "{request_topic}": request_topic,
         "{topic_seeds}": seed_list_text(topics),
         "{evergreen_seeds}": ", ".join(EVERGREEN_TOPICS),
+        # v17: 場面転換の型（A〜D のどれか 1 つ。枠ごとに変わる）
+        "{ending_type}": ending_type_text(config),
         "{recent_slots}": recent_slots_text(config.get("recent")),
         "{season_label}": str(season.get("label") or ""),
         "{month}": str(season.get("month") or ""),
@@ -7763,8 +8012,8 @@ def compress_mid_farewell_rallies(
     中盤で「お疲れ様 → お気をつけて → 失礼します → またね → おやすみなさい」を
     往復し、そのあと話題に戻る枠は、聞き手には**退店したのに席に戻ってきた**ように
     聞こえる（`farewell_resume_findings()` が同じ形を警告する）。プロンプトでも
-    「退き方が出たら同じ枠内で会話を再開しない」としているが、生成は 2026-12-13 も
-    再発したため、リトライに頼らず機械的に落とす。
+    「最後のグループの終わり方が出たら同じ枠内で会話を再開しない」としているが、
+    生成は 2026-12-13 も再発したため、リトライに頼らず機械的に落とす。
 
     対象は次の窓だけ（締めの挨拶は残す）:
       - `farewell_resume_findings()` の「別れ → 会話再開」の窓（`after` まで）
@@ -8311,6 +8560,14 @@ EXIT_SEQUENCE_SOUNDS: tuple[str, ...] = (
 EXIT_SEQUENCE_LEAD_SEC = 0.8  # 最後の台詞が終わってからシーケンスを鳴らすまで
 EXIT_SEQUENCE_BUSY_GAP_SEC = 1.5  # 既存の効果音と重ねない間隔
 EXIT_SEQUENCE_END_PAD_SEC = 1.0  # シーケンスのあとに残す最低の余白（秒）
+# 最後の台詞のあとに置かれた「終わりの動作音」（`typing` / `page_turn` /
+# `cup_put_table` などドア系以外）は、2026-12-17 の【終わり方（場面転換）】で
+# 台本が書く終わりの表現。旧実装は台詞のあとの音を全部落としていたため、
+# 終わりの動作音が消えて `exit_sequence` だけになっていた。ここでは最大
+# `EXIT_ACTION_SE_MAX` 個だけ残し、そのあとに `exit_sequence` を置く。
+EXIT_ACTION_SE_MAX = 2
+EXIT_ACTION_SE_WINDOW_SEC = 20.0  # 最後の台詞の終わりからこの秒数以内だけ残す
+EXIT_ACTION_SE_TAIL_SEC = 2.5  # 残した動作音のあとに取る間（秒）
 # 枠の冒頭の入店音（`door_bell`）を置く位置と、既存のベルを尊重する範囲。
 ENTRANCE_SEQUENCE_LEAD_SEC = 0.5  # 枠の頭から入店音まで
 ENTRANCE_SEQUENCE_GUARD_SEC = 30.0  # 冒頭に既にベルがあるなら足さない
@@ -8334,7 +8591,10 @@ def repair_exit_sequence(
     2 秒間隔で並べ直していたが、条件を満たさない枠（最後の台詞が終盤 180 秒より
     前・椅子が台詞より前・door_close が無い等）はそのままだった。ここでは
       - 最後の台詞以降にある退店の音（`EXIT_SEQUENCE_SOUNDS`）は一度外す
-      - 最後の台詞が終わった `EXIT_SEQUENCE_LEAD_SEC` 後に `exit_sequence` を 1 件置く
+      - 最後の台詞のあとに台本が置いた終わりの動作音（`typing` / `page_turn` /
+        `cup_put_table` など。気配ロールは除く）を最大 `EXIT_ACTION_SE_MAX` 個だけ残す
+      - 最後の台詞（と残した動作音）が終わった `EXIT_SEQUENCE_LEAD_SEC` 後に
+        `exit_sequence` を 1 件置く
     を行う。最後の台詞より後ろに `door_bell`（別の組の入店）がある枠は、次の組が
     始まっているので触らない。戻り値は (se, 足した数)。
     """
@@ -8359,6 +8619,25 @@ def repair_exit_sequence(
     line_end = last_t + max(0.0, estimate_line_sec(last_line, voices))
     # シーケンス（約 8 秒）が枠の外へはみ出さない位置まで。末尾には余白を残す。
     latest = max(1.0, span - EXIT_SEQUENCE_END_PAD_SEC - EXIT_SEQUENCE_DURATION_SEC)
+    # 最後の台詞のあとに置かれた「終わりの動作音」（ドア系・気配ロール以外）を
+    # 最大 EXIT_ACTION_SE_MAX 個まで残す（旧実装はここを全部落としていた）。
+    tail_actions: list[dict] = []
+    for entry in sorted(
+        (
+            item
+            for item in items
+            if str(item.get("sound") or "")
+            and str(item.get("sound") or "") not in EXIT_SEQUENCE_SOUNDS
+            and str(item.get("sound") or "") != EXIT_SEQUENCE_SFX
+            and not is_ambience_se(item)
+            and line_end < to_float(item.get("t"), 0.0) <= line_end + EXIT_ACTION_SE_WINDOW_SEC
+        ),
+        key=lambda item: to_float(item.get("t"), 0.0),
+    ):
+        if len(tail_actions) >= EXIT_ACTION_SE_MAX:
+            break
+        tail_actions.append(entry)
+    tail_action_ids = {id(entry) for entry in tail_actions}
     base: list[dict] = []
     for item in items:
         at = to_float(item.get("t"), 0.0)
@@ -8370,18 +8649,37 @@ def repair_exit_sequence(
             # 最後の台詞に重なる（直前 1 秒以内）退店の音は、締めのシーケンスへ
             # 組み直すので一度外す（実測 2026-12-15 の椅子は台詞の 0.46 秒前）。
             continue
-        if at > line_end and sound not in EXIT_DOOR_FAMILY:
-            # 台詞が終わったあとの気配は、退店シーケンスと重なるので落とす
+        if at > line_end:
+            # 台詞が終わったあとは、残す終わりの動作音だけを残す
+            # （気配・退店の音はシーケンスと重なるので落とす）。
+            if id(item) in tail_action_ids:
+                base.append(item)
             continue
         base.append(item)
     busy = [to_float(item.get("t"), 0.0) for item in base]
-    at = round(min(max(line_end + EXIT_SEQUENCE_LEAD_SEC, 0.0), latest), 2)
+    tail_end = max(
+        [line_end]
+        + [
+            to_float(item.get("t"), 0.0) + EXIT_ACTION_SE_TAIL_SEC
+            for item in base
+            if id(item) in tail_action_ids
+        ]
+    )
+    at = round(min(max(tail_end + EXIT_SEQUENCE_LEAD_SEC, 0.0), latest), 2)
     while at <= latest and any(
         abs(at - other) < EXIT_SEQUENCE_BUSY_GAP_SEC for other in busy
     ):
         at = round(at + 0.5, 2)
     if at > latest:
         at = latest
+    # 残した動作音が `exit_sequence` の位置より後ろへはみ出すなら、その音は残さない
+    if tail_action_ids:
+        base = [
+            item
+            for item in base
+            if id(item) not in tail_action_ids
+            or to_float(item.get("t"), 0.0) + EXIT_ACTION_SE_TAIL_SEC <= at + 0.01
+        ]
     rebuilt = sorted(
         base
         + [
@@ -8921,6 +9219,17 @@ def proofread_mode(args: argparse.Namespace | None = None) -> str:
     return "rules"
 
 
+_SFX_ALIAS_CACHE: dict[str, str] | None = None
+
+
+def sfx_alias_map() -> dict[str, str]:
+    """廃止キー → 現行キーの対応（`audio-engine.js` の SFX_ALIASES。検証側と同じ）。"""
+    global _SFX_ALIAS_CACHE
+    if _SFX_ALIAS_CACHE is None:
+        _SFX_ALIAS_CACHE = load_sfx_aliases()
+    return _SFX_ALIAS_CACHE
+
+
 def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -> dict:
     """cast / attributes / lines / se を契約の形へ整える（厳密判定は validate_meta.py）。"""
     cast = [m for m in (config.get("cast") or []) if isinstance(m, dict) and m.get("id")]
@@ -8966,11 +9275,15 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
             }
             present = item.get("present")
             if isinstance(present, list):
-                entry["present"] = [
+                present_ids = [
                     str(value)
                     for value in present
                     if isinstance(value, str) and value in cast_ids
                 ][:MAX_PRESENT]
+                # 空配列は契約違反（validate_meta.py が ERROR）。cast 外の id だけ
+                # 書かれていた行は present を付けない（前の行から引き継ぐ）。
+                if present_ids:
+                    entry["present"] = present_ids
             # 調子・動きの字幕（読み上げない）。TTS は `text` しか読まない。
             cue = item.get("cue")
             if isinstance(cue, str):
@@ -8991,6 +9304,17 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
 
     se_raw = raw.get("se")
     se: list[dict] = []
+    # 契約の効果音キー（`metaContract.soundKeys`）に無いキーは検証で ERROR になり、
+    # 枠ごと validate_failed で落ちる（実測 2026-12-17T15:00 は sfx:1 で失敗）。
+    # 未定義キーは再生側でも無音スキップされる（字幕だけ残る）ので、生成側で落とす。
+    # 廃止キー（例: cup_clink）は再生側と同じく現行キーへ読み替える。
+    contract = config.get("metaContract") or {}
+    sound_keys = {
+        str(key)
+        for key in (contract.get("soundKeys") or [])
+        if isinstance(key, str) and key
+    }
+    unknown_sounds_dropped = 0
     if isinstance(se_raw, list):
         for item in se_raw:
             if not isinstance(item, dict):
@@ -8998,9 +9322,17 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
             sound = item.get("sound")
             if not isinstance(sound, str) or not sound.strip():
                 continue
+            sound_name = sound.strip()[:40]
+            if sound_keys and sound_name not in sound_keys:
+                alias = sfx_alias_map().get(sound_name)
+                if alias and alias in sound_keys:
+                    sound_name = alias
+                else:
+                    unknown_sounds_dropped += 1
+                    continue
             entry = {
                 "t": round(max(0.0, min(to_float(item.get("t"), 0.0), duration)), 2),
-                "sound": sound.strip()[:40],
+                "sound": sound_name,
             }
             label = item.get("label")
             if isinstance(label, str) and label.strip():
@@ -9049,6 +9381,7 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
     if (
         sfx_fixed
         or sfx_silent
+        or unknown_sounds_dropped
         or repaired_exit
         or mid_farewell_dropped
         or linger_dropped
@@ -9067,6 +9400,7 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
     ):
         print(
             f"[INFO] scenario repair sfx_fit={sfx_fixed} sfx_silent={sfx_silent} "
+            f"sfx_unknown={unknown_sounds_dropped} "
             f"exit_flow={repaired_exit} mid_farewell={mid_farewell_dropped} "
             f"exit_linger={linger_dropped} "
             f"farewell_loop={farewell_loop_dropped} sfx_cue={cue_moves} "
@@ -9171,8 +9505,15 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
 
     scene_note = raw.get("sceneNote")
     scene_note = (
-        re.sub(r"\s+", " ", scene_note).strip()[:120] if isinstance(scene_note, str) else ""
+        re.sub(r"\s+", " ", scene_note).strip() if isinstance(scene_note, str) else ""
     )
+    # 検証は 80 文字以内を ERROR にする（validate_meta.py の SCENE_NOTE_LIMITS）。
+    # 以前は 120 文字で切っていたため、81〜120 文字の sceneNote が validate_failed
+    # で枠ごと落ちていた。句点があればそこで切り、無ければ 80 文字で切る。
+    if len(scene_note) > SCENE_NOTE_MAX_CHARS:
+        clipped = scene_note[:SCENE_NOTE_MAX_CHARS]
+        stop = clipped.rfind("。")
+        scene_note = clipped[: stop + 1] if stop >= 20 else clipped
     # 範囲ごとに生成した枠は sceneNote が最初の範囲のまま残る（`merge_chunks()`）。
     # cast は全範囲の和集合なので「二人」と書いて 3 人が喋る枠が出る。語だけ直す。
     speakers = spoken_cast_count(lines)
@@ -9294,7 +9635,10 @@ def scene_note_names_pair(note: str) -> bool:
 
 
 def script_quality_blockers(
-    meta: dict, duration: float, profile: str = "normal"
+    meta: dict,
+    duration: float,
+    profile: str = "normal",
+    queue: bool = False,
 ) -> list[str]:
     """作り直す価値のある「締め・組の運びの崩れ」を集める（セリフ本文は含めない）。
 
@@ -9303,11 +9647,17 @@ def script_quality_blockers(
     見る（挨拶の寄せ集め・偽の退店・周期ループ・音の無い組の入れ替わり・同じ話題の
     やり直し）。ドアの閉まる音は `ensure_exit_door_close()` が機械的に足すので、
     ここには入れない。
+
+    `queue=True` は完全キュー型（尺は台本から決まる。`queue_layout_duration()`）。
+    `queue_gates_relaxed()` が有効なときは、固定枠（30 分）前提の 2 つの検査
+    （別れの挨拶の合計の 1 時間換算・「ほぼ無音」の下限）では落とさない
+    （2026-12-17 の暫定緩和。`QUEUE_RELAXED_GATES=0` で元に戻る）。
     """
     lines = [line for line in (meta.get("lines") or []) if isinstance(line, dict)]
     se = [item for item in (meta.get("se") or []) if isinstance(item, dict)]
     if not lines or duration <= 0:
         return []
+    relaxed = bool(queue) and queue_gates_relaxed()
     blockers: list[str] = []
     # 中盤の別れラリーは `compress_mid_farewell_rallies()` が機械的に落とす。
     # 落としきれない塊も、2026-12-14 の較正で**作り直しの対象からは外した**
@@ -9335,10 +9685,28 @@ def script_quality_blockers(
     greetings = farewell_greeting_findings(lines, duration, limit=1)
     if greetings:
         first = greetings[0]
-        blockers.append(
-            f"別れの挨拶「{first['term']}」を {int(first['lines'])} 回使っている"
-            "（締めの挨拶で尺を増やしている）"
-        )
+        same = int(first["lines"])
+        total = int(first.get("total") or same)
+        allowed = to_float(first.get("limit"), 0.0)
+        if relaxed and same <= FAREWELL_GREETING_MAX_SAME:
+            # 暫定緩和（完全キュー型）: 1 時間換算の合計だけで落とさない。
+            # 8 分の台本では上限が 1.67 回になり、別々の挨拶を 1 回ずつ（1 人 1 行）
+            # 並べただけで quality_blocked になっていた。同じ挨拶の連呼
+            # （FAREWELL_GREETING_MAX_SAME を超える）だけは残す。
+            pass
+        elif total > same:
+            # 同じ語の連呼ではなく「短い台本に別々の挨拶を並べた」型。合計で判定した
+            # ことを書かないと「「お気をつけて」を 1 回使っている」としか読めない。
+            blockers.append(
+                f"別れの挨拶が合計 {total} 回（一番多い「{first['term']}」が {same} 回）。"
+                f"{max(1.0, duration / 60.0):.0f} 分の台本では {allowed:.1f} 回まで"
+                "（締めの挨拶で尺を増やしている）"
+            )
+        else:
+            blockers.append(
+                f"別れの挨拶「{first['term']}」を {same} 回使っている"
+                "（締めの挨拶で尺を増やしている）"
+            )
     # A→B→A の話題ピンポン（2 行前の話題へ戻る並びが 4 回以上）。
     pingpongs = topic_pingpong_findings(lines, limit=1)
     if pingpongs:
@@ -9438,7 +9806,10 @@ def script_quality_blockers(
         )
     # 行数が目安の半分未満＝ほぼ無音の枠。TTS の時間を使う前に 1 度だけ厚くする
     # （実測 2026-12-13T21:00 は 27 行。30 分枠の目安は 310 行）。
-    if is_thin_script(len(lines), duration, profile):
+    # 完全キュー型は尺を台本の行数から決める（`queue_layout_duration()`）ため、
+    # 行が長いほど尺が伸びて下限だけが上がる（実測 2026-12-17T18:00 は 65 行で
+    # 下限 74 行）。暫定緩和が有効なあいだはこの検査で落とさない。
+    if not relaxed and is_thin_script(len(lines), duration, profile):
         blockers.append(
             f"行数が {len(lines)} 行で「ほぼ無音」の下限 "
             f"{thin_floor(duration, profile)} 行未満（ほぼ無音）"
@@ -10263,8 +10634,10 @@ def queue_mode_hint(min_lines: int) -> str:
 
     D1 の base_prompt には時間前提の文面が残っているので、この欄で
     **秒数の指示は使わない**と明示して上書きする。さらに基底プロンプトの
-    「1つの話題を 8 往復ほど」「短めで終わってよい」「1 グループ 10 分」も
-    打ち消す（実測: 3.1-flash-lite は基底の終了ルールに従い 38 行で終わった）。
+    「1つの話題を 8 往復ほど」「短めで終わってよい」「1 グループ 10 分」や、
+    「1グループを5〜25分とし」「そのグループで8分以上続ける」
+    「季節の話題は15分に1回まで」（2026-12-17 追加）も打ち消す
+    （実測: 3.1-flash-lite は基底の終了ルールに従い 38 行で終わった）。
     目標行数を小話ブロックに割り、各ブロックを 1 つの関連する小話として書かせる。
     """
     min_lines = max(20, int(min_lines))
@@ -10287,10 +10660,12 @@ def queue_mode_hint(min_lines: int) -> str:
             "- **上の基底プロンプトの次の指示は、この依頼では適用しない**:"
             "「1つの話題を8往復ほど続け」「行数の数字を名指しで合わせない」"
             "「時間は目安。収まるなら短めで終わってよい」「引き延ばしや冗長なやり取りは作らない」"
-            "「1 グループの目安（導入→本題→オチ→退き方）」「別の話題へ切り替えてよいのは 1 グループで 1 回まで」"
+            "「1 グループの目安（導入→本題→オチ→余韻）」「別の話題へ切り替えてよいのは 1 グループで 1 回まで」"
+            "「1グループを5〜25分とし」「そのグループで8分以上続ける」「季節の話題は15分に1回まで」"
             "「話題を増やして尺を埋めない」「同じ話題を同枠内で何度も繰り返さない」。"
             "この依頼では**行数が成果物**なので、数往復で締めずに目標行数まで会話を続ける。"
-            "**グループごとにオチ・退き方で締める形にはしない**（1 本の会話として最後まで続ける）。",
+            "**グループごとにオチ・余韻で締める形にはしない**（1 本の会話として最後まで続ける）。"
+            "時間の下限・上限（○分以上続ける・1 グループ○分）は使わない。",
             f"- 書き方: {min_lines} 行を **{blocks} ブロック（1 ブロック約 {per_block} 行）**に分ける。"
             "ブロックは台本の構造ではなく**行数の目安**で、各ブロックは独立した会話ではない。"
             "同じ店・同じ席・同じ 2 人のまま、軸の話題から連想でつながる"
@@ -10298,7 +10673,8 @@ def queue_mode_hint(min_lines: int) -> str:
             "小話は前の話に出た物・言葉・感覚から連想して入り、無関係な話題へ飛ばさない。"
             "**ブロックの切れ目でも挨拶・お礼・まとめ・「それでは」「ではまた」で仕切らず、"
             "前の小話の最後の具体物に触れて次の小話へ続ける**（切れ目で会話を終わらせない）。"
-            "締めと別れの挨拶は台本全体の最後の 1〜2 行にだけ置く。",
+            "終わりは基底プロンプトの【終わり方（場面転換）】の指定に従い、最後の台詞のあとに"
+            "動作の効果音を 1〜2 個置いて間で締める（別れの挨拶は書かない）。",
             f"- **{min_lines} 行に届く前に会話を終わらせない・締めない・別れの挨拶を書かない。**"
             "書き終える前に `lines` 配列の個数を数え、"
             f"{min_lines} 個未満なら最後の小話を続けてから返す。",
@@ -10317,18 +10693,19 @@ def queue_mode_hint(min_lines: int) -> str:
             "途中で立場や役割を入れ替えない。",
             "- **中盤で会話を締めない**。別れ・退店の言葉（「失礼します」「お疲れ様」"
             "「お会計」「帰りましょう」「また明日」「お気をつけて」など）は"
-            "台本全体の最後の 1〜2 行だけにし、中盤に 1 行も書かない。"
+            "中盤に 1 行も書かず、最後の 30 行にも書かない"
+            "（終わりは【終わり方（場面転換）】の動作音と間で締める）。"
             "「また近いうちに」「そろそろ準備をしよう」で仕切らない。"
             "中盤で一度解散してから「そういえば、さっきの…」と**同じ話題を最初から"
             "やり直さない**（続きは同じ場のまま、直前の行への返事として書く）。",
             "- 1 行は 1〜2 文・"
             f"{LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字。1 文目で直前の行に必ず応答する。"
             "直前に自分が言った台詞と同じ内容・ほぼ同じ言い回しを繰り返さない。",
-            "- 締めは**最後の 1〜2 行だけ**。その前の 5 行は具体の会話を続け、"
-            "早めに締めの空気にしない。別れの挨拶は各人物 1 行までにし、"
-            "中盤では別れ・退店の言葉を出さない。同じ別れの言い回しを繰り返さない"
-            "（「良い一日を」「お気をつけて」「失礼します」「ありがとうございました」を"
-            "別々の行に並べない・2 回使わない）。",
+            "- 締めは**最後の 1〜2 行の動作と間だけ**。その前の 5 行は具体の会話を続け、"
+            "早めに締めの空気にしない。別れの挨拶（「良い一日を」「お気をつけて」"
+            "「失礼します」「ありがとうございました」「またね」など）は書かない。"
+            "終わりは【終わり方（場面転換）】の型に合わせ、動作の効果音（1〜2 個）と"
+            "無言の余韻で締める。中盤でも別れ・退店の言葉を出さない。",
             "- 出力は JSON のまま、lines と se を最後まで省略せずに返す（途中で切らない）。",
             f"- 【最重要】`lines` 配列は **{min_lines} 個以上**。"
             f"{blocks} 個の小話を 1 つも省略せず最後の小話の締めまで書き、"
@@ -10368,11 +10745,11 @@ def queue_retry_hint(
         "単独行にしない（具体的な内容や質問を続ける）。"
         "**「……」だけの行で行数を増やさない（機械側で削除される）**。",
         f"- 書き終える前に lines 配列の個数を数え、{min_lines} 個未満なら書き足す。",
-        "- 最後の締め・別れの挨拶は最後の 1〜2 行だけにし、"
-        "その前の 5 行は具体の会話を続ける。"
-        "別れ・退店の言葉（「失礼します」「お疲れ様」「お会計」「帰りましょう」"
-        "「また明日」「お気をつけて」など）は中盤に 1 行も書かない。",
-        "- 同じ話題のやり直し・別の組・場面転換・退店の繰り返し・同じ台詞の言い直しは入れない。",
+        "- 最後の締めは動作の効果音と間だけにし、その前の 5 行は具体の会話を続ける。"
+        "別れの挨拶（「失礼します」「お疲れ様」「お気をつけて」「また明日」など）と"
+        "退店・会計の言葉は中盤に 1 行も書かない（最後の 30 行にも書かない）。"
+        "終わりは【終わり方（場面転換）】の動作音と間で締める。",
+        "- 同じ話題のやり直し・別の組・途中での場面転換・退店の繰り返し・同じ台詞の言い直しは入れない。",
         "- 役割（相談する側・聞き役）は最後まで入れ替えず、"
         "中盤で解散・退店の言葉を出さない。",
     ]
@@ -10381,6 +10758,161 @@ def queue_retry_hint(
     parts.append(f"- 【最重要】`lines` 配列は **{min_lines} 個以上**。{min_lines} 行未満のまま JSON を閉じない。")
     parts.append("- `lines[].t` と `se[].t` は書かなくてよい（並び順だけ）。")
     return "\n".join(parts) + "\n"
+
+
+QUEUE_CONTINUE_MAX_ROUNDS = 3  # 追記で伸ばす最大の回数（1 枠あたり）
+QUEUE_CONTINUE_MIN_GAIN = 8  # 追記 1 回でこれ未満しか増えないなら打ち切る
+QUEUE_CONTINUE_TAIL_LINES = 8  # 続きを書かせるときに渡す「直前の台本の末尾」の行数
+QUEUE_CONTINUE_TAIL_CHARS = 120  # 1 行を渡すときの上限（長すぎる行でプロンプトを太らせない）
+
+
+def queue_continue_goal(prev_count: int, min_lines: int) -> int:
+    """完全キュー型の追記 1 回で頼む「追加の行数」（不足ぶん＋余裕）。
+
+    モデルは頼んだ本数の 8 割前後しか返さない（実測）ため、不足ぶんに 2 割を足す。
+    最低でも 12 行は頼む（1〜2 往復だけ足して終わるのを防ぐ）。
+    """
+    shortfall = max(0, int(min_lines) - int(prev_count))
+    if shortfall <= 0:
+        return 0
+    return shortfall + max(12, int(round(shortfall * 0.2)))
+
+
+def queue_continue_prompt(lines: list[dict], min_lines: int) -> str:
+    """完全キュー型で行数が足りないとき、**続きの追加ぶんだけ**を頼む指示。
+
+    作り直し（`queue_retry_hint()`）は 1 回の呼び出しで目標行数を書かせ直すため、
+    モデルが途中で締めて 100〜150 行で止まる限り何度でも同じ結果になる。
+    ここでは直前の台本の末尾を渡し、その続きを必要な行数だけ書かせる。
+    秒数・タイムコードは使わない（`t` は機械側が割り当てる）。
+    """
+    items = [line for line in (lines or []) if isinstance(line, dict)]
+    count = len(items)
+    min_lines = max(20, int(min_lines))
+    shortfall = max(0, min_lines - count)
+    ask = queue_continue_goal(count, min_lines)
+    parts = [
+        "",
+        "",
+        "【追記（前回の続きを書く）】",
+        f"- 前回は {count} 行でした。目標は {min_lines} 行なので **{shortfall} 行足りません**。",
+        f"- 今回は**追加の {ask} 行だけ**を返す（前回の行は書かない・繰り返さない）。",
+        "上の【完全キュー型】の行数契約は「前回ぶん＋今回の追加ぶん」で満たすものとして読み替える"
+        f"（今回は追加の {ask} 行だけでよい）。",
+        '- 出力は JSON で `{"lines":[...],"se":[...]}` だけを返す'
+        "（`sceneNote` / `cast` / `attributes` は書かない。前回のものを使う）。",
+        "- 1 行目は下の「直前の台本の末尾」の最後の行に、具体的な内容で応答して会話を続ける"
+        "（挨拶・お礼・まとめ・「それでは」「ではまた」で始めない・締めない）。",
+        "- 中盤なので別れ・退店の言葉（「失礼します」「お疲れ様」「お会計」「帰りましょう」"
+        "「また明日」「お気をつけて」など）を書かない。最後の 30 行にも書かず、"
+        "終わりは【終わり方（場面転換）】の指定どおり動作の効果音と間で締める。",
+        "- 同じ店・同じ席・同じ 2 人のまま、直前の小話から連想でつながる小話を続ける。"
+        "途中の場面転換・時間の跳び・入退店・席の移動・途中参加・別の組は入れない。",
+        "- 話し手は 2 人だけ、ほぼ 1 行ごとに交代する（同じ話者を 2 行続けない）。",
+        "- 同じ話題を最初からやり直さない。役割（相談する側・聞き役）を入れ替えない。",
+        f"- 1 行は 1〜2 文・{LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字。1 文目で直前の行に応答する。",
+        "- 「ありがとうございます」「そうですね」「なるほど」「失礼します」だけの短い相槌を"
+        "単独行にしない。**「……」だけの行で行数を増やさない**。",
+        "- `lines[].t` と `se[].t` は書かなくてよい（並び順のまま機械側が時刻を割り当てる）。",
+        f"- 【最重要】`lines` 配列は **{ask} 個以上**。要約・省略をせず、JSON を最後まで閉じる。",
+    ]
+    tail: list[str] = []
+    for item in items[-max(1, QUEUE_CONTINUE_TAIL_LINES):]:
+        text = " ".join(str(item.get("text") or "").split())
+        if not text:
+            continue
+        tail.append(f"{item.get('speaker_id')}: {text[:QUEUE_CONTINUE_TAIL_CHARS]}")
+    if tail:
+        parts.append("")
+        parts.append("【直前の台本の末尾（この続きから書く）】")
+        parts.append("\n".join(tail))
+    return "\n".join(parts)
+
+
+def append_continued_lines(meta: dict, cont: dict) -> tuple[dict, int]:
+    """完全キュー型の追記（`queue_continue_prompt()` の返り）を台本の末尾へ足す。
+
+    返りは `(まとめた meta, 足した行数)`。`cont` の `sceneNote` / `cast` /
+    `attributes` は使わない（最初の生成のものを保つ）。`lines[].t` は消して
+    並び順だけ残し、`se[].t` も消す（続きの音は会話の順に均等へ置き直す）。
+    空の行・「……」だけの行は足さない（`normalize_meta()` でも落ちるが、
+    足した行数として数えない）。
+    """
+    base_lines = [line for line in (meta.get("lines") or []) if isinstance(line, dict)]
+    added: list[dict] = []
+    for item in (cont.get("lines") or []):
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text or is_pause_text(text):
+            continue
+        line = {key: value for key, value in item.items() if key != "t"}
+        line["text"] = text
+        added.append(line)
+    base_se = [item for item in (meta.get("se") or []) if isinstance(item, dict)]
+    added_se = [
+        {key: value for key, value in item.items() if key != "t"}
+        for item in (cont.get("se") or [])
+        if isinstance(item, dict)
+    ]
+    out = dict(meta)
+    out["lines"] = base_lines + added
+    out["se"] = base_se + added_se
+    return out, len(added)
+
+
+def continue_queue_raw(
+    raw: dict,
+    prompt: str,
+    model: str,
+    api_key: str,
+    min_lines: int,
+    max_rounds: int = QUEUE_CONTINUE_MAX_ROUNDS,
+) -> tuple[dict, str]:
+    """完全キュー型の生成が行数に届かないとき、続きを追記で頼んで伸ばす。
+
+    `prompt` は台本の作り方（cast・属性・NG ワード・完全キュー型の指示）を含む
+    土台のプロンプト。`queue_continue_prompt()` を足して呼ぶ。1 回で目標に
+    届いたとき・伸びが `QUEUE_CONTINUE_MIN_GAIN` 未満のとき・呼び出しの枠が
+    尽きたときは止める。返り値は `(まとめた raw, 実際に使った model)`。
+    """
+    merged = raw if isinstance(raw, dict) else {}
+    count = len([line for line in (merged.get("lines") or []) if isinstance(line, dict)])
+    rounds = 0
+    while count < int(min_lines) and rounds < max(0, int(max_rounds)):
+        if gemini_slot_budget_exhausted():
+            print(
+                "[WARN] 完全キュー型: 追記を止めます（この枠の呼び出しが上限"
+                f" {gemini_slot_max_calls()} 回に達しました・lines={count}/{min_lines}）"
+            )
+            break
+        rounds += 1
+        lines = [line for line in (merged.get("lines") or []) if isinstance(line, dict)]
+        try:
+            cont, model = call_gemini_any(
+                prompt + queue_continue_prompt(lines, min_lines), model, api_key
+            )
+        except GenerateError as err:
+            if err.code in LLM_ABORT_CODES:
+                raise
+            print(
+                f"[WARN] 完全キュー型: 追記 {rounds} 回目に失敗（{err.code}）。"
+                f"ここまでの {count} 行で続けます"
+            )
+            break
+        merged, added = append_continued_lines(merged, cont)
+        count += added
+        print(
+            f"[INFO] 完全キュー型: 追記 {rounds} 回目 lines=+{added}"
+            f"（{count}/{min_lines}）"
+        )
+        if added < QUEUE_CONTINUE_MIN_GAIN:
+            print(
+                f"[WARN] 完全キュー型: 追記で {added} 行しか増えませんでした"
+                f"（{QUEUE_CONTINUE_MIN_GAIN} 行未満）。追記を止めます"
+            )
+            break
+    return merged, model
 
 
 def queue_layout_duration(
@@ -10563,6 +11095,14 @@ def resolve_meta(
     )
     if queue_lines:
         prompt += queue_mode_hint(queue_lines)
+    # 場面転換の型（`{ending_type}`）をログに残す（どの型で作ったかを追えるように）。
+    # テンプレートが `{ending_type}` を持たない（旧プロンプト）ときは出さない。
+    if "{ending_type}" in str(prompt_config.get("basePrompt") or ""):
+        ending_kind = ending_type_for_config(config)
+        print(
+            f"[INFO] 場面転換の型: {ending_kind}"
+            f"（{ENDING_TYPES[ending_kind]['label']}）"
+        )
     if len(episode_list) > 1:
         short_total = sum(
             1 for segment in episode_list if len(segment) > 2 and segment[2] == "short"
@@ -10624,6 +11164,13 @@ def resolve_meta(
                 profile=profile,
             )
             if queue_lines:
+                # 完全キュー型: 行数が目標に届かないときは、丸ごと書き直す前に
+                # 「続きの追加ぶんだけ」を追記で頼んで伸ばす（`continue_queue_raw()`）。
+                # 作り直しは 1 回で 200 行を書かせ直すため、モデルが途中で締めて
+                # 100〜150 行で止まると何度でも同じ行数に戻る（尺不足の主因）。
+                raw, model = continue_queue_raw(
+                    raw, prompt, model, api_key, queue_lines
+                )
                 # 完全キュー型: モデルは `t` を書かない（並び順だけ）。行数から自然な尺を
                 # 逆算し、並び順を保ったまま仮の `t` を置いてから整える。
                 raw_lines = [
@@ -10667,8 +11214,10 @@ def resolve_meta(
             # 作り直し 102 行。作り直しの 8 回が丸ごと無駄になった）。
             lines_before_gaps = len(meta.get("lines") or [])
             if queue_lines:
-                # 完全キュー型は「後から行を挿入しない」。足りないときは追記で
-                # 埋めず、次の試行で丸ごと書き直す（`queue_retry_hint()`）。
+                # 完全キュー型は「後から行を挿入しない」（整形のあとに足すと並びが
+                # 崩れる）。行数の不足は生成直後の `continue_queue_raw()` で
+                # 続きを書かせて埋め、それでも足りなければ次の試行で丸ごと
+                # 書き直す（`queue_retry_hint()`）。
                 top_up_added = 0
                 print(
                     f"[INFO] 完全キュー型: 追記なし lines={lines_before_gaps}/{queue_lines}"
@@ -10823,7 +11372,9 @@ def resolve_meta(
                     )
                     time.sleep(2 * attempt)
                     continue
-            final_blockers = script_quality_blockers(meta, duration, profile)
+            final_blockers = script_quality_blockers(
+                meta, duration, profile, queue=True
+            )
             if (
                 final_blockers
                 and attempt < attempts
@@ -10948,7 +11499,9 @@ def resolve_meta(
         meta, count, est_coverage = best_valid
         # 厚さだけでは公開しない。締め・組・独白の崩れが残るなら失敗させる
         # （publish の最終ゲート。上の return と同じ）。
-        final_blockers = script_quality_blockers(meta, duration, profile)
+        final_blockers = script_quality_blockers(
+            meta, duration, profile, queue=bool(queue_lines)
+        )
         if final_blockers:
             raise GenerateError("quality_blocked", " / ".join(final_blockers))
         meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")

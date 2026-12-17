@@ -1241,6 +1241,26 @@ check(
     [item["term"] for item in farewell_greeting_findings(loop_lines, 3600.0)],
     ["お疲れ様"],
 )
+# 短い台本に別々の挨拶を並べた型（8 分枠で 2 回）。同じ語の連呼ではないので
+# `term` だけでは「「お気をつけて」を 1 回使っている」としか読めなかった。
+# 合計（total）と上限（limit・1 時間換算）も返す（2026-12-16）。
+short_diff_farewell = [
+    {"t": 400.0, "text": "それでは、お気をつけて。"},
+    {"t": 470.0, "text": "また来ますね。"},
+]
+check(
+    "farewell 短い台本の別々の挨拶は合計と上限を返す",
+    sorted(
+        (
+            str(item["term"]),
+            int(item["lines"]),
+            int(item.get("total") or 0),
+            round(float(item.get("limit") or 0.0), 2),
+        )
+        for item in farewell_greeting_findings(short_diff_farewell, 480.0)
+    ),
+    [("お気をつけて", 1, 2, 1.67), ("また来ます", 1, 2, 1.67)],
+)
 
 # 8h2. 枠の終わりだけの別れの挨拶ループ（合計の per_hour では薄まる型）
 tail_loop = [
@@ -2402,6 +2422,17 @@ check("farewell_term 記号だけの行", farewell_term("……。"), "")
 check("farewell_term ではこれで", farewell_term("ではこれで。"), "ではこれで")
 check("farewell_term お会いしましょう", farewell_term("またここでお会いしましょう。"), "お会いしましょう")
 check("farewell_term お待ちしています", farewell_term("お待ちしています。"), "お待ちしています")
+# 2026-12-17: 「ごちそうさま」は食事の終わりの言葉で、別れの挨拶ではない。
+# 品質チェックの対象から外す（食事の場面で普通に出る語を数えない）。
+check("farewell_term ごちそうさまは別れではない", farewell_term("ごちそうさまでした。"), "")
+check(
+    "farewell_greeting ごちそうさまを数えない",
+    farewell_greeting_findings(
+        [{"t": index * 10.0, "text": "ごちそうさまでした。"} for index in range(6)],
+        1200.0,
+    ),
+    [],
+)
 
 # 12b. 締めの窓でだけ別れの挨拶とみなす語（2026-12-11: 「ありがとうございました」
 #      「また明日」が語彙に無く、締めの挨拶が素通りしていた。枠の途中でつなぎに
@@ -2440,8 +2471,10 @@ cluster_lines = [
 check(
     "farewell_cluster 寄せ集めを warn",
     [(item["lines"], item["terms"], item["level"]) for item in farewell_cluster_findings(cluster_lines)],
-    [(8, 8, "warn")],
+    [(7, 7, "warn")],
 )
+# 「ごちそうさま」は別れの挨拶に数えないので、下の natural_close は 5 行のうち
+# 別れの語が 3 つ（また来ます・お気をつけて・さようなら）になる。
 natural_close = [
     {"t": 1700.0, "text": "ごちそうさま。"},
     {"t": 1720.0, "text": "ありがとう。"},
@@ -2460,7 +2493,11 @@ check(
         item["level"]
         for item in farewell_cluster_findings(
             natural_close
-            + [{"t": 1790.0, "text": "失礼します。"}, {"t": 1795.0, "text": "では、また。"}]
+            + [
+                {"t": 1790.0, "text": "失礼します。"},
+                {"t": 1795.0, "text": "では、また。"},
+                {"t": 1799.0, "text": "おやすみなさい。"},
+            ]
         )
     ],
     ["notice"],

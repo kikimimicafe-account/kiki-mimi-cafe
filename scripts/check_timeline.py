@@ -511,8 +511,18 @@ def main() -> int:
     last_hint = episode_hint(
         "major", 4, 4, 2850.0, 3600.0, segments_total=6, position=6, is_last=True
     )
-    check("最後の範囲は退店で締める", "最後に一度だけ退店" in last_hint, True)
-    check("最後の範囲は閉店を最後の 90 秒へ寄せる", "**退店と締めは最後の 90 秒だけ**" in last_hint, True)
+    check(
+        "最後の範囲は別れの挨拶・退店を書かない",
+        "**別れの挨拶・退店・会計は枠全体で書かない**" in last_hint,
+        True,
+    )
+    check(
+        "最後の範囲は終わり方の動作音で締める",
+        "【終わり方（場面転換）】の" in last_hint
+        and "動作の効果音（1〜2 個）と間で締める" in last_hint
+        and "ドアの開閉・ドアベルは機械側が置く" in last_hint,
+        True,
+    )
     # 本編の組を範囲へ固定する（2026-12-13: 範囲ごとに組を選び直すと、境目で入店の
     # 音の無いまま別の組が喋り出す。実測 smoke-31 の `[WARN] group_swap=1`（t=1172））
     cast_hint = episode_hint(

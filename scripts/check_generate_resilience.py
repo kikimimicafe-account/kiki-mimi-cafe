@@ -1189,6 +1189,110 @@ def main() -> int:
         ),
         True,
     )
+    # 2026-12-17: 終わりは「最後の一言 → 動作の効果音（1〜2 個） → 間 → 無言の余韻」。
+    # 最後の台詞のあとに置かれた動作音は最大 2 個まで残し、そのあとに exit_sequence を置く。
+    tail_lines = [
+        {"t": 0.0, "speaker_id": "a", "text": "こんにちは。"},
+        {"t": 1742.8, "speaker_id": "b", "text": "じゃあ、やりますか。"},
+    ]
+    tail_se = [
+        {"t": 1746.0, "sound": "typing"},
+        {"t": 1750.0, "sound": "page_turn"},
+        {"t": 1754.0, "sound": "cup_put_table"},
+        {"t": 1758.0, "sound": "ambience"},
+        {"t": 1748.0, "sound": "door_close"},
+    ]
+    tail_rebuilt, tail_added = generate.repair_exit_sequence(tail_lines, tail_se, 1800.0)
+    check(
+        "整形は終わりの動作音を 2 個まで残す",
+        [item["sound"] for item in tail_rebuilt if item["t"] > 1742.8],
+        ["typing", "page_turn", "exit_sequence"],
+    )
+    check("整形は動作音のあとに exit_sequence を足す", tail_added, 1)
+    check(
+        "整形は exit_sequence を最後の動作音より後ろへ置く",
+        tail_rebuilt[-1]["sound"] == "exit_sequence"
+        and tail_rebuilt[-1]["t"] > 1750.0,
+        True,
+    )
+    # 終わり方の型（v17）: 枠の時刻から決定的に選び、隣り合う枠は必ず別の型になる。
+    # 1 人（電話）枠・次の枠が案件枠（nextIsSponsor）は専用の巡回表を使う。
+    slots = ["2026-12-17T09:00", "2026-12-17T09:30", "2026-12-17T10:00"]
+    kinds = [generate.ending_type_for_slot(slot) for slot in slots]
+    check("終わり方は枠ごとに決まる", kinds[0], generate.ending_type_for_slot(slots[0]))
+    check("終わり方は隣り合う枠で変わる", len(set(kinds)), 3)
+    nine_slots = [
+        f"2026-12-17T{hour:02d}:{minute:02d}"
+        for hour in range(0, 5)
+        for minute in (0, 30)
+    ][:9]
+    check(
+        "終わり方は 9 枠で A〜D の全型を巡回する",
+        {
+            generate.ending_type_for_slot(slot) for slot in nine_slots
+        },
+        set(generate.ENDING_TYPES),
+    )
+    check(
+        "1 人（電話）枠は電話向けの型だけを使う",
+        {
+            generate.ending_type_for_slot(slot, solo=True) for slot in nine_slots
+        },
+        set(generate.ENDING_TYPE_CYCLE_SOLO),
+    )
+    check(
+        "次の枠が案件枠なら静かな型だけを使う",
+        {
+            generate.ending_type_for_slot(slot, quiet=True) for slot in nine_slots
+        },
+        set(generate.ENDING_TYPE_CYCLE_QUIET),
+    )
+    phone_config = {
+        "slot": "2026-12-17T09:00",
+        "cast": [{"id": "a"}],
+        "config": {},
+        "plan": {},
+    }
+    check(
+        "config の 1 人（電話）枠は電話向けの型",
+        generate.ending_type_for_config(phone_config)
+        in generate.ENDING_TYPE_CYCLE_SOLO,
+        True,
+    )
+    sponsor_config = {
+        "slot": "2026-12-17T09:00",
+        "cast": [{"id": "a"}, {"id": "b"}],
+        "nextIsSponsor": True,
+    }
+    check(
+        "config の次の枠が案件枠なら静かな型",
+        generate.ending_type_for_config(sponsor_config)
+        in generate.ENDING_TYPE_CYCLE_QUIET,
+        True,
+    )
+    history_text = generate.ending_type_text(
+        {
+            "slot": "2026-12-17T09:00",
+            "recent": [{"slot": "2026-12-17T08:30", "sceneNote": "朝の話"}],
+        }
+    )
+    check(
+        "終わり方の指定は型の見出しと直近の型を含む",
+        "系統" in history_text
+        and "直近の枠の終わり方（同じ型を続けない）" in history_text
+        and "2026-12-17T08:30=" in history_text,
+        True,
+    )
+    recent_text = generate.recent_slots_text(
+        [{"slot": "2026-12-17T08:30", "sceneNote": "朝の話"}]
+    )
+    check(
+        "直近の枠の一覧に終わり方の型を添える",
+        "（終わり方: " in recent_text
+        and generate.ENDING_TYPES[generate.ending_type_for_slot("2026-12-17T08:30")]["label"]
+        in recent_text,
+        True,
+    )
     # 冒頭の入店音（door_bell）は、冒頭にベルが無ければ置く。
     entrance_se, entrance_added = generate.ensure_entrance_sequence(
         exit_lines, [{"t": 1705.2, "sound": "coffee_brew"}], 1800.0
@@ -2554,6 +2658,106 @@ def main() -> int:
     )
     check("cue not in text", "小声で" in str(cue_lines[0].get("text") if cue_lines else ""), False)
 
+    # 2026-12-17T15:00 は `validate errors=1 categories=sfx:1`（未定義キー）で
+    # validate_failed。検証は 81〜120 文字の sceneNote も ERROR にする。
+    # どちらも契約違反で枠ごと落とす前に、契約の形へ直せるものは normalize_meta で
+    # 直す（未定義キーは再生側でも無音スキップされる。廃止キーは現行キーへ読み替え）。
+    contract_config = dict(template_config)
+    contract_config["durationSec"] = 300.0
+    contract_config["cast"] = [
+        {"id": "office_man", "name": "会社員の男性"},
+        {"id": "calm_woman", "name": "落ち着いた女性"},
+    ]
+    contract_config["metaContract"] = {
+        "soundKeys": [
+            "cup_put",
+            "espresso_machine",
+            "door_bell",
+            "chair_pull",
+            "footsteps",
+            "door_open",
+            "door_close",
+            "exit_sequence",
+        ]
+    }
+    long_note = (
+        "年の瀬を控えた夕暮れのカフェで、会社員の男性と落ち着いた女性が"
+        "温かい飲み物を片手に仕事の区切りと帰り道のことをゆっくり話している。"
+        "窓の外はもう暗くなり始めているのに、店内の灯りは暖かく二人の声も穏やかだ。"
+    )
+    contract_meta = generate.normalize_meta(
+        {
+            "sceneNote": long_note,
+            "cast": ["office_man", "calm_woman"],
+            "attributes": {"office_man": "会社員の男性", "calm_woman": "落ち着いた女性"},
+            "lines": [
+                {
+                    "t": 10.0,
+                    "speaker_id": "office_man",
+                    "present": ["ghost"],
+                    "text": "今日は少し寒いですね。温かいのをください。",
+                },
+                {
+                    "t": 30.0,
+                    "speaker_id": "calm_woman",
+                    "present": [],
+                    "text": "窓際の席が空いていますね。あちらにしましょう。",
+                },
+                {
+                    "t": 60.0,
+                    "speaker_id": "office_man",
+                    "present": ["office_man", "calm_woman"],
+                    "text": "手袋を忘れてしまいました。明日は気をつけます。",
+                },
+                {
+                    "t": 90.0,
+                    "speaker_id": "calm_woman",
+                    "present": ["office_man", "calm_woman"],
+                    "text": "駅前に新しい店ができたそうです。帰りに寄りますか。",
+                },
+            ],
+            "se": [
+                {"t": 20.0, "sound": "cup_put", "label": "カップを置く音"},
+                {"t": 40.0, "sound": "magic_bell", "label": "どこかで鳴る音"},
+                {"t": 50.0, "sound": "cup_clink", "label": "カップが触れる音"},
+            ],
+        },
+        contract_config,
+        300.0,
+    )
+    check(
+        "contract sceneNote is clipped to 80 chars",
+        len(str(contract_meta.get("sceneNote") or "")) <= 80,
+        True,
+    )
+    check(
+        "unknown sfx key is dropped before validation",
+        any(
+            str(item.get("sound") or "") == "magic_bell"
+            for item in (contract_meta.get("se") or [])
+            if isinstance(item, dict)
+        ),
+        False,
+    )
+    check(
+        "deprecated sfx alias is mapped to the current key",
+        any(
+            str(item.get("sound") or "") == "espresso_machine"
+            for item in (contract_meta.get("se") or [])
+            if isinstance(item, dict)
+        ),
+        True,
+    )
+    check(
+        "no line keeps an empty present list",
+        any(
+            isinstance(line.get("present"), list) and not line.get("present")
+            for line in (contract_meta.get("lines") or [])
+            if isinstance(line, dict)
+        ),
+        False,
+    )
+
     # 組（顔ぶれ）が全員入れ替わるのに合図の音が無い台本は、入店のベルを機械的に
     # 足す（`ensure_group_swap_cues()`。2026-12-13 の smoke-32 は範囲の指示で組を
     # 名指ししてもショートが合図を置かず、t=456.9 / 1095.4 に音が無いままだった）。
@@ -2835,15 +3039,28 @@ def main() -> int:
         check("old metaContract note quiet interval", "8.5〜10.5 秒（平均 9.5 秒）" in old_quiet_note, True)
         check("old metaContract note quiet silence", "無言は 6〜8 秒" in old_quiet_note, True)
         check("v4 no stale switch cap", "1 時間に 8 回まで" in v4_prompt, False)
-        # 締めの形（v7）: 実測 2026-12-11 は「最後のドア音が door_bell のまま」「別れの
-        # 挨拶が最後の 150 秒に 15 行・11 種類」「最後の台詞が 98.9%」。機械側の検査
-        # （`farewell_cluster_findings()` など）と同じ規則をプロンプトにも置く。
-        check("v7 door_close ends", "枠の最後のドア音は必ず `door_close`" in v4_prompt, True)
-        check("v7 door_bell is entrance", "`door_bell` は入店の音" in v4_prompt, True)
-        check("v7 farewell example sayonara", "さようなら" in v4_prompt, True)
-        check("v7 farewell example dayo", "お気をつけて" in v4_prompt, True)
-        check("v7 farewell per person", "**各人物につき1回ずつまで**" in v4_prompt, True)
-        check("v7 farewell cluster cap", "締めの最後の2分半に別れの挨拶を5行以上並べない" in v4_prompt, True)
+        # 終わり方（v17・2026-12-17）: 「全員退店＋別れの挨拶」を既定にしていた
+        # 旧規則（v7 の door_close で締める・各人物 1 回ずつまで）をやめ、枠ごとに
+        # 指定する `{ending_type}` と動作の効果音で店内のまま締める。
+        # ドアの開閉・ドアベルは機械側（`exit_sequence` / 枠末の `door_bell`）が置く。
+        check("v17 ending_type expanded", "{ending_type}" not in v4_prompt, True)
+        check("v17 ending section", "【終わり方（場面転換）】\n" in v4_prompt, True)
+        check(
+            "v17 ending type listed",
+            generate.ENDING_TYPES[generate.ending_type_for_config(v4_config)]["label"]
+            in v4_prompt,
+            True,
+        )
+        check("v17 no farewell in last 30", "最後の30行に別れの挨拶・退店の言葉" in v4_prompt, True)
+        check("v17 farewell example dayo", "お気をつけて" in v4_prompt, True)
+        check(
+            "v17 door cue machine owned",
+            "機械側が枠の冒頭（`door_bell`）と枠末（`exit_sequence`" in v4_prompt,
+            True,
+        )
+        check("v17 gouchisousama not farewell", "「ごちそうさま」は別れの挨拶ではない" in v4_prompt, True)
+        check("v17 old exit premise removed", "各人物につき1回ずつまで" in v4_prompt, False)
+        check("v17 old door_close ending removed", "枠の最後のドア音は必ず `door_close`" in v4_prompt, False)
         # 2026-12-15 (v15): 1 行 1〜2 文・直前の行への応答・切り替えは行頭「……」。
         check("v15 sentence cap", "1行は1〜2文" in v4_prompt, True)
         check("v15 reply to previous", "1文目で直前の行に必ず応答する" in v4_prompt, True)
@@ -3595,6 +3812,140 @@ def main() -> int:
         str(loop_kept[-1]["text"]),
         "お気をつけて。",
     )
+    # 失敗理由の文面（2026-12-16）: 8 分の台本に別々の挨拶を 2 回並べた型は、
+    # 「「お気をつけて」を 1 回使っている」では何が上限超えなのか読めなかった。
+    # 合計と上限（1 時間換算）を書く。
+    short_farewell = exit_lines(
+        [(400.0, "それでは、お気をつけて。"), (470.0, "また来ますね。")]
+    )
+    check(
+        "quality blockers spell out the farewell total and limit",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {"lines": short_farewell, "se": []}, 480.0
+            )
+            if "別れの挨拶が合計" in item
+        ],
+        [
+            "別れの挨拶が合計 2 回（一番多い「お気をつけて」が 1 回）。"
+            "8 分の台本では 1.7 回まで（締めの挨拶で尺を増やしている）"
+        ],
+    )
+    # 完全キュー型の暫定緩和（2026-12-17）: 尺を台本から決めるため 8 分の台本に
+    # 別々の挨拶を 1 回ずつ（1 人 1 行）並べただけで 1 時間換算の上限
+    # （1.7 回）を超えて quality_blocked になっていた。緩和中は合計の 1 時間換算
+    # で落とさず、同じ挨拶の連呼（上限 FAREWELL_GREETING_MAX_SAME 回超え）だけ残す。
+    check(
+        "queue blockers relax the per-hour farewell total",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {"lines": short_farewell, "se": []}, 480.0, queue=True
+            )
+            if "別れの挨拶" in item
+        ],
+        [],
+    )
+    queue_loop_farewell = exit_lines(
+        [
+            (300.0, "そろそろ出ますか。"),
+            (320.0, "お疲れ様でした。"),
+            (340.0, "お疲れ様でした。"),
+            (360.0, "お疲れ様でした。"),
+            (380.0, "お疲れ様でした。"),
+            (400.0, "お疲れ様でした。"),
+        ]
+    )
+    check(
+        "queue blockers still flag the same farewell repeated",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {"lines": queue_loop_farewell, "se": []}, 480.0, queue=True
+            )
+            if "お疲れ様" in item
+        ],
+        ["別れの挨拶「お疲れ様」を 5 回使っている（締めの挨拶で尺を増やしている）"],
+    )
+    # 18:00 の枠（実測 2026-12-17）: 65 行・尺 860 秒（行が長いので尺が伸びる）で
+    # 「ほぼ無音」の下限 74 行に届かず quality_blocked。完全キュー型は尺が行数から
+    # 決まるので、緩和中はこの検査で落とさない（固定枠の検査は残す）。
+    thin_65_lines = [
+        {
+            "t": float(index * 9),
+            "speaker_id": "a" if index % 2 == 0 else "b",
+            "text": f"これは{index}番目の確認用の台詞です。",
+            "present": ["a", "b"],
+        }
+        for index in range(65)
+    ]
+    check(
+        "queue blockers relax the thin floor (65 lines in 860s)",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {"lines": thin_65_lines, "se": []}, 860.0, queue=True
+            )
+            if "ほぼ無音" in item
+        ],
+        [],
+    )
+    check(
+        "fixed-slot blockers still flag the thin floor",
+        [
+            item
+            for item in generate.script_quality_blockers(
+                {"lines": thin_65_lines, "se": []}, 860.0
+            )
+            if "ほぼ無音" in item
+        ],
+        ["行数が 65 行で「ほぼ無音」の下限 74 行未満（ほぼ無音）"],
+    )
+    # 緩和は既定で有効（QUEUE_RELAXED_GATES=0 で旧検査へ戻せる）。
+    check(
+        "queue gates are relaxed by default",
+        (generate.QUEUE_RELAXED_GATES_ENV, generate.queue_gates_relaxed()),
+        ("QUEUE_RELAXED_GATES", True),
+    )
+    saved_relax = os.environ.get(generate.QUEUE_RELAXED_GATES_ENV)
+    try:
+        os.environ[generate.QUEUE_RELAXED_GATES_ENV] = "0"
+        check(
+            "QUEUE_RELAXED_GATES=0 restores the farewell total blocker",
+            [
+                item
+                for item in generate.script_quality_blockers(
+                    {"lines": short_farewell, "se": []}, 480.0, queue=True
+                )
+                if "別れの挨拶が合計" in item
+            ],
+            [
+                "別れの挨拶が合計 2 回（一番多い「お気をつけて」が 1 回）。"
+                "8 分の台本では 1.7 回まで（締めの挨拶で尺を増やしている）"
+            ],
+        )
+        check(
+            "QUEUE_RELAXED_GATES=0 restores the thin floor blocker",
+            [
+                item
+                for item in generate.script_quality_blockers(
+                    {"lines": thin_65_lines, "se": []}, 860.0, queue=True
+                )
+                if "ほぼ無音" in item
+            ],
+            ["行数が 65 行で「ほぼ無音」の下限 74 行未満（ほぼ無音）"],
+        )
+        check(
+            "queue_gates_relaxed is off with QUEUE_RELAXED_GATES=0",
+            generate.queue_gates_relaxed(),
+            False,
+        )
+    finally:
+        if saved_relax is None:
+            os.environ.pop(generate.QUEUE_RELAXED_GATES_ENV, None)
+        else:
+            os.environ[generate.QUEUE_RELAXED_GATES_ENV] = saved_relax
     # 締めの崩れは作り直しの対象（再指示に 1 行足す。2026-12-11）。
     # 1〜2 行の食い込みは `trim_after_exit_door()` が直すので作り直さない。
     check(

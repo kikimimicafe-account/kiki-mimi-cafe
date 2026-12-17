@@ -202,6 +202,24 @@ def main() -> int:
         and "200 行に届く前に会話を終わらせない" in queue_hint,
         True,
     )
+    # 2026-12-17: 完全キュー型は尺が台本から決まるので、基底プロンプトの
+    # 時間の下限・上限（8 分以上続ける・1 グループ 5〜25 分・15 分に 1 回）も
+    # 適用しないと明示する。別れの挨拶は基底の「各人物につき1回ずつ」に合わせ、
+    # 「別々の挨拶を 1 回ずつ」なら並べてよい（同じ言い回しの連呼だけ禁じる）。
+    check(
+        "完全キュー型の指示は基底の時間の下限・上限も上書きする",
+        "「1グループを5〜25分とし」「そのグループで8分以上続ける」" in queue_hint
+        and "「季節の話題は15分に1回まで」" in queue_hint
+        and "時間の下限・上限（○分以上続ける・1 グループ○分）は使わない。" in queue_hint,
+        True,
+    )
+    check(
+        "完全キュー型の指示は別れの挨拶を書かせない",
+        "「失礼します」「ありがとうございました」「またね」など）は書かない。" in queue_hint
+        and "別れの挨拶（「失礼します」「お疲れ様」「お気をつけて」「また明日」など）と" in gen.queue_retry_hint(120, 200)
+        and "最後の 30 行にも書かない" in gen.queue_retry_hint(120, 200),
+        True,
+    )
     check("完全キュー型は 200 行を 40 行 × 5 ブロックに割る", gen.queue_block_plan(200), (5, 40))
     check(
         "完全キュー型の指示はブロックと往復数を明示する",
@@ -245,6 +263,104 @@ def main() -> int:
         in gen.queue_retry_hint(120, 200, blockers=["別れの挨拶のあとに同じ組が会話を再開している"]),
         True,
     )
+    # 完全キュー型の追記（続きだけを書かせる）。尺不足の主因は「作り直しても
+    # モデルが途中で締めて 100〜150 行で止まる」こと。丸ごと書き直す代わりに
+    # 直前の台本の末尾を渡し、足りない行数だけを続きとして書かせる。
+    check("完全キュー型の追記の依頼行数は不足＋余裕", gen.queue_continue_goal(120, 200), 96)
+    check("完全キュー型の追記は足りていれば頼まない", gen.queue_continue_goal(200, 200), 0)
+    cont_lines = [
+        {"speaker_id": "a", "text": "新しい豆が入ったらしいよ。"},
+        {"speaker_id": "b", "text": "へえ、飲んでみたいな。"},
+    ]
+    cont_prompt = gen.queue_continue_prompt(cont_lines, 200)
+    check(
+        "完全キュー型の追記は不足ぶんを名指しして続きだけを頼む",
+        "2 行でした" in cont_prompt
+        and "198 行足りません" in cont_prompt
+        and "追加の 238 行だけ" in cont_prompt
+        and "前回の行は書かない" in cont_prompt,
+        True,
+    )
+    check(
+        "完全キュー型の追記は直前の台本の末尾を渡す",
+        "【直前の台本の末尾（この続きから書く）】" in cont_prompt
+        and "a: 新しい豆が入ったらしいよ。" in cont_prompt
+        and "b: へえ、飲んでみたいな。" in cont_prompt,
+        True,
+    )
+    check(
+        "完全キュー型の追記は中盤の別れの挨拶を禁じる",
+        "終わりは【終わり方（場面転換）】の指定どおり動作の効果音と間で締める" in cont_prompt
+        and "お気をつけて" in cont_prompt
+        and "「……」だけの行で行数を増やさない" in cont_prompt,
+        True,
+    )
+    merged, added = gen.append_continued_lines(
+        {
+            "lines": [{"speaker_id": "a", "text": "前の行", "t": 1.0}],
+            "se": [{"sound": "ambience", "t": 5.0}],
+            "cast": ["young_man"],
+            "sceneNote": "元の場面",
+        },
+        {
+            "lines": [
+                {"speaker_id": "b", "text": "続きの行", "t": 3.0},
+                {"speaker_id": "a", "text": "……"},
+                {"speaker_id": "a", "text": "  "},
+            ],
+            "se": [{"sound": "cup_put", "t": 9.0}],
+            "cast": ["schoolgirl"],
+            "sceneNote": "別の場面",
+        },
+    )
+    check("完全キュー型の追記は空行と「……」を数えない", added, 1)
+    check(
+        "完全キュー型の追記は末尾に足して t を消す",
+        [(line.get("text"), line.get("t")) for line in merged["lines"]],
+        [("前の行", 1.0), ("続きの行", None)],
+    )
+    check(
+        "完全キュー型の追記は cast / sceneNote を変えない",
+        (merged.get("cast"), merged.get("sceneNote")),
+        (["young_man"], "元の場面"),
+    )
+    check(
+        "完全キュー型の追記は se も足して t を消す",
+        [item.get("sound") for item in merged["se"]],
+        ["ambience", "cup_put"],
+    )
+    # 追記の呼び出し（1 回で伸びる → 途中の失敗で止めて、それまでの行を残す）
+    cont_calls: list[str] = []
+    original_call_any = gen.call_gemini_any
+    original_budget_exhausted = gen.gemini_slot_budget_exhausted
+
+    def fake_call_any(prompt: str, model: str, api_key: str, retries: int = 3):
+        cont_calls.append(prompt)
+        if len(cont_calls) == 1:
+            extra = [{"speaker_id": "a", "text": f"追加 {i}"} for i in range(40)]
+            return {"lines": extra}, "model-b"
+        raise gen.GenerateError("gemini_timeout", "timeout")
+
+    try:
+        gen.gemini_slot_budget_exhausted = lambda: False
+        gen.call_gemini_any = fake_call_any
+        cont_raw = {"lines": [{"speaker_id": "a", "text": f"もと {i}"} for i in range(120)]}
+        cont_merged, cont_model = gen.continue_queue_raw(
+            cont_raw, "BASE_PROMPT", "model-a", "key", 200, max_rounds=3
+        )
+    finally:
+        gen.call_gemini_any = original_call_any
+        gen.gemini_slot_budget_exhausted = original_budget_exhausted
+    check("完全キュー型の追記は続きを足して目標へ近づける", len(cont_merged["lines"]), 160)
+    check("完全キュー型の追記は実際に使ったモデルを返す", cont_model, "model-b")
+    check(
+        "完全キュー型の追記は土台のプロンプトに追記の指示を足す",
+        len(cont_calls) == 2
+        and cont_calls[0].startswith("BASE_PROMPT")
+        and "【追記（前回の続きを書く）】" in cont_calls[0],
+        True,
+    )
+    check_true("完全キュー型の追記は失敗しても 1 回目ぶんの行を残す", len(cont_merged["lines"]) == 160)
     # 生成中の `[INFO] gemini chunk=… lines=…` / `追記で N 行` を残す
     # （2026-12-15 のデバッグはログが無く、latest.meta.json の present 有無から
     #  元の生成と追記の行数を逆算した）。
