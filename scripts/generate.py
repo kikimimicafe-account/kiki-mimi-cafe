@@ -11769,6 +11769,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[INFO] slot={slot} status=skip already_generated")
             return 0
 
+        # 別の 1 本（台本＋音声）を生成中。1 本の音声作成中は次のシナリオの台本を作らない
+        # （next-slot-config が進行中の 1 本を見て generationInProgress: true を返す）。
+        # next-slot-config は枠も attempts も消費せずに返しているので、何も書かずに終わる。
+        if config.get("generationInProgress"):
+            print(f"[INFO] slot={slot} status=skip generation_in_progress")
+            return 0
+
         # quality_blocked の自動リトライ待ち（15〜60 分）・試行回数上限の枠しか
         # 空きが無いとき。
         # 同じ枠を作り直しても同じ検査で落ちるので、この回は何も作らない

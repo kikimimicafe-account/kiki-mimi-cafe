@@ -6,14 +6,16 @@
  * まま 30 分止まる（60 分枠だった頃の本番の台帳では 76 枠中 10 枠）。
  * 30 分枠は生成 1 回（6〜12 分）で 1 枠しか作れないが、生成の入口は
  * 30 分枠あたり 2 回（:10/:25/:40/:55）に加え、generate-dispatch.yml が
- * 在庫の欠けを見て 1 本ずつ起こす。そこで窓（いまの枠の次の枠から
+ * 在庫の欠けを見て 1 本ずつ起こす。そこで窓（いまの枠＝再生中の枠から
  * depth 枠）のうち「まだ用意できていない一番早い枠」を毎回選べば、薄い間は
- * 30 分に 2 本以上積める。既定の深さ 6 は「次の枠から 3 時間先まで」で、
- * 窓が満ちている回は null（＝alreadyGenerated で終わり、生成数は増えない）。
- * 窓の先頭は必ず「次の枠」（1 枠ずらさない）。
+ * 30 分に 2 本以上積める。既定の深さ 6 は「再生中の枠＋5 枠先＝配信キューの
+ * 上限 6 件（再生中＋再生できる回）」で、窓が満ちている回は null
+ * （＝alreadyGenerated で終わり、生成数は増えない）。
+ * 窓の先頭は必ず「再生中の枠」（1 枠ずらさない）。
  *
- *   - 窓の作り方（既定 3 枠・月/年またぎを含む）
+ *   - 窓の作り方（再生中の枠を含む・月/年またぎを含む）
  *   - 深さの読み方（未設定・壊れた値・範囲外）
+ *   - 配信キューの上限（再生中＋再生できる回で 6 件）
  *   - 用意済みの判定（done / 休止枠 / 未生成 / 失敗した pending）
  *   - 1 回目で 1 枠目、2 回目で 2 枠目（在庫 2 枠）を積む
  *   - 全部そろっていれば null（＝同じ枠を二度作らない）
@@ -82,39 +84,39 @@ check('上限超えは 6 に丸める', parseStockDepth('24'), 6);
 check('通常の値はそのまま', parseStockDepth(' 3 '), 3);
 check('数値型も受ける', parseStockDepth(4), 4);
 
-/* --- 3. 窓の作り方 --- */
-check('既定は次の枠から 6 枠', stockWindow('2026-12-10T18:00'), [
+/* --- 3. 窓の作り方（再生中の枠を含む） --- */
+check('既定は再生中の枠から 6 枠（＝配信キューの上限 6 件）', stockWindow('2026-12-10T18:00'), [
+  '2026-12-10T18:00',
   '2026-12-10T18:30',
   '2026-12-10T19:00',
   '2026-12-10T19:30',
   '2026-12-10T20:00',
   '2026-12-10T20:30',
-  '2026-12-10T21:00',
 ]);
 check('深さ 3 は 3 枠', stockWindow('2026-12-10T18:00', 3), [
+  '2026-12-10T18:00',
   '2026-12-10T18:30',
   '2026-12-10T19:00',
-  '2026-12-10T19:30',
 ]);
-check('次の枠から 2 枠', stockWindow('2026-12-10T18:00', 2), [
+check('再生中の枠から 2 枠（先読みは 1 枠）', stockWindow('2026-12-10T18:00', 2), [
+  '2026-12-10T18:00',
   '2026-12-10T18:30',
-  '2026-12-10T19:00',
 ]);
 check('日をまたぐ', stockWindow('2026-12-10T23:00', 2), [
+  '2026-12-10T23:00',
   '2026-12-10T23:30',
-  '2026-12-11T00:00',
 ]);
-check('年をまたぐ', stockWindow('2026-12-31T23:00', 2), [
+check('年をまたぐ', stockWindow('2026-12-31T23:30', 2), [
   '2026-12-31T23:30',
   '2027-01-01T00:00',
 ]);
-check('深さ 1 は従来どおり 1 枠', stockWindow('2026-12-10T18:00', 1), ['2026-12-10T18:30']);
+check('深さ 1 は再生中の枠だけ（先読みしない）', stockWindow('2026-12-10T18:00', 1), ['2026-12-10T18:00']);
 
 /* --- 3b. 読み込みの窓（自動リトライ待ちの枠を飛ばす余白つき） --- */
 check('余白は最大の深さ（6 枠）', STOCK_SCAN_EXTRA_SLOTS, 6);
 check('読み込みは深さ＋余白（既定は 12 枠）', stockScanWindow('2026-12-10T18:00').length, 12);
 check(
-  '読み込みの先頭は窓と同じ（次の枠）',
+  '読み込みの先頭は窓と同じ（再生中の枠）',
   stockScanWindow('2026-12-10T18:00', 2).slice(0, 2),
   stockWindow('2026-12-10T18:00', 2)
 );
@@ -131,15 +133,58 @@ check('未生成は用意済みでない', isStockSlotReady({ slot: 'a', status:
 check('失敗した pending は作り直す', isStockSlotReady({ slot: 'a', status: 'pending', planKind: null }), false);
 check('テーマ予約は生成する', isStockSlotReady({ slot: 'a', status: null, planKind: 'theme' }), false);
 
-const window2 = stockWindow('2026-12-10T18:00', 2);
-const window3 = stockWindow('2026-12-10T18:00', 3);
-const window6 = stockWindow('2026-12-10T18:00', 6);
+// 窓（再生中の枠から depth 枠）と、その先読みぶん（再生中の枠を除いた残り）。
+// 集計のテストは「候補の並び」に対する振る舞いを見るので、先読みぶんを直接渡す。
+const window2 = ['2026-12-10T18:30', '2026-12-10T19:00'];
+const window6 = [
+  '2026-12-10T18:30',
+  '2026-12-10T19:00',
+  '2026-12-10T19:30',
+  '2026-12-10T20:00',
+  '2026-12-10T20:30',
+  '2026-12-10T21:00',
+];
 const row = (slot, status = null, planKind = null, retryBlocked = false) => ({
   slot,
   status,
   planKind,
   retryBlocked,
 });
+
+/* --- 4b. 配信キューの上限（再生中＋再生できる回で 6 件） --- */
+// 窓は再生中の枠（18:00）を含む 6 枠（18:00 〜 20:30）。再生中の枠は done なので
+// 1 件ぶんを使い、生成してよいのは先読みの 5 枠だけ（＝キューは 6 件で止まる）。
+const queueWindow6 = stockWindow('2026-12-10T18:00', 6);
+check('窓は再生中の枠を含む 6 枠（18:00 〜 20:30）', queueWindow6, [
+  '2026-12-10T18:00',
+  '2026-12-10T18:30',
+  '2026-12-10T19:00',
+  '2026-12-10T19:30',
+  '2026-12-10T20:00',
+  '2026-12-10T20:30',
+]);
+const queueWithActive = (filled) =>
+  queueWindow6.map((slot, index) => row(slot, index <= filled ? 'done' : null));
+// 再生中（18:00）＋18:30〜19:30 が done（4 件）→ 次は 20:00（キュー 5 件目）
+check('再生中＋4 件がそろっていれば次の 1 件（20:00）を作る', pickStockSlot(queueWithActive(3), 6), '2026-12-10T20:00');
+// 再生中＋5 枠（18:30〜20:30）が done → 何も作らない（キューは 6 件で止まる）
+check('再生中＋5 枠がそろっていれば何も作らない（キュー上限 6 件）', pickStockSlot(queueWithActive(5), 6), null);
+check(
+  'キュー上限の集計は readyCount 6・欠けなし',
+  summarizeStock(queueWithActive(5), 6),
+  {
+    readyCount: 6,
+    missingSlots: [],
+    blockedSlots: [],
+    nextSlotToBuild: null,
+  }
+);
+// 再生中の枠が未生成（壁時計の枠から始め直すとき）→ まずその枠を作る
+check(
+  '再生中の枠が未生成なら、まずその枠を作る',
+  pickStockSlot(queueWindow6.map((slot) => row(slot)), 6),
+  '2026-12-10T18:00'
+);
 
 /* --- 5. 窓から 1 枠を選ぶ（1 回の実行で 1 枠） --- */
 // 2 枠とも未生成 → 一番早い枠（次の枠）
@@ -174,21 +219,28 @@ check(
   pickStockSlot([row(window2[1]), row(window2[0], 'done')]),
   '2026-12-10T19:00'
 );
-// D1 の generation_stock_slots を 3 にすると 3 枠目まで積む（在庫 3 枠）
+// D1 の generation_stock_slots を 3 にすると「再生中＋2 枠先」まで積む
 check(
-  '深さ 3 なら 3 枠目も作る',
-  pickStockSlot([row(window3[0], 'done'), row(window3[1], 'done'), row(window3[2])], 3),
-  '2026-12-10T19:30'
+  '深さ 3 なら先読みの 2 枠目まで作る（再生中＋2 枠）',
+  pickStockSlot(
+    stockWindow('2026-12-10T18:00', 3).map((slot, index) => row(slot, index < 2 ? 'done' : null)),
+    3
+  ),
+  '2026-12-10T19:00'
 );
 check(
-  '深さ 6 なら 6 枠目も作る（3 時間先まで）',
+  '深さ 6 なら先読みの 5 枠目まで作る（再生中＋5 枠＝キュー上限 6 件）',
   pickStockSlot(
-    window6.map((slot, index) => row(slot, index < window6.length - 1 ? 'done' : null)),
+    queueWindow6.map((slot, index) => row(slot, index < queueWindow6.length - 1 ? 'done' : null)),
     6
   ),
-  '2026-12-10T21:00'
+  '2026-12-10T20:30'
 );
-check('深さ 1 では 2 枠目を作らない（従来の動き）', pickStockSlot([row(window2[0], 'done'), row(window2[1])], 1), null);
+check(
+  '深さ 1 では先読みの 2 枠目を作らない（再生中の枠だけ数える）',
+  pickStockSlot([row(window2[0], 'done'), row(window2[1])], 1),
+  null
+);
 
 /* --- 6. 30 分枠あたり 2 回の実行で在庫 2 枠を維持する（本番の並びを再現） --- */
 // 18:00 枠の放送中。18:30 / 19:00 は前の実行までに done（＝在庫 2 枠）。
@@ -388,12 +440,21 @@ check(
 );
 
 /* --- 7. Actions 停止後の復旧は「次の枠」から（窓を 1 枠ずらさない） --- */
-// 11:50（11:30 枠の放送中）に「いまの枠」を渡すと、窓は 12:00 から始まる。
-check('窓の先頭は次の枠（12:00）', stockWindow('2026-12-13T11:30')[0], '2026-12-13T12:00');
-// 2 枠とも空 → まず 12:00 を作る（1 枠先の 12:30 を先に作らない）。
+// 11:50（11:30 枠の放送中）に「いまの枠」を渡すと、窓は 11:30（再生中の枠）から 6 枠。
+check('窓の先頭は再生中の枠（11:30）', stockWindow('2026-12-13T11:30')[0], '2026-12-13T11:30');
+check('先読みは 5 枠（12:00 〜 14:00）＝再生中と合わせて 6 件', stockWindow('2026-12-13T11:30').slice(1), [
+  '2026-12-13T12:00',
+  '2026-12-13T12:30',
+  '2026-12-13T13:00',
+  '2026-12-13T13:30',
+  '2026-12-13T14:00',
+]);
+// 再生中の 11:30 は done。先読みが空 → まず 12:00 を作る（1 枠先の 12:30 を先に作らない）。
 check(
   '停止後はまず次の枠を作る（飛ばさない）',
-  pickStockSlot(stockWindow('2026-12-13T11:30').map((slot) => row(slot))),
+  pickStockSlot(
+    stockWindow('2026-12-13T11:30').map((slot, index) => row(slot, index === 0 ? 'done' : null))
+  ),
   '2026-12-13T12:00'
 );
 
@@ -416,7 +477,10 @@ const stockCall = 'stockSummaryForRequest(env, stockBaseSlot, stockDepth)';
 sourceCheck('深さは system_configs.generation_stock_slots から読む', /generation_stock_slots/.test(source));
 sourceCheck('先読みは「枠の指定なし」だけに効かせる', /!\s*askedSlot\s*&&\s*!\s*dryRun/.test(source));
 sourceCheck('応答に stockDepth を返す', /stockDepth\s*,/.test(source));
-sourceCheck('窓の先頭は「次の枠」（いまの枠を渡す＝1 枠ずらさない）', source.includes(stockCall));
+sourceCheck(
+  '窓は「いまの枠（再生中の枠）」から数える（いまの枠を渡す＝1 枠ずらさない）',
+  source.includes(stockCall)
+);
 sourceCheck(
   '起点は壁時計の枠と再生位置の遅い方（broadcast_playhead）',
   /stockBaseSlot\s*=\s*wallSlot/.test(source) &&

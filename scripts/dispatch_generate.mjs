@@ -72,6 +72,8 @@ export function evaluateStockProbe(probe) {
   if (action === 'skip_full') return skip('stock_full');
   // 窓の先まで quality_blocked の待ち時間中・試行回数上限の枠ばかり（作る枠が無い）
   if (action === 'skip_blocked') return skip('retry_blocked');
+  // 別の 1 本（台本＋音声）を生成中（1 本の音声作成中は次のシナリオを作らない）
+  if (action === 'skip_running') return skip('generation_in_progress');
   if (action !== 'dispatch' || !slot) return skip('no_slot_to_build');
   return { action: 'check_runs', reason: 'stock_missing', slot };
 }

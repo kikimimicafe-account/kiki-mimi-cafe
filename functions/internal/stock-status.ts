@@ -9,12 +9,18 @@
  * 予定の約半分）ため、Cloudflare Cron（`workers/cron-dispatch`）や
  * 監視から**必要なときだけ**生成を起こすための判定材料を返す。
  *
- * 返す `action` は 4 種類:
- *   - dispatch    … 窓に欠けがある。次の枠を作るべき（nextSlotToBuild）
- *   - skip_full   … 窓が満ちている（在庫 stockDepth 枠そろっている）
+ * 返す `action` は 5 種類:
+ *   - dispatch     … 窓に欠けがある。次の枠を作るべき（nextSlotToBuild）
+ *   - skip_full    … 窓が満ちている（在庫 stockDepth 枠そろっている）
  *   - skip_blocked … 窓を埋められる枠が無い（先の枠まで quality_blocked の自動
  *                    リトライ待ち＝待ち時間中または試行回数上限で埋まっている）
- *   - skip_paused … 自動生成の停止中（generation_paused / hold の期限内）
+ *   - skip_running … 別の 1 本（台本＋音声）を生成中（1 本の音声作成中は次の
+ *                    シナリオの台本を作らない。`_lib/generation-claim.ts`）
+ *   - skip_paused  … 自動生成の停止中（generation_paused / hold の期限内）
+ *
+ * 窓は「いまの枠（再生中の枠）」から stockDepth 枠（＝配信キューの上限と同じ数え方:
+ * 再生中＋再生できる回で stockDepth 件）。再生中の枠は done なので 1 件ぶんを使い、
+ * 先読みは実質 stockDepth-1 枠になる。
  *
  * 自動リトライ待ちの枠（`retryBlocked`）は窓の数に入れない（飛ばしてその先の枠で
  * 数える）。キューが残っているのに待ち時間中の 2 枠が窓を埋めて `skip_blocked` で
@@ -32,6 +38,7 @@ import { readGeneration } from '../_lib/config';
 import { errorResponse, jsonResponse, methodNotAllowed, NO_STORE, unauthorizedResponse } from '../_lib/http';
 import { parsePlayhead } from '../_lib/playhead';
 import { readPlayheadRow } from '../_lib/playhead-store';
+import { readActiveGeneration } from '../_lib/generation-claim';
 import { isStockSlotReady, stockScanWindow, summarizeStock } from '../_lib/stock';
 import { loadStockCandidates, readStockDepth } from '../_lib/stock-store';
 import { isValidSlot, slotFromMs, slotStartMs } from '../_lib/time';
@@ -56,7 +63,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 
   try {
     const stockDepth = await readStockDepth(env);
-    // 窓（depth 枠）＋自動リトライ待ちの枠を飛ばすぶんの余白を読む。
+    // 窓（再生中の枠を含む stockDepth 枠）＋自動リトライ待ちの枠を飛ばすぶんの余白を読む。
     // 飛ばした枠は窓の数に入れない（数え方は summarizeStock が決める）。
     const window = stockScanWindow(currentSlot, stockDepth);
     const candidates = await loadStockCandidates(env, window);
@@ -66,18 +73,22 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 
     const summary = summarizeStock(candidates, stockDepth);
     const generation = await readGeneration(env);
+    // 進行中の生成 1 本（台本＋音声）。1 本の音声作成中は次のシナリオを作らない
+    const active = await readActiveGeneration(env);
     // 窓（埋められる枠で stockDepth 枠）がそろっていれば、待ち時間中の枠を飛ばしていても
     // 在庫は足りている（＝skip_full。飛ばした枠は blockedSlots に残る）。
     const windowFull = summary.missingSlots.length === 0 && summary.readyCount >= stockDepth;
     const action = generation.blocked
       ? 'skip_paused'
-      : summary.nextSlotToBuild
-        ? 'dispatch'
-        : windowFull
-          ? 'skip_full'
-          : summary.blockedSlots.length
-            ? 'skip_blocked'
-            : 'skip_full';
+      : active
+        ? 'skip_running'
+        : summary.nextSlotToBuild
+          ? 'dispatch'
+          : windowFull
+            ? 'skip_full'
+            : summary.blockedSlots.length
+              ? 'skip_blocked'
+              : 'skip_full';
 
     return jsonResponse(
       {
@@ -89,7 +100,10 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
         // 自動生成の停止（公開停止＝maintenance_mode は生成を止めない）
         generationPaused: generation.blocked,
         generationHoldUntil: generation.holdUntil,
-        // 読んだ枠（いまの枠の次の枠から stockDepth 枠＋自動リトライ待ちを飛ばす余白）。
+        // 別の 1 本（台本＋音声）を生成中。true の間は次のシナリオを作らない
+        generationInProgress: active !== null,
+        activeSlot: active ? active.slot : null,
+        // 読んだ枠（再生中の枠から stockDepth 枠＋自動リトライ待ちを飛ばす余白）。
         // 窓の数（readyCount / missingSlots）は retryBlocked の枠を除いて数える
         window: candidates.map((candidate) => ({
           slot: candidate.slot,

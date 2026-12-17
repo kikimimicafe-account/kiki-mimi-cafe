@@ -98,6 +98,20 @@ check(
   }),
   { action: 'skip', reason: 'retry_blocked', slot: null }
 );
+// 別の 1 本（台本＋音声）を生成中（2026-12-18）。1 本の音声作成中は次のシナリオを作らない。
+check(
+  '別の 1 本を生成中（action=skip_running）→ 起こさない',
+  probe({
+    body: JSON.stringify({
+      ok: true,
+      action: 'skip_running',
+      generationInProgress: true,
+      activeSlot: '2026-12-13T12:30',
+      nextSlotToBuild: '2026-12-13T12:30',
+    }),
+  }),
+  { action: 'skip', reason: 'generation_in_progress', slot: null }
+);
 // 待ち時間中の枠は窓の数に入れない（2026-12-17）。飛ばした先の枠が欠けていれば起こす。
 check(
   '待ち時間中の枠を飛ばした先が欠けている（action=dispatch）→ 起こす',
@@ -168,6 +182,13 @@ const parityProbes = [
   [
     '作り直しの待ち時間中',
     { ...base, body: JSON.stringify({ ok: true, action: 'skip_blocked', nextSlotToBuild: null }) },
+  ],
+  [
+    '生成中',
+    {
+      ...base,
+      body: JSON.stringify({ ok: true, action: 'skip_running', nextSlotToBuild: '2026-12-13T12:30' }),
+    },
   ],
   ['認証エラー', { ...base, httpStatus: 401, body: '' }],
   ['壊れた JSON', { ...base, body: '<html>' }],
@@ -250,11 +271,12 @@ sourceCheck(
 );
 sourceCheck('応答は no-store', /NO_STORE/.test(endpoint));
 sourceCheck(
-  'action の 4 値を返す',
+  'action の 5 値を返す',
   /'skip_paused'/.test(endpoint) &&
     /'dispatch'/.test(endpoint) &&
     /'skip_full'/.test(endpoint) &&
-    /'skip_blocked'/.test(endpoint)
+    /'skip_blocked'/.test(endpoint) &&
+    /'skip_running'/.test(endpoint)
 );
 sourceCheck(
   '在庫の読み取り失敗は 503（「全部欠け」と誤って答えない）',
@@ -347,6 +369,93 @@ sourceCheck(
   /slot_marked_failed[\s\S]{0,900}err\.code == "quality_blocked"[\s\S]{0,200}set_github_env\("QUALITY_BLOCKED", "1"\)/.test(
     generateSource
   )
+);
+
+/* --- 6. 生成の直列化（1 本の音声作成中は次のシナリオの台本を作らない） --- */
+// 枠を確保した回は broadcast_logs.status='pending' のまま（completed_at=確保時刻）。
+// 進行中の 1 本がある間は次の枠を確保しない（next-slot-config が generationInProgress を返す）。
+const CLAIM_OUT = path.join(ROOT, '.tmp', 'generation-claim');
+execSync(
+  `npx tsc functions/_lib/generation-claim.ts --outDir "${CLAIM_OUT}" --target es2022 ` +
+    '--module commonjs --moduleResolution node10 --skipLibCheck --types @cloudflare/workers-types',
+  { cwd: ROOT, stdio: 'inherit' }
+);
+fs.writeFileSync(path.join(CLAIM_OUT, 'package.json'), JSON.stringify({ type: 'commonjs' }));
+const claim = require(path.join(CLAIM_OUT, 'generation-claim.js'));
+check(
+  '進行中の目印の有効時間は 60 分（workflow の timeout 45 分＋余白）',
+  claim.GENERATION_ACTIVE_TTL_MIN,
+  60
+);
+const activeAt = Date.UTC(2026, 11, 17, 10, 0, 0);
+check(
+  '確保から 59 分は進行中',
+  claim.isGenerationActive({ slot: '2026-12-17T10:00', startedAtMs: activeAt }, activeAt + 59 * 60000),
+  true
+);
+check(
+  '確保から 61 分は進行中でない（落ちた run で止まらない）',
+  claim.isGenerationActive({ slot: '2026-12-17T10:00', startedAtMs: activeAt }, activeAt + 61 * 60000),
+  false
+);
+check('目印が無ければ進行中でない', claim.isGenerationActive(null, activeAt), false);
+check('確保時刻が無ければ進行中でない', claim.isGenerationActive({ slot: 'a', startedAtMs: 0 }, activeAt), false);
+check(
+  '時計がずれて未来の時刻でも進行中として扱う（止めすぎより二重生成を避ける）',
+  claim.isGenerationActive({ slot: 'a', startedAtMs: activeAt + 60000 }, activeAt),
+  true
+);
+
+const claimSource = fs.readFileSync(path.join(ROOT, 'functions/_lib/generation-claim.ts'), 'utf8');
+const nextSlotSource = fs.readFileSync(
+  path.join(ROOT, 'functions/internal/next-slot-config.ts'),
+  'utf8'
+);
+const completeSource = fs.readFileSync(
+  path.join(ROOT, 'functions/internal/complete-slot.ts'),
+  'utf8'
+);
+sourceCheck(
+  '確保で status=pending・completed_at=確保時刻にする（生成の目印）',
+  /status = 'pending'/.test(nextSlotSource) &&
+    /completed_at = datetime\('now'\)/.test(nextSlotSource)
+);
+sourceCheck(
+  '進行中の判定は台帳の pending と確保時刻（D1 の時計）で行う',
+  /status = 'pending'/.test(claimSource) &&
+    /strftime\('%s', completed_at\)/.test(claimSource) &&
+    /strftime\('%s', 'now'\)/.test(claimSource)
+);
+sourceCheck(
+  '進行中は新しい枠を確保しない（generationInProgress を返す）',
+  /readActiveGeneration\(env\)/.test(nextSlotSource) &&
+    /generationInProgress:\s*true/.test(nextSlotSource)
+);
+sourceCheck(
+  '進行中の判定は枠の指定なし・dryRun 以外に効かせる（管理画面の作成は手で押せる）',
+  /if \(!askedSlot && !dryRun\) \{[\s\S]{0,200}readActiveGeneration\(env\)/.test(nextSlotSource)
+);
+sourceCheck(
+  '完了・失敗で status が done/failed になる（complete-slot が pending を上書き）',
+  /status = excluded\.status/.test(completeSource) &&
+    /'done'/.test(completeSource) &&
+    /'failed'/.test(completeSource)
+);
+sourceCheck(
+  '在庫エンドポイントは生成中を skip_running で返す',
+  /'skip_running'/.test(endpoint)
+);
+sourceCheck(
+  '生成側は generationInProgress を見て何も書かずに終わる',
+  /config\.get\("generationInProgress"\)/.test(generateSource) &&
+    /generation_in_progress/.test(generateSource)
+);
+sourceCheck(
+  'ディスパッチャは skip_running を generation_in_progress として黙る',
+  /'skip_running'/.test(fs.readFileSync(path.join(ROOT, 'workers/cron-dispatch/decide.ts'), 'utf8')) &&
+    /'skip_running'/.test(
+      fs.readFileSync(path.join(ROOT, 'scripts/dispatch_generate.mjs'), 'utf8')
+    )
 );
 
 if (failed > 0) {

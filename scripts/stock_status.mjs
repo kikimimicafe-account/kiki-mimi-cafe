@@ -95,6 +95,11 @@ if (Array.isArray(data.blockedSlots) && data.blockedSlots.length) {
 if (data.generationPaused) {
   console.log(`自動生成は停止中（解除予定: ${data.generationHoldUntil ?? '手動停止'}）`);
 }
+if (data.generationInProgress) {
+  console.log(
+    `生成中: ${data.activeSlot ?? '（不明）'}（1 本の音声作成中は次のシナリオを作らない）`
+  );
+}
 console.log('');
 console.log('枠                    台帳       枠プラン   用意');
 for (const row of data.window ?? []) {

@@ -8,7 +8,7 @@ Cloudflare（Pages / D1 / R2）＋ GitHub Actions ＋ Gemini API ＋ VOICEVOX �
 
 ## 仕組み
 
-1. GitHub Actions が 30 分枠あたり 2 回以上（毎時 `:10` / `:25` / `:40` / `:55` ＋在庫が薄いときの連鎖発火）に会話脚本を生成（Gemini。**最大 6 枠＝3 時間の在庫**を持たせて、生成が枠の頭をまたいでも放送が止まらないようにする）
+1. GitHub Actions が 30 分枠あたり 2 回以上（毎時 `:10` / `:25` / `:40` / `:55` ＋在庫が薄いときの連鎖発火）に会話脚本を生成（Gemini。**配信キューは最大 6 件＝再生中＋再生できる回で 6 件**に収め、生成が枠の頭をまたいでも放送が止まらないようにする。1 本の音声作成中は次のシナリオの台本を作らない）
 2. VOICEVOX（Docker / CPU）で音声合成し、MP3 を R2 へ、台本（セリフ・SE・sceneNote）を D1 `slot_scripts` と R2 `meta/` `logs/` へ保存
 3. Cloudflare Pages Functions が「現在の枠」を配信（音声・字幕・PR 表記）
 4. ブラウザは「席に着く」を押すと入店演出（ドア・ベル・環境音）のあと、枠内の途中から疑似ライブ再生
@@ -1251,7 +1251,7 @@ npm run check:mute           # ミュート／解除（音量だけ 0・再生�
 npm run check:notice         # 準備中・停止中の告知（次に開く時刻・カウントダウン）
 npm run check:autoseat       # 「再開したら自動で入店する」（トグル・自動再生の制限で席を立たせる）
 npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote の重複
-npm run check:stock          # 先読み（ストック）枠の選び方（既定 6 枠＝3 時間先・休止枠は飛ばす・枠の明示時は動かさない）
+npm run check:stock          # 先読み（ストック）枠の選び方（既定 6 枠＝再生中の枠＋5 枠先・休止枠は飛ばす・枠の明示時は動かさない）
 npm run check:playhead       # 再生位置（完全キュー型。尺の積み上げ・遅れて届いた回は届いた時刻から・待機）
 npm run check:usage          # Gemini の日次使用量（加算・90% で別モデルへ・認証と入力検証）＝CI でも実行
 npm run check:security       # 本番 /admin が 404・no-store・レート制限（ハンドラごと）
@@ -1399,12 +1399,14 @@ npm run dev     # http://localhost:8788
 - 台本のレビュー用に `.github/workflows/daily-scenario.yml`（毎日 00:10 JST / `workflow_dispatch` で任意期間）があります。下記「シナリオの日次レポート」を参照してください。
 - 実行ログには `slot` と `status` のみを出し、プロンプト・人格・案件内容は出力しません。Discord 通知も同じ方針（枠・状態・件数・`sceneNote` まで）。
 - `wrangler.toml` は `.env` から生成します（`npm run config:sync`）。R2 のバケット名を変えるときは `wrangler.toml.example` を編集してください（`database_name` / `database_id` は生成時に `.env` で上書きされます）。
-- **先読み（ストック）**: 1 枠（30 分）の生成は TTS の速度調整を含めて 6〜12 分です。それでも「次の枠」だけを作ると、生成が枠の頭をまたいだ時点でその枠が**準備中のまま 30 分止まります**（60 分枠だった頃の本番の `broadcast_logs` 実測では 76 枠中 10 枠＝13% が放送開始後に完成、最大 38 分遅れ）。そこで `/internal/next-slot-config` は、枠を指定されていないとき**窓（いまの枠の次の枠から `system_configs.generation_stock_slots` 枠）のうち、まだ用意できていない一番早い枠**を選びます（窓の先頭は必ず「次の枠」で、1 枠ずらしません）。生成の入口は毎時 `:10` / `:25` / `:40` / `:55` の 4 回（＝**30 分枠あたり 2 回**）に加え、`generate-dispatch.yml` が在庫の欠けを見て 1 本ずつ起こします。在庫が薄い間は生成完了後の `workflow_run` 連鎖で 30 分に 2 本以上を積み、**既定 6 枠＝次の枠から 3 時間先まで**を用意します。満ちたあとは枠が進んで 1 枠欠けるたびに 1 本だけ作る（消費量と同じ）ため、`slot_plans.kind='rest'` と `done` の枠は飛ばします。枠を明示した要求（`--slot`・管理画面）とデバッグ（`dryRun`）は先読みしません。深さは D1 の 1 行で変えられます（1 で従来の「次の枠」だけ、6 で在庫 3 時間）。**完全キュー型では、再生位置（`broadcast_playhead`）が壁時計の枠より先へ進んでいるときは、窓の起点を「壁時計の枠」と「再生位置の枠」の遅い方**にします（短い回が続いても在庫が尽きないように。`/internal/next-slot-config`・`/internal/stock-status`）。
+- **先読み（ストック）**: 1 枠（30 分）の生成は TTS の速度調整を含めて 6〜12 分です。それでも「次の枠」だけを作ると、生成が枠の頭をまたいだ時点でその枠が**準備中のまま 30 分止まります**（60 分枠だった頃の本番の `broadcast_logs` 実測では 76 枠中 10 枠＝13% が放送開始後に完成、最大 38 分遅れ）。そこで `/internal/next-slot-config` は、枠を指定されていないとき**窓（再生中の枠から `system_configs.generation_stock_slots` 枠。再生中の枠を含みます）のうち、まだ用意できていない一番早い枠**を選びます（窓の先頭は必ず「再生中の枠」で、1 枠ずらしません）。再生中の枠 1 件を含むため、**配信キューは最大 6 件（再生中＋再生できる回で 6 件）**に収まります（既定 6 枠＝再生中の枠＋5 枠先＝2.5 時間先まで）。生成の入口は毎時 `:10` / `:25` / `:40` / `:55` の 4 回（＝**30 分枠あたり 2 回**）に加え、`generate-dispatch.yml` が在庫の欠けを見て 1 本ずつ起こします。在庫が薄い間は生成完了後の `workflow_run` 連鎖で 30 分に 2 本以上を積みます。満ちたあとは枠が進んで 1 枠欠けるたびに 1 本だけ作る（消費量と同じ）ため、`slot_plans.kind='rest'` と `done` の枠は飛ばします。枠を明示した要求（`--slot`・管理画面）とデバッグ（`dryRun`）は先読みしません。深さは D1 の 1 行で変えられます（1 で「再生中の枠」だけ、6 で再生中＋5 枠先）。**完全キュー型では、再生位置（`broadcast_playhead`）が壁時計の枠より先へ進んでいるときは、窓の起点を「壁時計の枠」と「再生位置の枠」の遅い方**にします（短い回が続いても在庫が尽きないように。`/internal/next-slot-config`・`/internal/stock-status`）。
 
   ```bash
   npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('generation_stock_slots','3',datetime('now'))"
-  npx wrangler d1 execute kiki-mimi --remote --command "DELETE FROM system_configs WHERE config_key='generation_stock_slots'"  # 既定（6＝在庫 3 時間）へ戻す
+  npx wrangler d1 execute kiki-mimi --remote --command "DELETE FROM system_configs WHERE config_key='generation_stock_slots'"  # 既定（6＝再生中＋5 枠先）へ戻す
   ```
+
+- **生成の直列化（1 本の音声作成中は次のシナリオの台本を作らない）**: 生成 1 本は「台本（Gemini）→ 音声（VOICEVOX）→ アップロード」を 1 回の実行で通します（6〜12 分）。同時に 2 本を走らせると、片方の音声を作っている間に次のシナリオの台本が作られてしまいます。そこで枠を確保した回は `broadcast_logs` を `status='pending'`・`completed_at=確保時刻` のままにし（`/internal/next-slot-config`）、完了・失敗で `/internal/complete-slot` が `status` を `done` / `failed` に上書きします。`status='pending'` かつ確保から **60 分以内**（`functions/_lib/generation-claim.ts` の `GENERATION_ACTIVE_TTL_MIN`。生成ジョブの `timeout-minutes` 45 分＋余白）の行があれば「進行中」とみなし、`/internal/next-slot-config` は新しい枠を確保せず `generationInProgress: true`（＋`activeSlot`）を返します（`attempts` も消費しません）。落ちた run の `pending` は TTL で自然に無効になります。`/internal/stock-status` は `action=skip_running`（＋`generationInProgress` / `activeSlot`）を返し、ディスパッチャと `scripts/generate.py` は何もせず終わります。**枠を明示した要求（管理画面の「作成」）とデバッグ（`dryRun`）は対象外**です（人が枠を指定して手で作れます）。
 
 - **Actions の cron が落ちるとき（5 分ごとの見張り＋Cloudflare Cron）**: GitHub の `schedule` は**混雑時に発火そのものが落ちます**。本番の実測（2026-12-08〜12-14、`gh run list` の `event=schedule`）では、予定 96 回/日に対して実行が作られたのは **36〜55 回（約 50%）**、遅延も 0〜60 分とばらつき、**2026-12-14 は 30 分枠あたり 1 回（＝在庫が増えない）**状態でした。30 分枠は 1 時間に 2 枠消費するので、発火率が 50% を切ると在庫は必ず尽きます。
 
@@ -1417,6 +1419,7 @@ npm run dev     # http://localhost:8788
   | 在庫が欠けている（`action=dispatch`） | 実行中（queued / in_progress）の run が無ければ起こす |
   | 在庫が満ちている（`action=skip_full`） | 何もしない（ランナーも Gemini も消費しない） |
   | 欠けはあるが作り直し待ち（`action=skip_blocked`） | 何もしない（直近の `quality_blocked` から 60 分。同じ枠を作り直さない） |
+  | 別の 1 本を生成中（`action=skip_running`） | 何もしない（1 本の音声作成中は次のシナリオを作らない） |
   | 自動生成の停止中（`action=skip_paused`） | 何もしない |
   | 在庫の読み取りに失敗 | 何もしない（誤爆より沈黙。5 分ごとの見張りが次回拾う） |
   | 実行中の確認に失敗 | 起こす（在庫優先。二重生成は `concurrency` が直列化） |
@@ -1446,7 +1449,7 @@ npm run dev     # http://localhost:8788
   npm run cron:tail                         # {"event":"cron_dispatch",...} が 15 分ごとに出る
   ```
 
-  - `cron:tail` の `reason` が `stock_full` なら正常（在庫が満ちている）、`dispatch` は在庫を埋めた回、`run_in_progress` は GitHub 側がまだ動いている回です。`retry_blocked` は「欠けはあるが、直近に `quality_blocked` で落ちた枠の待ち時間中（60 分）」で、**同じ枠を作り直さずに待つ**回です。
+  - `cron:tail` の `reason` が `stock_full` なら正常（在庫が満ちている）、`dispatch` は在庫を埋めた回、`run_in_progress` は GitHub 側がまだ動いている回です。`retry_blocked` は「欠けはあるが、直近に `quality_blocked` で落ちた枠の待ち時間中（60 分）」で、**同じ枠を作り直さずに待つ**回です。`generation_in_progress` は「別の 1 本（台本＋音声）を生成中」で、**音声作成中は次のシナリオを作らない**回です。
   - Worker は**公開ルートを持ちません**（`wrangler.toml` に `route` / `zone_id` を書かない）。入口は cron だけです。
   - ログに出すのは枠・理由・HTTP ステータスだけ。トークンと応答本文は出しません。
   - GitHub 側の cron（`:10` / `:25` / `:40` / `:55`）は**保険として残します**。二重に発火しても、窓が満ちている回は `alreadyGenerated` で数分で終わります。

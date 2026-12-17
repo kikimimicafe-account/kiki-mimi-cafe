@@ -12,8 +12,8 @@
  * GitHub の workflow_dispatch を叩く。ここはその判定だけを持つ。
  *
  * 方針:
- *   - 秘密が無い・在庫が満ちている・停止中・実行中 → **起こさない**
- *     （余計な run を作らない＝ランナーも Gemini も消費しない）
+ *   - 秘密が無い・在庫が満ちている・停止中・実行中・別の 1 本を生成中 →
+ *     **起こさない**（余計な run を作らない＝ランナーも Gemini も消費しない）
  *   - 在庫の読み取りに失敗した → 起こさない（誤爆より沈黙。
  *     GitHub 側の cron が保険として残っている）
  *   - 「実行中か」の確認に失敗した → 起こす（在庫が欠けている方が困る。
@@ -73,6 +73,8 @@ export function evaluateStockProbe(probe: StockProbe): Decision {
   if (action === 'skip_full') return skip('stock_full');
   // 窓の先まで quality_blocked の待ち時間中・試行回数上限の枠ばかり（作る枠が無い）
   if (action === 'skip_blocked') return skip('retry_blocked');
+  // 別の 1 本（台本＋音声）を生成中（1 本の音声作成中は次のシナリオを作らない）
+  if (action === 'skip_running') return skip('generation_in_progress');
   if (action !== 'dispatch' || !slot) return skip('no_slot_to_build');
   return { action: 'check_runs', reason: 'stock_missing', slot };
 }

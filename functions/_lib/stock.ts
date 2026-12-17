@@ -15,9 +15,11 @@
  * `alreadyGenerated` で終わるため、1 時間あたりに作る枠数は消費量（2 枠）まで戻る
  * （増えるのは在庫だけ）。
  *
- * 選び方は「窓（いまの枠の次の枠から depth 枠）のうち、まだ用意できていない
- * 一番早い枠」。窓の先頭は必ず「次の枠」（1 枠ずらさない）。用意済みと
- * みなすのは次の 2 つだけ。
+ * 選び方は「窓（いまの枠＝再生中の枠から depth 枠）のうち、まだ用意できていない
+ * 一番早い枠」。窓は**再生中の枠を含む**（＝配信キューの上限と同じ数え方:
+ * 再生中＋再生できる回で depth 件。既定 6 件＝再生中＋5 枠先）。再生中の枠は
+ * done なので 1 枠ぶんを使い、先読みは実質 depth-1 枠になる。
+ * 用意済みとみなすのは次の 2 つだけ。
  *   - broadcast_logs.status = 'done' … 台本と音声がそろっている
  *   - slot_plans.kind = 'rest'       … 休止枠（生成しないのが正解）
  * 窓が全部そろっていれば null（＝その回は何も作らない）。
@@ -26,17 +28,19 @@
 import { nextSlot } from './time';
 
 /**
- * 先読みする枠数の既定値（6 = 次の枠から 6 枠＝3 時間先まで）。
- * 窓は「いまの枠の次の枠」から数える。在庫が薄いときは、生成完了後の
- * `workflow_run` 連鎖と 5 分ごとの見張りで、埋まるまで 30 分に 2 本以上を積む。
- * 一度満ちれば、枠が進んで 1 枠欠けるたびに 1 本だけ作る（消費量と同じ）。
+ * 先読みする枠数の既定値（6 = 再生中の枠＋5 枠先＝配信キューの上限 6 件）。
+ * 窓は「いまの枠（再生中の枠）」から数え、再生中の枠を 1 件として含む
+ * （配信キューの行数＝再生中＋再生できる回が 6 件を超えない）。
+ * 在庫が薄いときは、生成完了後の `workflow_run` 連鎖と 5 分ごとの見張りで、
+ * 埋まるまで 30 分に 2 本以上を積む。一度満ちれば、枠が進んで 1 枠欠けるたびに
+ * 1 本だけ作る（消費量と同じ）。
  */
 export const STOCK_DEPTH_DEFAULT = 6;
 
 /**
  * system_configs で指定できる上限。
- * 6 枠＝3 時間先。これ以上深くすると、生成した台本が放送されるまでの
- * 時間が長くなり、枠プラン（テーマ予約）の差し込み締切も早まる。
+ * 6 件＝再生中の回＋5 枠先（約 2.5 時間）。これ以上深くすると、生成した台本が
+ * 放送されるまでの時間が長くなり、枠プラン（テーマ予約）の差し込み締切も早まる。
  */
 export const STOCK_DEPTH_MAX = 6;
 
@@ -146,10 +150,10 @@ export function parseStockDepth(raw: unknown): number {
   return Math.min(Math.max(value, 1), STOCK_DEPTH_MAX);
 }
 
-/** 枠 `fromSlot` の次から count 枠ぶんを、古い順に並べて返す（丸めなし） */
+/** 枠 `fromSlot` から count 枠ぶんを、古い順に並べて返す（fromSlot を含む・丸めなし） */
 function slotSequence(fromSlot: string, count: number): string[] {
   const slots: string[] = [];
-  let cursor = nextSlot(fromSlot);
+  let cursor = fromSlot;
   for (let index = 0; index < count; index += 1) {
     slots.push(cursor);
     cursor = nextSlot(cursor);
@@ -157,7 +161,10 @@ function slotSequence(fromSlot: string, count: number): string[] {
   return slots;
 }
 
-/** 枠 `fromSlot` の次から depth 枠ぶんを、古い順に並べて返す */
+/**
+ * 枠 `fromSlot`（再生中の枠・いまの枠）から depth 枠ぶんを、古い順に並べて返す。
+ * 窓は **fromSlot を含む**（＝配信キューの上限と同じ数え方: 再生中＋先読みで depth 件）。
+ */
 export function stockWindow(fromSlot: string, depth: number = STOCK_DEPTH_DEFAULT): string[] {
   return slotSequence(fromSlot, parseStockDepth(depth));
 }
@@ -188,7 +195,7 @@ export function isStockSlotReady(candidate: StockCandidate): boolean {
 
 /** 窓の状態（「あと何枠そろっているか」を外から見るための集計） */
 export interface StockSummary {
-  /** 窓（自動リトライ待ちの枠を除いて depth 枠数えたもの）のうち、用意できている枠の数 */
+  /** 窓（再生中の枠を含む depth 枠。自動リトライ待ちの枠を除いて数えたもの）のうち用意できている枠の数 */
   readyCount: number;
   /** 窓のうち、まだ用意できていない枠（古い順） */
   missingSlots: string[];
@@ -212,7 +219,12 @@ export interface StockSummary {
  * 「用意できている数」と「欠けている枠」が要る。判定基準は `pickStockSlot` と
  * 同じ（done と休止枠だけを用意済みとみなす）。
  *
- * 窓は**埋められる枠で depth 枠ぶん**数える。自動リトライを止めている枠
+ * 窓は**再生中の枠（いまの枠）を含む** depth 枠（＝配信キューの上限と同じ数え方:
+ * 再生中＋再生できる回で depth 件）。再生中の枠は done なので 1 枠ぶんを使い、
+ * 先読みは実質 depth-1 枠になる。再生中の枠が未生成（壁時計の枠から始め直すとき等）
+ * なら、それを `missingSlots` の先頭に出す（まずそこを作る）。
+ *
+ * 数を数えるのは**埋められる枠で depth 枠ぶん**。自動リトライを止めている枠
  * （`retryBlocked`＝quality_blocked の待ち時間中・試行回数上限）は「いまは
  * 埋められない枠」なので窓の数に入れず、飛ばしたうえでその先の枠で数える
  * （2026-12-17 の本番: 待ち時間中の 2 枠が窓 6 枠を埋めて `nextSlotToBuild` が

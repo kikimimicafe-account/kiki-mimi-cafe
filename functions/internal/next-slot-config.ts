@@ -26,6 +26,12 @@
  * 公開ページの停止（maintenance_mode）は**生成を止めない**。止めている間も
  * 台本と音声を用意しておき、解除したらすぐ開けられるようにする
  * （生成を止めるのは generation_paused / generation_hold_until だけ）。
+ *
+ * 生成は 1 本ずつ直列にする（`generationInProgress: true`）。枠を確保した回は
+ * `broadcast_logs.status = 'pending'` のままなので、別の 1 本（台本＋音声）が
+ * 進行中のときは新しい枠を確保しない（1 本の音声作成中は次のシナリオの台本を
+ * 作らない）。判定は `_lib/generation-claim.ts`。枠を明示した要求（管理画面の
+ * 「作成」）とデバッグ（dryRun）はこの直列化の対象外。
  * ========================================================= */
 
 import { isAuthorized } from '../_lib/auth';
@@ -45,6 +51,7 @@ import {
 } from '../_lib/http';
 import { MAX_SCENARIO_DURATION_SEC, parsePlayhead } from '../_lib/playhead';
 import { readPlayheadRow } from '../_lib/playhead-store';
+import { readActiveGeneration } from '../_lib/generation-claim';
 import { SFX_KEYS } from '../_lib/sfx';
 import { stockScanWindow, summarizeStock, type StockSummary } from '../_lib/stock';
 import { loadStockCandidates, readStockDepth } from '../_lib/stock-store';
@@ -157,23 +164,42 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       });
     }
 
+    // 0.5) 生成の直列化: 1 本の音声作成中は次のシナリオの台本を作らない。
+    //      枠を確保した回は台帳（broadcast_logs）を status='pending' のままにする
+    //      （下の確保で status と completed_at を更新し、complete-slot が done/failed に
+    //      変える）。進行中の 1 本がある間は新しい枠を確保しない（attempts も消費しない）。
+    //      落ちた run の pending は TTL（60 分・workflow の timeout 45 分＋余白）で
+    //      無効になる。枠を明示した要求（管理画面の「作成」）とデバッグ（dryRun）は
+    //      対象外（作成は人が枠を指定できる・dryRun は台帳を読まない）。
+    if (!askedSlot && !dryRun) {
+      const active = await readActiveGeneration(env);
+      if (active) {
+        return noStoreJson({
+          ok: true,
+          slot: active.slot,
+          alreadyGenerated: false,
+          generationInProgress: true,
+          activeSlot: active.slot,
+        });
+      }
+    }
+
     // 0.7) 先読み（ストック）: 枠を明示されていないときだけ、対象を「窓のうち、
     //      まだ用意できていない一番早い枠」へ進める。1 枠先だけを作ると、生成が
-    //      枠の頭をまたいだ時点でその枠が「準備中」のまま 30 分止まる。既定 6 枠
-    //      （＝次の枠から 3 時間先まで）まで作っておけば、生成が遅れても放送は
-    //      止まらない。生成の入口は 30 分枠あたり 2 回（:10/:25/:40/:55）に加え、
-    //      generate-dispatch.yml が在庫の欠けを見て 1 本ずつ起こす。埋まるまでは
-    //      30 分に 2 本以上を積み、満ちれば消費量（2 枠/時）まで戻る。
-    //      深さは system_configs.generation_stock_slots（1〜6。1 で従来どおり）。
+    //      枠の頭をまたいだ時点でその枠が「準備中」のまま 30 分止まる。既定 6 件
+    //      （＝再生中の枠＋5 枠先。配信キューの上限と同じ数え方）まで作っておけば、
+    //      生成が遅れても放送は止まらない。生成の入口は 30 分枠あたり 2 回
+    //      （:10/:25/:40/:55）に加え、generate-dispatch.yml が在庫の欠けを見て
+    //      1 本ずつ起こす。埋まるまでは 30 分に 2 本以上を積み、満ちれば消費量
+    //      （2 枠/時）まで戻る。深さは system_configs.generation_stock_slots（1〜6）。
     //      休止枠と生成済みの枠は飛ばすだけで、attempts も汚さない（読み取りのみ）。
     //      デバッグ（dryRun）は「次の枠」のまま（収録の対象を勝手に動かさない）。
     const stockDepth = await readStockDepth(env);
     if (!askedSlot && !dryRun) {
-      // 窓の先頭は「次の枠」でなければならない。stockWindow() は fromSlot の**次**から
-      // 数えるので、ここには「いまの枠」を渡す。requested（＝次の枠）を渡すと窓が
-      // 1 枠ずれ、直近の次の枠を飛ばして 1 枠先だけを作ってしまう（2026-12-13 に
-      // Actions の停止後、12:00 枠が飛ばされた原因）。
-      // 「いまの枠」は壁時計の枠と再生位置の遅い方（`stockBaseSlot`）。
+      // 窓は「いまの枠（再生中の枠）」から depth 枠で、先頭はその枠自身
+      // （stockWindow() は fromSlot を含む）。requested（＝次の枠）を渡すと窓が
+      // 1 枠ずれ、再生中の枠を 1 件として数えられない（キューが上限より 1 件増える）。
+      // 「いまの枠」は壁時計の枠と再生位置（playhead）の遅い方（`stockBaseSlot`）。
       const stock = await stockSummaryForRequest(env, stockBaseSlot, stockDepth);
       if (stock.nextSlotToBuild && stock.nextSlotToBuild !== slot) {
         slot = stock.nextSlotToBuild;
@@ -255,11 +281,15 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 
     // 生成開始を記録（二重実行・再実行の追跡用）
     // デバッグ（dryRun）は本番の台帳を汚さないよう、ここでは何も書かない。
+    // status を pending に戻し、completed_at に確保時刻を入れる（生成の直列化の目印。
+    // `_lib/generation-claim.ts` が「pending かつ確保から TTL 以内」を進行中とみなす）。
+    // 完了・失敗は complete-slot が status と completed_at を上書きする。
     let attempts = 0;
     if (!dryRun) {
       await env.DB.prepare(
-        "INSERT INTO broadcast_logs (slot, cast_ids, status, attempts, is_sponsor) VALUES (?, '[]', 'pending', 1, ?) " +
-          'ON CONFLICT(slot) DO UPDATE SET attempts = broadcast_logs.attempts + 1'
+        "INSERT INTO broadcast_logs (slot, cast_ids, status, attempts, is_sponsor, completed_at) VALUES (?, '[]', 'pending', 1, ?, datetime('now')) " +
+          'ON CONFLICT(slot) DO UPDATE SET attempts = broadcast_logs.attempts + 1, ' +
+          "status = 'pending', completed_at = datetime('now')"
       )
         .bind(slot, sponsor ? 1 : 0)
         .run();
@@ -471,13 +501,15 @@ function scenarioMinLines(slot: string): number {
 }
 
 /**
- * 窓（`fromSlot`＝いまの枠 の次の枠から depth 枠）のうち、生成が要る一番早い枠を返す。
+ * 窓（`fromSlot`＝再生中の枠を含む depth 枠）のうち、生成が要る一番早い枠を返す。
  *
  * 深さ（`generation_stock_slots`。未設定は既定 6）は呼び出し側が
  * `_lib/stock-store.ts` の `readStockDepth` で読んで渡す。
  *
- * `fromSlot` は「いまの枠」を渡す（`slotFromMs(Date.now())`）。次の枠を渡すと窓が
- * 1 枠ずれて、直近の次の枠を飛ばしてしまう。
+ * `fromSlot` は「いまの枠（再生中の枠）」を渡す（壁時計の枠と再生位置の遅い方）。
+ * 窓は `fromSlot` を含む（`stockWindow` と同じ数え方＝配信キューの上限: 再生中＋
+ * 再生できる回で depth 件）。再生中の枠が未生成なら、それが `nextSlotToBuild` になる
+ * （まず再生中の枠を作る）。次の枠を渡すと窓が 1 枠ずれ、再生中の枠を数えられない。
  *
  * 返すのは集計そのもの（`nextSlotToBuild` と `blockedSlots`）。作る枠が無ければ
  * `nextSlotToBuild` は null で、そのとき呼び出し側は「次の枠」のまま進むので、
