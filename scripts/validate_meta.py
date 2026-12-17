@@ -92,10 +92,10 @@ from scenario_quality import (  # noqa: E402
     tokugaki_findings,
 )
 
-DEFAULT_DURATION_SEC = 1800
+DEFAULT_DURATION_SEC = 1500
 SCENE_NOTE_LIMITS = (10, 80)  # これより短い/長いと脚注として不自然
 SCENE_NOTE_IDEAL = (20, 60)
-# 効果音の密度（1 時間あたり）。枠の長さに比例させて見る（30 分未満は判定しない）。
+# 効果音の密度（1 時間あたり）。尺に比例させて見る（25 分未満は判定しない）。
 # 実測（2026-12-07T08:00）は 43 個/時で、試聴では「効果音が少なく、鳴っても気づかない」
 # との指摘があった。下限は「隣の席が静かすぎない」、上限は「耳につかない」線。
 SFX_PER_HOUR = (20, 60)
@@ -284,10 +284,10 @@ def sfx_per_hour_warning(
 ) -> str | None:
     """効果音の密度がプロファイルの目安から外れたら警告文を返す。
 
-    30 分未満は件数がぶれるので判定しない。`scene_profile=quiet` は
+    25 分未満は件数がぶれるので判定しない。`scene_profile=quiet` は
     1 時間 10〜15 個（`scenario_quality.SCENE_SFX_PER_HOUR`）。
     """
-    if se_count <= 0 or duration < 1800:
+    if se_count <= 0 or duration < 1500:
         return None
     per_hour = se_count * 3600.0 / duration
     sfx_low, sfx_high = scene_sfx_per_hour(profile)
@@ -603,7 +603,7 @@ def main() -> int:
     # 判定から外す（密度＝鳴っている音の量なので、そちらには数える）。
     audible = [item for item in se_items if not is_ambience_se(item)]
     sounds = [str(item.get("sound") or "") for item in audible]
-    if se_items and duration >= 1800:  # 30 分未満は件数がぶれるので見ない
+    if se_items and duration >= 1500:  # 25 分未満は件数がぶれるので見ない
         density_warning = sfx_per_hour_warning(profile, len(se_items), duration)
         if density_warning:
             warnings.append(density_warning)

@@ -133,11 +133,13 @@ const themeMissing = A.buildPlanPayload({ slot: '2026-12-08T09:00', kind: 'theme
 check('テーマ予約はお題が必須', !themeMissing.ok && themeMissing.error === 'theme_required');
 const badSlot = A.buildPlanPayload({ slot: '2026-12-08 09:00', kind: 'theme', theme: '雨' });
 check('枠の区切りが違えば拒否', !badSlot.ok && badSlot.error === 'invalid_slot');
-// 配信は 30 分枠なので :30 の予約も通す（:15 は枠にならない）
+// 配信は 30 分の枠で区切らないので、分単位の予約（:07 など）も通す
 const halfSlot = A.buildPlanPayload({ slot: '2026-12-08T09:30', kind: 'theme', theme: '雨の日の珈琲豆' });
-check(':30 の枠を予約できる（30 分枠）', halfSlot.ok && halfSlot.payload.slot === '2026-12-08T09:30');
-const quarterSlot = A.buildPlanPayload({ slot: '2026-12-08T09:15', kind: 'theme', theme: '雨' });
-check(':15 は枠でない（拒否）', !quarterSlot.ok && quarterSlot.error === 'invalid_slot');
+check(':30 の枠を予約できる', halfSlot.ok && halfSlot.payload.slot === '2026-12-08T09:30');
+const minuteSlot = A.buildPlanPayload({ slot: '2026-12-08T09:07', kind: 'theme', theme: '雨' });
+check(':07 の分も予約できる（分単位）', minuteSlot.ok && minuteSlot.payload.slot === '2026-12-08T09:07');
+const badMinuteSlot = A.buildPlanPayload({ slot: '2026-12-08T09:60', kind: 'theme', theme: '雨' });
+check(':60 は拒否（invalid_slot）', !badMinuteSlot.ok && badMinuteSlot.error === 'invalid_slot');
 const rest = A.buildPlanPayload({
   slot: '2026-12-08T09:00',
   kind: 'rest',
@@ -1552,16 +1554,16 @@ check(
   /name="plan-kind" value="script"/.test(html) && /id="plan-script-text"[^>]*maxlength="2000"/.test(html)
 );
 check(
-  'デバッグの尺は 1〜30 分（既定 30 分 = 本番の枠と同じ）・目標時間（再生タイマー）も 0〜30 分',
+  'デバッグの尺は 1〜180 分（既定 15 分）・目標時間も 0〜180 分・seek は 10800 秒まで',
   // 生成する台本の尺（`debug-scenario-minutes`）と、プレイヤーが着席から数える
-  // 目標時間（`debug-duration`）は別物。配信が 30 分枠になったので、どちらも上限
-  // 30 分。`seek` も 30 分（1800 秒）まで。生成の尺の既定は**本番の枠と同じ 30 分**
-  // （`scripts/debug_track.py` の `DEFAULT_MINUTES` = `SLOT_DURATION_SEC // 60`）。
-  /id="debug-scenario-minutes"[^>]*min="1"[^>]*max="30"[^>]*value="30"/.test(html) &&
-    /id="debug-duration"[^>]*min="0"[^>]*max="30"/.test(html) &&
-    /id="debug-seek"[^>]*min="0"[^>]*max="1800"/.test(html) &&
-    /debugNumber\(minutes, 30, 1, 30\)/.test(adminJs) &&
-    /Math\.min\(1800, Math\.max\(1, Math\.round\(minutes \* 60\)\)\)/.test(debugOptions)
+  // 目標時間（`debug-duration`）は別物。配信は 30 分の枠で区切らないので、
+  // どちらも上限 3 時間（180 分）。`seek` も 10800 秒まで。生成の尺の既定は試聴用の
+  // 15 分（`scripts/debug_track.py` の `DEFAULT_MINUTES`）。
+  /id="debug-scenario-minutes"[^>]*min="1"[^>]*max="180"[^>]*value="15"/.test(html) &&
+    /id="debug-duration"[^>]*min="0"[^>]*max="180"/.test(html) &&
+    /id="debug-seek"[^>]*min="0"[^>]*max="10800"/.test(html) &&
+    /debugNumber\(minutes, 15, 1, 180\)/.test(adminJs) &&
+    /Math\.min\(10800, Math\.max\(1, Math\.round\(minutes \* 60\)\)\)/.test(debugOptions)
 );
 check(
   '配信キューに操作の列と台本の表示枠がある',

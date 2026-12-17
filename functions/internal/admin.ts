@@ -52,32 +52,28 @@ import {
   parseJsonBody,
   unauthorizedResponse,
 } from '../_lib/http';
-import {
-  elapsedSecInItem,
-  parsePlayhead,
-  projectPlayheadTimeline,
-  resolvePlayhead,
-} from '../_lib/playhead';
-import { loadAirCandidates, readPlayheadRow } from '../_lib/playhead-store';
+import { elapsedSecInItem, FALLBACK_DURATION_SEC } from '../_lib/playhead';
+import { loadQueueSnapshot } from '../_lib/stock-store';
 import {
   isValidSlot,
   jstDateTimeLabel,
   jstSlotLabel,
-  nextSlot,
   slotFromMs,
   slotStartMs,
-  SLOT_DURATION_MS,
-  SLOT_MINUTES,
+  shiftSlotMinutes,
 } from '../_lib/time';
 import type { Env } from '../_lib/types';
 
-/** 画面に出す枠数（現在の枠から 24 時間。30 分枠なので 48） */
-const HORIZON_HOURS = 24;
-const HORIZON_SLOTS = (HORIZON_HOURS * 60) / SLOT_MINUTES;
 /** 予約一覧の最大件数 */
 const PLANS_LIMIT = 50;
 /** 生成失敗の履歴で返す最大件数（直近のものから） */
 const FAILURES_LIMIT = 50;
+/** 予約フォームに出す「将来の候補時刻」の最大件数（キュー候補のあとに足す） */
+const FUTURE_SLOT_OPTIONS = 24;
+/** 将来の候補時刻を並べるときの既定の間隔（分。キューに尺が無いときだけ使う） */
+const FUTURE_SLOT_STEP_FALLBACK_MIN = 30;
+/** 将来の候補時刻を並べる範囲（時間） */
+const FUTURE_SLOT_HORIZON_HOURS = 24;
 
 /** アーカイブ（過去の台本）の既定の日数（画面の初期値と揃える） */
 const ARCHIVE_DEFAULT_DAYS = 3;
@@ -413,21 +409,18 @@ export interface AdminState {
     mode: 'on' | 'off';
   };
   defaults: { maintenanceMessage: string; restMessage: string };
-  /** 1 枠の長さ（分）。予約フォームの選択肢などに使う（配信は 30 分枠なので 30） */
-  slotMinutes: number;
   /**
-   * 30 分刻みの枠（24 時間ぶん）。予約フォームの選択肢や、古い画面の受け皿として返す。
+   * キュー候補の行（再生中の回・再生できる回・テールの未確定回・次に作る予想時刻・
+   * 予約・将来の候補時刻）。予約フォームの選択肢や古い画面の受け皿として返す。
    * **配信キューはこれを使わない**（`queue` をそのまま並べる）。
    */
   slots: AdminSlotRow[];
   /**
    * 配信キューの表示リスト（画面はこれをそのまま並べる）。
    * 先頭がいま配信中で、そこから**再生できる回**を尺の積み上げ順（＝開始予定時刻順）に並べ、
-   * 末尾に**開始予定時刻がまだ決まらないもの**（予約・生成中・24 時間より先）を
-   * 設定時刻順でまとめる。30 分の空枠（何も無い枠）と、生成失敗だけの枠
-   * （再生されずスキップされる。理由は `failures` の履歴）は含めない。
-   * 再生位置（プレイヘッド）より前の枠も含めない（流し終わりなので二度と流れない。
-   * 一覧は 48 枠の `slots` に残る）。
+   * 末尾に**開始予定時刻がまだ決まらないもの**（テールの未確定回・予約）を
+   * 設定時刻順でまとめる。生成失敗だけの行は含めない（理由は `failures` の履歴）。
+   * 再生位置（プレイヘッド）より前の回も含めない（流し終わりなので二度と流れない）。
    */
   queue: AdminQueueRow[];
   plans: Array<{
@@ -563,7 +556,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 
 async function buildState(env: Env): Promise<AdminState> {
   const nowMs = Date.now();
-  const currentSlot = slotFromMs(nowMs);
+  const wallSlot = slotFromMs(nowMs);
 
   const maintenance = await readMaintenance(env);
   const generation = await readGeneration(env);
@@ -571,66 +564,35 @@ async function buildState(env: Env): Promise<AdminState> {
 
   // 再生位置（プレイヘッド）。/api/current と同じ判定を **読むだけ** で行う
   // （管理画面の GET / POST は D1 の broadcast_playhead を書き換えない）。
-  // 画面の「いま流している回」と「再生予定」はこの結果だけで決まる。
-  const savedPlayhead = maintenance.active ? null : parsePlayhead(await readPlayheadRow(env));
-  const candidates = maintenance.active
-    ? []
-    : await loadAirCandidates(env, savedPlayhead ? savedPlayhead.slot : currentSlot);
-  const resolution = resolvePlayhead({
-    nowMs,
-    anchor: savedPlayhead,
-    candidates,
-    baseSlot: currentSlot,
-  });
-  const airItem = resolution.item;
-  const airAnchor = resolution.anchor;
-  const timeline = projectPlayheadTimeline({
-    nowMs,
-    anchor: airAnchor,
-    item: airItem,
-    candidates,
-  });
-  const timelineBySlot = new Map(timeline.map((entry) => [entry.slot, entry]));
+  // 配信は 30 分の枠で区切らないので、キューの並びと開始予定時刻は
+  // `loadQueueSnapshot`（キューに実尺を積み上げた結果）をそのまま使う。
+  const snapshot = maintenance.active ? null : await loadQueueSnapshot(env, { nowMs });
+  const timeline = snapshot ? snapshot.timeline : [];
+  const airItem = snapshot ? snapshot.item : null;
+  const airAnchor = snapshot ? snapshot.anchor : null;
+  const currentSlot = airItem ? airItem.slot : snapshot ? snapshot.head.slot : wallSlot;
+  const fromSlot = snapshot ? snapshot.head.slot : wallSlot;
+  const waitingSlot = snapshot && !airItem ? snapshot.nextSlot : null;
 
-  // 再生中の回が壁時計の枠より前（尺の長い回・生成が遅れているとき）は、
-  // その枠から並べる（画面は「いまの枠」ではなく再生中の回を先頭にする）
-  const baseSlots = slotHorizon(currentSlot, HORIZON_SLOTS);
-  const leadSlots =
-    airItem && airItem.slot < currentSlot ? slotRange(airItem.slot, currentSlot) : [];
-  const slots = [...leadSlots, ...baseSlots];
-  const lastSlot = baseSlots[baseSlots.length - 1];
-  const fromSlot = slots[0];
-
-  const [logs, plansInRange, sponsors, plans, generated, failureRows] = await Promise.all([
-    readLogRows(env, fromSlot, lastSlot),
-    env.DB.prepare(
-      'SELECT target_slot, kind, theme, brief, script_text, message, pr_label, is_active, note, updated_at ' +
-        'FROM slot_plans WHERE is_active = 1 AND target_slot >= ? AND target_slot <= ?'
-    )
-      .bind(fromSlot, lastSlot)
-      .all<PlanDbRow>(),
-    env.DB.prepare(
-      'SELECT target_slot FROM sponsor_schedules WHERE is_active = 1 AND target_slot >= ? AND target_slot <= ?'
-    )
-      .bind(fromSlot, lastSlot)
-      .all<SponsorResultRow>(),
+  const [logs, plansResult, sponsorSlotsResult, generated, failureRows] = await Promise.all([
+    readLogRows(env, fromSlot),
     env.DB.prepare(
       'SELECT target_slot, kind, theme, brief, script_text, message, pr_label, is_active, note, updated_at ' +
         'FROM slot_plans WHERE is_active = 1 AND target_slot >= ? ORDER BY target_slot ASC LIMIT ?'
     )
-      .bind(currentSlot, PLANS_LIMIT)
+      .bind(wallSlot, PLANS_LIMIT)
       .all<PlanDbRow>(),
-    // 台本そのものがある枠（「台本」で読める・「消去」で作り直せる）と、その再生尺
-    env.DB.prepare('SELECT slot, duration_sec FROM slot_scripts WHERE slot >= ? AND slot <= ?')
-      .bind(fromSlot, lastSlot)
+    env.DB.prepare(
+      'SELECT target_slot FROM sponsor_schedules WHERE is_active = 1 AND target_slot >= ? ORDER BY target_slot ASC'
+    )
+      .bind(wallSlot)
+      .all<SponsorResultRow>(),
+    env.DB.prepare('SELECT slot, duration_sec FROM slot_scripts WHERE slot >= ? LIMIT 400')
+      .bind(fromSlot)
       .all<ScriptSlotRow>(),
     readFailureRows(env),
   ]);
 
-  // 待機中（次に流せる回がまだ無い）の案内先。/api/current と同じく「基準の枠と壁時計の遅い方」の次
-  const waitingSlot = nextSlot(
-    airAnchor && airAnchor.slot > currentSlot ? airAnchor.slot : currentSlot
-  );
   const airStatus: AdminAirStatus = maintenance.active
     ? 'maintenance'
     : airItem
@@ -642,55 +604,22 @@ async function buildState(env: Env): Promise<AdminState> {
   const logBySlot = new Map<string, LogRow>();
   for (const row of logs) logBySlot.set(row.slot, row);
   const planBySlot = new Map<string, PlanDbRow>();
-  for (const row of plansInRange.results ?? []) planBySlot.set(row.target_slot, row);
-  const sponsorSlots = new Set<string>((sponsors.results ?? []).map((row) => row.target_slot));
+  for (const row of plansResult.results ?? []) planBySlot.set(row.target_slot, row);
+  const sponsorSlots = new Set<string>(
+    (sponsorSlotsResult.results ?? []).map((row) => row.target_slot)
+  );
   const generatedSlots = new Set<string>((generated.results ?? []).map((row) => row.slot));
-  // 台本の尺（秒）。完全キュー型の再生予定時刻の逆算に使う（音声ができたら配信ログの実測を優先）
   const scriptDurationBySlot = new Map<string, number>();
   for (const row of generated.results ?? []) {
     const seconds = numberOrNull(row.duration_sec);
     if (seconds !== null && seconds > 0) scriptDurationBySlot.set(row.slot, seconds);
   }
 
-  // 枠 1 行（`slots`。予約フォームの選択肢・古い画面の受け皿）
-  const slotRows: AdminSlotRow[] = slots.map((slot) => {
-    const log = logBySlot.get(slot) ?? null;
-    const plan = planBySlot.get(slot) ?? null;
-    const isSponsor = sponsorSlots.has(slot);
-    const planned = timelineBySlot.get(slot) ?? null;
-    const logStatus =
-      log && (log.status === 'done' || log.status === 'pending' || log.status === 'failed')
-        ? (log.status as 'pending' | 'done' | 'failed')
-        : null;
-    return {
-      slot,
-      startMs: slotStartMs(slot),
-      label: jstSlotLabel(slot),
-      logStatus,
-      // 落ちた理由（管理画面の「生成失敗」の横に出す。成功時は null）
-      errorCode: logStatus === 'failed' ? (log?.error_code ?? null) : null,
-      errorDetail: logStatus === 'failed' ? (log?.error_detail ?? null) : null,
-      isSponsor,
-      // done = 生成とアップロードが終わっている（案件枠は固定 MP3 なので常に用意済み）
-      ready: isSponsor || logStatus === 'done',
-      hasGenerated: generatedSlots.has(slot),
-      // 再生尺（秒）。実際に鳴る長さ（配信ログ＝mp3 の実測）を優先し、音声がまだ
-      // 無い枠は台本の尺（slot_scripts.duration_sec）で補う。どちらも無ければ null（未定）
-      durationSec: numberOrNull(log?.duration_sec) ?? scriptDurationBySlot.get(slot) ?? null,
-      // 再生予定（プレイヘッドの投影）。用意がまだの枠・流し終わった枠は null
-      airStartMs: planned ? planned.startMs : null,
-      airEndMs: planned ? planned.endMs : null,
-      // いま流している枠（画面はこの行に経過バーと「残り」を出す）
-      airing: planned ? planned.live : false,
-      plan: planToView(plan),
-    };
-  });
-
-  // 予約の一覧（`plans`。24 時間より先の予約も含む）
-  const planRows: AdminState['plans'] = (plans.results ?? []).map((row) => ({
+  // 予約の一覧（有効な予約すべて）。予約時刻は「予想配信開始時刻がこの時刻以降に
+  // なった最初の回に適用する」目安の時刻（固定の枠ではない）。
+  const planRows: AdminState['plans'] = (plansResult.results ?? []).map((row) => ({
     slot: row.target_slot,
     label: jstSlotLabel(row.target_slot),
-    // 予約の設定時刻（画面は「設定時刻が来たか」の判定に使う）
     startMs: slotStartMs(row.target_slot),
     kind: row.kind,
     theme: row.theme,
@@ -702,23 +631,84 @@ async function buildState(env: Env): Promise<AdminState> {
     updatedAt: row.updated_at ?? null,
   }));
 
-  // 配信キューの表示リスト。30 分の空枠は含めない（画面はこれをそのまま並べる）
-  // 「未定」に出す下限は再生位置（プレイヘッド）。完全キュー型では尺の短い回を
-  // 続けて消化してプレイヘッドが壁時計より先へ進むので、壁時計の枠で切ると
-  // 流し終わった枠（音声あり）が未定に残り続ける（2026-12-17 の本番: 未定 6 行）。
-  // 再生中はその枠、待機中（基準はあるが流せる回が無い）は基準の次の枠、停止中
-  // （基準を読まない）は壁時計の枠から。
-  const queueFloorSlot = airItem
-    ? airItem.slot
-    : airAnchor && airAnchor.slot > currentSlot
-      ? nextSlot(airAnchor.slot)
-      : currentSlot;
-  const queue = buildQueueRows({
-    timeline,
-    slotRows,
-    plans: planRows,
-    floorSlot: queueFloorSlot,
-  });
+  // slots（キュー候補の行）: 再生できる回・テールの未確定回・次に作る予想時刻・
+  // 予約・将来の候補時刻。予約フォームの選択肢と古い画面の受け皿。
+  const timelineBySlot = new Map(timeline.map((entry) => [entry.slot, entry]));
+  const makeSlotRow = (slot: string): AdminSlotRow => {
+    const log = logBySlot.get(slot) ?? null;
+    const plan = planBySlot.get(slot) ?? null;
+    const planned = timelineBySlot.get(slot) ?? null;
+    const logStatus =
+      log && (log.status === 'done' || log.status === 'pending' || log.status === 'failed')
+        ? (log.status as 'pending' | 'done' | 'failed')
+        : null;
+    const isSponsor = sponsorSlots.has(slot) || Number(log?.is_sponsor) === 1;
+    return {
+      slot,
+      startMs: planned ? planned.startMs : slotStartMs(slot),
+      label: jstSlotLabel(slot),
+      logStatus,
+      errorCode: logStatus === 'failed' ? (log?.error_code ?? null) : null,
+      errorDetail: logStatus === 'failed' ? (log?.error_detail ?? null) : null,
+      isSponsor,
+      ready: isSponsor || logStatus === 'done',
+      hasGenerated: generatedSlots.has(slot),
+      durationSec: numberOrNull(log?.duration_sec) ?? scriptDurationBySlot.get(slot) ?? null,
+      airStartMs: planned ? planned.startMs : null,
+      airEndMs: planned ? planned.endMs : null,
+      airing: planned ? planned.live : false,
+      plan: planToView(plan),
+    };
+  };
+
+  const candidateSlots = new Set<string>();
+  for (const entry of timeline) candidateSlots.add(entry.slot);
+  if (snapshot?.tailRow) candidateSlots.add(snapshot.tailRow.slot);
+  if (snapshot?.predictedSlot) candidateSlots.add(snapshot.predictedSlot);
+  for (const plan of planRows) if (plan.slot >= wallSlot) candidateSlots.add(plan.slot);
+  for (const slot of sponsorSlots) if (slot >= wallSlot) candidateSlots.add(slot);
+  // 将来の候補時刻（予約の目安）。キューにある回の平均尺ぶん先へ進める
+  const durations = timeline
+    .map((entry) => Math.round(entry.item.durationMs / 60000))
+    .filter((minutes) => minutes > 0);
+  const stepMin = durations.length
+    ? Math.max(1, Math.round(durations.reduce((a, b) => a + b, 0) / durations.length))
+    : FUTURE_SLOT_STEP_FALLBACK_MIN;
+  const limitMs = nowMs + FUTURE_SLOT_HORIZON_HOURS * 60 * 60 * 1000;
+  let futureCursor = snapshot?.predictedSlot ?? wallSlot;
+  for (let index = 0; index < FUTURE_SLOT_OPTIONS; index += 1) {
+    futureCursor = shiftSlotMinutes(futureCursor, stepMin);
+    if (slotStartMs(futureCursor) > limitMs) break;
+    candidateSlots.add(futureCursor);
+  }
+  const slotRows: AdminSlotRow[] = Array.from(candidateSlots).sort().map(makeSlotRow);
+
+  // 配信キューの表示リスト。再生できる回（尺の積み上げ順）→ 未確定（テール・予約）
+  const timelineRows = timeline.map((entry) => makeSlotRow(entry.slot));
+  const usedSlots = new Set(timelineRows.map((row) => row.slot));
+  const queue: AdminQueueRow[] = timelineRows.map((row) => ({
+    ...row,
+    scheduled: true,
+    beyondHorizon: false,
+  }));
+  const pendingRows: AdminQueueRow[] = [];
+  if (snapshot?.tailRow && !usedSlots.has(snapshot.tailRow.slot)) {
+    const row = makeSlotRow(snapshot.tailRow.slot);
+    usedSlots.add(row.slot);
+    pendingRows.push({ ...row, scheduled: false, beyondHorizon: false });
+  }
+  for (const plan of planRows) {
+    if (plan.slot < wallSlot) continue;
+    if (usedSlots.has(plan.slot)) continue;
+    usedSlots.add(plan.slot);
+    pendingRows.push({
+      ...queueRowFromPlan(plan),
+      scheduled: false,
+      beyondHorizon: limitMs > 0 && slotStartMs(plan.slot) > limitMs,
+    });
+  }
+  pendingRows.sort((a, b) => (a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0));
+  queue.push(...pendingRows);
 
   return {
     ok: true,
@@ -736,7 +726,7 @@ async function buildState(env: Env): Promise<AdminState> {
       elapsedSec:
         airItem && airAnchor ? elapsedSecInItem(airAnchor, airItem.durationMs, nowMs) : null,
       waitingSlot: airItem ? null : waitingSlot,
-      waitingLabel: airItem ? null : jstSlotLabel(waitingSlot),
+      waitingLabel: airItem || !waitingSlot ? null : jstSlotLabel(waitingSlot),
     },
     maintenance: {
       active: maintenance.active,
@@ -760,8 +750,6 @@ async function buildState(env: Env): Promise<AdminState> {
       maintenanceMessage: DEFAULT_MAINTENANCE_MESSAGE,
       restMessage: DEFAULT_REST_MESSAGE,
     },
-    // 枠の長さはサーバーが決める（予約フォームの選択肢などに使う。30 分枠なら 30）
-    slotMinutes: SLOT_MINUTES,
     slots: slotRows,
     queue,
     plans: planRows,
@@ -776,7 +764,6 @@ async function buildState(env: Env): Promise<AdminState> {
   };
 }
 
-/** 枠プランの DB 行 → 画面に返す形（無ければ null） */
 function planToView(plan: PlanDbRow | null): AdminSlotRow['plan'] {
   if (!plan) return null;
   return {
@@ -821,72 +808,6 @@ function queueRowFromPlan(plan: AdminState['plans'][number]): AdminSlotRow {
 }
 
 /**
- * 配信キューの表示リストを作る（30 分の空枠は入れない）。
- *
- *   1. 開始予定時刻が決まっている回 … プレイヘッドの投影順（いま配信中 → 尺の積み上げ順）。
- *      並びはサーバーが決め、画面は並べ替えない。
- *   2. 開始予定時刻がまだ決まらないもの … 予約・生成中・台本だけある回。
- *      設定時刻（枠の頭）の順。停止中（プレイヘッドが動かない）ときは音声のある回もここ。
- *   3. 24 時間より先の予約 … 設定時刻の順（状態は予約だけ）。
- *
- * 何も無い枠（音声も台本も予約も無い 30 分の空枠）は 1〜3 のどれにも入らない。
- * 生成失敗だけの枠も入れない（再生されずスキップされる。理由は `failures` の履歴。
- * 失敗しても台本・予約・進行中など、ほかに中身がある枠は残す）。
- *
- * `floorSlot`（＝再生位置）より前の枠は「流し終わり」なので 2 に入れない。再生候補は
- * プレイヘッドの枠から読む（`playhead-store.ts` の `loadAirCandidates`）ので、
- * 再生位置より前の枠は音声があっても二度と流れない。
- */
-function buildQueueRows(params: {
-  timeline: ReadonlyArray<{ slot: string; startMs: number; endMs: number; live: boolean }>;
-  slotRows: readonly AdminSlotRow[];
-  plans: AdminState['plans'];
-  /** 未定に出す下限（再生位置。再生中ならその枠、待機中なら最後に流した枠の次） */
-  floorSlot: string;
-}): AdminQueueRow[] {
-  const { timeline, slotRows, plans, floorSlot } = params;
-  const bySlot = new Map(slotRows.map((row) => [row.slot, row]));
-  const used = new Set<string>();
-  const queue: AdminQueueRow[] = [];
-  const lastSlot = slotRows.length ? slotRows[slotRows.length - 1].slot : '';
-
-  // 1) 再生できる回（再生中の回から尺の積み上げ順＝開始予定時刻順）
-  for (const entry of timeline) {
-    const row = bySlot.get(entry.slot);
-    if (!row || used.has(row.slot)) continue;
-    used.add(row.slot);
-    queue.push({ ...row, scheduled: true, beyondHorizon: false });
-  }
-
-  // 2) 未定（予約・生成中・台本だけある回）。再生位置より前の枠は流し終わりなので出さない
-  for (const row of slotRows) {
-    if (used.has(row.slot)) continue;
-    if (row.slot < floorSlot) continue;
-    // 生成失敗だけの枠は入れない（再生されずスキップされる。理由は `failures` の履歴）。
-    // 失敗しても台本（hasGenerated）・予約（plan）・音声（ready）・案件・生成中なら残す。
-    const hasContent =
-      row.ready ||
-      Boolean(row.plan) ||
-      row.hasGenerated ||
-      row.isSponsor ||
-      row.logStatus === 'pending';
-    if (!hasContent) continue;
-    used.add(row.slot);
-    queue.push({ ...row, scheduled: false, beyondHorizon: false });
-  }
-
-  // 3) 24 時間より先の予約（設定時刻順）
-  if (lastSlot) {
-    for (const plan of plans) {
-      if (!plan || !plan.slot || plan.slot <= lastSlot || used.has(plan.slot)) continue;
-      used.add(plan.slot);
-      queue.push({ ...queueRowFromPlan(plan), scheduled: false, beyondHorizon: true });
-    }
-  }
-  return queue;
-}
-
-/**
  * 生成失敗の履歴を読む（新しい順・最大 `FAILURES_LIMIT` 件）。
  * テーブルがまだ無い古い DB でも管理画面が 500 にならないよう、読めなければ []。
  */
@@ -926,49 +847,24 @@ function sqlUtcShortLabel(value: string | null): string | null {
  * 管理画面が 500 にならないよう、読めなければ従来の列だけで読み直す
  * （画面は理由を「不明」として出す）。
  */
-async function readLogRows(env: Env, fromSlot: string, toSlot: string): Promise<LogRow[]> {
+async function readLogRows(env: Env, fromSlot: string): Promise<LogRow[]> {
   try {
     const result = await env.DB.prepare(
       'SELECT slot, status, is_sponsor, r2_mp3_key, error_code, error_detail, duration_sec ' +
-        'FROM broadcast_logs WHERE slot >= ? AND slot <= ?'
+        'FROM broadcast_logs WHERE slot >= ? ORDER BY slot ASC LIMIT 400'
     )
-      .bind(fromSlot, toSlot)
+      .bind(fromSlot)
       .all<LogRow>();
     return result.results ?? [];
   } catch {
     const fallback = await env.DB.prepare(
-      'SELECT slot, status, is_sponsor, r2_mp3_key, duration_sec FROM broadcast_logs WHERE slot >= ? AND slot <= ?'
+      'SELECT slot, status, is_sponsor, r2_mp3_key, duration_sec FROM broadcast_logs ' +
+        'WHERE slot >= ? ORDER BY slot ASC LIMIT 400'
     )
-      .bind(fromSlot, toSlot)
+      .bind(fromSlot)
       .all<LogRow>();
     return fallback.results ?? [];
   }
-}
-
-/** currentSlot から count 枠ぶんの枠文字列（JST の正時） */
-function slotHorizon(currentSlot: string, count: number): string[] {
-  const slots: string[] = [];
-  let slot = currentSlot;
-  for (let index = 0; index < count; index += 1) {
-    slots.push(slot);
-    slot = nextSlot(slot);
-  }
-  return slots;
-}
-
-/**
- * `fromSlot` 以上 `toSlot` 未満の枠（JST の正時）。
- * 再生中の回が壁時計の枠より前のとき、その回から並べるために先頭へ足す。
- * 壊れた基準でも無限に増えないよう `HORIZON_SLOTS` 枠で止める。
- */
-function slotRange(fromSlot: string, toSlot: string): string[] {
-  const slots: string[] = [];
-  let slot = fromSlot;
-  while (slot < toSlot && slots.length < HORIZON_SLOTS) {
-    slots.push(slot);
-    slot = nextSlot(slot);
-  }
-  return slots;
 }
 
 /* ---------------------------------------------------------
@@ -1152,7 +1048,8 @@ function normalizePlan(
   if (!isValidSlot(slot)) return { ok: false, code: 'invalid_slot' };
   const startMs = slotStartMs(slot);
   // 終わった枠には予約できない（今の枠はまだ間に合うので許可）
-  if (startMs + SLOT_DURATION_MS <= nowMs) return { ok: false, code: 'slot_in_past' };
+  // 過去の分には予約できない（いまの分は間に合うので許可）
+  if (startMs < slotStartMs(slotFromMs(nowMs))) return { ok: false, code: 'slot_in_past' };
   if (startMs - nowMs > MAX_PLAN_DAYS * DAY_MS) return { ok: false, code: 'slot_too_far' };
 
   const rawKind = typeof body.kind === 'string' ? body.kind.trim() : '';
@@ -1350,8 +1247,8 @@ function stateWarnings(state: AdminState, applied: Record<string, unknown>): str
         'この枠は音声が用意済みです。予約しても反映されません（「消去」で台本を消してから登録し直してください）'
       );
     }
-    if (entry.startMs - state.nowMs < SLOT_DURATION_MS && !entry.ready) {
-      warnings.push('1 時間以内に始まる枠です。生成は毎時 10 分なので、間に合わないことがあります');
+    if (entry.startMs - state.nowMs < 60 * 60 * 1000 && !entry.ready) {
+      warnings.push('1 時間以内に始まる回です。生成は毎時 10 分なので、間に合わないことがあります');
     }
     if (state.generation.blocked) {
       warnings.push('自動生成を止めています。再開するまで、この枠の音声は用意されません');
@@ -1377,8 +1274,8 @@ function stateWarnings(state: AdminState, applied: Record<string, unknown>): str
     } else {
       warnings.push('この枠の予約はありません。次の生成では、いつもの自動生成の内容になります');
     }
-    if (entry.startMs - state.nowMs < SLOT_DURATION_MS) {
-      warnings.push('1 時間以内に始まる枠です。生成は毎時 10 分なので、間に合わないことがあります');
+    if (entry.startMs - state.nowMs < 60 * 60 * 1000) {
+      warnings.push('1 時間以内に始まる回です。生成は毎時 10 分なので、間に合わないことがあります');
     }
     if (state.generation.blocked) {
       warnings.push('自動生成を止めています。再開するまで、この枠は音声がありません（客には「準備中」が出ます）');
@@ -1549,8 +1446,8 @@ async function readScript(env: Env, slot: string): Promise<AdminScript | null> {
     label: jstSlotLabel(row.slot),
     startMs: slotStartMs(row.slot),
     source: row.source || 'llm',
-    // 長さが無い古い行は 1 枠ぶん（60 分）として返す（画面の時刻表示を壊さない）
-    durationSec: numberOrNull(row.duration_sec) ?? SLOT_DURATION_MS / 1000,
+    // 長さが無い古い行は最小の尺で補う（画面の時刻表示を壊さない）
+    durationSec: numberOrNull(row.duration_sec) ?? FALLBACK_DURATION_SEC,
     lineCount: Number(row.line_count) || lines.length,
     sfxCount: Number(row.sfx_count) || se.length,
     sceneNote: row.scene_note ?? null,

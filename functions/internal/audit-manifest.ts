@@ -88,7 +88,9 @@ interface TtsEntry {
 const DEFAULT_DAYS = 3;
 const MAX_DAYS = 30;
 const DEFAULT_LIMIT = 20;
-const MAX_LIMIT = 100;
+// レポート（scripts/scenario_report.py）が 1 週間ぶん（最大 168 時間）を
+// 1 回の一覧で読めるようにする（`withAudio=0` のときは HEAD をしない）。
+const MAX_LIMIT = 500;
 const DEFAULT_RETENTION_DAYS = 7;
 const DAY_MS = 24 * 60 * 60 * 1000;
 

@@ -2,16 +2,18 @@
  * 配信の再生位置（プレイヘッド）の D1 読み書き
  * ---------------------------------------------------------
  * 判定そのものは `playhead.ts` の純粋関数（`resolvePlayhead`）に任せ、
- * ここでは D1 から「再生できる枠」を読み、基準（broadcast_playhead）を
+ * ここでは D1 から「再生できる回」を読み、基準（broadcast_playhead）を
  * 書き戻すだけを持つ。
  *
- * 再生できる枠は次の 3 つ（slot の早い順に並べる）:
- *   1. broadcast_logs.status = 'done'（mp3 キーあり）
- *      … 台本あり。尺は配信ログ（mp3 の実測）→ 台本の尺の順で補う
- *   2. sponsor_schedules（is_active = 1）… 固定 MP3（尺は未記録なので枠の長さ）
- *   3. slot_plans.kind = 'rest'（is_active = 1）… 休止（尺は枠の長さ）
- *      … 休止は再生しない予約なので、時間だけ枠の長さ（30 分）を使う
- * 同じ枠に複数あるときは 1 > 2 > 3 の順で 1 つに寄せる（done が正）。
+ * 再生できる回は broadcast_logs.status = 'done' の行だけ:
+ *   1. r2_mp3_key あり … 生成済みの回（program / sponsor）。
+ *      尺は配信ログ（mp3 の実測）→ 台本の尺の順で補う
+ *   2. r2_mp3_key なし かつ duration_sec あり … 休止（slot_plans.kind = 'rest'）。
+ *      `/internal/next-slot-config` が予約をキューの末尾へ確定したときに作る
+ *      （音声を持たないので尺は `REST_DURATION_MS`）。一文は slot_plans.message
+ * 予約（sponsor_schedules / slot_plans の rest）をここで直接キューへ
+ * 混ぜることはしない（壁時計の予約時刻に引っ張られて、キューの途中に
+ * 割り込んだり、先の予約で生成が止まったりするため）。
  *
  * 書き込みは playhead が進んだときだけ（数十分に 1 回）。
  * ========================================================= */
@@ -23,15 +25,16 @@ import {
   type PlayheadCandidate,
   type PlayheadState,
 } from './playhead';
-import { SLOT_DURATION_MS } from './time';
+import { QUEUE_HEAD_CONFIG_KEY, REST_DURATION_MS, type QueueHead } from './queue';
+import { isValidSlot } from './time';
 import type { Env } from './types';
 
-/** 読み込む再生できる枠の上限（24 時間 = 48 枠なので十分） */
+/** 読み込む再生できる回の上限（キュー 1 本ぶんとして十分な余裕） */
 const CANDIDATE_LIMIT = 400;
 
 export type AirKind = 'program' | 'sponsor' | 'rest';
 
-/** 配信に出せる 1 枠（再生位置の判定と応答づくりの両方で使う） */
+/** 配信に出せる 1 回（再生位置の判定と応答づくりの両方で使う） */
 export interface AirItem extends PlayheadCandidate {
   slot: string;
   kind: AirKind;
@@ -90,42 +93,10 @@ export async function loadAirCandidates(env: Env, fromSlot: string): Promise<Air
   ]);
 
   const bySlot = new Map<string, AirItem>();
-
-  // 3) 休止（再生しない予約）: 枠の長さ（30 分）だけ時間を使う
-  for (const row of plans) {
-    if (row.kind !== 'rest') continue;
-    bySlot.set(row.target_slot, {
-      slot: row.target_slot,
-      kind: 'rest',
-      durationMs: SLOT_DURATION_MS,
-      readyAtMs: 0,
-      mp3Key: null,
-      metaKey: null,
-      prLabel: null,
-      message: textOrNull(row.message),
-      castIds: null,
-    });
-  }
-
-  // 2) 案件枠（固定 MP3）: 尺は未記録なので枠の長さで補う
-  for (const row of sponsors) {
-    bySlot.set(row.target_slot, {
-      slot: row.target_slot,
-      kind: 'sponsor',
-      durationMs: SLOT_DURATION_MS,
-      readyAtMs: 0,
-      mp3Key: textOrNull(row.r2_mp3_key),
-      metaKey: textOrNull(row.r2_json_key),
-      prLabel: textOrNull(row.pr_label),
-      message: null,
-      castIds: null,
-    });
-  }
-
   const sponsorBySlot = new Map(sponsors.map((row) => [row.target_slot, row]));
   const planBySlot = new Map(plans.map((row) => [row.target_slot, row]));
 
-  // 1) 生成済み（配信ログが done）: ここにある枠が正（休止・案件より優先）
+  // 生成済み（配信ログが done）: ここにある回が正
   for (const row of logs) {
     const sponsor = sponsorBySlot.get(row.slot);
     const plan = planBySlot.get(row.slot);
@@ -135,6 +106,25 @@ export async function loadAirCandidates(env: Env, fromSlot: string): Promise<Air
         : Number(row.script_duration_sec) > 0
           ? row.script_duration_sec
           : null;
+    // 休止（音声なし・尺あり）: slot_plans.kind='rest' がある回だけを休止として扱う
+    if (!textOrNull(row.r2_mp3_key)) {
+      if (plan?.kind !== 'rest' || sponsor) continue;
+      bySlot.set(row.slot, {
+        slot: row.slot,
+        kind: 'rest',
+        durationMs:
+          Number(row.log_duration_sec) > 0
+            ? durationMsOf(row.log_duration_sec)
+            : REST_DURATION_MS,
+        readyAtMs: 0,
+        mp3Key: null,
+        metaKey: null,
+        prLabel: null,
+        message: textOrNull(plan.message),
+        castIds: null,
+      });
+      continue;
+    }
     const isSponsor = Number(row.is_sponsor) === 1 || (!plan && Boolean(sponsor));
     const prLabel = isSponsor ? textOrNull(sponsor?.pr_label) : textOrNull(plan?.pr_label);
     bySlot.set(row.slot, {
@@ -162,7 +152,7 @@ async function readLogCandidates(env: Env, fromSlot: string): Promise<LogCandida
         'b.duration_sec AS log_duration_sec, b.completed_at, ' +
         's.duration_sec AS script_duration_sec ' +
         'FROM broadcast_logs b LEFT JOIN slot_scripts s ON s.slot = b.slot ' +
-        "WHERE b.slot >= ? AND b.status = 'done' AND b.r2_mp3_key IS NOT NULL " +
+        "WHERE b.slot >= ? AND b.status = 'done' " +
         'ORDER BY b.slot ASC LIMIT ?'
     )
       .bind(fromSlot, CANDIDATE_LIMIT)
@@ -175,7 +165,7 @@ async function readLogCandidates(env: Env, fromSlot: string): Promise<LogCandida
         'SELECT b.slot, b.cast_ids, b.is_sponsor, b.r2_mp3_key, b.r2_meta_key, ' +
           'b.duration_sec AS log_duration_sec, b.completed_at ' +
           'FROM broadcast_logs b ' +
-          "WHERE b.slot >= ? AND b.status = 'done' AND b.r2_mp3_key IS NOT NULL " +
+          "WHERE b.slot >= ? AND b.status = 'done' " +
           'ORDER BY b.slot ASC LIMIT ?'
       )
         .bind(fromSlot, CANDIDATE_LIMIT)
@@ -189,9 +179,10 @@ async function readLogCandidates(env: Env, fromSlot: string): Promise<LogCandida
 
 async function readSponsorCandidates(env: Env, fromSlot: string): Promise<SponsorCandidateRow[]> {
   try {
+    // 生成済みの案件回に文言・キーを添えるためだけに読む（単独では再生候補にしない）
     const rows = await env.DB.prepare(
       'SELECT target_slot, r2_mp3_key, r2_json_key, pr_label FROM sponsor_schedules ' +
-        'WHERE is_active = 1 AND target_slot >= ? ORDER BY target_slot ASC LIMIT ?'
+        'WHERE target_slot >= ? ORDER BY target_slot ASC LIMIT ?'
     )
       .bind(fromSlot, CANDIDATE_LIMIT)
       .all<SponsorCandidateRow>();
@@ -251,5 +242,66 @@ export async function readPlayheadRow(env: Env): Promise<string | null> {
     return typeof row?.config_value === 'string' ? row.config_value : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * broadcast_queue_head の JSON を読む。
+ * `{"fromSlot":"…"}` … その slot から（含む）再開する（停止中に流していた回）
+ * `{"afterSlot":"…"}` … その slot より後から再開する（最後まで流し終わっていた）
+ */
+export function parseQueueHead(raw: unknown): QueueHead | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    const fromSlot = typeof record.fromSlot === 'string' ? record.fromSlot.trim() : '';
+    const afterSlot = typeof record.afterSlot === 'string' ? record.afterSlot.trim() : '';
+    if (fromSlot && isValidSlot(fromSlot)) return { slot: fromSlot, inclusive: true };
+    if (afterSlot && isValidSlot(afterSlot)) return { slot: afterSlot, inclusive: false };
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** キューの先頭（メンテナンス停止で「どこから再開するか」）を読む。無ければ null */
+export async function readQueueHead(env: Env): Promise<QueueHead | null> {
+  try {
+    const row = await env.DB.prepare(
+      'SELECT config_value FROM system_configs WHERE config_key = ?'
+    )
+      .bind(QUEUE_HEAD_CONFIG_KEY)
+      .first<{ config_value: string }>();
+    return parseQueueHead(row?.config_value);
+  } catch {
+    return null;
+  }
+}
+
+/** キューの先頭を保存する（メンテナンス開始時）。書けなくても配信は止めない */
+export async function writeQueueHead(env: Env, head: QueueHead): Promise<void> {
+  const payload = head.inclusive ? { fromSlot: head.slot } : { afterSlot: head.slot };
+  try {
+    await env.DB.prepare(
+      'INSERT INTO system_configs (config_key, config_value, updated_at) VALUES (?, ?, datetime(\'now\')) ' +
+        'ON CONFLICT(config_key) DO UPDATE SET config_value = excluded.config_value, updated_at = excluded.updated_at'
+    )
+      .bind(QUEUE_HEAD_CONFIG_KEY, JSON.stringify(payload))
+      .run();
+  } catch {
+    /* 書けなくても配信は止めない */
+  }
+}
+
+/** キューの先頭を消す（再生を再開したら不要） */
+export async function clearQueueHead(env: Env): Promise<void> {
+  try {
+    await env.DB.prepare('DELETE FROM system_configs WHERE config_key = ?')
+      .bind(QUEUE_HEAD_CONFIG_KEY)
+      .run();
+  } catch {
+    /* 消せなくても配信は止めない */
   }
 }

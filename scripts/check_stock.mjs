@@ -1,24 +1,19 @@
 #!/usr/bin/env node
 /* =========================================================
- * 先読み（ストック）枠の選び方のセルフテスト
+ * 配信キューの深さ・積み上げ・自動リトライのセルフテスト
  * ---------------------------------------------------------
- * 「次の枠」だけを作ると、生成が枠の頭をまたいだ時点でその枠が準備中の
- * まま 30 分止まる（60 分枠だった頃の本番の台帳では 76 枠中 10 枠）。
- * 30 分枠は生成 1 回（6〜12 分）で 1 枠しか作れないが、生成の入口は
- * 30 分枠あたり 2 回（:10/:25/:40/:55）に加え、generate-dispatch.yml が
- * 在庫の欠けを見て 1 本ずつ起こす。そこで窓（いまの枠＝再生中の枠から
- * depth 枠）のうち「まだ用意できていない一番早い枠」を毎回選べば、薄い間は
- * 30 分に 2 本以上積める。既定の深さ 6 は「再生中の枠＋5 枠先＝配信キューの
- * 上限 6 件（再生中＋再生できる回）」で、窓が満ちている回は null
- * （＝alreadyGenerated で終わり、生成数は増えない）。
- * 窓の先頭は必ず「再生中の枠」（1 枠ずらさない）。
+ * 配信は 30 分の枠で区切らない（完全キュー型）。キューは
+ *   「いま流している回 → 再生できる回（尺の積み上げ順）」
+ * の 1 本のスタックで、新しい回の slot は**キューに積んだときに
+ * 配信が始まる予想時刻**（分へ切り下げ）にする。時刻窓（30 分刻みで
+ * 何枠先、のようなもの）は使わない。
  *
- *   - 窓の作り方（再生中の枠を含む・月/年またぎを含む）
- *   - 深さの読み方（未設定・壊れた値・範囲外）
- *   - 配信キューの上限（再生中＋再生できる回で 6 件）
- *   - 用意済みの判定（done / 休止枠 / 未生成 / 失敗した pending）
- *   - 1 回目で 1 枠目、2 回目で 2 枠目（在庫 2 枠）を積む
- *   - 全部そろっていれば null（＝同じ枠を二度作らない）
+ *   - 深さは行数（既定 6 = 再生中 1 行＋先読み 5 行。時刻の窓ではない）
+ *   - 予想配信開始時刻の積み上げ（尺・用意できた時刻・分への切り下げ）
+ *   - キューが満ちたら作らない／テール（pending / failed）は作り直す
+ *   - 予約は「予約時刻を過ぎた最初に作る回」に 1 回だけ適用する
+ *   - quality_blocked の待ち時間（失敗時点の残り時間で固定）
+ *   - 呼び出し側の契約（stock-status / next-slot-config）
  *
  *   npm run check:stock
  * ========================================================= */
@@ -32,11 +27,12 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = path.join(ROOT, '.tmp', 'stock');
 
-// stock.ts は time.ts を import するので、ESM の拡張子なし import を避けるため
-// 一度 commonjs へ落としてから読み込む（check_admin_api.mjs と同じやり方）。
+// queue.ts / stock.ts は time.ts・playhead.ts を import するので、ESM の
+// 拡張子なし import を避けるため一度 commonjs へ落としてから読み込む
+// （check_admin_api.mjs と同じやり方）。
 execSync(
-  `npx tsc functions/_lib/stock.ts --outDir "${OUT}" --target es2022 ` +
-    '--module commonjs --moduleResolution node10 --skipLibCheck',
+  `npx tsc functions/_lib/stock.ts functions/_lib/queue.ts --outDir "${OUT}" ` +
+    '--target es2022 --module commonjs --moduleResolution node10 --skipLibCheck',
   { cwd: ROOT, stdio: 'inherit' }
 );
 fs.writeFileSync(path.join(OUT, 'package.json'), JSON.stringify({ type: 'commonjs' }));
@@ -48,17 +44,23 @@ const {
   QUALITY_RETRY_MIN_COOLDOWN_MIN,
   STOCK_DEPTH_DEFAULT,
   STOCK_DEPTH_MAX,
-  STOCK_SCAN_EXTRA_SLOTS,
   isQualityRetryBlocked,
   isQualityRetryExhausted,
-  isStockSlotReady,
   parseStockDepth,
-  pickStockSlot,
   qualityRetryCooldownMin,
-  stockScanWindow,
-  stockWindow,
-  summarizeStock,
 } = require(path.join(OUT, 'stock.js'));
+const {
+  QUEUE_HEAD_CONFIG_KEY,
+  REST_DURATION_MINUTES,
+  REST_DURATION_MS,
+  SPONSOR_FALLBACK_DURATION_SEC,
+  decideQueueAction,
+  effectiveTailSlot,
+  pickDueReservation,
+  predictNextStartMs,
+  queueNextSlot,
+  slotStartOrZero,
+} = require(path.join(OUT, 'queue.js'));
 
 let failed = 0;
 const check = (label, actual, expected) => {
@@ -71,9 +73,9 @@ const check = (label, actual, expected) => {
   }
 };
 
-/* --- 1. 既定の深さ（次の枠から 6 枠＝3 時間先） --- */
-check('既定の深さは 6 枠', STOCK_DEPTH_DEFAULT, 6);
-check('上限は 6 枠', STOCK_DEPTH_MAX, 6);
+/* --- 1. 既定の深さ（行数。時刻の窓ではない） --- */
+check('既定の深さは 6 行（再生中 1＋先読み 5）', STOCK_DEPTH_DEFAULT, 6);
+check('上限は 6 行', STOCK_DEPTH_MAX, 6);
 
 /* --- 2. 深さの読み方（D1 の 1 行で変える値） --- */
 check('未設定は既定', parseStockDepth(undefined), 6);
@@ -84,206 +86,191 @@ check('上限超えは 6 に丸める', parseStockDepth('24'), 6);
 check('通常の値はそのまま', parseStockDepth(' 3 '), 3);
 check('数値型も受ける', parseStockDepth(4), 4);
 
-/* --- 3. 窓の作り方（再生中の枠を含む） --- */
-check('既定は再生中の枠から 6 枠（＝配信キューの上限 6 件）', stockWindow('2026-12-10T18:00'), [
-  '2026-12-10T18:00',
-  '2026-12-10T18:30',
-  '2026-12-10T19:00',
-  '2026-12-10T19:30',
-  '2026-12-10T20:00',
-  '2026-12-10T20:30',
-]);
-check('深さ 3 は 3 枠', stockWindow('2026-12-10T18:00', 3), [
-  '2026-12-10T18:00',
-  '2026-12-10T18:30',
-  '2026-12-10T19:00',
-]);
-check('再生中の枠から 2 枠（先読みは 1 枠）', stockWindow('2026-12-10T18:00', 2), [
-  '2026-12-10T18:00',
-  '2026-12-10T18:30',
-]);
-check('日をまたぐ', stockWindow('2026-12-10T23:00', 2), [
-  '2026-12-10T23:00',
-  '2026-12-10T23:30',
-]);
-check('年をまたぐ', stockWindow('2026-12-31T23:30', 2), [
-  '2026-12-31T23:30',
-  '2027-01-01T00:00',
-]);
-check('深さ 1 は再生中の枠だけ（先読みしない）', stockWindow('2026-12-10T18:00', 1), ['2026-12-10T18:00']);
+/* --- 3. 予想配信開始時刻の積み上げ（尺の合計。30 分へ丸めない） --- */
+// 2026-12-10 18:00 JST = 09:00Z
+const at = (hour, minute) => Date.UTC(2026, 11, 10, hour - 9, minute);
+const cand = (slot, sec, readyAtMs = 0) => ({ slot, durationMs: sec * 1000, readyAtMs });
 
-/* --- 3b. 読み込みの窓（自動リトライ待ちの枠を飛ばす余白つき） --- */
-check('余白は最大の深さ（6 枠）', STOCK_SCAN_EXTRA_SLOTS, 6);
-check('読み込みは深さ＋余白（既定は 12 枠）', stockScanWindow('2026-12-10T18:00').length, 12);
+// 18:00 開始の回（20 分）→ 18:20 の回（25 分）→ 末尾は 18:45（30 分の刻みに乗らない）
+const queueNow = at(18, 0);
+const anchor1800 = { slot: '2026-12-10T18:00', startedAtMs: queueNow };
+const item1800 = cand('2026-12-10T18:00', 1200);
+const item1820 = cand('2026-12-10T18:20', 1500);
 check(
-  '読み込みの先頭は窓と同じ（再生中の枠）',
-  stockScanWindow('2026-12-10T18:00', 2).slice(0, 2),
-  stockWindow('2026-12-10T18:00', 2)
+  '予想配信開始時刻は尺の積み上げの末尾（18:45）',
+  predictNextStartMs({
+    nowMs: at(18, 5),
+    anchor: anchor1800,
+    item: item1800,
+    candidates: [item1800, item1820],
+  }),
+  at(18, 45)
 );
 check(
-  '深さ 1 の読み込みは 7 枠',
-  stockScanWindow('2026-12-10T18:00', 1).length,
-  1 + STOCK_SCAN_EXTRA_SLOTS
+  '次の slot は予想時刻を分へ切り下げたもの（:45 のまま）',
+  queueNextSlot({
+    nowMs: at(18, 5),
+    anchor: anchor1800,
+    item: item1800,
+    candidates: [item1800, item1820],
+  }),
+  '2026-12-10T18:45'
 );
 
-/* --- 4. 用意済みの判定 --- */
-check('done は用意済み', isStockSlotReady({ slot: 'a', status: 'done', planKind: null }), true);
-check('休止枠は用意済み', isStockSlotReady({ slot: 'a', status: null, planKind: 'rest' }), true);
-check('未生成は用意済みでない', isStockSlotReady({ slot: 'a', status: null, planKind: null }), false);
-check('失敗した pending は作り直す', isStockSlotReady({ slot: 'a', status: 'pending', planKind: null }), false);
-check('テーマ予約は生成する', isStockSlotReady({ slot: 'a', status: null, planKind: 'theme' }), false);
-
-// 窓（再生中の枠から depth 枠）と、その先読みぶん（再生中の枠を除いた残り）。
-// 集計のテストは「候補の並び」に対する振る舞いを見るので、先読みぶんを直接渡す。
-const window2 = ['2026-12-10T18:30', '2026-12-10T19:00'];
-const window6 = [
-  '2026-12-10T18:30',
-  '2026-12-10T19:00',
-  '2026-12-10T19:30',
-  '2026-12-10T20:00',
-  '2026-12-10T20:30',
-  '2026-12-10T21:00',
-];
-const row = (slot, status = null, planKind = null, retryBlocked = false) => ({
-  slot,
-  status,
-  planKind,
-  retryBlocked,
-});
-
-/* --- 4b. 配信キューの上限（再生中＋再生できる回で 6 件） --- */
-// 窓は再生中の枠（18:00）を含む 6 枠（18:00 〜 20:30）。再生中の枠は done なので
-// 1 件ぶんを使い、生成してよいのは先読みの 5 枠だけ（＝キューは 6 件で止まる）。
-const queueWindow6 = stockWindow('2026-12-10T18:00', 6);
-check('窓は再生中の枠を含む 6 枠（18:00 〜 20:30）', queueWindow6, [
-  '2026-12-10T18:00',
-  '2026-12-10T18:30',
-  '2026-12-10T19:00',
-  '2026-12-10T19:30',
-  '2026-12-10T20:00',
-  '2026-12-10T20:30',
-]);
-const queueWithActive = (filled) =>
-  queueWindow6.map((slot, index) => row(slot, index <= filled ? 'done' : null));
-// 再生中（18:00）＋18:30〜19:30 が done（4 件）→ 次は 20:00（キュー 5 件目）
-check('再生中＋4 件がそろっていれば次の 1 件（20:00）を作る', pickStockSlot(queueWithActive(3), 6), '2026-12-10T20:00');
-// 再生中＋5 枠（18:30〜20:30）が done → 何も作らない（キューは 6 件で止まる）
-check('再生中＋5 枠がそろっていれば何も作らない（キュー上限 6 件）', pickStockSlot(queueWithActive(5), 6), null);
+// 末尾が 18:36:40 のような半端な時刻でも分へ切り下げる（:00 / :30 へ寄せない）
 check(
-  'キュー上限の集計は readyCount 6・欠けなし',
-  summarizeStock(queueWithActive(5), 6),
-  {
+  '半端な末尾は分へ切り下げる（18:37）',
+  queueNextSlot({
+    nowMs: at(18, 5),
+    anchor: anchor1800,
+    item: item1800,
+    candidates: [item1800, cand('2026-12-10T18:20', 1060)],
+  }),
+  '2026-12-10T18:37'
+);
+
+// キューが空（待機中・開始前）→「いま」の分
+check(
+  'キューが空なら「いま」の分',
+  queueNextSlot({ nowMs: at(18, 7) + 30 * 1000, anchor: null, item: null, candidates: [] }),
+  '2026-12-10T18:07'
+);
+
+// 同じ分へ重ならない（最後の slot 以下なら 1 分進める）
+check(
+  '末尾が最後の回と同じ分なら 1 分進める',
+  queueNextSlot({
+    nowMs: at(18, 0),
+    anchor: anchor1800,
+    item: cand('2026-12-10T18:00', 10),
+    candidates: [cand('2026-12-10T18:00', 10)],
+    lastSlot: '2026-12-10T18:00',
+  }),
+  '2026-12-10T18:01'
+);
+
+// 用意できた時刻（completed_at）が遅い回は、その時刻から始まる
+const lateNext = cand('2026-12-10T18:20', 1200, at(18, 30));
+check(
+  '遅れて届いた回は届いた時刻から積む（18:30 + 20 分 = 18:50）',
+  queueNextSlot({
+    nowMs: at(18, 5),
+    anchor: anchor1800,
+    item: item1800,
+    candidates: [item1800, lateNext],
+  }),
+  '2026-12-10T18:50'
+);
+
+/* --- 4. 休止・案件の控え（枠の長さではない） --- */
+check('休止 1 回の長さは 30 分（休止だけの固定長）', REST_DURATION_MINUTES, 30);
+check('休止の長さ（ms）', REST_DURATION_MS, 30 * 60 * 1000);
+check('案件 MP3 の尺が読めないときの控えは 60 秒', SPONSOR_FALLBACK_DURATION_SEC, 60);
+check('再開位置のキーは broadcast_queue_head', QUEUE_HEAD_CONFIG_KEY, 'broadcast_queue_head');
+
+/* --- 5. キューを見て次に何をするか --- */
+const predicted = '2026-12-10T19:07';
+check(
+  '行数が深さに達していれば作らない（full）',
+  decideQueueAction({ depth: 6, readyCount: 6, tailRow: null, predictedSlot: predicted }),
+  { action: 'full', nextSlot: null, blockedSlot: null }
+);
+check(
+  '行数が足りなければ予想時刻の回を作る（dispatch）',
+  decideQueueAction({ depth: 6, readyCount: 5, tailRow: null, predictedSlot: predicted }),
+  { action: 'dispatch', nextSlot: predicted, blockedSlot: null }
+);
+check(
+  'テールの pending はその回を作り直す',
+  decideQueueAction({
+    depth: 6,
+    readyCount: 3,
+    tailRow: { slot: '2026-12-10T18:45', status: 'pending', retryBlocked: false },
+    predictedSlot: predicted,
+  }),
+  { action: 'dispatch', nextSlot: '2026-12-10T18:45', blockedSlot: null }
+);
+check(
+  'テールの失敗が待ち時間中なら作らない（blocked）',
+  decideQueueAction({
+    depth: 6,
+    readyCount: 3,
+    tailRow: { slot: '2026-12-10T18:45', status: 'failed', retryBlocked: true },
+    predictedSlot: predicted,
+  }),
+  { action: 'blocked', nextSlot: '2026-12-10T18:45', blockedSlot: '2026-12-10T18:45' }
+);
+check(
+  '満ちていればテールがあっても作らない（full が優先）',
+  decideQueueAction({
+    depth: 6,
     readyCount: 6,
-    missingSlots: [],
-    blockedSlots: [],
-    nextSlotToBuild: null,
-  }
+    tailRow: { slot: '2026-12-10T18:45', status: 'pending', retryBlocked: false },
+    predictedSlot: predicted,
+  }),
+  { action: 'full', nextSlot: null, blockedSlot: null }
 );
-// 再生中の枠が未生成（壁時計の枠から始め直すとき）→ まずその枠を作る
 check(
-  '再生中の枠が未生成なら、まずその枠を作る',
-  pickStockSlot(queueWindow6.map((slot) => row(slot)), 6),
-  '2026-12-10T18:00'
+  '深さ 1 では再生中の 1 行で満ちる',
+  decideQueueAction({ depth: 1, readyCount: 1, tailRow: null, predictedSlot: predicted }),
+  { action: 'full', nextSlot: null, blockedSlot: null }
 );
 
-/* --- 5. 窓から 1 枠を選ぶ（1 回の実行で 1 枠） --- */
-// 2 枠とも未生成 → 一番早い枠（次の枠）
-check('2 枠とも未生成なら次の枠', pickStockSlot(window2.map((slot) => row(slot))), '2026-12-10T18:30');
-// 次の枠だけ done → その次を作る（＝在庫 1）
+/* --- 6. テール行の移し替え（予想時刻が過去なら現在の分へ） --- */
 check(
-  '次の枠が done なら 2 枠目を作る',
-  pickStockSlot([row(window2[0], 'done'), row(window2[1])]),
+  'テールの予想時刻が過去なら現在の分へ',
+  effectiveTailSlot('2026-12-10T18:00', at(18, 12)),
+  '2026-12-10T18:12'
+);
+check(
+  'テールの予想時刻が先ならそのまま',
+  effectiveTailSlot('2026-12-10T19:00', at(18, 12)),
   '2026-12-10T19:00'
 );
-// 2 枠とも done → 何もしない（在庫 2 枠・同じ枠を二度作らない）
+check('slot の開始時刻', slotStartOrZero('2026-12-10T18:07'), at(18, 7));
+check('読めない slot の開始時刻は 0', slotStartOrZero('bad'), 0);
+
+
+/* --- 7. 予約は「予約時刻を過ぎた最初に作る回」に 1 回だけ --- */
+const reservations = [
+  { target_slot: '2026-12-10T18:00', theme: '適用済み' },
+  { target_slot: '2026-12-10T18:50', theme: '次に適用' },
+  { target_slot: '2026-12-10T19:30', theme: 'まだ先' },
+];
 check(
-  '2 枠そろっていれば何も作らない（在庫 2 枠）',
-  pickStockSlot(window2.map((slot) => row(slot, 'done'))),
+  '予約時刻を過ぎた最初の 1 件（18:50）を採る',
+  pickDueReservation(reservations, '2026-12-10T19:07', '2026-12-10T18:45').theme,
+  '次に適用'
+);
+check(
+  'キュー末尾以下の予約は適用済みとして飛ばす',
+  pickDueReservation(reservations, '2026-12-10T18:50', '2026-12-10T18:50'),
   null
 );
-// 休止枠は飛ばす
 check(
-  '休止枠は飛ばす',
-  pickStockSlot([row(window2[0], null, 'rest'), row(window2[1])]),
-  '2026-12-10T19:00'
-);
-// 失敗した枠（pending のまま）は作り直す
-check(
-  '失敗した枠は作り直す',
-  pickStockSlot([row(window2[0], 'pending'), row(window2[1])]),
-  '2026-12-10T18:30'
-);
-// 順序がばらばらでも slot の昇順で見る
-check(
-  '順序は slot の昇順に直す',
-  pickStockSlot([row(window2[1]), row(window2[0], 'done')]),
-  '2026-12-10T19:00'
-);
-// D1 の generation_stock_slots を 3 にすると「再生中＋2 枠先」まで積む
-check(
-  '深さ 3 なら先読みの 2 枠目まで作る（再生中＋2 枠）',
-  pickStockSlot(
-    stockWindow('2026-12-10T18:00', 3).map((slot, index) => row(slot, index < 2 ? 'done' : null)),
-    3
-  ),
-  '2026-12-10T19:00'
+  '予約時刻がまだ先なら何も適用しない',
+  pickDueReservation([{ target_slot: '2026-12-10T19:30' }], '2026-12-10T19:07', null),
+  null
 );
 check(
-  '深さ 6 なら先読みの 5 枠目まで作る（再生中＋5 枠＝キュー上限 6 件）',
-  pickStockSlot(
-    queueWindow6.map((slot, index) => row(slot, index < queueWindow6.length - 1 ? 'done' : null)),
-    6
-  ),
-  '2026-12-10T20:30'
+  '予約時刻が同じ 2 件は先頭を採る（1 回だけ適用）',
+  pickDueReservation(
+    [
+      { target_slot: '2026-12-10T19:00', theme: '先' },
+      { target_slot: '2026-12-10T19:00', theme: '後' },
+    ],
+    '2026-12-10T19:07',
+    null
+  ).theme,
+  '先'
 );
 check(
-  '深さ 1 では先読みの 2 枠目を作らない（再生中の枠だけ数える）',
-  pickStockSlot([row(window2[0], 'done'), row(window2[1])], 1),
+  '壊れた予約時刻は無視する',
+  pickDueReservation([{ target_slot: '2026-12-10 19:00' }], '2026-12-10T19:07', null),
   null
 );
 
-/* --- 6. 30 分枠あたり 2 回の実行で在庫 2 枠を維持する（本番の並びを再現） --- */
-// 18:00 枠の放送中。18:30 / 19:00 は前の実行までに done（＝在庫 2 枠）。
-// 18:10 の 1 回目 → 窓が満ちているので何も作らない（alreadyGenerated で数分で終了）。
-check(
-  '1 回目（18:10）は在庫 2 枠がそろっていれば何も作らない',
-  pickStockSlot([row('2026-12-10T18:30', 'done'), row('2026-12-10T19:00', 'done')]),
-  null
-);
-// 18:25 の 2 回目 → 18:30 が抜けていれば埋める（1 回目の失敗・遅延を拾う）。
-check(
-  '2 回目（18:25）は欠けていれば次の枠を埋める',
-  pickStockSlot([row('2026-12-10T18:30', 'pending'), row('2026-12-10T19:00', 'done')]),
-  '2026-12-10T18:30'
-);
-// 18:40（枠が 18:30 へ進んだ）→ 窓は 19:00 / 19:30。19:30 を作って在庫 2 枠を維持。
-check(
-  '枠が進んだら次の 1 枠を足す（在庫 2 枠を維持）',
-  pickStockSlot([row('2026-12-10T19:00', 'done'), row('2026-12-10T19:30')]),
-  '2026-12-10T19:30'
-);
-
-// 在庫が薄いとき（深さ 6 で 6 枠とも空）は、1 本目が次の枠、完了後の 2 本目が
-// その次を埋める。生成が 6〜12 分なので、30 分に 2 本を積める。
-check(
-  '薄いときの 1 本目は次の枠',
-  pickStockSlot(window6.map((slot) => row(slot))),
-  '2026-12-10T18:30'
-);
-check(
-  '1 本目完了後の 2 本目はその次（30 分に 2 本）',
-  pickStockSlot([
-    row('2026-12-10T18:30', 'done'),
-    ...window6.slice(1).map((slot) => row(slot)),
-  ]),
-  '2026-12-10T19:00'
-);
-
-/* --- 6b. quality_blocked の枠は作り直さず、別の枠を埋める --- */
-// 2026-12-14 の 20:00 は 1 時間に 3 回続けて同じ枠で落ち、その間ほかの枠が
-// 空いたままだった。直近の失敗から、その枠の待ち時間（放送開始までの残り時間に
-// 応じて 15〜60 分）が経つまでは同じ枠を作り直さず、次の枠を埋める。
-// 3 回試して落ちた枠は自動リトライの上限として飛ばす。
+/* --- 8. quality_blocked の待ち時間 --- */
 check('作り直しの最大待ち時間は 60 分', QUALITY_RETRY_COOLDOWN_MIN, 60);
 check('作り直しの最小待ち時間は 15 分', QUALITY_RETRY_MIN_COOLDOWN_MIN, 15);
 check('自動リトライの上限は 3 回（初回を含む）', QUALITY_RETRY_MAX_ATTEMPTS, 3);
@@ -297,8 +284,6 @@ check('数値でない残り時間は最大待ち 60 分', qualityRetryCooldownM
 check('試行 2 回はまだ上限でない', isQualityRetryExhausted(2), false);
 check('試行 3 回は上限', isQualityRetryExhausted(3), true);
 
-// 失敗時点の残り時間で待ち時間を固定する。
-// 放送 60 分前に失敗した枠の待ち時間は 20 分。
 const retryNow = Date.UTC(2026, 11, 14, 23, 30, 0);
 const slotStartAt = (minutesAfterNow) => retryNow + minutesAfterNow * 60000;
 const failedWhenRemaining = (remainingMin) => slotStartAt(remainingMin) - remainingMin * 60000;
@@ -322,7 +307,6 @@ check(
   }),
   false
 );
-// 11:30 枠（残り 180 分）の待ち時間は 60 分のまま（判定時点で残りが減っても変わらない）。
 check(
   '放送 180 分前に失敗した枠は 59 分後なら待ち時間中',
   isQualityRetryBlocked({
@@ -363,105 +347,14 @@ check(
   }),
   true
 );
-check('失敗時刻が無ければ待ち時間扱いにしない', isQualityRetryBlocked({ attempts: 1, failedAtMs: null, slotStartMs: slotStartAt(60), nowMs: retryNow }), false);
 check(
-  '待ち時間中の枠は飛ばして次の枠を埋める',
-  pickStockSlot([row(window2[0], 'failed', null, true), row(window2[1])]),
-  '2026-12-10T19:00'
-);
-check(
-  '待ち時間中の枠は窓の数に入れない（在庫を減らさない）',
-  summarizeStock([row(window2[0], 'failed', null, true), row(window2[1], 'done')]),
-  {
-    readyCount: 1,
-    missingSlots: [],
-    blockedSlots: ['2026-12-10T18:30'],
-    nextSlotToBuild: null,
-  }
-);
-check(
-  '待ち時間が明けた枠は作り直す（窓に残っていれば）',
-  pickStockSlot([row(window2[0], 'failed', null, false), row(window2[1], 'done')]),
-  '2026-12-10T18:30'
-);
-check(
-  '待ち時間中の枠しか無ければ何も作らない（同じ枠を繰り返さない）',
-  pickStockSlot(window2.map((slot) => row(slot, 'failed', null, true))),
-  null
-);
-// 2026-12-17 の本番: 窓 6 枠のうち 2 枠が quality_blocked の待ち時間中で、残り 4 枠は
-// done。以前は欠け 2 枠が窓を埋めて nextSlotToBuild が null になり、キューが残って
-// いるのに生成が skip_blocked で止まっていた。今は飛ばした先の枠で 6 枠を数える。
-const window6Scan = stockScanWindow('2026-12-10T18:00', 6);
-// 窓 6 枠のうち 2 枠（先頭と 4 枠目）が待ち時間中、飛ばした先の 7 枠目がまだ未生成
-const blockedIndexes = new Set([0, 3]);
-const missingIndex = 7;
-const prodWindow = window6Scan.map((slot, index) =>
-  row(
-    slot,
-    blockedIndexes.has(index) ? 'failed' : index === missingIndex ? null : 'done',
-    null,
-    blockedIndexes.has(index)
-  )
-);
-check(
-  '待ち時間中の枠を飛ばして、その先の枠を作る（キューが残っていても止まらない）',
-  pickStockSlot(prodWindow, 6),
-  window6Scan[missingIndex]
-);
-check(
-  '待ち時間中の枠は窓の数に入れない（飛ばした先の 6 枠で数える）',
-  summarizeStock(prodWindow, 6),
-  {
-    readyCount: 5,
-    missingSlots: [window6Scan[missingIndex]],
-    blockedSlots: [window6Scan[0], window6Scan[3]],
-    nextSlotToBuild: window6Scan[missingIndex],
-  }
-);
-check(
-  '飛ばした先まで含めて 6 枠そろっていれば何も作らない',
-  pickStockSlot(
-    window6Scan.map((slot, index) =>
-      row(slot, blockedIndexes.has(index) ? 'failed' : 'done', null, blockedIndexes.has(index))
-    ),
-    6
-  ),
-  null
-);
-check(
-  '深さ 6 で読み込む枠が足りないと埋められない（読み込みは深さ＋余白）',
-  pickStockSlot(
-    // 余白を付けずに 6 枠だけ読んだ場合（呼び出し側が stockWindow を使ったとき）
-    window6.map((slot) => row(slot, slot === window6[0] ? 'failed' : 'done', null, slot === window6[0])),
-    6
-  ),
-  null
+  '失敗時刻が無ければ待ち時間扱いにしない',
+  isQualityRetryBlocked({ attempts: 1, failedAtMs: null, slotStartMs: slotStartAt(60), nowMs: retryNow }),
+  false
 );
 
-/* --- 7. Actions 停止後の復旧は「次の枠」から（窓を 1 枠ずらさない） --- */
-// 11:50（11:30 枠の放送中）に「いまの枠」を渡すと、窓は 11:30（再生中の枠）から 6 枠。
-check('窓の先頭は再生中の枠（11:30）', stockWindow('2026-12-13T11:30')[0], '2026-12-13T11:30');
-check('先読みは 5 枠（12:00 〜 14:00）＝再生中と合わせて 6 件', stockWindow('2026-12-13T11:30').slice(1), [
-  '2026-12-13T12:00',
-  '2026-12-13T12:30',
-  '2026-12-13T13:00',
-  '2026-12-13T13:30',
-  '2026-12-13T14:00',
-]);
-// 再生中の 11:30 は done。先読みが空 → まず 12:00 を作る（1 枠先の 12:30 を先に作らない）。
-check(
-  '停止後はまず次の枠を作る（飛ばさない）',
-  pickStockSlot(
-    stockWindow('2026-12-13T11:30').map((slot, index) => row(slot, index === 0 ? 'done' : null))
-  ),
-  '2026-12-13T12:00'
-);
 
-/* --- 8. 呼び出し側の契約（枠を勝手に動かさない・深さは D1 から読む） --- */
-// 純粋関数が正しくても、呼び出し側が「枠を明示された要求」や
-// デバッグ（dryRun）まで枠を進めてしまうと、管理画面・収録の対象がずれる。
-const source = fs.readFileSync(path.join(ROOT, 'functions/internal/next-slot-config.ts'), 'utf8');
+/* --- 9. 呼び出し側の契約・残っている 30 分の格子の禁止 --- */
 const sourceCheck = (label, ok) => {
   if (ok) {
     console.log(`[OK] ${label}`);
@@ -470,104 +363,86 @@ const sourceCheck = (label, ok) => {
     console.log(`[NG] ${label}`);
   }
 };
+const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+const timeTs = read('functions/_lib/time.ts');
+const queueTs = read('functions/_lib/queue.ts');
+const stockTs = read('functions/_lib/stock.ts');
+const storeTs = read('functions/_lib/stock-store.ts');
+const statusTs = read('functions/internal/stock-status.ts');
+const nextTs = read('functions/internal/next-slot-config.ts');
+const adminTs = read('functions/internal/admin.ts');
 
-// 完全キュー型: 窓の起点は「壁時計の枠」と「再生位置（broadcast_playhead）の枠」の
-// 遅い方（短い回が続いて再生が先へ進んでも在庫が尽きないように）。
-const stockCall = 'stockSummaryForRequest(env, stockBaseSlot, stockDepth)';
-sourceCheck('深さは system_configs.generation_stock_slots から読む', /generation_stock_slots/.test(source));
-sourceCheck('先読みは「枠の指定なし」だけに効かせる', /!\s*askedSlot\s*&&\s*!\s*dryRun/.test(source));
-sourceCheck('応答に stockDepth を返す', /stockDepth\s*,/.test(source));
 sourceCheck(
-  '窓は「いまの枠（再生中の枠）」から数える（いまの枠を渡す＝1 枠ずらさない）',
-  source.includes(stockCall)
+  'time.ts に固定の枠長（SLOT_MINUTES / SLOT_DURATION_MS）が無い',
+  !/SLOT_MINUTES|SLOT_DURATION_MS|slotEndMs|nextSlot\(|previousSlot|elapsedSeconds/.test(timeTs)
 );
 sourceCheck(
-  '起点は壁時計の枠と再生位置の遅い方（broadcast_playhead）',
-  /stockBaseSlot\s*=\s*wallSlot/.test(source) &&
-    /readPlayheadRow\(env\)/.test(source) &&
-    /playhead\.slot\s*>\s*stockBaseSlot/.test(source)
+  'time.ts の slot は分単位（00〜59 のどれでもよい）',
+  /\[0-5\]\\d/.test(timeTs) && /shiftSlotMinutes/.test(timeTs)
+);
+sourceCheck('queue.ts は分単位の足し算（shiftSlotMinutes）を使う', /shiftSlotMinutes/.test(queueTs));
+sourceCheck(
+  'queue.ts に固定の枠長が無い（休止の長さだけ）',
+  !/SLOT_MINUTES|SLOT_DURATION_MS/.test(queueTs) && /REST_DURATION_MINUTES = 30/.test(queueTs)
 );
 sourceCheck(
-  '指定なしの枠も起点（stockBaseSlot）から解決する',
-  /resolveSlot\(\s*body\.slot\s*,\s*stockBaseSlot\s*\)/.test(source)
+  '新しく作る回は予想配信開始時刻から決める（predictNextStartMs）',
+  /predictNextStartMs/.test(queueTs) && /queueNextSlot/.test(storeTs)
 );
 sourceCheck(
-  '次の枠（requested）を渡していない（渡すと窓が 1 枠ずれて次の枠を飛ばす）',
-  !/stockSummaryForRequest\(\s*env\s*,\s*requested\s*,/.test(source)
+  'テールの pending / failed は移し替え（rebase）できる',
+  /effectiveTailSlot/.test(storeTs) && /rebase:\s*effective !== tailDb\.slot/.test(storeTs)
 );
-sourceCheck('先読みは休止枠の早期返却より前（休止枠でも次の枠を埋める）',
-  source.indexOf(stockCall) >= 0 && source.indexOf(stockCall) < source.indexOf("status: 'paused'"));
 sourceCheck(
-  '待ち時間中の枠だけなら retryBlocked を返す（同じ枠を作り直さない）',
-  /retryBlocked:\s*true/.test(source)
+  '予約は予約時刻を過ぎた最初に作る回へ 1 回だけ（pickDueReservation）',
+  /pickDueReservation/.test(storeTs)
 );
 sourceCheck(
   'D1 の失敗時刻と現在時刻から待ち時間を判定する（Worker の時計を混ぜない）',
-  /loadStockCandidates/.test(
-    fs.readFileSync(path.join(ROOT, 'functions/_lib/stock-store.ts'), 'utf8')
-  ) &&
-    /strftime\('%s', 'now'\)/.test(
-      fs.readFileSync(path.join(ROOT, 'functions/_lib/stock-store.ts'), 'utf8')
-    ) &&
-    /isQualityRetryBlocked/.test(
-      fs.readFileSync(path.join(ROOT, 'functions/_lib/stock-store.ts'), 'utf8')
-    )
+  /strftime\('%s', 'now'\)/.test(storeTs) && /isQualityRetryBlocked/.test(storeTs)
 );
-
-/* --- 9. 窓の集計（/internal/stock-status・Cloudflare Cron の判定材料） --- */
-// 外から「あと何枠そろっているか」を見るための集計。用意済みの基準は
-// pickStockSlot と同じ（done と休止枠だけ）。ここが緩むと、外から
-// 生成を起こす判定（在庫が欠けている）が狂う。
-check(
-  'そろっている数を数える（done + 休止枠）',
-  summarizeStock([
-    row('2026-12-13T12:30', 'done'),
-    row('2026-12-13T13:00', null, 'rest'),
-  ]),
-  { readyCount: 2, missingSlots: [], blockedSlots: [], nextSlotToBuild: null }
+sourceCheck('深さは system_configs.generation_stock_slots から読む', /generation_stock_slots/.test(storeTs));
+sourceCheck('先読みは「slot の指定なし・本番」だけに効かせる', /!askedSlot && !dryRun/.test(nextTs));
+sourceCheck('応答に stockDepth を返す', /stockDepth\s*,/.test(nextTs));
+sourceCheck(
+  'キューが満ちていれば alreadyGenerated で返す',
+  /status: 'full'/.test(nextTs) && /alreadyGenerated: true/.test(nextTs)
 );
-check(
-  '欠けている枠を古い順に返す',
-  summarizeStock([row('2026-12-13T13:00'), row('2026-12-13T12:30')], 2),
-  {
-    readyCount: 0,
-    missingSlots: ['2026-12-13T12:30', '2026-12-13T13:00'],
-    blockedSlots: [],
-    nextSlotToBuild: '2026-12-13T12:30',
-  }
+sourceCheck('待ち時間中の回は retryBlocked で何も作らない', /retryBlocked: true/.test(nextTs));
+sourceCheck(
+  '移し替えたテール行を D1 へ書き戻す（rebaseTailRow）',
+  /rebaseTailRow\(env, snapshot\.tailRow\.fromSlot, snapshot\.tailRow\.slot\)/.test(nextTs)
 );
-check(
-  '1 枠だけ欠けている（在庫 1 枠）',
-  summarizeStock([row('2026-12-13T12:30', 'done'), row('2026-12-13T13:00')]),
-  {
-    readyCount: 1,
-    missingSlots: ['2026-12-13T13:00'],
-    blockedSlots: [],
-    nextSlotToBuild: '2026-12-13T13:00',
-  }
+sourceCheck(
+  '予約を適用したら target_slot を生成した回へ移す（moveSlotPlan）',
+  /moveSlotPlan\(env, snapshot\.plan\.target_slot, slot\)/.test(nextTs)
 );
-check(
-  '深さより多い枠が渡されても深さで切る',
-  summarizeStock(
-    [
-      row('2026-12-13T12:30', 'done'),
-      row('2026-12-13T13:00', 'done'),
-      row('2026-12-13T13:30', 'done'),
-    ],
-    2
-  ),
-  { readyCount: 2, missingSlots: [], blockedSlots: [], nextSlotToBuild: null }
+sourceCheck(
+  '休止は生成した回へ確定する（materializeRest）',
+  /materializeRest\(env, slot, snapshot\.plan, stockDepth\)/.test(nextTs)
 );
-check('pending は用意済みに数えない', summarizeStock([row('2026-12-13T12:30', 'pending')]), {
-  readyCount: 0,
-  missingSlots: ['2026-12-13T12:30'],
-  blockedSlots: [],
-  nextSlotToBuild: '2026-12-13T12:30',
-});
-check('nextSlotToBuild は pickStockSlot と一致する', summarizeStock([row('a'), row('b', 'done')]).nextSlotToBuild, pickStockSlot([row('a'), row('b', 'done')]));
+sourceCheck('admin.ts に固定の枠長（slotMinutes / HORIZON_SLOTS）が無い', !/slotMinutes|HORIZON_SLOTS/.test(adminTs));
+sourceCheck('stock.ts に窓の計算（stockWindow 等）が無い', !/stockWindow|pickStockSlot|summarizeStock/.test(stockTs));
+sourceCheck(
+  '在庫エンドポイントはキューを読む（loadQueueSnapshot）',
+  /loadQueueSnapshot\(env/.test(statusTs) && !/stockSummaryForRequest|stockScanWindow/.test(statusTs)
+);
+sourceCheck(
+  '在庫エンドポイントは action の 5 値を返す',
+  /'skip_paused'/.test(statusTs) &&
+    /'dispatch'/.test(statusTs) &&
+    /'skip_full'/.test(statusTs) &&
+    /'skip_blocked'/.test(statusTs) &&
+    /'skip_running'/.test(statusTs)
+);
+sourceCheck(
+  '在庫の読み取り失敗は 503（「全部欠け」と誤って答えない）',
+  /stock_unavailable/.test(statusTs)
+);
 
 if (failed > 0) {
   console.log(`\nstock checks failed (${failed})`);
   process.exit(1);
 }
 console.log('\nstock checks passed');
+

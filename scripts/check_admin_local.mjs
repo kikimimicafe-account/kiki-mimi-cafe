@@ -176,7 +176,8 @@ fs.writeFileSync(
   const nowJst18 = Date.UTC(2026, 11, 14, 9, 0); // 2026-12-14 18:00 JST
   eq('枠（JST 18:00）を epoch ms に', slotStartMs('2026-12-14T18:00'), nowJst18);
   eq('枠（JST 18:30）を epoch ms に', slotStartMs('2026-12-14T18:30'), nowJst18 + 30 * 60 * 1000);
-  eq('30 分刻みでない枠は読めない', slotStartMs('2026-12-14T18:15'), null);
+  eq('分単位の枠（18:15）も読める', slotStartMs('2026-12-14T18:15'), nowJst18 + 15 * 60 * 1000);
+  eq('60 分は読めない', slotStartMs('2026-12-14T18:60'), null);
   eq('存在しない日付は読めない（2 月 31 日）', slotStartMs('2026-02-31T18:00'), null);
   eq('終わった枠は slot_in_past', validateGenerateSlot('2026-12-14T17:30', nowJst18).error, 'slot_in_past');
   eq(
@@ -401,9 +402,9 @@ function requestSafe(method, targetPath, options) {
   fs.rmSync(emptyRoot, { recursive: true, force: true });
 }
 /* --- 4a-3. 配信キューの「作成」（POST /local/generate） --- */
-/** JST の 30 分枠（いまから offsetMin 分以上先の最初の枠） */
+/** JST の分（いまから offsetMin 分以上先の分） */
 function futureSlot(offsetMin = 120) {
-  const step = 30 * 60 * 1000;
+  const step = 60 * 1000;
   const jstMs = Date.now() + 9 * 60 * 60 * 1000 + offsetMin * 60 * 1000;
   const at = new Date(Math.ceil(jstMs / step) * step);
   const pad = (value) => String(value).padStart(2, '0');

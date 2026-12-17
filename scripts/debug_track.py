@@ -36,8 +36,9 @@
     `build_dialogue_wav()` → `encode_mp3()`。話者パラメータ（`voice_map()`）・
     読みの上書き（`merge_readings()`）・ビットレート／チャンネル（`config.tts`）・
     ゲインも本番と同じ。尺の決め方も本番と同じ `max(durationSec, 最後の音の終わり)`。
-  - 尺: 既定は**本番の枠と同じ 30 分**（`SLOT_DURATION_SEC`）。短く試すときだけ
-    `--minutes` で縮める（そのときは本番の 30 分枠とは分割・密度が変わる）。
+  - 尺: 既定は 15 分（試聴用の短い確認）。`--minutes` で伸縮できる（上限は本番の
+    台本と同じ 180 分）。配信は 30 分の枠で区切らない（完全キュー型）ので、
+    本番の尺は台本の行数と TTS の実測で決まる。
 
 **本番と「違う」のは次の 3 つだけ**（どれも本番の状態を壊さないための分離）。
 
@@ -93,18 +94,16 @@ REPO_ROOT = gen.REPO_ROOT
 WORK_ROOT = REPO_ROOT / ".tmp" / "debug"
 
 TEXT_VERSION = "kikimimi-debug-scenario-v1"
-# 既定の尺は**本番の枠と同じ 30 分**（`generate.SLOT_DURATION_SEC`）。
-# 15 分にすると `episode_plan(900)` が 1 範囲・`episode_plan(1800)` が
-# 「本編 + ショート + 本編」の 3 範囲になり、分割・ヒント・行数の目安が別物になる
-# （＝本番と同じ耳で確かめられない）。短く試すときだけ `--minutes` で縮める。
-DEFAULT_MINUTES = int(gen.SLOT_DURATION_SEC // 60)
+# 既定の尺は 15 分（試聴用の短い確認）。`--minutes` で伸縮できる。
+# 配信は 30 分の枠で区切らないので、本番の尺は台本の行数と TTS の実測で決まる。
+DEFAULT_MINUTES = 15
 # 完全キュー型の試行回数（未指定時）。1 回の出力は 100〜160 行で止まることも
 # あるため、3 回目まで全書き直しを許して目標行数へ寄せる（実測 2026-12-15:
 # 2 回目で 146 行）。`--llm-attempts` で上書きできる。
 QUEUE_ATTEMPTS = 3
-# 30 分まで試せる（30 分枠の目安 = 310〜340 行（検査）／1 行 5.5〜8.5 秒（平均 7.5 秒）を耳で確かめるため）。
+# 上限は本番の台本と同じ 180 分（3 時間）。
 # API 側の上限（`/internal/next-slot-config` の dryRun / `/internal/debug-track`）と揃える。
-MAX_MINUTES = 30
+MAX_MINUTES = 180
 MIN_DURATION_SEC = 60
 MAX_DURATION_SEC = MAX_MINUTES * 60
 MAX_LINES = 900
@@ -559,7 +558,7 @@ def run_scenario(args: argparse.Namespace) -> dict:
         # ここから先は本番（`generate.py` の main）と同じ検査を、同じ関数で出す。
         # ログに残るのは件数だけ（セリフ本文は出さない）。
         meta_duration = gen.to_float(meta.get("durationSec"), 0.0) or float(
-            gen.SLOT_DURATION_SEC
+            gen.DEFAULT_SCENARIO_SPAN_SEC
         )
         if queue_lines:
             # 完全キュー型は時間の目安（`is_thin_script`）ではなく、行数目標で知らせる。
@@ -801,7 +800,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--minutes",
         type=int,
         default=DEFAULT_MINUTES,
-        help=f"尺（分・1〜{MAX_MINUTES}・既定 {DEFAULT_MINUTES} = 本番の枠と同じ）",
+        help=f"尺（分・1〜{MAX_MINUTES}・既定 {DEFAULT_MINUTES}）",
     )
     scenario.add_argument("--members", type=int, choices=(2, 3, 4), help="登場させる人数（既定: 全員）")
     scenario.add_argument("--theme", help="お題（本番の slot_plans は触らない）")

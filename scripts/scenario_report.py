@@ -72,49 +72,69 @@ from scenario_quality import (  # noqa: E402
 )
 
 JST = datetime.timezone(datetime.timedelta(hours=9))
-# 配信は 30 分枠（:00 / :30）
-SLOT_MINUTES = 30
+# 配信は 30 分の枠で区切らない（slot は回ごとの実際の開始時刻・分単位）。
 SLOT_FORMAT = "%Y-%m-%dT%H:%M"
 DEFAULT_HOURS = 24
 MAX_HOURS = 168  # 1 週間まで（それ以上は D1 を直接見る）
+# `/internal/audit-manifest` の一覧で読む範囲（上限 30 日・500 件）。
+AUDIT_DAYS = 30
+AUDIT_LIMIT = 500
 DEFAULT_OUT_DIR = REPO_ROOT / ".tmp" / "reports"
 DEFAULT_READINGS_OUT = DEFAULT_OUT_DIR / "voicevox-user_dict.json"
 READINGS_LIST_LIMIT = 8  # レポートに並べる語数
 
 
 # =========================================================
-# 枠の計算（JST 固定）
+# 回の計算（JST 固定・分単位）
 # =========================================================
 
 
 def parse_slot(slot: str) -> datetime.datetime:
-    """`YYYY-MM-DDTHH:00` / `HH:30`（JST）を naive datetime にする。"""
+    """`YYYY-MM-DDTHH:MM`（JST）を naive datetime にする。"""
     if not isinstance(slot, str) or not SLOT_RE.match(slot.strip()):
         raise ValueError("invalid slot")
     return datetime.datetime.strptime(slot.strip(), "%Y-%m-%dT%H:%M")
 
 
-def slot_range(end_slot: str, hours: int) -> list[str]:
-    """`end_slot` を末尾として、30 分刻みの枠を `hours` 時間ぶん返す（古い順）。"""
+def window_bounds(end_slot: str, hours: int) -> tuple[str, str]:
+    """`end_slot`（含む）から `hours` 時間前（含む）までの範囲を返す。"""
     end = parse_slot(end_slot)
-    count = max(1, int(round(float(hours) * 60 / SLOT_MINUTES)))
-    return [
-        (end - datetime.timedelta(minutes=SLOT_MINUTES * offset)).strftime(SLOT_FORMAT)
-        for offset in range(count - 1, -1, -1)
-    ]
+    start = end - datetime.timedelta(hours=int(hours))
+    return start.strftime(SLOT_FORMAT), end.strftime(SLOT_FORMAT)
 
 
-def latest_completed_slot(now: datetime.datetime | None = None) -> str:
-    """直近の「終わった枠」を返す（実行中の枠は含めない）。
-
-    毎日 00:10 JST に回すと、前日の 23:30 枠が末尾になる。
-    """
-    current = now or datetime.datetime.now(datetime.timezone.utc)
-    jst = current.astimezone(JST)
-    slot_start = jst.replace(
-        minute=(jst.minute // SLOT_MINUTES) * SLOT_MINUTES, second=0, microsecond=0
+def window_slots(slots: list[str], end_slot: str, hours: int) -> list[str]:
+    """実在する回の slot から、窓に入るものを古い順に返す。"""
+    start, end = window_bounds(end_slot, hours)
+    return sorted(
+        {slot for slot in slots if isinstance(slot, str) and start <= slot <= end}
     )
-    return (slot_start - datetime.timedelta(minutes=SLOT_MINUTES)).strftime(SLOT_FORMAT)
+
+
+def report_end_slot(now: datetime.datetime | None = None) -> str:
+    """既定の末尾（いまの JST の分・`YYYY-MM-DDTHH:MM`）。"""
+    current = now or datetime.datetime.now(datetime.timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=datetime.timezone.utc)
+    return current.astimezone(JST).strftime(SLOT_FORMAT)
+
+
+def list_slots(api: InternalApi, end_slot: str, hours: int) -> list[str]:
+    """サーバーに台本がある回の slot を読み、窓に入るものを古い順に返す。
+
+    配信は 30 分の枠で区切らないので、時刻の格子では数えず
+    `/internal/audit-manifest`（台本がある回の一覧）から拾う。
+    """
+    data = api.get(
+        "audit-manifest",
+        {"days": str(AUDIT_DAYS), "limit": str(AUDIT_LIMIT), "withAudio": "0"},
+    )
+    rows = data.get("slots") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return window_slots(
+        [row.get("slot") for row in rows if isinstance(row, dict)], end_slot, hours
+    )
 
 
 # =========================================================
@@ -595,12 +615,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[ERROR] --hours は 1〜{MAX_HOURS} で指定してください", file=sys.stderr)
         return 2
 
-    end_slot = (args.end_slot or "").strip() or latest_completed_slot()
+    end_slot = (args.end_slot or "").strip() or report_end_slot()
     try:
-        slots = slot_range(end_slot, args.hours)
+        parse_slot(end_slot)
     except ValueError:
         print(
-            f"[ERROR] --end-slot は YYYY-MM-DDTHH:00 形式で指定してください（{end_slot}）",
+            f"[ERROR] --end-slot は YYYY-MM-DDTHH:MM 形式で指定してください（{end_slot}）",
             file=sys.stderr,
         )
         return 2
@@ -612,8 +632,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[ERROR] status=failed code={err.code} detail={err.detail}", file=sys.stderr)
         return 2
 
+    api = InternalApi(site, token)
     try:
-        scripts = fetch_scripts(InternalApi(site, token), slots)
+        slots = list_slots(api, end_slot, args.hours)
+    except GenerateError as err:
+        print(f"[ERROR] status=failed code={err.code} detail={err.detail}", file=sys.stderr)
+        return 1
+    if not slots:
+        print(
+            f"[ERROR] {end_slot} までの {args.hours} 時間に台本がありません"
+            "（--end-slot / --hours を確認してください）",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        scripts = fetch_scripts(api, slots)
     except GenerateError as err:
         print(f"[ERROR] status=failed code={err.code} detail={err.detail}", file=sys.stderr)
         return 1
@@ -705,28 +739,34 @@ def self_test() -> int:
             print(f"[NG] {label}: actual={actual} expected={expected}")
             failed += 1
 
-    # 枠の計算（JST 固定・30 分枠）
-    day = slot_range("2026-12-06T23:30", 24)
-    check("24 時間の先頭", day[0], "2026-12-06T00:00")
-    check("24 時間の末尾", day[-1], "2026-12-06T23:30")
-    check("24 時間の件数（48 枠）", len(day), 48)
+    # 回の計算（JST 固定・分単位。30 分の格子では数えない）
     check(
-        "月をまたぐ",
-        slot_range("2026-12-01T02:30", 4),
-        [
-            "2026-11-30T23:00",
-            "2026-11-30T23:30",
-            "2026-12-01T00:00",
-            "2026-12-01T00:30",
-            "2026-12-01T01:00",
-            "2026-12-01T01:30",
-            "2026-12-01T02:00",
-            "2026-12-01T02:30",
-        ],
+        "24 時間の窓",
+        window_bounds("2026-12-06T23:37", 24),
+        ("2026-12-05T23:37", "2026-12-06T23:37"),
+    )
+    check(
+        "実在する回だけを古い順に",
+        window_slots(
+            [
+                "2026-12-06T23:37",
+                "2026-12-06T12:05",
+                "2026-12-05T23:36",
+                "2026-12-06T20:00",
+            ],
+            "2026-12-06T23:37",
+            24,
+        ),
+        ["2026-12-06T12:05", "2026-12-06T20:00", "2026-12-06T23:37"],
+    )
+    check(
+        "月をまたぐ窓",
+        window_bounds("2026-12-01T02:07", 4),
+        ("2026-11-30T22:07", "2026-12-01T02:07"),
     )
     now_utc = datetime.datetime(2026, 12, 6, 15, 10, tzinfo=datetime.timezone.utc)  # 00:10 JST
-    check("直近の完了枠", latest_completed_slot(now_utc), "2026-12-06T23:30")
-    check("不正な枠", _raises_value_error(lambda: slot_range("2026-12-06 23:00", 1)), True)
+    check("既定の末尾は分単位", report_end_slot(now_utc), "2026-12-07T00:10")
+    check("不正な slot", _raises_value_error(lambda: parse_slot("2026-12-06 23:00")), True)
 
     # 1 枠の整形（属性名・効果音・平均間隔）
     sample = {

@@ -817,9 +817,14 @@ REPEATED_TOPIC_MAX_LINES = 2
 # --rebuild（台本からの音声復元）で使う書き出し設定（通常生成の既定と同じ）
 REBUILD_BITRATE_KBPS = 64
 REBUILD_CHANNELS = 1
-# 枠文字列（`--slot` / `--rebuild` の入力検証）。配信は 30 分枠（:00 / :30）
-SLOT_DURATION_SEC = 1800
-SLOT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):(?:00|30)$")
+# シナリオのキー（`--slot` / `--rebuild` の入力検証）。配信は 30 分の枠で区切らない
+# （完全キュー型）。slot は「予想される配信開始時刻」を分単位で表す
+# `YYYY-MM-DDTHH:MM`（分は 00〜59 のどれでもよい）。
+SLOT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d$")
+# 尺（秒）の既定値。尺は台本の行数と TTS の実測で決まり、固定の枠長は持たない。
+# 設定・meta に尺が記録されていない古いデータの計算にだけ使う目安
+# （下限行数 200 行 × 平均行間 7.5 秒）。
+DEFAULT_SCENARIO_SPAN_SEC = 1500.0
 
 
 # =========================================================
@@ -1199,7 +1204,7 @@ def notify_topic_created(
     source = {"theme": "theme", "script": "script"}.get(plan_kind, "llm")
     suffix = " (dry-run)" if dry_run else ""
     duration = to_float(meta.get("durationSec"), 0.0) or to_float(
-        config.get("durationSec"), SLOT_DURATION_SEC
+        config.get("durationSec"), DEFAULT_SCENARIO_SPAN_SEC
     )
     floor, ceiling = density_target(duration)
     thin = is_thin_script(lines, duration, scene_profile_for(config))
@@ -1606,11 +1611,11 @@ def gemini_pool_enabled() -> bool:
 
 
 def slot_pool_index(slot: str) -> int | None:
-    """枠（`2026-12-12T07:30`）→ その日の 30 分インデックス（0〜47）。読めなければ None。"""
+    """回の slot（`2026-12-12T07:07`）→ その日の分インデックス（0〜1439）。読めなければ None。"""
     moment = parse_slot(slot)
     if moment is None:
         return None
-    return (moment.hour * 60 + moment.minute) // (SLOT_DURATION_SEC // 60)
+    return moment.hour * 60 + moment.minute
 
 
 def reset_gemini_pool_cursor(seed: str = "") -> None:
@@ -1746,13 +1751,12 @@ def gemini_quota_tight() -> bool:
 
 
 def current_slot(now: datetime.datetime | None = None) -> str:
-    """いまの JST の 30 分枠（`2026-12-12T07:30`）。self-check の巡回位置決めに使う。"""
+    """いまの JST の分（`2026-12-12T07:07`）。self-check の巡回位置決めに使う。"""
     moment = now or datetime.datetime.now(datetime.timezone.utc)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=datetime.timezone.utc)
     jst = moment.astimezone(datetime.timezone(datetime.timedelta(hours=9)))
-    minute = SLOT_DURATION_SEC // 60 if jst.minute >= SLOT_DURATION_SEC // 60 else 0
-    return jst.strftime("%Y-%m-%dT%H:") + f"{minute:02d}"
+    return jst.strftime("%Y-%m-%dT%H:%M")
 
 
 def gemini_day_ratio() -> float:
@@ -4012,7 +4016,7 @@ def staging_hint(phone: bool = False) -> str:
     return "\n".join(lines)
 
 
-def scene_profile_hint(profile: str = "normal", span: float = SLOT_DURATION_SEC) -> str:
+def scene_profile_hint(profile: str = "normal", span: float = DEFAULT_SCENARIO_SPAN_SEC) -> str:
     """時間帯の込み具合（normal / quiet）を、行数・間隔・効果音の数字で伝える。
 
     `timeline_hint()` や `sfx_hint()` の数字と同じ出所（`scenario_quality`）を
@@ -4061,7 +4065,7 @@ def scene_profile_hint(profile: str = "normal", span: float = SLOT_DURATION_SEC)
 
 def sfx_hint(
     phone: bool = False,
-    span: float = SLOT_DURATION_SEC,
+    span: float = DEFAULT_SCENARIO_SPAN_SEC,
     profile: str = "normal",
 ) -> str:
     """効果音の置き方（動作に紐づける・鳴ったら反応する・背景の淹れる音）。
@@ -4233,7 +4237,7 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
 
     lines = [line for line in (meta.get("lines") or []) if isinstance(line, dict)]
     body = "\n".join(str(line.get("text") or "") for line in lines)
-    hours = max(1.0, to_float(meta.get("durationSec"), SLOT_DURATION_SEC) / 3600.0)
+    hours = max(1.0, to_float(meta.get("durationSec"), DEFAULT_SCENARIO_SPAN_SEC) / 3600.0)
     per_hour = season_term_count(body) / hours
     if per_hour > SEASON_TERMS_PER_HOUR_MAX:
         print(
@@ -4273,7 +4277,7 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             "家事・買い物・靴の話が混ざっています）"
         )
 
-    duration = to_float(meta.get("durationSec"), SLOT_DURATION_SEC)
+    duration = to_float(meta.get("durationSec"), DEFAULT_SCENARIO_SPAN_SEC)
 
     # 誤字脱字の疑い（本文は出さない。件数と t だけ）
     proof = proofread_slot(lines)
@@ -5381,7 +5385,7 @@ def build_prompt(
 
     # 構成・関係・呼吸（試聴レビューの 3 つの根: 終わりが決まらない／関係が無い／
     # リズムが一定）。台詞より先に構造を決めさせるため、キャスト・文体の直後に置く。
-    span_sec = duration if duration else to_float(config.get("durationSec"), SLOT_DURATION_SEC)
+    span_sec = duration if duration else to_float(config.get("durationSec"), DEFAULT_SCENARIO_SPAN_SEC)
     phone_slot = is_phone_slot(config)
     profile = scene_profile_for(config)
 
@@ -6308,7 +6312,7 @@ def retime_timeline(
     戻り値は (lines, se, 動かした件数, 枠に収まらず重なった行数)。
     入力の dict は変更しない。
     """
-    span = float(duration) if duration and duration > 0 else SLOT_DURATION_SEC
+    span = float(duration) if duration and duration > 0 else DEFAULT_SCENARIO_SPAN_SEC
     out_lines: list[dict] = []
     moved = 0
     overlapped = 0
@@ -7231,7 +7235,7 @@ def fill_short_episodes(
     """
     lines = [dict(line) for line in (meta.get("lines") or []) if isinstance(line, dict)]
     se = [dict(item) for item in (meta.get("se") or []) if isinstance(item, dict)]
-    span = float(duration or to_float(meta.get("durationSec"), SLOT_DURATION_SEC) or SLOT_DURATION_SEC)
+    span = float(duration or to_float(meta.get("durationSec"), DEFAULT_SCENARIO_SPAN_SEC) or DEFAULT_SCENARIO_SPAN_SEC)
     if not lines or span <= 0 or is_phone_slot(config):
         return meta, 0
     cast_ids = [str(value) for value in (meta.get("cast") or []) if isinstance(value, str)]
@@ -8089,7 +8093,7 @@ def trim_farewell_loop(lines: list[dict], duration: float) -> tuple[list[dict], 
     """
     if not lines or duration <= 0:
         return lines, 0
-    span = max(1.0, to_float(duration, 0.0) or SLOT_DURATION_SEC)
+    span = max(1.0, to_float(duration, 0.0) or DEFAULT_SCENARIO_SPAN_SEC)
     start = span - FAREWELL_LOOP_WINDOW_SEC
     ordered = sorted(lines, key=lambda item: to_float(item.get("t"), 0.0))
     # 最初の別れの挨拶（締めの窓より手前でもよい）。ここから先が「締め」。
@@ -9237,7 +9241,7 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
     fallback_labels = {str(member["id"]): str(member.get("name") or member["id"]) for member in cast}
 
     duration = duration_sec if duration_sec and duration_sec > 0 else to_float(
-        config.get("durationSec"), SLOT_DURATION_SEC
+        config.get("durationSec"), DEFAULT_SCENARIO_SPAN_SEC
     )
     profile = scene_profile_for(config)
 
@@ -10918,7 +10922,7 @@ def continue_queue_raw(
 def queue_layout_duration(
     lines: list[dict],
     voices: dict[str, dict] | None = None,
-    max_duration: float = SLOT_DURATION_SEC,
+    max_duration: float = DEFAULT_SCENARIO_SPAN_SEC,
 ) -> float:
     """完全キュー型の台本（秒数の指定なし）から、自然な尺を決める。
 
@@ -10926,9 +10930,9 @@ def queue_layout_duration(
     間の目安を足して尺にする。長い無言を作らず、枠の尺は上限として使う。
     """
     items = [line for line in (lines or []) if isinstance(line, dict)]
-    cap = float(max_duration) if max_duration else SLOT_DURATION_SEC
+    cap = float(max_duration) if max_duration else DEFAULT_SCENARIO_SPAN_SEC
     if not items:
-        return round(max(60.0, min(cap, SLOT_DURATION_SEC)), 2)
+        return round(max(60.0, min(cap, DEFAULT_SCENARIO_SPAN_SEC)), 2)
     speech = sum(estimate_line_sec(line, voices) for line in items) * 1.08
     gaps = max(0, len(items) - 1) * QUEUE_GAP_MEAN_SEC
     natural = speech + gaps + QUEUE_LEAD_TAIL_SEC
@@ -10996,7 +11000,7 @@ def resolve_meta(
     plan_kind = str((config.get("plan") or {}).get("kind") or "")
     generated_source = "theme" if plan_kind == "theme" else "script" if plan_kind == "script" else "llm"
     slot_duration = to_float(args.max_seconds, 0.0) or to_float(
-        config.get("durationSec"), SLOT_DURATION_SEC
+        config.get("durationSec"), DEFAULT_SCENARIO_SPAN_SEC
     )
     duration = slot_duration
     # 検査（警告）と追記の判断は、どちらも自然なペース（normal は 1 行 7.5〜9 秒）の
@@ -11813,7 +11817,7 @@ def main(argv: list[str] | None = None) -> int:
                         "mp3Key": delivery.get("mp3Key"),
                         "metaKey": delivery.get("metaKey"),
                         "isSponsor": True,
-                        "durationSec": int(to_float(config.get("durationSec"), SLOT_DURATION_SEC)),
+                        "durationSec": int(to_float(config.get("durationSec"), DEFAULT_SCENARIO_SPAN_SEC)),
                     },
                 )
             print(f"[INFO] slot={slot} status=done sponsor=true")
@@ -11873,7 +11877,7 @@ def main(argv: list[str] | None = None) -> int:
             sync_gemini_usage(api, slot)
         # 行数が目安の半分未満（ほぼ無音）なら、通知だけでなく Actions のログにも残す
         # （Discord を見落としても `status=thin` で検索できるようにする）。
-        meta_duration = to_float(meta.get("durationSec"), 0.0) or SLOT_DURATION_SEC
+        meta_duration = to_float(meta.get("durationSec"), 0.0) or DEFAULT_SCENARIO_SPAN_SEC
         if is_thin_script(len(meta.get("lines") or []), meta_duration, profile):
             print(
                 f"[WARN] slot={slot} status=thin lines={len(meta.get('lines') or [])}"
@@ -11916,7 +11920,7 @@ def main(argv: list[str] | None = None) -> int:
         # 音声の聞き直し（--retake-on-audio）で作り直すときも、追記と同じ
         # 自然なペース（200〜240 行）を求める（310 行を頼むと 5.5〜8.5 秒契約とずれる）。
         min_lines, _max_lines = pacing_target(
-            duration_span or SLOT_DURATION_SEC, profile
+            duration_span or DEFAULT_SCENARIO_SPAN_SEC, profile
         )
 
         # TTS → 実測の検査 →（遅ければ speedScale を上げて TTS だけやり直す）。
@@ -12051,7 +12055,7 @@ def main(argv: list[str] | None = None) -> int:
             api,
             config,
             to_float(args.max_seconds, 0.0)
-            or to_float(config.get("durationSec"), SLOT_DURATION_SEC),
+            or to_float(config.get("durationSec"), DEFAULT_SCENARIO_SPAN_SEC),
         )
 
         if not args.keep_work:

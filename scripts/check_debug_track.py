@@ -6,9 +6,9 @@
 
   - 台本テキストの往復（`format_scenario` → `parse_scenario` で元に戻る）
   - 壊れたテキストは行番号つきで断る（`---` 無し・cast 無し・未知の話者・未知の効果音）
-  - 尺の丸め（1〜30 分）と秒の丸め
+  - 尺の丸め（1〜180 分）と秒の丸め
   - **本番と同じ既定**（プロンプト・設定値の指定以外は本番に合わせる）:
-    尺の既定 30 分＝`SLOT_DURATION_SEC`・タイムコードの補足は既定 ON
+    尺の既定 15 分（試聴用）・タイムコードの補足は既定 ON
     （`--no-prompt-timeline` で外す）・`max_seconds` を渡さない・声の尺は
     `max(durationSec, 最後の音の終わり)`・生成後の検査ログも本番と同じ
   - 別系統の契約（D1 を書かない・`debug/` に置く・`/api/current` を読まない・
@@ -115,21 +115,20 @@ def main() -> int:
     short = debug_track.parse_scenario("duration: 5\ncast: a=店員\n---\n[0] a: やあ\n")
     check("尺の下限は 60 秒", short["durationSec"], 60)
     long = debug_track.parse_scenario("duration: 99999\ncast: a=店員\n---\n[0] a: やあ\n")
-    check("尺の上限は 30 分", long["durationSec"], debug_track.MAX_DURATION_SEC)
-    # 30 分（1800 秒）は丸めずに通す（30 分枠の密度を試せる上限）
+    check("尺の上限は 180 分", long["durationSec"], debug_track.MAX_DURATION_SEC)
+    # 30 分（1800 秒）は丸めずに通す（以前の 30 分枠相当の密度も試せる）
     half = debug_track.parse_scenario("duration: 1800\ncast: a=店員\n---\n[0] a: やあ\n")
     check("30 分はそのまま", half["durationSec"], 1800)
-    check("上限は 1800 秒", debug_track.MAX_DURATION_SEC, 1800)
+    check("上限は 10800 秒", debug_track.MAX_DURATION_SEC, 10800)
     check("負の秒は 0", debug_track._clamp_time(-5, 900), 0.0)
     check("尺より後の秒は尺へ", debug_track._clamp_time(9999, 900), 900.0)
     check("秒は小数 2 桁", debug_track._clamp_time(12.345, 900), 12.35)
 
     # ---------------------------------------------------------
-    # 3.5 既定は本番の枠と同じ（プロンプト・設定値の指定以外は本番に合わせる）
+    # 3.5 既定の尺（試聴用の短い確認。プロンプト・設定値の指定以外は本番に合わせる）
     # ---------------------------------------------------------
-    check("既定の尺は本番の枠と同じ", debug_track.DEFAULT_MINUTES, gen.SLOT_DURATION_SEC // 60)
-    check("既定の尺は 30 分", debug_track.DEFAULT_MINUTES, 30)
-    check("尺の上限も本番の枠と同じ", debug_track.MAX_MINUTES * 60, gen.SLOT_DURATION_SEC)
+    check("既定の尺は 15 分", debug_track.DEFAULT_MINUTES, 15)
+    check("尺の上限は本番の台本と同じ", debug_track.MAX_MINUTES * 60, 180 * 60)
     # 直置きでも本番と同じく行数・タイムコードの補足を足す（外すときだけ --no-prompt-timeline）
     check(
         "タイムコードの補足は既定で足す（本番と同じ）",
@@ -435,7 +434,7 @@ def main() -> int:
         check("直置きの補足は既定 ON", args.prompt_timeline, True)
         check("本番の台帳は書かない（dryRun の読み出し）", captured["endpoint"], "next-slot-config")
         check("dryRun で枠を消費しない", captured["payload"].get("dryRun"), True)
-        check("尺は既定 30 分を設定へ渡す", captured["payload"].get("durationSec"), 1800)
+        check("尺は既定 15 分を設定へ渡す", captured["payload"].get("durationSec"), 900)
         check("台本づくりは開発用キーで走る", captured["api_key"], "dev-key")
         check("本番の R2・D1 へは書かない", (args.skip_upload, args.no_complete, args.no_notify), (True, True, True))
         with tempfile.TemporaryDirectory() as tmp:
@@ -678,9 +677,9 @@ def main() -> int:
         "'--no-prompt-timeline'" in local and "payload.withTimeline !== true" in local,
     )
     check_true(
-        "コンソールの尺の初期値は本番の枠と同じ 30 分",
-        'id="debug-scenario-minutes" min="1" max="30" step="1" value="30"' in admin_html
-        and "debugNumber(minutes, 30, 1, 30)" in admin_js,
+        "コンソールの尺の初期値は試聴用の 15 分（1〜180 分）",
+        'id="debug-scenario-minutes" min="1" max="180" step="1" value="15"' in admin_html
+        and "debugNumber(minutes, 15, 1, 180)" in admin_js,
     )
     check_true(
         "タイムコードの補足は画面でも既定 ON",

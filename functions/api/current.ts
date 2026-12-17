@@ -62,19 +62,20 @@ import {
 } from '../_lib/playhead';
 import {
   clearPlayhead,
+  clearQueueHead,
   loadAirCandidates,
+  parseQueueHead,
+  readQueueHead,
   writePlayhead,
+  writeQueueHead,
   type AirItem,
 } from '../_lib/playhead-store';
+import { QUEUE_HEAD_CONFIG_KEY, type QueueHead } from '../_lib/queue';
 import {
   jstDateTimeLabel,
   jstSlotLabel,
-  nextSlot,
-  pickResumeSlot,
-  slotEndMs,
   slotFromMs,
   slotStartMs,
-  SLOT_DURATION_MS,
 } from '../_lib/time';
 import type {
   CharacterRow,
@@ -128,8 +129,10 @@ interface AirSnapshot {
   meta: SlotMetaFile | null;
   /** 休止（rest）の次に流す用意済みの枠（再開告知用） */
   nextItem: AirItem | null;
-  /** 待機中に「次に開く枠」（pending の slot / nextSlot） */
+  /** 待機中に「次に開く回」の slot（pending の slot） */
   waitingSlot: string | null;
+  /** 停止（maintenance）で覚えておく、再開するキューの先頭。無ければ null */
+  resumeHead: QueueHead | null;
 }
 
 /** 停止中に出す「再開の目処」（台本と音声が用意済みの枠だけを対象にする） */
@@ -171,6 +174,11 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   //    再開したら壁時計の枠から始め直すので、再生位置は消しておく。
   // ---------------------------------------------------------
   if (snapshot.maintenance) {
+    // 停止した時点の再生位置（流していた回 or 最後に流し終わった回）を
+    // 「キューの先頭」として覚えてから、プレイヘッドを消す。再開したら
+    // 止めた続き（その回の頭）から流す。予想配信開始時刻（slot）は
+    // 識別子なので、停止中に時間が過ぎてもキューは消さない。
+    await rememberQueueHeadForMaintenance(env, snapshot.resumeHead);
     await clearPlayheadForMaintenance(env);
     // 解除予定（maintenance_until）が無い＝再開予定は未定。生成は裏で続いているので
     // 「用意済みの枠」を再開時刻として出すと、決めていない再開を約束してしまう。
@@ -272,7 +280,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
         slotStartMs: anchor.startedAtMs,
         slotEndMs: anchor.startedAtMs + item.durationMs,
         durationSec: Math.round(item.durationMs / 1000),
-        nextSlot: nextSlot(item.slot),
+        nextSlot: null,
         elapsedSec: fromSec,
         startOffsetSec: fromSec,
         audioUrl: item.mp3Key ? `${mediaBase}/${item.mp3Key}` : null,
@@ -298,17 +306,20 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   }
 
   // ---------------------------------------------------------
-  // 4) 準備中: 次に流せる回がまだ無い（生成待ち）。次の枠の時刻を添える
+  // 4) 準備中: 次に流せる回がまだ無い（生成待ち）。
+  //    キューに回が積まれたら始まる（固定の枠時刻は無い）。告知は
+  //    「まもなく開店します」になるよう、slot はいまの分にする。
   // ---------------------------------------------------------
-  const waitingSlot = snapshot.waitingSlot ?? nextSlot(wallSlot);
+  const waitingSlot = snapshot.waitingSlot ?? wallSlot;
+  const waitingStartMs = slotStartMs(waitingSlot);
   return jsonResponse(
     {
       status: 'pending',
       channel: 'cafe-mary',
       slot: waitingSlot,
       serverNowMs: nowMs,
-      slotStartMs: slotStartMs(waitingSlot),
-      slotEndMs: slotEndMs(waitingSlot),
+      slotStartMs: waitingStartMs,
+      slotEndMs: waitingStartMs + REFRESH_HINT_SEC * 1000,
       nextSlot: waitingSlot,
       elapsedSec: 0,
       startOffsetSec: 0,
@@ -341,10 +352,26 @@ async function clearPlayheadForMaintenance(env: Env): Promise<void> {
 }
 
 /**
+ * 停止した時点の「キューの先頭」を覚える（同じ isolate では 5 秒に 1 回だけ書く）。
+ * 再開したら、流していた回はその頭から・待機中だったら最後に流し終わった回の
+ * 次から流す。既に覚えてあれば（プレイヘッドは消えている）何もしない。
+ */
+async function rememberQueueHeadForMaintenance(
+  env: Env,
+  head: QueueHead | null
+): Promise<void> {
+  if (!head) return;
+  await memo('current:queue-head', SNAPSHOT_TTL_MS, async () => {
+    await writeQueueHead(env, head);
+    return true;
+  });
+}
+
+/**
  * メンテナンス／休止中のレスポンス。
  * 通常時と同じキー構成のまま音声・イベントを空にし、
  * `message` に店内アナウンス用の一文を入れる（キャッシュは必ず no-store）。
- * `resumeLabel` は「台本と音声が用意済みの枠」があるときだけ入る。
+ * `resumeLabel` は「台本と音声が用意済みの回」があるときだけ入る。
  */
 function offlineResponse(
   status: 'maintenance' | 'paused',
@@ -356,12 +383,14 @@ function offlineResponse(
   resume: ResumeInfo | null = null,
   maintenanceUntil: string | null = null,
   generationPaused = false,
-  /** 再生位置の窓（休止は実際の開始・終了を渡す）。省略時は枠の頭から */
+  /** 再生位置の窓（休止は実際の開始・終了を渡す）。省略時は slot の分の頭から */
   timing: { startMs: number; endMs: number; elapsedSec: number } | null = null
 ): Response {
   const startMs = timing ? timing.startMs : slotStartMs(slot);
-  const endMs = timing ? timing.endMs : slotEndMs(slot);
-  const elapsedSec = timing ? timing.elapsedSec : elapsedInSlot(slot, nowMs);
+  const endMs = timing ? timing.endMs : startMs + REFRESH_HINT_SEC * 1000;
+  const elapsedSec = timing
+    ? timing.elapsedSec
+    : Math.max(0, Math.floor((nowMs - startMs) / 1000));
   return jsonResponse(
     {
       status,
@@ -370,7 +399,7 @@ function offlineResponse(
       serverNowMs: nowMs,
       slotStartMs: startMs,
       slotEndMs: endMs,
-      nextSlot: nextSlot(slot),
+      nextSlot: null,
       elapsedSec,
       startOffsetSec: 0,
       audioUrl: null,
@@ -398,16 +427,12 @@ function offlineResponse(
 }
 
 /**
- * 「いつ営業を再開できるか」を台本と音声が用意済みの枠から決める。
+ * 「いつ営業を再開できるか」を、再開するキューの先頭が用意済みかで決める。
  *
- *   1. maintenance_until ちょうどの時刻に再開できる（その枠の音声が done）
- *      → 「2026年12月6日 18時42分より営業を再開いたします」
- *   2. それ以外は、これから始まる枠のうち最初に用意が済んでいるもの
- *      → 「2026年12月6日 19時00分より営業を再開いたします」
- *
- * 台本・音声が無い枠は「再開」できないため対象にしない（準備中とだけ出す）。
+ * 配信は 30 分の枠で区切らないので、再開は「解除予定の時刻ちょうど」に、
+ * キューの先頭（停止した時点で流していた回）から始める。告知は分単位で出す。
+ * 台本・音声が無い回は「再開」できないため対象にしない（準備中とだけ出す）。
  * 読み取り失敗はアナウンスを壊さないよう null（＝目処なし）に倒す。
- * 停止（maintenance）で解除予定が無いときは呼ばない（＝未定。呼び出し側で判断）。
  */
 async function resolveResume(
   env: Env,
@@ -417,38 +442,21 @@ async function resolveResume(
 ): Promise<ResumeInfo | null> {
   return memo(`resume:${slot}:${maintenanceUntil ?? ''}`, RESUME_TTL_MS, async () => {
     const untilMs = maintenanceUntil ? Date.parse(maintenanceUntil) : Number.NaN;
-    const hasUntil = Number.isFinite(untilMs) && untilMs > nowMs;
-
+    if (!Number.isFinite(untilMs) || untilMs <= nowMs) return null;
     try {
-      // 1) 解除予定の時刻ちょうどに再開できるか（分単位の告知ができる）
-      if (hasUntil) {
-        const untilSlot = slotFromMs(untilMs);
-        if (await isSlotPrepared(env, untilSlot)) {
-          return {
-            slot: untilSlot,
-            atMs: untilMs,
-            label: `${jstDateTimeLabel(untilMs)}より営業を再開いたします`,
-          };
-        }
-      }
-
-      // 2) 用意済みの「これから始まる枠」の頭から
-      const rows = await env.DB.prepare(
-        "SELECT slot FROM broadcast_logs WHERE status = 'done' AND slot >= ? ORDER BY slot ASC LIMIT 48"
+      const head = (await readQueueHead(env)) ?? { slot, inclusive: true };
+      const row = await env.DB.prepare(
+        "SELECT slot FROM broadcast_logs WHERE status = 'done' AND slot " +
+          (head.inclusive ? '>=' : '>') +
+          ' ? ORDER BY slot ASC LIMIT 1'
       )
-        .bind(slot)
-        .all<{ slot: string }>();
-
-      const candidates = (rows.results ?? [])
-        .map((row) => row.slot)
-        .filter((value): value is string => typeof value === 'string');
-      const resumeSlot = pickResumeSlot(candidates, nowMs, hasUntil ? untilMs : 0);
-      if (!resumeSlot) return null;
-
+        .bind(head.slot)
+        .first<{ slot: string }>();
+      if (!row) return null;
       return {
-        slot: resumeSlot,
-        atMs: slotStartMs(resumeSlot),
-        label: `${jstSlotLabel(resumeSlot)}より営業を再開いたします`,
+        slot: row.slot,
+        atMs: untilMs,
+        label: `${jstDateTimeLabel(untilMs)}より営業を再開いたします`,
       };
     } catch {
       return null;
@@ -456,33 +464,17 @@ async function resolveResume(
   });
 }
 
-/** その枠の音声（mp3）が用意済みか（done かつキーあり） */
-async function isSlotPrepared(env: Env, slot: string): Promise<boolean> {
-  const row = await env.DB.prepare(
-    "SELECT slot FROM broadcast_logs WHERE slot = ? AND status = 'done' AND r2_mp3_key IS NOT NULL"
-  )
-    .bind(slot)
-    .first<{ slot: string }>();
-  return Boolean(row);
-}
-
 /* ---------------------------------------------------------
  * 内部処理
  * ------------------------------------------------------- */
 
-/** 枠の頭からの経過秒（告知用。0 以上枠長未満に丸める） */
-function elapsedInSlot(slot: string, nowMs: number): number {
-  const elapsed = Math.floor((nowMs - slotStartMs(slot)) / 1000);
-  return Math.min(Math.max(elapsed, 0), SLOT_DURATION_MS / 1000 - 1);
-}
-
 /**
  * 配信の材料をまとめて読む（`memo` 経由で 5 秒だけ使い回す）。
  *
- * 再生位置（`broadcast_playhead`）から「いまどの枠を流しているか」を決め、
+ * 再生位置（`broadcast_playhead`）から「いまどの回を流しているか」を決め、
  * 進んでいれば保存し直す（進んだときだけ D1 に書く）。
- * 尺は配信ログ（mp3 の実測）→ 台本の尺の順で補い、30 分に丸めない。
- * 休止（rest）は再生しない予約なので、時間だけ枠の長さ（30 分）を使う。
+ * 尺は配信ログ（mp3 の実測）→ 台本の尺の順で補い、固定の枠長には丸めない。
+ * 休止（rest）は音声を持たない回として尺（`REST_DURATION_MS`）だけを使う。
  */
 async function buildAirSnapshot(
   env: Env,
@@ -499,6 +491,7 @@ async function buildAirSnapshot(
       ...GENERATION_KEYS,
       ...TEST_MODE_KEYS,
       PLAYHEAD_CONFIG_KEY,
+      QUEUE_HEAD_CONFIG_KEY,
     ]),
   ]);
 
@@ -515,6 +508,24 @@ async function buildAirSnapshot(
   };
 
   if (maintenanceState.active) {
+    // 停止した時点で流していた回（または最後まで流し終わった回）を、
+    // 再開するキューの先頭として覚える。
+    let resumeHead: QueueHead | null = null;
+    const stopping = parsePlayhead(configs.get(PLAYHEAD_CONFIG_KEY));
+    if (stopping) {
+      const stoppingCandidates = await loadAirCandidates(env, stopping.slot);
+      const stoppingResolution = resolvePlayhead({
+        nowMs,
+        anchor: stopping,
+        candidates: stoppingCandidates,
+        baseSlot: stopping.slot,
+      });
+      if (stoppingResolution.item) {
+        resumeHead = { slot: stoppingResolution.item.slot, inclusive: true };
+      } else if (stoppingResolution.anchor) {
+        resumeHead = { slot: stoppingResolution.anchor.slot, inclusive: false };
+      }
+    }
     return {
       ...base,
       maintenance: true,
@@ -525,25 +536,38 @@ async function buildAirSnapshot(
       meta: null,
       nextItem: null,
       waitingSlot: null,
+      resumeHead,
     };
   }
 
-  // 再生位置（どの枠を・いつ始めたか）。無ければ壁時計の枠から始め直す。
+  // 再生位置（どの回を・いつ始めたか）。無ければ「キューの先頭」
+  // （停止で覚えた再開位置 → 無ければいまの分）から始める。
   const saved = parsePlayhead(configs.get(PLAYHEAD_CONFIG_KEY));
-  const candidates = await loadAirCandidates(env, saved ? saved.slot : wallSlot);
+  const storedHead = saved ? null : parseQueueHead(configs.get(QUEUE_HEAD_CONFIG_KEY));
+  const head: QueueHead = saved
+    ? { slot: saved.slot, inclusive: true }
+    : (storedHead ?? { slot: wallSlot, inclusive: true });
+  const loaded = await loadAirCandidates(env, head.slot);
+  const candidates = loaded.filter((candidate) =>
+    head.inclusive ? candidate.slot >= head.slot : candidate.slot > head.slot
+  );
   const resolution = resolvePlayhead({
     nowMs,
     anchor: saved,
     candidates,
-    baseSlot: wallSlot,
+    baseSlot: head.slot,
+    afterSlot: head.inclusive ? null : head.slot,
   });
-  if (resolution.next) await writePlayhead(env, resolution.next);
+  if (resolution.next) {
+    await writePlayhead(env, resolution.next);
+    // 停止で覚えた先頭は、再生を再開したら不要
+    if (storedHead) await clearQueueHead(env);
+  }
 
   const anchor = resolution.anchor;
   const item = resolution.item;
   if (!anchor || !item) {
-    // 待機中（次に流せる枠がまだ無い）: 最後に消化した枠の次の枠を「次に開く枠」に
-    const cursorSlot = anchor && anchor.slot > wallSlot ? anchor.slot : wallSlot;
+    // 待機中（次に流せる回がまだ無い）: キューに回が積まれたら始まる
     return {
       ...base,
       maintenance: false,
@@ -553,7 +577,8 @@ async function buildAirSnapshot(
       item: null,
       meta: null,
       nextItem: null,
-      waitingSlot: nextSlot(cursorSlot),
+      waitingSlot: null,
+      resumeHead: null,
     };
   }
 
@@ -569,6 +594,7 @@ async function buildAirSnapshot(
       meta: null,
       nextItem,
       waitingSlot: null,
+      resumeHead: null,
     };
   }
 
@@ -586,6 +612,7 @@ async function buildAirSnapshot(
     meta,
     nextItem,
     waitingSlot: null,
+    resumeHead: null,
   };
 }
 

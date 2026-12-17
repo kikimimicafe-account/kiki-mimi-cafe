@@ -42,11 +42,10 @@ const MAX_JSON_BYTES = 256 * 1024;
 /** 音声（mp3）の上限。30 分・64kbps モノラル ≒ 14.4MB なので 24MB で足りる */
 const MAX_AUDIO_BYTES = 24 * 1024 * 1024;
 /**
- * デバッグの尺の範囲（`/internal/next-slot-config` の dryRun と揃える）。
- * 上限 1800 秒（30 分）は「30 分枠の目安（310〜340 行・1 行 5.5〜8.5 秒＝平均 7.5 秒）」を試すため。
+ * デバッグの尺の範囲（本番の台本の上限 `MAX_SCENARIO_DURATION_SEC` に揃える）。
  */
 const MIN_DURATION_SEC = 60;
-const MAX_DURATION_SEC = 1800;
+const MAX_DURATION_SEC = 3 * 60 * 60;
 /** 台本 id（URL に載る capability。推測できない長さにする） */
 const ID_PATTERN = /^dbg_[a-z0-9]{8,32}$/;
 const CAST_PATTERN = /^[a-z0-9_]{1,40}$/;

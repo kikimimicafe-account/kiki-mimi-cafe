@@ -7,7 +7,7 @@
  * 同じ回が繰り返されたり、尺の違う回が枠の頭に無理やり揃えられたりする。
  *
  *   - 定数（保存キー・尺の下限/上限・既定の尺）
- *   - 尺の読み替え（durationMsOf。壊れた値は 30 分で補う）
+ *   - 尺の読み替え（durationMsOf。壊れた値は下限 60 秒で補う）
  *   - broadcast_playhead の読み取り（parsePlayhead / parseD1UtcMs）
  *   - 積み上げ（resolvePlayhead。尺でつながる／遅れて届いた回は届いた時刻から）
  *   - 経過秒（elapsedSecInItem）
@@ -66,15 +66,15 @@ const MIN = 60 * 1000;
 check('保存キー', PLAYHEAD_CONFIG_KEY, 'broadcast_playhead');
 check('尺の下限（秒）', MIN_SCENARIO_DURATION_SEC, 60);
 check('尺の上限（秒）は 3 時間', MAX_SCENARIO_DURATION_SEC, 3 * 60 * 60);
-check('既定の尺（秒）は 30 分', FALLBACK_DURATION_SEC, 1800);
+check('補う尺（秒）は下限の 60 秒', FALLBACK_DURATION_SEC, 60);
 
 /* --- 2. 尺の読み替え --- */
 check('40 分の回', durationMsOf(2400), 40 * MIN);
 check('15 分の回', durationMsOf(900), 15 * MIN);
-check('未設定は 30 分で補う', durationMsOf(undefined), 30 * MIN);
-check('0 は 30 分で補う', durationMsOf(0), 30 * MIN);
-check('負の値は 30 分で補う', durationMsOf(-5), 30 * MIN);
-check('壊れた値は 30 分で補う', durationMsOf('abc'), 30 * MIN);
+check('未設定は 60 秒で補う', durationMsOf(undefined), MIN);
+check('0 は 60 秒で補う', durationMsOf(0), MIN);
+check('負の値は 60 秒で補う', durationMsOf(-5), MIN);
+check('壊れた値は 60 秒で補う', durationMsOf('abc'), MIN);
 
 /* --- 3. broadcast_playhead の読み取り --- */
 check(
@@ -87,7 +87,8 @@ check('null は null', parsePlayhead(null), null);
 check('壊れた JSON は null', parsePlayhead('{oops'), null);
 check('配列は null', parsePlayhead('[1,2]'), null);
 check('枠の形式が違うと null', parsePlayhead(JSON.stringify({ slot: '14:00', startedAtMs: at(14, 0) })), null);
-check(':15 の枠は無効', parsePlayhead(JSON.stringify({ slot: '2026-12-16T14:15', startedAtMs: at(14, 0) })), null);
+check(':15 の分も有効（分単位）', parsePlayhead(JSON.stringify({ slot: '2026-12-16T14:15', startedAtMs: at(14, 0) })), { slot: '2026-12-16T14:15', startedAtMs: at(14, 0) });
+check(':60 の枠は無効', parsePlayhead(JSON.stringify({ slot: '2026-12-16T14:60', startedAtMs: at(14, 0) })), null);
 check('開始時刻が 0 なら null', parsePlayhead(JSON.stringify({ slot: '2026-12-16T14:00', startedAtMs: 0 })), null);
 
 /* --- 4. D1 の UTC 文字列 → epoch ms --- */

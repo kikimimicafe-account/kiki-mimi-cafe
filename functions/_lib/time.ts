@@ -1,20 +1,21 @@
 /* =========================================================
- * 枠（slot）と JST 時刻のユーティリティ
+ * シナリオのキー（slot）と JST 時刻のユーティリティ
  * ---------------------------------------------------------
- * slot 形式: `YYYY-MM-DDTHH:00` または `YYYY-MM-DDTHH:30`（JST 固定・30 分枠）
- * 例: 2026-12-04T15:30 → UTC では 2026-12-04T06:30Z
+ * 配信は 30 分の枠で区切らない（完全キュー型）。slot は「予想される
+ * 配信開始時刻」を分単位で表す識別子で、形式は `YYYY-MM-DDTHH:MM`
+ * （JST 固定・分は 00〜59 のどれでもよい）。
+ *   例: 2026-12-04T15:07 → UTC では 2026-12-04T06:07Z
+ * 既存の `:00` / `:30` の行も同じ形式のまま有効（移行不要）。
+ * 長さ（尺）はシナリオごとに `duration_sec` で持ち、ここでは扱わない。
  * ========================================================= */
 
 const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
-/** 1 枠の長さ（分）。配信・生成・管理画面のすべてがこの値から導かれる */
-export const SLOT_MINUTES = 30;
-export const SLOT_DURATION_MS = SLOT_MINUTES * 60 * 1000;
 
-const SLOT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):(00|30)$/;
+const SLOT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):([0-5]\d)$/;
 
 const pad2 = (value: number): string => String(value).padStart(2, '0');
 
-/** 任意の時刻（ms）を JST の枠文字列へ丸める（30 分単位へ切り下げ） */
+/** 任意の時刻（ms）を JST の分へ切り下げた slot 文字列にする */
 export function slotFromMs(ms: number): string {
   const jst = new Date(ms + JST_OFFSET_MS);
   return [
@@ -26,11 +27,11 @@ export function slotFromMs(ms: number): string {
     'T',
     pad2(jst.getUTCHours()),
     ':',
-    jst.getUTCMinutes() >= SLOT_MINUTES ? '30' : '00',
+    pad2(jst.getUTCMinutes()),
   ].join('');
 }
 
-/** 枠文字列 → 枠開始時刻（Unix ms） */
+/** 枠文字列 → その分の開始時刻（Unix ms） */
 export function slotStartMs(slot: string): number {
   const matched = SLOT_PATTERN.exec(slot);
   if (!matched) throw new Error('invalid slot');
@@ -52,22 +53,10 @@ export function isValidSlot(value: unknown): value is string {
   }
 }
 
-export function slotEndMs(slot: string): number {
-  return slotStartMs(slot) + SLOT_DURATION_MS;
-}
-
-export function nextSlot(slot: string): string {
-  return slotFromMs(slotStartMs(slot) + SLOT_DURATION_MS);
-}
-
-export function previousSlot(slot: string): string {
-  return slotFromMs(slotStartMs(slot) - SLOT_DURATION_MS);
-}
-
-/** 枠内の経過秒（0 以上 slot 長未満にクランプ） */
-export function elapsedSeconds(slot: string, nowMs: number): number {
-  const elapsed = Math.floor((nowMs - slotStartMs(slot)) / 1000);
-  return Math.min(Math.max(elapsed, 0), SLOT_DURATION_MS / 1000 - 1);
+/** 枠の分を前後へずらす（`minutes` は正負どちらでもよい） */
+export function shiftSlotMinutes(slot: string, minutes: number): string {
+  const delta = Math.round(Number(minutes) || 0) * 60 * 1000;
+  return slotFromMs(slotStartMs(slot) + delta);
 }
 
 /** JST の日付キー（logs/{YYYY-MM-DD}/ 用） */

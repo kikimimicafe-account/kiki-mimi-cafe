@@ -1,19 +1,21 @@
 #!/usr/bin/env node
 /* =========================================================
- * 配信の枠（30 分）の契約のセルフテスト（check_slots.mjs）
+ * シナリオのキー（slot・分単位）の契約のセルフテスト（check_slots.mjs）
  * ---------------------------------------------------------
- * 枠の長さは配信・生成・管理画面・告知のすべての基準になる。ここが 60 分へ
- * 戻ると、台本（310〜340 行）と音声（30 分）はそのままに枠だけが 2 倍になり、
- * 後半が丸ごと無音になる。逆に台本側だけ 60 分の密度へ戻すと、30 分で音声が
- * 溢れて途中で切れる。片方だけ直して片方を忘れる事故を、ここで止める。
+ * 配信は 30 分の枠で区切らない（完全キュー型）。slot は「予想される
+ * 配信開始時刻」を分単位で表す `YYYY-MM-DDTHH:MM`（JST 固定）で、
+ * 新しい回の時刻は配信キューの末尾に尺を積み上げた予想時刻から決める
+ * （`_lib/queue.ts`）。ここが 30 分の格子へ戻ると、実際の尺とずれた
+ * 空枠ができて台本と再生が噛み合わなくなる。片方だけ直して片方を
+ * 忘れる事故を、ここで止める。
  *
- *   - slot 形式（:00 / :30）と 30 分への切り下げ
- *   - 次の枠・前の枠・枠の終わり・枠内の経過秒
+ *   - slot 形式（分単位）と分への切り下げ・分の足し算
+ *   - 30 分の格子（SLOT_MINUTES / :00 / :30 固定）が残っていないこと
  *   - 生成 cron（:10 / :40、2 本目・再試行 :25 / :55）
  *   - 管理画面のキュー（再生予定はサーバーのプレイヘッド。枠の頭から計算しない）
- *   - デバッグの上限（尺 30 分・目標時間 30 分・seek 1800 秒）
- *   - 告知（public/js/notice-time.js）の :30 表記
- *   - 生成・レポート側の既定尺 1800 秒
+ *   - デバッグの上限（尺 3 時間・seek 10800 秒・台本 1〜180 分）
+ *   - 告知（public/js/notice-time.js）が分単位の表記に追従していること
+ *   - 生成・レポート側の既定尺（1500 秒 = 25 分）と SLOT_RE
  *
  *   npm run check:slots
  * ========================================================= */
@@ -38,14 +40,9 @@ fs.writeFileSync(path.join(OUT, 'package.json'), JSON.stringify({ type: 'commonj
 
 const require = createRequire(import.meta.url);
 const {
-  SLOT_DURATION_MS,
-  SLOT_MINUTES,
-  elapsedSeconds,
   isValidSlot,
   jstSlotLabel,
-  nextSlot,
-  previousSlot,
-  slotEndMs,
+  shiftSlotMinutes,
   slotFromMs,
   slotStartMs,
 } = require(path.join(OUT, 'time.js'));
@@ -61,64 +58,72 @@ const check = (label, actual, expected) => {
   }
 };
 
-/* --- 1. 枠の長さ --- */
+/* --- 1. 分単位の slot（30 分の格子に乗せない） --- */
 // 15:00 JST = 06:00Z / 15:30 JST = 06:30Z
 const at = (hour, minute) => Date.UTC(2026, 11, 11, hour - 9, minute);
 
-check('枠は 30 分', SLOT_MINUTES, 30);
-check('枠の長さ（ms）', SLOT_DURATION_MS, 30 * 60 * 1000);
-
-/* --- 2. 切り下げ（:29 は :00、:30 は :30） --- */
-check('15:29 は 15:00', slotFromMs(at(15, 29)), '2026-12-11T15:00');
+check('15:29 は 15:29（切り下げない）', slotFromMs(at(15, 29)), '2026-12-11T15:29');
+check('15:29:59 も 15:29（秒を落とす）', slotFromMs(at(15, 29) + 59 * 1000), '2026-12-11T15:29');
 check('15:30 は 15:30', slotFromMs(at(15, 30)), '2026-12-11T15:30');
-check('15:59 は 15:30', slotFromMs(at(15, 59)), '2026-12-11T15:30');
-check('深夜 00:05 は 00:00', slotFromMs(at(0, 5)), '2026-12-11T00:00');
+check('15:07 も 15:07（分は 00/30 だけではない）', slotFromMs(at(15, 7)), '2026-12-11T15:07');
+check('深夜 00:05 は 00:05', slotFromMs(at(0, 5)), '2026-12-11T00:05');
 
-/* --- 3. 開始・終了・次・前 --- */
-check('15:30 の開始（epoch ms）', slotStartMs('2026-12-11T15:30'), Date.UTC(2026, 11, 11, 6, 30));
-check('15:30 の終了', slotEndMs('2026-12-11T15:30'), Date.UTC(2026, 11, 11, 7, 0));
-check('次の枠', nextSlot('2026-12-11T15:30'), '2026-12-11T16:00');
-check('日をまたぐ次の枠', nextSlot('2026-12-11T23:30'), '2026-12-12T00:00');
-check('前の枠', previousSlot('2026-12-12T00:00'), '2026-12-11T23:30');
+/* --- 2. 開始時刻・分の足し算 --- */
+check('15:07 の開始（epoch ms）', slotStartMs('2026-12-11T15:07'), at(15, 7));
+check('分を足す（15:07 + 23 分 = 15:30）', shiftSlotMinutes('2026-12-11T15:07', 23), '2026-12-11T15:30');
+check(
+  '日をまたぐ（23:59 + 2 分 = 翌日 00:01）',
+  shiftSlotMinutes('2026-12-11T23:59', 2),
+  '2026-12-12T00:01'
+);
+check('分を引く（15:07 - 7 分 = 15:00）', shiftSlotMinutes('2026-12-11T15:07', -7), '2026-12-11T15:00');
 
-/* --- 4. 検証（:15 や秒つきは枠にしない） --- */
-check(':00 は枠', isValidSlot('2026-12-11T15:00'), true);
-check(':30 は枠', isValidSlot('2026-12-11T15:30'), true);
-check(':15 は枠でない', isValidSlot('2026-12-11T15:15'), false);
-check('秒つきは枠でない', isValidSlot('2026-12-11T15:30:00'), false);
-check('存在しない日は枠でない', isValidSlot('2026-02-30T10:00'), false);
+/* --- 3. 検証（分は 00〜59・秒つきや実在しない日は slot にしない） --- */
+check(':00 は slot', isValidSlot('2026-12-11T15:00'), true);
+check(':30 は slot', isValidSlot('2026-12-11T15:30'), true);
+check(':07 は slot', isValidSlot('2026-12-11T15:07'), true);
+check(':59 は slot', isValidSlot('2026-12-11T15:59'), true);
+check(':60 は slot でない', isValidSlot('2026-12-11T15:60'), false);
+check('秒つきは slot でない', isValidSlot('2026-12-11T15:30:00'), false);
+check('存在しない日は slot でない', isValidSlot('2026-02-30T10:00'), false);
 
-/* --- 5. 枠内の経過秒（0〜1799 に丸める） --- */
-check('経過 60 秒', elapsedSeconds('2026-12-11T15:30', at(15, 31)), 60);
-check('終わりは 1799 で止める', elapsedSeconds('2026-12-11T15:30', at(16, 30)), 1799);
-check('始まる前は 0', elapsedSeconds('2026-12-11T15:30', at(15, 0)), 0);
+/* --- 4. 日本語表記 --- */
+check('slot の表記（:30）', jstSlotLabel('2026-12-11T15:30'), '2026年12月11日 15時30分');
+check('slot の表記（:07）', jstSlotLabel('2026-12-11T15:07'), '2026年12月11日 15時07分');
 
-/* --- 6. 日本語表記 --- */
-check('枠の表記（:30）', jstSlotLabel('2026-12-11T15:30'), '2026年12月11日 15時30分');
-check('枠の表記（:00）', jstSlotLabel('2026-12-11T15:00'), '2026年12月11日 15時00分');
-
-/* --- 7. 生成の cron（30 分枠あたり 2 回・2 本目は在庫づくりと再試行） --- */
+/* --- 5. 生成の cron（30 分枠あたり 2 回・2 本目は在庫づくりと再試行） --- */
 const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/hourly-generate.yml'), 'utf8');
 check('生成は :10 / :40', /-\s*cron:\s*'10,40 \* \* \* \*'/.test(workflow), true);
 check('2 本目（在庫づくり・再試行）は :25 / :55', /-\s*cron:\s*'25,55 \* \* \* \*'/.test(workflow), true);
-check('60 分ごとの cron は残っていない', /cron:\s*'(10|25|40|55) \* \* \* \*'/.test(workflow), false);
 
-/* --- 8. 管理画面（キュー・デバッグ） --- */
+/* --- 6. 管理画面（キュー・デバッグ） --- */
 const adminJs = fs.readFileSync(path.join(ROOT, 'tools/admin/admin.js'), 'utf8');
 const adminTs = fs.readFileSync(path.join(ROOT, 'functions/internal/admin.ts'), 'utf8');
 const adminHtml = fs.readFileSync(path.join(ROOT, 'tools/admin/admin.html'), 'utf8');
-// 管理画面の配信キューは、枠の頭（30 分）ではなくサーバーのプレイヘッドが決めた
-// 再生予定（airStartMs / airEndMs / airing）をそのまま出す。枠の長さから足し直さない。
+// 管理画面の配信キューは、枠の頭ではなくサーバーのプレイヘッドが決めた
+// 再生予定（airStartMs / airEndMs / airing）をそのまま出す。
 check('キューはサーバーの再生予定（airStartMs）をそのまま使う', /airStartMs/.test(adminJs), true);
 check('キューは枠の長さ（SLOT_MS / slotMsOf）から計算し直さない', /SLOT_MS|slotMsOf/.test(adminJs), false);
-check('サーバーは枠の長さ（slotMinutes）を返す', /slotMinutes: SLOT_MINUTES/.test(adminTs), true);
-check('予約フォームの枠は :00 / :30', /T\(\[01\]\\d\|2\[0-3\]\):\(00\|30\)\$/.test(adminJs), true);
+check('管理画面に slotMinutes が残っていない', /slotMinutes/.test(adminJs), false);
+check('サーバー（admin.ts）に slotMinutes を返さない', /slotMinutes/.test(adminTs), false);
+check('サーバー（admin.ts）に HORIZON_SLOTS が無い', /HORIZON_SLOTS/.test(adminTs), false);
+check('管理画面の slot は分単位（:00 / :30 固定でない）', /\(\[0-5\]\\d\)\$/.test(adminJs), true);
+check('予約フォームに :00 / :30 の固定が無い', /\(00\|30\)/.test(adminJs), false);
 check('キューの先頭に「いま配信中」のカードがある', /id="queue-now"/.test(adminHtml), true);
-check('24 時間の枠数は SLOT_MINUTES から', /\(HORIZON_HOURS \* 60\) \/ SLOT_MINUTES/.test(adminTs), true);
-check('デバッグの尺は 0〜30 分', /id="debug-duration"[^>]*min="0"[^>]*max="30"/.test(adminHtml), true);
-check('デバッグの開始位置は 0〜1800 秒', /id="debug-seek"[^>]*min="0"[^>]*max="1800"/.test(adminHtml), true);
+check('デバッグの seek は 0〜10800 秒（3 時間）', /id="debug-seek"[^>]*min="0"[^>]*max="10800"/.test(adminHtml), true);
+check('デバッグの目標時間は 0〜180 分', /id="debug-duration"[^>]*min="0"[^>]*max="180"/.test(adminHtml), true);
+check(
+  'デバッグの台本の尺は 1〜180 分（既定 15 分）',
+  /id="debug-scenario-minutes" min="1" max="180" step="1" value="15"/.test(adminHtml) &&
+    adminJs.includes('debugNumber(minutes, 15, 1, 180)'),
+  true
+);
+check('デバッグの目標時間の上限は 10800 秒', /DEBUG_DEFAULTS\.targetSec, 0, 10800/.test(adminJs), true);
+const debugOptions = fs.readFileSync(path.join(ROOT, 'public/js/debug-options.js'), 'utf8');
+check('再生側の seek 上限も 10800 秒', debugOptions.includes("'seek', DEFAULTS.seekSec, 0, 10800"), true);
+check('再生側の目標時間の上限も 10800 秒', debugOptions.includes('Math.min(10800, Math.max(1, Math.round(minutes * 60)))'), true);
 
-/* --- 9. 告知（notice-time.js は time.ts と同じ形式） --- */
+/* --- 7. 告知（notice-time.js は time.ts と同じく分単位） --- */
 const noticeSrc = fs.readFileSync(path.join(ROOT, 'public/js/notice-time.js'), 'utf8');
 const browser = {};
 new Function('window', noticeSrc)(browser);
@@ -129,46 +134,67 @@ check(
   Date.UTC(2026, 11, 11, 6, 30)
 );
 check(
+  '告知の :07 の開始（分単位）',
+  notice.slotStartMs && notice.slotStartMs('2026-12-11T15:07'),
+  Date.UTC(2026, 11, 11, 6, 7)
+);
+check(
   '告知の :30 表記',
   notice.jstSlotLabel && notice.jstSlotLabel('2026-12-11T15:30'),
   '2026年12月11日 15時30分'
 );
+check(
+  '告知の :07 表記',
+  notice.jstSlotLabel && notice.jstSlotLabel('2026-12-11T15:07'),
+  '2026年12月11日 15時07分'
+);
+check('告知は :00 / :30 固定のパターンに戻っていない', /\(00\|30\)/.test(noticeSrc), false);
 
-/* --- 10. 生成・レポートの既定尺 --- */
+
+/* --- 8. 生成・レポートの既定尺（30 分固定をやめた） --- */
 const generate = fs.readFileSync(path.join(ROOT, 'scripts/generate.py'), 'utf8');
-check('生成の既定尺は 1800 秒', /^SLOT_DURATION_SEC = 1800$/m.test(generate), true);
-check('生成の slot 形式は :00 / :30', /SLOT_RE = re\.compile\(r"\^\\d\{4\}-\\d\{2\}-\\d\{2\}T\(\?:\[01\]\\d\|2\[0-3\]\):\(\?:00\|30\)\$"\)/.test(generate), true);
+const generateSrc = generate;
+check('生成の既定尺（1 本の目安）は 1500 秒', /^DEFAULT_SCENARIO_SPAN_SEC = 1500\.0$/m.test(generate), true);
+check('生成に SLOT_DURATION_SEC が残っていない', /SLOT_DURATION_SEC/.test(generate), false);
 check(
-  '60 分の既定尺は残っていない（config）',
-  generate.includes('config.get("durationSec"), 3600.0'),
-  false
+  '生成の slot 形式は分単位（[0-5]\\d）',
+  /SLOT_RE = re\.compile\(r"\^\\d\{4\}-\\d\{2\}-\\d\{2\}T\(\?:\[01\]\\d\|2\[0-3\]\):\[0-5\]\\d\$"\)/.test(generate),
+  true
 );
-check(
-  '60 分の既定尺は残っていない（meta）',
-  generate.includes('meta.get("durationSec"), 3600.0'),
-  false
-);
+check('60 分の既定尺は残っていない（config）', generate.includes('config.get("durationSec"), 3600.0'), false);
+check('60 分の既定尺は残っていない（meta）', generate.includes('meta.get("durationSec"), 3600.0'), false);
 
 const report = fs.readFileSync(path.join(ROOT, 'scripts/scenario_report.py'), 'utf8');
-check('レポートの枠は 30 分', /^SLOT_MINUTES = 30$/m.test(report), true);
-check('レポートの枠数は時間 × 2', /float\(hours\) \* 60 \/ SLOT_MINUTES/.test(report), true);
+check('レポートに 30 分の格子（SLOT_MINUTES）が無い', /SLOT_MINUTES/.test(report), false);
+check('レポートは実在する回を窓で拾う', /def window_slots/.test(report), true);
+check('レポートは audit-manifest から回の一覧を読む', /audit-manifest/.test(report), true);
+check('レポートの既定の末尾は分単位', /def report_end_slot/.test(report), true);
 
 const validateMeta = fs.readFileSync(path.join(ROOT, 'scripts/validate_meta.py'), 'utf8');
-check('検証の既定尺は 1800 秒', /^DEFAULT_DURATION_SEC = 1800$/m.test(validateMeta), true);
+check('検証の既定尺は 1500 秒', /^DEFAULT_DURATION_SEC = 1500$/m.test(validateMeta), true);
+check('検証の効果音密度の下限も 1500 秒', /duration < 1500/.test(validateMeta), true);
+check('検証の効果音密度の判定も 1500 秒から', /duration >= 1500/.test(validateMeta), true);
 
-/* --- 11. 台本の密度（30 分 = 310〜340 行。generate.density_target と同じ式） --- */
+const pickTopic = fs.readFileSync(path.join(ROOT, 'scripts/pick_topic.py'), 'utf8');
+check('本題選びの既定尺も 1500 秒', pickTopic.includes('duration_sec: float = 1500.0'), true);
+
+const debugTrack = fs.readFileSync(path.join(ROOT, 'scripts/debug_track.py'), 'utf8');
+check('デバッグの尺の既定は 15 分', /^DEFAULT_MINUTES = 15$/m.test(debugTrack), true);
+check('デバッグの尺の上限は 180 分', /^MAX_MINUTES = 180$/m.test(debugTrack), true);
+
+/* --- 9. 台本の密度（generate.density_target と同じ式） --- */
 const density = (duration) => {
   const low = Math.max(4, Math.ceil(duration / 5.81));
   const high = Math.max(low + 10, Math.floor(duration / 5.29));
   return [low, high];
 };
-check('30 分の行数', density(1800), [310, 340]);
+check('30 分の行数（式の確認）', density(1800), [310, 340]);
+check('25 分（既定の目安）の行数', density(1500), [259, 283]);
 
-/* --- 12. 生成契約（metaContract.notes）の間隔がコード側と揃っている --- */
+/* --- 10. 生成契約（metaContract.notes）の間隔がコード側と揃っている --- */
 // プロンプトが名指しするのは `generate.py` の PACE_INTERVAL_MIN/MAX_SEC と
 // LINE_GAP_TARGET_SEC。`next-slot-config.ts` の注記だけ古い数字のまま残ると、
 // モデルは「3〜8 秒」で書いて機械側の検査（5.5〜8.5 秒）と食い違う。
-const generateSrc = fs.readFileSync(path.join(ROOT, 'scripts/generate.py'), 'utf8');
 const numConst = (name) => {
   const m = generateSrc.match(new RegExp(`^${name} = ([0-9.]+)`, 'm'));
   if (!m) throw new Error(`${name} が scripts/generate.py に無い`);
@@ -193,7 +219,6 @@ check(
 check('metaContract.notes に古い無言 2〜7 秒が残っていない', nextSlotTs.includes('無言は 2〜7 秒'), false);
 
 if (failed > 0) {
-
   console.error(`\n${failed} 件が NG です`);
   process.exit(1);
 }

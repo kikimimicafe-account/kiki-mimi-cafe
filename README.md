@@ -2267,14 +2267,14 @@ npm run check:deploy           # 配信後の確認（--token "$INTERNAL_TOKEN" 
 CLI でも同じことができます（`scripts/debug_track.py`）。
 
 ```bash
-python scripts/debug_track.py scenario --members 2   # 台本を作る（既定 30 分 = 本番の枠と同じ）
+python scripts/debug_track.py scenario --members 2   # 台本を作る（既定 15 分）
 #   → .tmp/debug/<日時>/scenario.txt（手で直してよい）
 python scripts/debug_track.py voice --text-file .tmp/debug/<日時>/scenario.txt
 #   → 声を作って公開し、開く URL（?debug=1&track=dbg_…）を返す
 ```
 
-`--minutes` は 1〜30 分です。**既定は本番の枠と同じ 30 分**（`SLOT_DURATION_SEC`）。
-**30 分にすると 30 分枠の密度と分割**を耳で確かめられます。
+`--minutes` は 1〜180 分です。**既定は試聴用の 15 分**（本番は尺をシナリオと TTS の実測で決めます）。
+**30 分にすると以前の 30 分枠相当の密度と分割**を耳で確かめられます。
 
 **デバッグは「プロンプトと設定値の指定」以外を本番と同じにします。** 台本も声も本番と同じ
 `scripts/generate.py` の関数を通し、デバッグ専用の別実装は作りません。
@@ -2288,8 +2288,8 @@ python scripts/debug_track.py voice --text-file .tmp/debug/<日時>/scenario.txt
 | キー | `GEMINI_API_KEY`（GitHub Secret） | `.env` の `GEMINI_API_KEY_DEV` |
 | 出力先 | D1 + R2 `audio/{slot}.mp3` | R2 `debug/{id}/`（1 日で消える） |
 
-- 尺の既定は 30 分。`--minutes 15` にすると `episode_plan(900)` が 1 範囲になり、
-  「本編 + ショート + 本編」の分割・行数の目安が本番と変わる（比べるときは 30 分のまま）。
+- 尺の既定は試聴用の 15 分。`--minutes 30` にすると `episode_plan(1800)` が
+  「本編 + ショート + 本編」の 3 範囲になり、行数の目安も本番の密度に近づきます。
 - 直置きのプロンプトにも、本番と同じく行数・タイムコードの補足を足します（既定 ON）。
   貼った本文だけを試したいときは `--no-prompt-timeline`（コンソールはチェックを外す）。
 - 声の尺は本番と同じ `max(durationSec, 最後の音の終わり)`。短く切らないので、

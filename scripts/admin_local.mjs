@@ -67,10 +67,8 @@ const DEBUG_LOG_TAIL = 4000;
 const PROXY_TIMEOUT_MS = 20_000;
 /** 「作成」の本文（`{slot}` だけ）の上限 */
 const MAX_GENERATE_BODY_BYTES = 8 * 1024;
-/** 同じ枠の二度押し（連打）を止める時間 */
+/** 同じ回の二度押し（連打）を止める時間 */
 const DISPATCH_DEDUPE_MS = 30 * 1000;
-/** 枠は 30 分刻み（配信は 30 分枠） */
-export const SLOT_MINUTES = 30;
 /** 「作成」で起こす GitHub Actions（`hourly-generate.yml` の workflow_dispatch） */
 const GITHUB_API = 'https://api.github.com';
 const GITHUB_TIMEOUT_MS = 15_000;
@@ -82,8 +80,8 @@ const DEFAULT_GITHUB_REF = 'main';
 const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const GITHUB_WORKFLOW_PATTERN = /^[A-Za-z0-9_.-]+\.ya?ml$/;
 const GITHUB_REF_PATTERN = /^[A-Za-z0-9_./-]+$/;
-/** JST の枠（`YYYY-MM-DDTHH:00` / `:30`） */
-const SLOT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):(00|30)$/;
+/** JST の回キー（`YYYY-MM-DDTHH:MM`・分単位） */
+const SLOT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):([0-5]\d)$/;
 /** 予約・生成を受け付ける上限（API の 31 日と揃える） */
 const SLOT_MAX_AHEAD_MS = 31 * 24 * 60 * 60 * 1000;
 
@@ -257,7 +255,7 @@ export function injectProxyFlag(html) {
 }
 
 /**
- * JST の枠 `YYYY-MM-DDTHH:00` / `:30` → epoch ms。読めなければ null。
+ * JST の回キー `YYYY-MM-DDTHH:MM` → epoch ms。読めなければ null。
  * 端末のタイムゾーンは使わない（`18:00` は常に JST の 18:00）。
  */
 export function slotStartMs(value) {
@@ -274,14 +272,16 @@ export function slotStartMs(value) {
 }
 
 /**
- * 配信キューの「作成」から受けた枠を検証する。
- * 終わった枠（開始 + 30 分 <= いま）は作り直せない・31 日より先も受け付けない。
+ * 配信キューの「作成」から受けた回キーを検証する。
+ * 過去の分（いまの分より前）は作り直せない・31 日より先も受け付けない。
+ * 配信は 30 分の枠で区切らないので、いまの分は受け付ける。
  */
 export function validateGenerateSlot(slot, nowMs = Date.now()) {
   const value = String(slot ?? '').trim();
   const startMs = slotStartMs(value);
   if (startMs === null) return { ok: false, error: 'invalid_slot' };
-  if (nowMs >= startMs + SLOT_MINUTES * 60 * 1000) return { ok: false, error: 'slot_in_past' };
+  const minuteMs = Math.floor(nowMs / 60000) * 60000;
+  if (startMs < minuteMs) return { ok: false, error: 'slot_in_past' };
   if (startMs - nowMs > SLOT_MAX_AHEAD_MS) return { ok: false, error: 'slot_too_far' };
   return { ok: true, slot: value, startMs };
 }

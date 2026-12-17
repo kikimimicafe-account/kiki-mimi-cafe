@@ -16,7 +16,7 @@
  *
  *   - `debug` が無い／`0` のときは null を返す（＝いつもの画面）
  *   - 読めない値は既定へ倒す（URL を手で削っても画面は壊れない）
- *   - 値の範囲はここで丸める（seek 0〜1800 秒（30 分）/ 音量 0〜100 / dur 0〜30 分）
+ *   - 値の範囲はここで丸める（seek 0〜10800 秒（3 時間）/ 音量 0〜100 / dur 0〜180 分）
  *
  * 収録（録画）向けの設定:
  *   - `space=1`  … 入店を自動では押さない。**スペースキーを押したとき**に席へ着く
@@ -94,14 +94,14 @@
 
   /**
    * 目標時間（`dur` 分）を秒へ。小数（`0.5` = 30 秒）も受ける。
-   * `0` は「無制限」。範囲外は 1〜1800 秒（30 分）へ丸める。
+   * `0` は「無制限」。範囲外は 1〜10800 秒（3 時間）へ丸める。
    */
   function targetSecParam(params) {
     const raw = params.get('dur');
     if (raw === null || String(raw).trim() === '') return DEFAULTS.targetSec;
     const minutes = Number(raw);
     if (!Number.isFinite(minutes) || minutes <= 0) return DEFAULTS.targetSec;
-    return Math.min(1800, Math.max(1, Math.round(minutes * 60)));
+    return Math.min(10800, Math.max(1, Math.round(minutes * 60)));
   }
 
   /**
@@ -174,7 +174,7 @@
     }
     if (!flagParam(params, 'debug', false)) return null;
     return {
-      seekSec: numberParam(params, 'seek', DEFAULTS.seekSec, 0, 1800),
+      seekSec: numberParam(params, 'seek', DEFAULTS.seekSec, 0, 10800),
       voice: numberParam(params, 'voice', DEFAULTS.voice, 0, 100),
       voiceOn: flagParam(params, 'voiceOn', DEFAULTS.voiceOn),
       ambience: numberParam(params, 'ambience', DEFAULTS.ambience, 0, 100),

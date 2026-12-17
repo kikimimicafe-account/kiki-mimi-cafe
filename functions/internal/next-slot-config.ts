@@ -7,30 +7,38 @@
  *
  * `dryRun: true` は**デバッグ（収録用）の台本**を作るときの読み出し専用モード。
  * 本番の台帳（broadcast_logs の attempts・status）には**書かない**ので、
- * 何度呼んでも枠を消費しない。尺（durationSec）・人数（members）・お題（theme）
- * だけをデバッグ側の指定で差し替えて返す（デバッグの尺は 30 分に固定）。
+ * 何度呼んでも回を消費しない。尺（durationSec）・人数（members）・お題（theme）
+ * だけをデバッグ側の指定で差し替えて返す。
+ *
+ * 配信は 30 分の枠で区切らない（完全キュー型）。自動生成（slot の指定なし）では:
+ *   - 新しい回の slot は**キューの積み上げから求めた予想配信開始時刻**
+ *     （再生中の回＋再生できる回に実尺を足した末尾。`_lib/queue.ts`）
+ *   - キューの行数（再生中の回＋再生できる回）が `stockDepth` 件（既定 6 行）
+ *     に達していれば何も作らない（`alreadyGenerated: true`）
+ *   - 予約（slot_plans のテーマ／台本／休止、sponsor_schedules）は
+ *     **予約時刻を過ぎた最初に作る回**（予想配信開始時刻が予約時刻以降の
+ *     最初の行）に 1 回だけ適用し、確定した slot へ `target_slot` を移す
+ *   - テールに未確定の行（落ちた run の pending / 失敗した failed）があれば、
+ *     その回を作り直す（予想配信開始時刻が過去なら現在の分へ移し替える）
  *
  * 本番（dryRun でない）の尺は**シナリオ次第**（`durationMode: 'scenario'`・
- * `minLines`・`maxDurationSec`）。30 分に固定せず、生成側が台本の行数と
- * TTS の実測から決める。配信は完全キュー型なので、再生位置
- * （`system_configs.broadcast_playhead`）が壁時計より先へ進んでいるときは、
- * 先読みの窓と「次の枠」をその枠から数える（尺の短い回を続けて消化しても
- * 在庫が尽きないように）。
+ * `minLines`・`maxDurationSec`）。固定の枠長に丸めず、生成側が台本の行数と
+ * TTS の実測から決める。`durationSec` は下限行数から見積もった目安。
  *
- * 生成しない枠（`skipGeneration: true`）は 3 種類。呼び出し側は
+ * 生成しない回（`skipGeneration: true`）は 3 種類。呼び出し側は
  * status / plan.kind を見て complete-slot を呼ぶかどうかを変える。
  *   - generation_paused … system_configs の生成停止（手動 paused / 自動 hold の期限内）
- *   - paused            … slot_plans.kind = 'rest'（その枠だけ休止）
- *   - sponsor           … sponsor_schedules（固定 MP3 を確定するだけ）
+ *   - paused            … 休止（slot_plans.kind = 'rest'。キューの末尾へ確定する）
+ *   - sponsor           … 案件（sponsor_schedules。固定 MP3 をキューの末尾へ確定する）
  *
  * 公開ページの停止（maintenance_mode）は**生成を止めない**。止めている間も
  * 台本と音声を用意しておき、解除したらすぐ開けられるようにする
  * （生成を止めるのは generation_paused / generation_hold_until だけ）。
  *
- * 生成は 1 本ずつ直列にする（`generationInProgress: true`）。枠を確保した回は
+ * 生成は 1 本ずつ直列にする（`generationInProgress: true`）。回を確保した回は
  * `broadcast_logs.status = 'pending'` のままなので、別の 1 本（台本＋音声）が
- * 進行中のときは新しい枠を確保しない（1 本の音声作成中は次のシナリオの台本を
- * 作らない）。判定は `_lib/generation-claim.ts`。枠を明示した要求（管理画面の
+ * 進行中のときは新しい回を確保しない（1 本の音声作成中は次のシナリオの台本を
+ * 作らない）。判定は `_lib/generation-claim.ts`。slot を明示した要求（管理画面の
  * 「作成」）とデバッグ（dryRun）はこの直列化の対象外。
  * ========================================================= */
 
@@ -49,21 +57,20 @@ import {
   parseJsonBody,
   unauthorizedResponse,
 } from '../_lib/http';
-import { MAX_SCENARIO_DURATION_SEC, parsePlayhead } from '../_lib/playhead';
-import { readPlayheadRow } from '../_lib/playhead-store';
+import { MAX_SCENARIO_DURATION_SEC } from '../_lib/playhead';
 import { readActiveGeneration } from '../_lib/generation-claim';
+import {
+  REST_DURATION_MINUTES,
+  SPONSOR_FALLBACK_DURATION_SEC,
+} from '../_lib/queue';
 import { SFX_KEYS } from '../_lib/sfx';
-import { stockScanWindow, summarizeStock, type StockSummary } from '../_lib/stock';
-import { loadStockCandidates, readStockDepth } from '../_lib/stock-store';
+import { loadQueueSnapshot, readStockDepth, type QueueSnapshot } from '../_lib/stock-store';
 import {
   isValidSlot,
   jstDateKey,
-  nextSlot,
   seasonOf,
-  slotEndMs,
   slotFromMs,
   slotStartMs,
-  SLOT_DURATION_MS,
   timeOfDay,
 } from '../_lib/time';
 import type { BroadcastLogRow, CharacterRow, Env, SlotPlanRow, SponsorRow } from '../_lib/types';
@@ -72,7 +79,7 @@ interface NextSlotRequest {
   slot?: string;
   /** デバッグ（収録用）。true なら D1 へ書かず、尺・人数・お題だけ差し替える */
   dryRun?: unknown;
-  /** dryRun のときの尺（秒）。60〜1800 に丸める */
+  /** dryRun のときの尺（秒）。60〜3 時間（MAX_SCENARIO_DURATION_SEC）に丸める */
   durationSec?: unknown;
   /** dryRun のときの人数（1〜4）。省略時は有効なキャスト全員 */
   members?: unknown;
@@ -82,14 +89,10 @@ interface NextSlotRequest {
 }
 
 /**
- * デバッグの尺の上限（30 分 = 本番の枠と同じ長さ）。
- *
- * 20 分（1200 秒）にしていたのは TTS と転送の時間を抑えるため。30 分まで広げたのは
- * 「30 分枠の目安（`density_target(1800)` = 310〜340 行・プロンプトは 1 行 5.5〜8.5 秒＝
- * 200〜240 行）を耳で確かめる」
- * ためで、本番の枠も 30 分（`SLOT_DURATION_MS`）になったので上限＝本番と同じ。
+ * デバッグの尺の上限（秒）。
+ * 収録は本番の台本（`maxDurationSec`）まで試せるようにする（固定の枠長は使わない）。
  */
-const DEBUG_MAX_DURATION_SEC = 1800;
+const DEBUG_MAX_DURATION_SEC = MAX_SCENARIO_DURATION_SEC;
 /** デバッグの人数の上限（プレイヤーの 2 行 2 列に合わせる） */
 const DEBUG_MAX_MEMBERS = 4;
 /** dryRun のお題・補足の文字数上限 */
@@ -126,25 +129,19 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
   if (!env || !env.DB) return errorResponse(503, 'database_not_configured');
 
   const body = (await parseJsonBody<NextSlotRequest>(request)) ?? {};
-  const wallSlot = slotFromMs(Date.now());
-  // body.slot を明示されたか（先読みで枠を進めてよいのは「おまかせ」のときだけ）
+  const nowMs = Date.now();
+  const wallSlot = slotFromMs(nowMs);
+  // body.slot を明示されたか（キューから自動で作るのは「おまかせ」のときだけ）
   const askedSlot = typeof body.slot === 'string' && body.slot.trim() !== '';
   // デバッグ（収録用）の読み出し。本番の生成バッチはこのフラグを付けない
   const dryRun = body.dryRun === true;
-  // 完全キュー型: 尺が短い回を続けて消化すると、再生位置（broadcast_playhead）が
-  // 壁時計の枠より先へ進む。先読みの窓と「次の枠」は壁時計の枠と再生位置の
-  // 遅い方から数える（再生が先へ進んだぶんだけ次の枠を作り続けられるように）。
-  let stockBaseSlot = wallSlot;
-  if (!askedSlot && !dryRun) {
-    const playhead = parsePlayhead(await readPlayheadRow(env));
-    if (playhead && playhead.slot > stockBaseSlot) stockBaseSlot = playhead.slot;
-  }
-  const requested = resolveSlot(body.slot, stockBaseSlot);
+  const requested = resolveSlot(body.slot, wallSlot);
   if (!requested) return errorResponse(400, 'invalid_slot');
 
-  // 先読み（ストック）で枠を進めることがあるため再代入できるようにする
+  // キューから作る回を選ぶと変わるので再代入できるようにする
   let slot = requested;
   let slotStart = slotStartMs(slot);
+  let stockDepth = await readStockDepth(env);
 
   try {
     // 0) 生成を止めるのは「自動生成の停止」だけ（公開ページの停止とは独立）。
@@ -165,12 +162,12 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
     }
 
     // 0.5) 生成の直列化: 1 本の音声作成中は次のシナリオの台本を作らない。
-    //      枠を確保した回は台帳（broadcast_logs）を status='pending' のままにする
+    //      回を確保した回は台帳（broadcast_logs）を status='pending' のままにする
     //      （下の確保で status と completed_at を更新し、complete-slot が done/failed に
-    //      変える）。進行中の 1 本がある間は新しい枠を確保しない（attempts も消費しない）。
+    //      変える）。進行中の 1 本がある間は新しい回を確保しない（attempts も消費しない）。
     //      落ちた run の pending は TTL（60 分・workflow の timeout 45 分＋余白）で
-    //      無効になる。枠を明示した要求（管理画面の「作成」）とデバッグ（dryRun）は
-    //      対象外（作成は人が枠を指定できる・dryRun は台帳を読まない）。
+    //      無効になる。slot を明示した要求（管理画面の「作成」）とデバッグ（dryRun）は
+    //      対象外（作成は人が slot を指定できる・dryRun は台帳を読まない）。
     if (!askedSlot && !dryRun) {
       const active = await readActiveGeneration(env);
       if (active) {
@@ -184,33 +181,61 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       }
     }
 
-    // 0.7) 先読み（ストック）: 枠を明示されていないときだけ、対象を「窓のうち、
-    //      まだ用意できていない一番早い枠」へ進める。1 枠先だけを作ると、生成が
-    //      枠の頭をまたいだ時点でその枠が「準備中」のまま 30 分止まる。既定 6 件
-    //      （＝再生中の枠＋5 枠先。配信キューの上限と同じ数え方）まで作っておけば、
-    //      生成が遅れても放送は止まらない。生成の入口は 30 分枠あたり 2 回
-    //      （:10/:25/:40/:55）に加え、generate-dispatch.yml が在庫の欠けを見て
-    //      1 本ずつ起こす。埋まるまでは 30 分に 2 本以上を積み、満ちれば消費量
-    //      （2 枠/時）まで戻る。深さは system_configs.generation_stock_slots（1〜6）。
-    //      休止枠と生成済みの枠は飛ばすだけで、attempts も汚さない（読み取りのみ）。
-    //      デバッグ（dryRun）は「次の枠」のまま（収録の対象を勝手に動かさない）。
-    const stockDepth = await readStockDepth(env);
+    // 0.7) キューから作る回を決める（slot の指定なし・本番のみ）。
+    //      - 新しい回の slot は、再生中の回＋再生できる回に実尺を積み上げた
+    //        末尾の予想配信開始時刻（30 分の枠ではない）
+    //      - キューが stockDepth 行に達していれば何も作らない（alreadyGenerated）
+    //      - テールに未確定の回（pending / failed）があればその回を作り直す。
+    //        予想配信開始時刻が過去なら現在の分へ移し替える
+    //      - 予約（テーマ／台本／休止／案件）は予約時刻を過ぎた最初に作る回へ
+    //        1 回だけ適用し、確定した slot へ target_slot を移す
+    //      デバッグ（dryRun）は指定の slot（未指定なら現在の分）のまま。
+    let snapshot: QueueSnapshot | null = null;
     if (!askedSlot && !dryRun) {
-      // 窓は「いまの枠（再生中の枠）」から depth 枠で、先頭はその枠自身
-      // （stockWindow() は fromSlot を含む）。requested（＝次の枠）を渡すと窓が
-      // 1 枠ずれ、再生中の枠を 1 件として数えられない（キューが上限より 1 件増える）。
-      // 「いまの枠」は壁時計の枠と再生位置（playhead）の遅い方（`stockBaseSlot`）。
-      const stock = await stockSummaryForRequest(env, stockBaseSlot, stockDepth);
-      if (stock.nextSlotToBuild && stock.nextSlotToBuild !== slot) {
-        slot = stock.nextSlotToBuild;
+      snapshot = await loadQueueSnapshot(env, { nowMs, depth: stockDepth });
+      if (snapshot) {
+        stockDepth = snapshot.depth;
+        if (snapshot.action === 'full') {
+          return noStoreJson({
+            ok: true,
+            slot: snapshot.predictedSlot,
+            status: 'full',
+            alreadyGenerated: true,
+            stockDepth,
+          });
+        }
+        if (snapshot.action === 'blocked') {
+          // テールの失敗が「quality_blocked の待ち時間中または試行回数上限」。
+          // 同じ回を作り直しても同じ検査で落ちるので、この回は何も作らない。
+          // generate.py は retryBlocked を見て数秒で終わる。管理画面の「作成」は
+          // slot を明示する（askedSlot）ので、この待ち時間・上限は効かない。
+          return noStoreJson({
+            ok: true,
+            slot: snapshot.blockedSlot ?? snapshot.nextSlot,
+            alreadyGenerated: false,
+            retryBlocked: true,
+            stockDepth,
+          });
+        }
+        slot = snapshot.nextSlot;
         slotStart = slotStartMs(slot);
-      } else if (!stock.nextSlotToBuild && stock.blockedSlots.includes(slot)) {
-        // 窓の欠けが「quality_blocked の待ち時間中または試行回数上限」の枠だけのとき。
-        // 同じ枠を作り直しても同じ検査で落ちるので、この回は何も作らない
-        // （2026-12-14 の 20:00 は 1 時間に 3 回続けて同じ枠で落ちた）。
-        // generate.py は retryBlocked を見て数秒で終わる。管理画面の「作成」は
-        // 枠を明示する（askedSlot）ので、この待ち時間・上限は効かない。
-        return noStoreJson({ ok: true, slot, alreadyGenerated: false, retryBlocked: true });
+        if (snapshot.tailRow && snapshot.tailRow.rebase) {
+          await rebaseTailRow(env, snapshot.tailRow.fromSlot, snapshot.tailRow.slot);
+        }
+        const tail = snapshot.tailRow;
+        // 休止・案件はテールの未確定回を置き換えない（テールの retry を優先する）
+        if (snapshot.plan && !(snapshot.plan.kind === 'rest' && tail)) {
+          if (snapshot.plan.kind === 'rest') {
+            return await materializeRest(env, slot, snapshot.plan, stockDepth);
+          }
+          await moveSlotPlan(env, snapshot.plan.target_slot, slot);
+        } else if (snapshot.sponsor && !tail) {
+          return await materializeSponsor(env, slot, snapshot.sponsor, stockDepth);
+        }
+      } else {
+        // キューの読み取りに失敗した回は、現在の分の回として進める（生成を止めない）
+        slot = wallSlot;
+        slotStart = slotStartMs(slot);
       }
     }
 
@@ -271,12 +296,13 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
           .bind(slot)
           .first<SponsorRow>();
 
-    // 次の枠が案件かどうか（直前の枠を「心穏やかなトーン」で締めるために使う）
-    const followingSlot = nextSlot(slot);
+    // この回の後ろに案件の予約が控えているか（直前の回を「心穏やかなトーン」で
+    // 締めるために使う）。予約は確定した時点で is_active=0 になるので、
+    // 残っている予約のうち予約時刻がこの回以前のものが「次に来る案件」。
     const nextSponsor = await env.DB.prepare(
-      'SELECT target_slot FROM sponsor_schedules WHERE target_slot = ? AND is_active = 1'
+      'SELECT target_slot FROM sponsor_schedules WHERE is_active = 1 AND target_slot <= ? ORDER BY target_slot ASC LIMIT 1'
     )
-      .bind(followingSlot)
+      .bind(slot)
       .first<{ target_slot: string }>();
 
     // 生成開始を記録（二重実行・再実行の追跡用）
@@ -344,35 +370,42 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 
     const tts = parseTts(configMap.get('tts_settings'));
     const isSponsor = Boolean(sponsor);
-    // 尺は応答と metaContract の両方が使う（30 分のデバッグ枠で se の個数を半分へ揃える）
-    const durationSec = dryRun ? debugDurationSec(body.durationSec) : SLOT_DURATION_MS / 1000;
+    const minLines = dryRun ? null : scenarioMinLines(slot);
+    // 尺は応答と metaContract の両方が使う。
+    // 本番は台本の行数と TTS の実測で決まる（固定の枠長にしない）。ここでは
+    // 下限行数 × 平均行間（`SCENARIO_ESTIMATE_LINE_SEC`）の目安だけを返す。
+    const durationSec = dryRun
+      ? debugDurationSec(body.durationSec)
+      : scenarioEstimateSec(minLines ?? SCENARIO_MIN_LINES);
 
     return noStoreJson({
       ok: true,
       slot,
-      nextSlot: followingSlot,
+      // 次に流れる回の slot はキュー次第（固定の枠ではない）ので返さない
+      nextSlot: null,
       slotStartMs: slotStart,
       slotStartUnix: Math.floor(slotStart / 1000),
-      slotEndUnix: Math.floor(slotEndMs(slot) / 1000),
+      slotEndUnix: Math.floor((slotStart + durationSec * 1000) / 1000),
       durationSec,
       /*
-       * 完全キュー型（本番）: 尺は**シナリオ次第**（30 分に固定しない）。
+       * 完全キュー型（本番）: 尺は**シナリオ次第**（固定の枠長にしない）。
        * 生成側（scripts/generate.py）はこの印を見て、秒数・タイムコードを書かせず
        * 行数だけを下限に 1 回で書き切る。尺は台本の量と TTS の実測で決まり、
        * そのまま配信の尺（duration_sec）になる。
-       * 内容は従来どおり `slot` / `timeOfDay` / `season` で枠の時刻に合わせる。
-       * デバッグ（dryRun）は従来どおり固定尺（30 分）。
+       * `slot` はキューの積み上げから求めた予想配信開始時刻なので、
+       * 内容（時間帯・季節）はその時刻に合わせる。
+       * デバッグ（dryRun）は従来どおり指定の尺。
        */
       durationMode: dryRun ? 'fixed' : 'scenario',
       // 完全キュー型の下限行数（本番のみ。時間帯で変える）
-      minLines: dryRun ? null : scenarioMinLines(slot),
+      minLines,
       // 尺の安全上限（秒）。シナリオが長くなっても TTS と R2 を守る
       maxDurationSec: MAX_SCENARIO_DURATION_SEC,
       timeOfDay: timeOfDay(slot),
       // 季節感（月・行事）。生成側はプロンプトの {season_label} / {month}
       // （互換で {season} / {season_note}）へ差し込む（docs/SPEC.md §3.4）。
       season: seasonOf(slot),
-      nextIsSponsor: Boolean(nextSponsor),
+      nextIsSponsor: Boolean(nextSponsor) && !sponsor,
       alreadyGenerated: false,
       attempts,
       // 先読みの深さ（何枠先まで作るか）。枠を明示したときも現在値を返す。
@@ -451,7 +484,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
  * 内部処理
  * ------------------------------------------------------- */
 
-/** dryRun の尺（秒）。60〜1800 に丸める（指定が無ければ 15 分） */
+/** dryRun の尺（秒）。60〜`DEBUG_MAX_DURATION_SEC` に丸める（指定が無ければ 15 分） */
 function debugDurationSec(value: unknown): number {
   const num = Number(value);
   if (!Number.isFinite(num) || num <= 0) return 900;
@@ -478,10 +511,10 @@ function noStoreJson(payload: unknown): Response {
   return jsonResponse(payload, 200, { 'cache-control': NO_STORE });
 }
 
-/** body の slot を検証。未指定なら「いまの枠（baseSlot）の次の枠」を返す */
-function resolveSlot(value: unknown, baseSlot: string): string | null {
+/** body の slot を検証。未指定なら `fallback`（いまの分）を返す */
+function resolveSlot(value: unknown, fallback: string): string | null {
   if (value === undefined || value === null || value === '') {
-    return nextSlot(baseSlot);
+    return fallback;
   }
   return isValidSlot(value) ? value : null;
 }
@@ -489,7 +522,7 @@ function resolveSlot(value: unknown, baseSlot: string): string | null {
 /**
  * 完全キュー型（本番）の下限行数。
  *
- * 尺はシナリオ次第（行数と TTS の実測で決まり、30 分に固定しない）。
+ * 尺はシナリオ次第（行数と TTS の実測で決まり、固定の枠長にしない）。
  * 下限だけは「薄い台本を配信しない」ために置く。深夜（quiet と同じ
  * 21:00〜04:59）は 1 行の間が長いので少なめにする。
  */
@@ -501,34 +534,208 @@ function scenarioMinLines(slot: string): number {
 }
 
 /**
- * 窓（`fromSlot`＝再生中の枠を含む depth 枠）のうち、生成が要る一番早い枠を返す。
- *
- * 深さ（`generation_stock_slots`。未設定は既定 6）は呼び出し側が
- * `_lib/stock-store.ts` の `readStockDepth` で読んで渡す。
- *
- * `fromSlot` は「いまの枠（再生中の枠）」を渡す（壁時計の枠と再生位置の遅い方）。
- * 窓は `fromSlot` を含む（`stockWindow` と同じ数え方＝配信キューの上限: 再生中＋
- * 再生できる回で depth 件）。再生中の枠が未生成なら、それが `nextSlotToBuild` になる
- * （まず再生中の枠を作る）。次の枠を渡すと窓が 1 枠ずれ、再生中の枠を数えられない。
- *
- * 返すのは集計そのもの（`nextSlotToBuild` と `blockedSlots`）。作る枠が無ければ
- * `nextSlotToBuild` は null で、そのとき呼び出し側は「次の枠」のまま進むので、
- * 生成バッチは alreadyGenerated で数秒で終わる（＝余計な生成をしない）。
- * `retryBlocked`（quality_blocked の待ち時間中または試行回数上限）の枠は窓の数に
- * 入れずに飛ばし、その先の枠で depth 枠ぶんを数える（窓を読み切っても埋められる枠が
- * 無いときだけ null）。読み取りに失敗したときも null（従来どおり 1 枠先で進める）。
+ * 尺の目安を出すときの 1 行あたりの秒数（プロンプトの平均行間 7.5 秒と揃える）。
+ * 下限行数 × この値が「だいたい何秒の回になるか」の見積もり。
+ * 実際の尺は台本の行数と TTS の実測（`duration_sec`）で決まる。
  */
-async function stockSummaryForRequest(
+const SCENARIO_ESTIMATE_LINE_SEC = 7.5;
+
+function scenarioEstimateSec(minLines: number): number {
+  const lines = Math.max(20, Math.round(Number(minLines) || SCENARIO_MIN_LINES));
+  return Math.round(lines * SCENARIO_ESTIMATE_LINE_SEC);
+}
+
+/**
+ * テールの未確定行（pending / failed）の slot を現在の分へ移し替える（rebase）。
+ * attempts・失敗の履歴はそのまま引き継ぐ（同じ回の作り直しとして数える）。
+ */
+async function rebaseTailRow(env: Env, fromSlot: string, toSlot: string): Promise<void> {
+  if (!fromSlot || !toSlot || fromSlot === toSlot) return;
+  try {
+    const conflict = await env.DB.prepare('SELECT slot FROM broadcast_logs WHERE slot = ?')
+      .bind(toSlot)
+      .first<{ slot: string }>();
+    if (conflict) return;
+    await env.DB.prepare('UPDATE broadcast_logs SET slot = ? WHERE slot = ?')
+      .bind(toSlot, fromSlot)
+      .run();
+  } catch {
+    /* 移せなくても生成は続ける（元の slot のまま作り直す） */
+  }
+}
+
+/**
+ * 予約（テーマ／台本）を確定した slot へ移す。
+ * 移した先で予約の内容が読めるようにするため（再試行でも同じ内容になる）。
+ * 移せない（同じ slot に別の予約がある）ときは元の予約を外す。
+ */
+async function moveSlotPlan(env: Env, fromSlot: string, toSlot: string): Promise<void> {
+  if (!fromSlot || !toSlot || fromSlot === toSlot) return;
+  try {
+    await env.DB.prepare(
+      "UPDATE slot_plans SET target_slot = ?, updated_at = datetime('now') WHERE target_slot = ? AND is_active = 1"
+    )
+      .bind(toSlot, fromSlot)
+      .run();
+  } catch {
+    try {
+      await env.DB.prepare('UPDATE slot_plans SET is_active = 0 WHERE target_slot = ?')
+        .bind(fromSlot)
+        .run();
+    } catch {
+      /* 外せなくても生成は止めない */
+    }
+  }
+}
+
+/**
+ * 休止の予約をキューの末尾へ確定する（音声を持たない回）。
+ * broadcast_logs に done（mp3 なし・尺あり）の行を作り、slot_plans は
+ * 確定した slot へ移して使用済み（is_active=0）にする。
+ */
+async function materializeRest(
   env: Env,
-  fromSlot: string,
-  depth: number
-): Promise<StockSummary> {
-  const empty: StockSummary = { readyCount: 0, missingSlots: [], blockedSlots: [], nextSlotToBuild: null };
-  const window = stockScanWindow(fromSlot, depth);
-  if (!window.length) return empty;
-  const candidates = await loadStockCandidates(env, window);
-  if (!candidates) return empty;
-  return summarizeStock(candidates, depth);
+  slot: string,
+  plan: SlotPlanRow,
+  stockDepth: number
+): Promise<Response> {
+  await moveSlotPlan(env, plan.target_slot, slot);
+  try {
+    await env.DB.prepare('UPDATE slot_plans SET is_active = 0 WHERE target_slot = ?')
+      .bind(slot)
+      .run();
+  } catch {
+    /* 使用済みにできなくても下の回は作る */
+  }
+  try {
+    await env.DB.prepare(
+      'INSERT INTO broadcast_logs ' +
+        '(slot, cast_ids, r2_mp3_key, r2_meta_key, r2_log_key, is_sponsor, status, duration_sec, completed_at) ' +
+        "VALUES (?, '[]', NULL, NULL, NULL, 0, 'done', ?, datetime('now')) " +
+        "ON CONFLICT(slot) DO UPDATE SET cast_ids = '[]', is_sponsor = 0, status = 'done', " +
+        'r2_mp3_key = NULL, r2_meta_key = NULL, r2_log_key = NULL, duration_sec = excluded.duration_sec, ' +
+        "error_code = NULL, error_detail = NULL, completed_at = datetime('now')"
+    )
+      .bind(slot, REST_DURATION_MINUTES * 60)
+      .run();
+  } catch {
+    return errorResponse(500, 'internal_error');
+  }
+  return noStoreJson({
+    ok: true,
+    slot,
+    status: 'paused',
+    skipGeneration: true,
+    generationPaused: false,
+    message: normalizeMessage(plan.message, DEFAULT_REST_MESSAGE),
+    plan: serializePlan(plan),
+    stockDepth,
+  });
+}
+
+/**
+ * 案件の予約をキューの末尾へ確定する（固定 MP3 の回）。
+ * 尺は案件の meta JSON（`durationSec`）→ 読めなければ控え（60 秒）。
+ * broadcast_logs に done の行を作り、sponsor_schedules は確定した slot へ
+ * 移して使用済み（is_active=0）にする。
+ */
+async function materializeSponsor(
+  env: Env,
+  slot: string,
+  sponsor: SponsorRow,
+  stockDepth: number
+): Promise<Response> {
+  const durationSec = await sponsorDurationSec(env, sponsor);
+  if (sponsor.target_slot !== slot) {
+    try {
+      await env.DB.prepare('UPDATE sponsor_schedules SET target_slot = ? WHERE target_slot = ?')
+        .bind(slot, sponsor.target_slot)
+        .run();
+    } catch {
+      /* 移せなくても回は作る（文言は slot 一致で引けなくなるが配信は止めない） */
+    }
+  }
+  try {
+    await env.DB.prepare('UPDATE sponsor_schedules SET is_active = 0 WHERE target_slot = ?')
+      .bind(slot)
+      .run();
+  } catch {
+    /* 使用済みにできなくても下の回は作る */
+  }
+  try {
+    await env.DB.prepare(
+      'INSERT INTO broadcast_logs ' +
+        '(slot, cast_ids, r2_mp3_key, r2_meta_key, r2_log_key, is_sponsor, status, duration_sec, completed_at) ' +
+        "VALUES (?, '[]', ?, ?, NULL, 1, 'done', ?, datetime('now')) " +
+        "ON CONFLICT(slot) DO UPDATE SET is_sponsor = 1, status = 'done', " +
+        'r2_mp3_key = excluded.r2_mp3_key, r2_meta_key = excluded.r2_meta_key, ' +
+        'duration_sec = excluded.duration_sec, error_code = NULL, error_detail = NULL, ' +
+        "completed_at = datetime('now')"
+    )
+      .bind(slot, sponsor.r2_mp3_key, sponsor.r2_json_key, durationSec)
+      .run();
+  } catch {
+    return errorResponse(500, 'internal_error');
+  }
+  const slotStart = slotStartMs(slot);
+  return noStoreJson({
+    ok: true,
+    slot,
+    nextSlot: null,
+    slotStartMs: slotStart,
+    slotStartUnix: Math.floor(slotStart / 1000),
+    slotEndUnix: Math.floor((slotStart + durationSec * 1000) / 1000),
+    durationSec,
+    durationMode: 'scenario',
+    minLines: null,
+    maxDurationSec: MAX_SCENARIO_DURATION_SEC,
+    timeOfDay: timeOfDay(slot),
+    season: seasonOf(slot),
+    nextIsSponsor: false,
+    alreadyGenerated: false,
+    attempts: 0,
+    stockDepth,
+    skipGeneration: true,
+    isSponsor: true,
+    generationPaused: false,
+    plan: null,
+    dryRun: false,
+    recent: [],
+    topicHistory: null,
+    sponsor: {
+      mp3Key: sponsor.r2_mp3_key,
+      jsonKey: sponsor.r2_json_key,
+      prLabel: sponsor.pr_label,
+    },
+    delivery: {
+      mp3Key: sponsor.r2_mp3_key,
+      metaKey: sponsor.r2_json_key,
+      logKey: `logs/${jstDateKey(slotStart)}/${slot}.txt`,
+    },
+    peopleCount: 0,
+    reusedIds: [],
+    cast: [],
+    config: null,
+    metaContract: null,
+  });
+}
+
+/** 案件の MP3 の尺（秒）。meta JSON の durationSec → 読めなければ控え */
+async function sponsorDurationSec(env: Env, sponsor: SponsorRow): Promise<number> {
+  const key = sponsor.r2_json_key;
+  if (key && env.BUCKET) {
+    try {
+      const object = await env.BUCKET.get(key);
+      if (object) {
+        const parsed = JSON.parse(await object.text()) as { durationSec?: unknown };
+        const num = Number(parsed?.durationSec);
+        if (Number.isFinite(num) && num > 0) return Math.round(num);
+      }
+    } catch {
+      /* 読めなければ控えを使う */
+    }
+  }
+  return SPONSOR_FALLBACK_DURATION_SEC;
 }
 
 function parseIdList(raw: string | null | undefined): string[] {
@@ -598,24 +805,18 @@ function parseReadings(raw: string | null | undefined): Record<string, string> |
 /**
  * se（効果音）の個数の指示。
  *
- * 本番（30 分）は 12〜20 個（1 時間あたり 20〜36 個の割合）。短い枠は**尺に比例**させる。
- * 20 分のデバッグ枠に「1 時間あたり 20〜36 個」を渡すと 1 時間換算で 40〜72 個になり、
- * 音が詰まって会話が聞き取りにくくなる（`validate_meta.py` は 1 時間あたり 20〜60 個で警告する）。
- * 上限は base_prompt と同じ数字（20 分 14・30 分 20・1 時間 36）に揃える。
+ * 基準は「1 時間あたり 20〜36 個の割合」（`validate_meta.py` は 1 時間あたり
+ * 20〜60 個で警告する）。固定の枠長は使わず、回の尺の目安に比例させる。
  */
 function seCountNote(durationSec: number): string {
   const base =
     '会話の合間（行間の短い無音）に置き、同じ効果音を短時間に連続で置かない。' +
     'セリフで音を話題にしたら、その直前か同時に鳴らす。';
-  const full = SLOT_DURATION_MS / 1000;
-  if (Math.round(Number(durationSec)) === full) {
-    return `se は 30 分（${full} 秒）あたり 12〜20 個（1 時間あたり 20〜36 個の割合）。${base}`;
-  }
-  const span = Math.max(60, Math.round(Number(durationSec) || full));
-  const scale = span / full;
-  const low = Math.max(3, Math.round(12 * scale));
-  const high = Math.max(low + 2, Math.round(20 * scale));
-  return `se は ${span} 秒の枠で ${low}〜${high} 個（1 時間あたり 20〜36 個の割合）。${base}`;
+  const fallback = scenarioEstimateSec(SCENARIO_MIN_LINES);
+  const span = Math.max(60, Math.round(Number(durationSec) || fallback));
+  const low = Math.max(3, Math.round((span / 3600) * 20));
+  const high = Math.max(low + 2, Math.round((span / 3600) * 36));
+  return `se は ${span} 秒の回で ${low}〜${high} 個（1 時間あたり 20〜36 個の割合）。${base}`;
 }
 
 /** 生成スクリプトとフロントの共通契約（meta/{slot}.json） */
@@ -624,7 +825,7 @@ function buildMetaContract(
   cast: CharacterRow[],
   metaKey = `meta/${slot}.json`,
   plan: SlotPlanRow | null = null,
-  durationSec = SLOT_DURATION_MS / 1000
+  durationSec = scenarioEstimateSec(SCENARIO_MIN_LINES)
 ) {
   const season = seasonOf(slot);
   const firstSpeaker = cast[0]?.id ?? 'young_man';

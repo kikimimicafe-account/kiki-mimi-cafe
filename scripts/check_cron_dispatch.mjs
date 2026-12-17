@@ -283,12 +283,12 @@ sourceCheck(
   /stock_unavailable/.test(endpoint)
 );
 sourceCheck(
-  '集計は stock.ts の純粋関数を使う（判定を 2 か所に書かない）',
-  /summarizeStock/.test(endpoint) && /stockScanWindow/.test(endpoint)
+  '判定は stock-store の loadQueueSnapshot を使う（判定を 2 か所に書かない）',
+  /loadQueueSnapshot\(env/.test(endpoint)
 );
 sourceCheck(
-  '窓は読み込みの窓（自動リトライ待ちの枠を飛ばす余白つき）で読む',
-  /loadStockCandidates\(env, window\)/.test(endpoint) && !/\bstockWindow\(/.test(endpoint)
+  'キューは行数で数える（30 分の窓を読まない）',
+  !/stockWindow\(|stockScanWindow|summarizeStock/.test(endpoint)
 );
 
 /* --- 4. Worker（公開ルートを持たない・トークンを出さない） --- */

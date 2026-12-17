@@ -30,8 +30,8 @@
   const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
   const REFRESH_MS = 60 * 1000;
   const JST_INPUT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/;
-  /** 枠は 30 分刻み（配信は 30 分枠）: `HH:00` と `HH:30` だけを受け付ける */
-  const SLOT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):(00|30)$/;
+  /** 回キーは分単位: `YYYY-MM-DDTHH:MM`（配信は 30 分の枠で区切らない） */
+  const SLOT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):([0-5]\d)$/;
 
   const MAX_MESSAGE = 200;
   const MAX_THEME = 200;
@@ -386,8 +386,8 @@
     not_connected: '先にトークンを入れて接続してください',
     invalid_action: '操作の種類が不正です',
     invalid_mode: '作業の種類が不正です',
-    invalid_slot: '枠の指定が不正です（YYYY-MM-DDTHH:00 / YYYY-MM-DDTHH:30）',
-    slot_in_past: 'その枠はもう終わっています。先の枠を選んでください',
+    invalid_slot: '日時の指定が不正です（YYYY-MM-DDTHH:MM）',
+    slot_in_past: 'その時刻はもう過ぎています。先の時刻を選んでください',
     slot_too_far: '31 日より先の枠には登録できません',
     invalid_kind: '種類の指定が不正です',
     theme_required: 'お題を入れてください',
@@ -543,9 +543,8 @@
     const totalMs = endMs > startMs ? endMs - startMs : 0;
     const elapsedSec = Number(air.elapsedSec) >= 0 ? Number(air.elapsedSec) : 0;
     const elapsedMs = totalMs ? Math.min(totalMs, Math.max(0, elapsedSec * 1000)) : 0;
-    // 表示名は枠の頭（`air.label` は 30 分枠の見出し＝`2026年12月8日 09時00分`）ではなく、
-    // 実際に流し始めた時刻から（`12/8 09:12 〜 09:32`）。開始時刻が分からない古い
-    // サーバーだけ枠の見出しに戻す
+    // 表示名は回キーの見出し（`air.label`）ではなく実際に流し始めた時刻から
+    // （`12/8 09:12 〜 09:32`）。開始時刻が分からない古いサーバーだけ見出しに戻す
     const range = startMs && endMs ? `${jstClock(startMs)} 〜 ${jstClock(endMs)}` : '';
     const label = startMs
       ? range
@@ -573,8 +572,9 @@
    * 各行の `airStartMs` / `airEndMs` / `airing` をそのまま使い、画面では枠の頭から
    * 逆算し直さない（尺の積み上げ・生成の遅れはサーバー側で反映済み）。
    * `airStartMs` が無い行（音声がまだ無い予約など）は開始予定が「未定」。
-   * 予約の枠（内部キーの 30 分）は行に出さず、`settingLabel` に残して title でだけ
-   * 読ませる（シナリオの尺は 30 分に満たない・超えることが普通なので、時刻として見せない）。
+   * 予約の枠（内部キー）は行に出さず、`settingLabel` に残して title でだけ
+   * 読ませる（シナリオの尺は回ごとに違い、開始予定は尺の積み上げで決まるので、
+   * 予約キーを時刻として見せない）。
    */
   function queueRow(slot, context) {
     const { nowMs = 0 } = context || {};
@@ -588,8 +588,8 @@
     /** 開始予定時刻が決まっている回か（サーバーの区分・再生中の回・再生予定あり） */
     const scheduled = slot.scheduled === true || airStartMs > 0;
     /**
-     * 未定の行に残す予約の枠（内部キー。`slot_plans.target_slot` の頭）。
-     * 実際の開始時刻は尺の積み上げで決まり 30 分の枠とは一致しないので、行には出さず
+     * 未定の行に残す予約の枠（内部キー。`slot_plans.target_slot`）。
+     * 実際の開始時刻は尺の積み上げで決まるので、行には出さず
      * `title`（マウスを載せたときだけ）で読めるようにする。
      */
     const settingLabel = !scheduled && startMs > 0 ? `予約枠 ${jstShortDateTime(startMs)}` : '';
@@ -673,7 +673,7 @@
       /** 24 時間より先の予約か */
       beyondHorizon,
       /**
-       * 中身がある行か（30 分の空枠・生成失敗だけの枠を落とすのに使う）。
+       * 中身がある行か（生成失敗だけの行を落とすのに使う）。
        * 生成失敗は再生されずスキップされるのでキューに出さない（理由は
        * 「生成失敗の履歴」）。失敗しても台本・予約・進行中などがあれば残す。
        */
@@ -765,10 +765,10 @@
    * サーバーが並べた `data.queue` をそのまま使う。先頭がいま配信中で、そこから
    * **再生できる回**が開始予定時刻順（尺の積み上げ）に並び、末尾に開始予定時刻が
    * まだ決まらないもの（予約・生成中・24 時間より先）が予約した順
-   * （内部キーの枠順）で続く。予約の枠そのものは行に出さない。
+   * （内部キーの順）で続く。予約のキーそのものは行に出さない。
    * 並べ替えも時刻の計算も画面ではしない（`/api/current` と同じプレイヘッドの結果）。
    *
-   * `queue` を返さない古いサーバーは、`data.slots` の 30 分の空枠を落として
+   * `queue` を返さない古いサーバーは、`data.slots` の空枠を落として
    * 同じ並び（再生予定のある回 → 未定 → 24 時間より先の予約）に組み直す。
    *
    * 生成失敗だけの枠は、`queue` を返す古いサーバーでも画面側で落とす
@@ -1013,7 +1013,7 @@
 
   /** 目標時間（秒）。URL の `dur`（分）と往復で一致するよう 6 秒単位に丸める */
   function debugTargetSec(value) {
-    const seconds = debugNumber(value, DEBUG_DEFAULTS.targetSec, 0, 1800);
+    const seconds = debugNumber(value, DEBUG_DEFAULTS.targetSec, 0, 10800);
     return Math.round(seconds / 6) * 6;
   }
 
@@ -1021,7 +1021,7 @@
   function debugMinutesToSec(value) {
     const minutes = Number(value);
     if (!Number.isFinite(minutes) || minutes <= 0) return 0;
-    return Math.min(1800, Math.max(1, Math.round(minutes * 60)));
+    return Math.min(10800, Math.max(1, Math.round(minutes * 60)));
   }
 
   /** 秒を画面の「分」へ（0 は '0'。10 分の 1 分まで） */
@@ -1052,7 +1052,7 @@
   /**
    * デバッグの台本 id（`dbg_` + 英小文字・数字）。
    *
-   * 本番の枠（`YYYY-MM-DDTHH:00`）とは別の、収録用に作った台本。
+   * 本番の回（`YYYY-MM-DDTHH:MM`）とは別の、収録用に作った台本。
    * 形が違う値は捨てる（手で書き換えても本番の枠へは落ちない＝'' は本番）。
    */
   function normalizeDebugTrack(value) {
@@ -1065,7 +1065,7 @@
     const source = input && typeof input === 'object' ? input : {};
     return {
       origin: normalizeDebugOrigin(source.origin),
-      seekSec: debugNumber(source.seekSec, DEBUG_DEFAULTS.seekSec, 0, 1800),
+      seekSec: debugNumber(source.seekSec, DEBUG_DEFAULTS.seekSec, 0, 10800),
       voice: debugNumber(source.voice, DEBUG_DEFAULTS.voice, 0, 100),
       voiceOn: debugFlag(source.voiceOn, DEBUG_DEFAULTS.voiceOn),
       ambience: debugNumber(source.ambience, DEBUG_DEFAULTS.ambience, 0, 100),
@@ -3392,7 +3392,7 @@
 
   /** シナリオを生成して入力欄に出す（本番の台帳は書かない: dryRun） */
   async function generateDebugScenario() {
-    const minutes = ui.debugScenarioMinutes ? ui.debugScenarioMinutes.value : '30';
+    const minutes = ui.debugScenarioMinutes ? ui.debugScenarioMinutes.value : '15';
     const members = ui.debugScenarioMembers ? ui.debugScenarioMembers.value : 'all';
     const theme = ui.debugScenarioTheme ? ui.debugScenarioTheme.value.trim() : '';
     // 直置きのプロンプト（空なら D1 の base_prompt で作る）
@@ -3409,7 +3409,7 @@
     const data = await runLocalDebug(
       '/local/debug/scenario',
       {
-        minutes: debugNumber(minutes, 30, 1, 30),
+        minutes: debugNumber(minutes, 15, 1, 180),
         members: members === 'all' ? 0 : debugNumber(members, 0, 2, 4),
         theme: theme,
         prompt: prompt,

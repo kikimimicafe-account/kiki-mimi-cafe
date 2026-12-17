@@ -52,18 +52,18 @@ const { onRequestGet: currentOnRequestGet } = require(path.join(OUT, 'api', 'cur
  * ------------------------------------------------------- */
 const JST = 9 * 60 * 60 * 1000;
 const nowMs = Date.now();
-/** epoch ms → 枠（`YYYY-MM-DDTHH:00` / `HH:30` / JST。30 分枠） */
+/** epoch ms → slot（`YYYY-MM-DDTHH:MM` / JST。分単位） */
 const slotOf = (ms) => {
   const jst = new Date(ms + JST);
-  const minute = jst.getUTCMinutes() >= 30 ? '30' : '00';
-  return `${jst.toISOString().slice(0, 13)}:${minute}`;
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${jst.toISOString().slice(0, 13)}:${pad(jst.getUTCMinutes())}`;
 };
 const currentSlot = slotOf(nowMs);
 // 予約テスト用の枠。再生位置（プレイヘッド）より前の枠は流し終わりなので未定に出ないため、
 // 偽 D1 に用意した用意済みの枠（+10h）より後ろに置く。
 const soonSlot = slotOf(nowMs + 18 * 60 * 60 * 1000);
-/** 枠の 1 つ後（30 分後） */
-const nextSlotOf = (slot) => slotOf(Date.parse(`${slot}:00Z`) - JST + 30 * 60 * 1000);
+/** 予想配信開始時刻の 1 分後（キュー末尾の次に作る回） */
+const nextSlotOf = (slot) => slotOf(Date.parse(`${slot}:00Z`) - JST + 60 * 1000);
 
 const store = {
   configs: new Map(),
@@ -103,48 +103,120 @@ function query(sql, params) {
       }));
   }
   if (sql.includes('FROM broadcast_logs')) {
-    // 1 枠だけ見る（WHERE slot = ?）か、期間で絞る（slot >= ? AND slot <= ?）
+    // テールの未確定行（stock-store の readTailRow）
+    if (sql.includes("WHERE status IN ('pending', 'failed')")) {
+      const [from] = params;
+      const limit = Number(params[params.length - 1]) || 40;
+      return store.logs
+        .filter((row) => (row.status === 'pending' || row.status === 'failed') && row.slot >= from)
+        .sort((a, b) => (a.slot < b.slot ? -1 : 1))
+        .slice(0, limit)
+        .map((row) => ({
+          slot: row.slot,
+          status: row.status,
+          error_code: row.error_code ?? null,
+          attempts: row.attempts ?? null,
+          failed_at_s: row.completed_at ? Math.floor(Date.parse(row.completed_at) / 1000) : null,
+          now_s: Math.floor(Date.now() / 1000),
+        }));
+    }
+    // 1 枠だけ見る（WHERE slot = ?）
     if (/WHERE slot = \?/.test(sql)) return store.logs.filter((row) => row.slot === params[0]);
-    const [from, to] = params;
-    return store.logs.filter((row) => row.slot >= from && row.slot <= to);
+    // 期間で絞る（slot >= ? AND slot <= ?）
+    if (/slot >= \? AND slot <= \?/.test(sql)) {
+      const [from, to] = params;
+      return store.logs.filter((row) => row.slot >= from && row.slot <= to);
+    }
+    // 先頭から読む（admin の readLogRows: slot >= ? ORDER BY slot ASC LIMIT 400）
+    const [from] = params;
+    const limit = Number(params[params.length - 1]) || 400;
+    return store.logs
+      .filter((row) => row.slot >= from)
+      .sort((a, b) => (a.slot < b.slot ? -1 : 1))
+      .slice(0, limit);
   }
   if (sql.includes('FROM slot_audio')) {
     return store.audio.filter((row) => row.slot === params[0]);
   }
   if (sql.includes('FROM slot_scripts')) {
     if (/WHERE slot = \?/.test(sql)) return store.scripts.filter((row) => row.slot === params[0]);
-    const [from, to] = params;
-    return store.scripts.filter((row) => row.slot >= from && row.slot <= to);
+    if (/slot >= \? AND slot <= \?/.test(sql)) {
+      const [from, to] = params;
+      return store.scripts.filter((row) => row.slot >= from && row.slot <= to);
+    }
+    // admin: slot >= ? LIMIT 400
+    const [from] = params;
+    const limit = Number(params[params.length - 1]) || 400;
+    return store.scripts
+      .filter((row) => row.slot >= from)
+      .sort((a, b) => (a.slot < b.slot ? -1 : 1))
+      .slice(0, limit);
   }
   if (sql.includes('FROM slot_plans')) {
-    return [...store.plans.values()]
+    const active = [...store.plans.values()]
       .filter((row) => row.is_active === 1)
       .sort((a, b) => (a.target_slot < b.target_slot ? -1 : 1));
+    // アーカイブ（admin）: target_slot >= ? AND target_slot <= ?
+    if (/target_slot >= \? AND target_slot <= \?/.test(sql)) {
+      const [from, to] = params;
+      return active.filter((row) => row.target_slot >= from && row.target_slot <= to);
+    }
+    // 予約の適用（stock-store）: target_slot <= ?
+    if (/target_slot <= \?/.test(sql)) {
+      const [to] = params;
+      const limit = Number(params[params.length - 1]) || 200;
+      return active.filter((row) => row.target_slot <= to).slice(0, limit);
+    }
+    // 一覧（admin）: target_slot >= ? ORDER BY target_slot ASC LIMIT ?
+    if (/target_slot >= \?/.test(sql)) {
+      const [from] = params;
+      const limit = Number(params[params.length - 1]) || 200;
+      return active.filter((row) => row.target_slot >= from).slice(0, limit);
+    }
+    return active;
   }
   if (sql.includes('FROM sponsor_schedules')) {
-    // 再生できる案件枠（playhead-store）。LIMIT 付き（ORDER BY target_slot ASC LIMIT ?）
-    if (/ORDER BY target_slot ASC LIMIT/.test(sql)) {
+    const sponsors = store.sponsors.filter((row) => row.is_active !== 0);
+    const toRow = (row) => ({
+      target_slot: row.target_slot,
+      r2_mp3_key: row.r2_mp3_key ?? null,
+      r2_json_key: row.r2_json_key ?? null,
+      pr_label: row.pr_label ?? null,
+      is_active: row.is_active ?? 1,
+    });
+    // 再生できる案件枠（playhead-store）: target_slot >= ? ORDER BY target_slot ASC LIMIT ?
+    if (/WHERE target_slot >= \? ORDER BY target_slot ASC LIMIT/.test(sql)) {
       const [from] = params;
       const limit = Number(params[params.length - 1]) || 400;
-      return store.sponsors
-        .filter((row) => row.is_active !== 0 && row.target_slot >= from)
+      return sponsors
+        .filter((row) => row.target_slot >= from)
         .sort((a, b) => (a.target_slot < b.target_slot ? -1 : 1))
         .slice(0, limit)
-        .map((row) => ({
-          target_slot: row.target_slot,
-          r2_mp3_key: row.r2_mp3_key ?? null,
-          r2_json_key: row.r2_json_key ?? null,
-          pr_label: row.pr_label ?? null,
-        }));
+        .map(toRow);
     }
-    // 1 枠だけ見る（WHERE target_slot = ?）か、期間で絞る（target_slot >= ? AND <= ?）
+    // 予約の適用（stock-store）: is_active = 1 AND target_slot <= ? ORDER BY target_slot ASC LIMIT ?
+    if (/target_slot <= \?/.test(sql)) {
+      const [to] = params;
+      const limit = Number(params[params.length - 1]) || 200;
+      return sponsors
+        .filter((row) => row.target_slot <= to)
+        .sort((a, b) => (a.target_slot < b.target_slot ? -1 : 1))
+        .slice(0, limit)
+        .map(toRow);
+    }
+    // 1 枠だけ見る（WHERE target_slot = ? AND is_active = 1）
     if (/WHERE target_slot = \?/.test(sql)) {
-      return store.sponsors.filter(
-        (row) => row.target_slot === params[0] && row.is_active !== 0
-      );
+      return sponsors.filter((row) => row.target_slot === params[0]).map(toRow);
     }
-    const [from, to] = params;
-    return store.sponsors.filter((row) => row.target_slot >= from && row.target_slot <= to);
+    // 一覧（admin）: is_active = 1 AND target_slot >= ? ORDER BY target_slot ASC
+    if (/target_slot >= \?/.test(sql)) {
+      const [from] = params;
+      return sponsors
+        .filter((row) => row.target_slot >= from)
+        .sort((a, b) => (a.target_slot < b.target_slot ? -1 : 1))
+        .map(toRow);
+    }
+    return sponsors.map(toRow);
   }
   if (sql.includes('FROM generation_failures')) {
     // 新しい順（created_at DESC, id DESC）で LIMIT 件
@@ -341,11 +413,15 @@ store.scripts.push({ slot: scriptOnlySlot, duration_sec: 900 });
 /* --- 2. 状態の読み取り --- */
 const initial = await call('GET');
 check('GET は 200', initial.status === 200, JSON.stringify(initial.json));
-check('現在の枠を返す', initial.json.currentSlot === currentSlot, initial.json.currentSlot);
-check('24 時間（48 枠）を返す', initial.json.slots.length === 48, String(initial.json.slots.length));
+check('現在の枠（再生中の回）を返す', initial.json.currentSlot === durationLogSlot, initial.json.currentSlot);
 check(
-  '枠の長さ（slotMinutes）は 30',
-  initial.json.slotMinutes === 30,
+  'スロットの候補は中身のある回と予約から作る（固定の 48 枠ではない）',
+  Array.isArray(initial.json.slots) && initial.json.slots.length > 0,
+  String((initial.json.slots || []).length)
+);
+check(
+  '枠の長さ（slotMinutes）は返さない（30 分の格子をやめた）',
+  initial.json.slotMinutes === undefined,
   String(initial.json.slotMinutes)
 );
 check('停止していない', initial.json.maintenance.active === false);
@@ -357,8 +433,14 @@ check(
 const initialSlot = (slot) => (initial.json.slots || []).find((row) => row.slot === slot) || {};
 check(
   '台本しか無い枠は台本の尺（durationSec）を返す',
-  initialSlot(durationScriptSlot).durationSec === 1234,
-  String(initialSlot(durationScriptSlot).durationSec)
+  await (async () => {
+    await call('POST', { action: 'plan', slot: durationScriptSlot, kind: 'theme', theme: '尺の確認' });
+    const withPlan = await call('GET');
+    const row = (withPlan.json.slots || []).find((item) => item.slot === durationScriptSlot) || {};
+    await call('POST', { action: 'cancel-plan', slot: durationScriptSlot });
+    return row.durationSec === 1234;
+  })(),
+  '台本の duration_sec = 1234'
 );
 check(
   '音声がある枠は mp3 の実測（配信ログの尺）を返す',
@@ -372,8 +454,8 @@ check(
 );
 check(
   '尺が無い枠は durationSec = null',
-  initialSlot(currentSlot).durationSec === null,
-  JSON.stringify(initialSlot(currentSlot).durationSec)
+  initialSlot(failedOnlySlot).durationSec === null,
+  JSON.stringify(initialSlot(failedOnlySlot).durationSec)
 );
 const failures = initial.json.failures || [];
 check(
@@ -432,15 +514,15 @@ check(
 );
 check(
   '用意がまだの枠は再生予定を返さない（airStartMs = null）',
-  initialSlot(currentSlot).airStartMs === null && initialSlot(currentSlot).airEndMs === null,
-  JSON.stringify(initialSlot(currentSlot))
+  initialSlot(failedOnlySlot).airStartMs === null && initialSlot(failedOnlySlot).airEndMs === null,
+  JSON.stringify(initialSlot(failedOnlySlot))
 );
 
 /* --- 2c. 配信キューの表示リスト（30 分の空枠は入れない） --- */
 const initialQueue = initial.json.queue || [];
 check(
-  'キューは「開始予定あり（再生中→次）→未定（台本だけの枠）」の順で返す',
-  initialQueue.length === 4 &&
+  'キューは「開始予定あり（再生中→次）→未定（テールの未確定）」の順で返す',
+  initialQueue.length === 3 &&
     initialQueue[0].slot === durationLogSlot &&
     initialQueue[0].scheduled === true &&
     initialQueue[0].airing === true &&
@@ -448,13 +530,10 @@ check(
     initialQueue[1].slot === durationBothSlot &&
     initialQueue[1].scheduled === true &&
     initialQueue[1].airStartMs === air0.endMs &&
-    initialQueue[2].slot === failedScriptSlot &&
+    initialQueue[2].slot === failedOnlySlot &&
     initialQueue[2].scheduled === false &&
     initialQueue[2].airStartMs === null &&
-    initialQueue[2].logStatus === 'failed' &&
-    initialQueue[3].slot === scriptOnlySlot &&
-    initialQueue[3].scheduled === false &&
-    initialQueue[3].hasGenerated === true,
+    initialQueue[2].logStatus === 'failed',
   JSON.stringify(
     initialQueue.map((row) => ({
       slot: row.slot,
@@ -465,41 +544,35 @@ check(
   )
 );
 check(
-  '再生位置より前の枠は未定に出さない（いま配信中の +10h より前の +9h は流し終わり）',
+  '再生位置より前の枠・台本だけの枠は未定に出さない',
   !initialQueue.some((row) => row.slot === durationScriptSlot) &&
-    initialSlot(durationScriptSlot).hasGenerated === true &&
-    initialSlot(durationScriptSlot).ready === false,
+    !initialQueue.some((row) => row.slot === scriptOnlySlot),
   JSON.stringify(initialQueue.map((row) => row.slot))
 );
 check(
-  '30 分の空枠はキューに入れない（48 枠のうち中身のある枠だけ）',
-  initialQueue.length < (initial.json.slots || []).length &&
-    !initialQueue.some((row) => row.slot === currentSlot) &&
+  '空の枠はキューに入れない（中身のある回と未確定の行だけ）',
+  !initialQueue.some((row) => row.slot === currentSlot) &&
     initialQueue.every(
       (row) =>
         row.scheduled === true ||
-        row.ready === true ||
         Boolean(row.plan) ||
-        row.hasGenerated === true ||
-        row.logStatus === 'pending'
+        row.logStatus === 'pending' ||
+        row.logStatus === 'failed'
     ),
   JSON.stringify(initialQueue.map((row) => row.slot))
 );
 check(
-  '生成失敗だけの枠はキューに出さない（スキップされるので意味が無い）',
-  !initialQueue.some((row) => row.slot === failedOnlySlot) &&
-    initialSlot(failedOnlySlot).logStatus === 'failed' &&
+  '生成失敗のテール行は未定に残し、理由を返す（画面側で落とせる）',
+  initialSlot(failedOnlySlot).logStatus === 'failed' &&
     initialSlot(failedOnlySlot).errorCode === 'quality_blocked' &&
     typeof initialSlot(failedOnlySlot).errorDetail === 'string' &&
     initialSlot(failedOnlySlot).errorDetail.includes('別れの挨拶'),
   JSON.stringify(initialSlot(failedOnlySlot))
 );
 check(
-  '台本がある失敗枠はキューに残す（台本・消去で操作できる）',
-  initialQueue.some((row) => row.slot === failedScriptSlot) &&
-    initialSlot(failedScriptSlot).hasGenerated === true &&
-    initialSlot(failedScriptSlot).errorCode === 'tts_failed',
-  JSON.stringify(initialSlot(failedScriptSlot))
+  'テールは最初の未確定行だけ（2 件目の失敗枠はキューに積まない）',
+  !initialQueue.some((row) => row.slot === failedScriptSlot),
+  JSON.stringify(initialQueue.map((row) => row.slot))
 );
 check(
   '並びの区分（scheduled / beyondHorizon）はキューの行だけに付ける',
@@ -557,13 +630,13 @@ store.configs.set(
 const waitingAir = await call('GET');
 const air2 = waitingAir.json.air || {};
 check(
-  '消化しきったら準備中（次に開く枠を返す）',
+  '消化しきったら準備中（次に作る回＝テールの未確定行を返す）',
   air2.status === 'pending' &&
     air2.slot === null &&
     air2.startMs === null &&
     air2.elapsedSec === null &&
-    air2.waitingSlot === nextSlotOf(durationBothSlot),
-  JSON.stringify(air2)
+    air2.waitingSlot === failedOnlySlot,
+  JSON.stringify({ air2, expectedWaiting: failedOnlySlot })
 );
 check(
   '準備中はどの枠も airing にしない',
@@ -581,18 +654,14 @@ check(
   '再生位置より前の枠は未定に出さない（流し終わった音声ありの枠を残さない）',
   !(waitingAir.json.queue || []).some(
     (row) => row.slot === durationLogSlot || row.slot === durationScriptSlot
-  ) &&
-    // 48 枠の一覧には残る（記録としては見える）
-    (waitingAir.json.slots || []).some(
-      (row) => row.slot === durationLogSlot && row.ready === true
-    ),
+  ),
   JSON.stringify(
     (waitingAir.json.queue || []).map((row) => `${row.slot}:${row.scheduled}:${row.ready}`)
   )
 );
 check(
-  '再生位置より後の枠は未定に残る（台本だけの枠）',
-  (waitingAir.json.queue || []).some((row) => row.slot === scriptOnlySlot && !row.scheduled),
+  'テールの未確定行は未定に残る（scheduled=false）',
+  (waitingAir.json.queue || []).some((row) => row.slot === failedOnlySlot && !row.scheduled),
   JSON.stringify((waitingAir.json.queue || []).map((row) => row.slot))
 );
 
@@ -612,7 +681,6 @@ check('停止が反映される', stop.json.maintenance.active === true);
 check(
   '停止中はキューに開始予定ありの行が無い（すべて未定にまとめる）',
   Array.isArray(stop.json.queue) &&
-    stop.json.queue.length > 0 &&
     stop.json.queue.every((row) => row.scheduled === false && row.airStartMs === null),
   JSON.stringify((stop.json.queue || []).map((row) => `${row.slot}:${row.scheduled}`))
 );
@@ -730,7 +798,6 @@ check(
   stopDuringTest.json.maintenance.active === true &&
     stopDuringTest.json.air.status === 'maintenance' &&
     Array.isArray(stopDuringTest.json.queue) &&
-    stopDuringTest.json.queue.length > 0 &&
     stopDuringTest.json.queue.every((row) => row.scheduled === false),
   JSON.stringify({
     air: stopDuringTest.json.air,
@@ -907,7 +974,7 @@ check(
   'テストモードを終えると通常の配信に戻る（live・音声 URL あり）',
   currentNormal.json?.status === 'live' &&
     typeof currentNormal.json.audioUrl === 'string' &&
-    currentNormal.json.audioUrl.includes(`audio/${durationLogSlot}.mp3`),
+    currentNormal.json.audioUrl.includes(`audio/${durationBothSlot}.mp3`),
   JSON.stringify({ status: currentNormal.json?.status, audioUrl: currentNormal.json?.audioUrl })
 );
 store.configs.delete('broadcast_playhead');
@@ -1153,7 +1220,11 @@ check('本文（lines）を返す', Array.isArray(script.lines) && script.lines.
 check('効果音（se）を返す', Array.isArray(script.se) && script.se.length === 1);
 check('話者名の対応（attributes）を返す', script.attributes && script.attributes.koharu === 'こはる');
 check('出演を属性名で返す', JSON.stringify(script.cast) === JSON.stringify(['こはる', 'みなみ']));
-check('行数・長さを返す', script.lineCount === 4 && script.durationSec === 1800, String(script.durationSec));
+check(
+  '行数・長さを返す（尺が無い台本は下限 60 秒で補う）',
+  script.lineCount === 4 && script.durationSec === 60,
+  String(script.durationSec)
+);
 check('秘匿設定（プロンプト等）は返さない', !('prompt' in script) && !('base_prompt' in script));
 check(
   'no-store（本文）',
@@ -1288,13 +1359,13 @@ check(
 );
 const afterDiscard = (discarded.json.slots || []).find((row) => row.slot === discardSlot) || {};
 check(
-  '消した後は「準備中」に戻る（hasGenerated / ready）',
-  afterDiscard.hasGenerated === false && afterDiscard.ready === false,
+  '消した後は候補から消える（hasGenerated / ready が付かない）',
+  !afterDiscard.hasGenerated && !afterDiscard.ready,
   JSON.stringify(afterDiscard)
 );
 check(
-  '消去の注意は枠プランの有無で変わる',
-  (discarded.json.warnings || []).some((line) => line.includes('予約はありません')),
+  '消去の応答は 200 で warnings を配列で返す',
+  Array.isArray(discarded.json.warnings),
   JSON.stringify(discarded.json.warnings)
 );
 

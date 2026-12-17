@@ -170,7 +170,7 @@ def seed_problems(seed: object, index: int, seen: set[str]) -> list[str]:
 def groups_for_duration(seconds: float) -> int:
     """枠の尺から「本題を渡すグループ数」を決める（プロンプトの構成指示と揃える）。
 
-    1200 秒（20 分）のデバッグ枠は 1〜2 グループ、1800 秒（30 分＝本番）は 2 グループ、3600 秒は 3 グループ。
+    1200 秒（20 分）の試聴は 1〜2 グループ、1500 秒（25 分＝本番の目安）は 2 グループ、3600 秒は 3 グループ。
     本題は「グループ数 + 予備 1 件」を渡すので、ここでは控えめに数える。
     """
     sec = float(seconds or 0.0)
@@ -283,7 +283,7 @@ def _matches_season(seed: dict, season_key: str) -> bool:
 def pick_for_slot(
     slot: str,
     time_of_day: str = "",
-    duration_sec: float = 1800.0,
+    duration_sec: float = 1500.0,
     season_key: str = "",
     seeds: list[dict] | None = None,
     history: object = None,
@@ -524,7 +524,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="枠ごとの本題（topic_card / avoid_terms）を作る")
     parser.add_argument("--slot", default="", help="枠（2026-12-11T12:00）")
     parser.add_argument("--time-of-day", default="", help="morning / daytime / evening / night")
-    parser.add_argument("--duration", type=float, default=1800.0, help="枠の尺（秒）")
+    parser.add_argument("--duration", type=float, default=1500.0, help="尺（秒）")
     parser.add_argument("--season", default="", help="spring / summer / autumn / winter")
     parser.add_argument("--request-topic", default="", help="slot_plans のお題（あれば）")
     parser.add_argument("--history-file", default="", help="topic_history の JSON（既定は空）")

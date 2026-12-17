@@ -16,21 +16,24 @@
  * `playhead-store.ts`）。`scripts/check_playhead.mjs` が node から読み込む。
  * ========================================================= */
 
-import { isValidSlot, SLOT_DURATION_MS } from './time';
+import { isValidSlot } from './time';
 
 /** system_configs に保存するキー（D1 の 1 行） */
 export const PLAYHEAD_CONFIG_KEY = 'broadcast_playhead';
 
-/** 台本 1 本の尺の下限（秒）。これ未満は枠として扱わない */
+/** 台本 1 本の尺の下限（秒）。これ未満は 1 本として扱わない */
 export const MIN_SCENARIO_DURATION_SEC = 60;
 /**
  * 台本 1 本の尺の上限（秒）。
- * 尺はシナリオ次第（30 分に丸めない）だが、TTS と R2 を守る安全装置として
+ * 尺はシナリオ次第（固定の枠長に丸めない）だが、TTS と R2 を守る安全装置として
  * 3 時間で止める（`save-script` / `complete-slot` も同じ値で丸める）。
  */
 export const MAX_SCENARIO_DURATION_SEC = 3 * 60 * 60;
-/** 尺が記録されていない古い枠に使う既定の尺（秒＝枠の長さ 30 分） */
-export const FALLBACK_DURATION_SEC = SLOT_DURATION_MS / 1000;
+/**
+ * 尺が記録されていない古い行に使う最小の尺（秒）。
+ * 配信を止めないための下限で、30 分のような固定の枠長は使わない。
+ */
+export const FALLBACK_DURATION_SEC = MIN_SCENARIO_DURATION_SEC;
 
 export interface PlayheadState {
   /** 再生中の枠（YYYY-MM-DDTHH:00 / :30） */
@@ -63,10 +66,10 @@ export interface PlayheadResolution<T extends PlayheadCandidate> {
   waiting: boolean;
 }
 
-/** 尺（秒）→ ms。未設定・壊れた値は枠の長さ（30 分）で補う（配信を止めない） */
+/** 尺（秒）→ ms。未設定・壊れた値は最小の尺（`FALLBACK_DURATION_SEC`）で補う（配信を止めない） */
 export function durationMsOf(seconds: unknown): number {
   const num = Number(seconds);
-  if (!Number.isFinite(num) || num <= 0) return SLOT_DURATION_MS;
+  if (!Number.isFinite(num) || num <= 0) return FALLBACK_DURATION_SEC * 1000;
   return Math.round(num * 1000);
 }
 
@@ -112,24 +115,28 @@ function sameState(a: PlayheadState, b: PlayheadState): boolean {
  *
  * @param nowMs      現在時刻（epoch ms）
  * @param anchor     保存されている基準（無ければ null＝初回・メンテナンス明け）
- * @param candidates 再生できる枠（基準の枠を含む。並びは不問）
- * @param baseSlot   基準が無いときに最初に選ぶ枠の下限（いまの壁時計の枠）
+ * @param candidates 再生できる回（基準の回を含む。並びは不問）
+ * @param baseSlot   基準が無いときに最初に選ぶ回の下限（この slot 以上を対象にする）
+ * @param afterSlot  基準が無いときに読み飛ばす上限（この slot より後を対象にする。
+ *                   メンテナンス停止で「最後まで流し終わった回」を記録したとき用）
  *
  * 動き:
- *   - 基準があれば、その枠の尺を足した終わりまで流す。越えていたら次の枠へ
+ *   - 基準があれば、その回の尺を足した終わりまで流す。越えていたら次の回へ
  *     尺の積み上げで進む（`nextStart = max(前の終わり, 用意できた時刻)`）。
- *   - 用意できた枠をすべて消化しきったら `waiting`（次の枠ができるまで待つ）。
- *     このとき `anchor` は最後に消化した枠＝次の枠が来たらその続きから進む。
- *   - 基準の枠が消えた（discard 等）・基準が無いときは、`baseSlot` 以降で
- *     最初の枠を「いま」から始める。
+ *   - 用意できた回をすべて消化しきったら `waiting`（次の回ができるまで待つ）。
+ *     このとき `anchor` は最後に消化した回＝次の回が来たらその続きから進む。
+ *   - 基準の回が消えた（discard 等）・基準が無いときは、`baseSlot` 以降
+ *     （`afterSlot` があればそれより後）で最初の回を「いま」から始める。
  */
 export function resolvePlayhead<T extends PlayheadCandidate>(params: {
   nowMs: number;
   anchor: PlayheadState | null;
   candidates: readonly T[];
   baseSlot: string;
+  afterSlot?: string | null;
 }): PlayheadResolution<T> {
   const { nowMs, anchor, baseSlot } = params;
+  const afterSlot = typeof params.afterSlot === 'string' && params.afterSlot ? params.afterSlot : null;
   const items = [...params.candidates].sort((a, b) =>
     a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0
   );
@@ -164,9 +171,13 @@ export function resolvePlayhead<T extends PlayheadCandidate>(params: {
     };
   }
 
-  // 基準が無い（初回・メンテナンス明け）／基準の枠が消えた:
-  // いまの壁時計の枠以降で最初に再生できる枠を「いま」から始める。
-  const firstIndex = items.findIndex((item) => item.slot >= baseSlot);
+  // 基準が無い（初回・メンテナンス明け）／基準の回が消えた:
+  // キューの先頭（baseSlot 以降・afterSlot より後）で最初に再生できる回を
+  // 「いま」から始める。予想配信開始時刻（slot）は識別子なので、
+  // 壁時計を過ぎていてもキューに残っていれば頭から流す。
+  const firstIndex = items.findIndex(
+    (item) => item.slot >= baseSlot && (!afterSlot || item.slot > afterSlot)
+  );
   if (firstIndex < 0) return { anchor: null, next: null, item: null, waiting: true };
 
   let cursor: PlayheadState = { slot: items[firstIndex].slot, startedAtMs: nowMs };

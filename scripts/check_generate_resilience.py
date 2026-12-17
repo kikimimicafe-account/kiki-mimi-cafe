@@ -2218,12 +2218,14 @@ def main() -> int:
         ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"),
     )
 
-    # 枠ごとに開始位置が交互になる（30 分枠 48 本で 24:24 = 負担が完全に均等）。
+    # 枠ごとに開始位置が交互になる（1 日の 48 本＝30 分ごとに 1 本を分単位の
+    # キーで数えても 24:24 = 負担が完全に均等）。
     # 以前は sha256 の下位ビットで決めていたため、ある日の 48 枠が 30:18 に偏り、
     # 3.5-flash-lite だけ 1.5 倍使われた（実測 167 回 / 3.1 は 95 回）。
     starts = {"gemini-3.5-flash-lite": 0, "gemini-3.1-flash-lite": 0}
     for half in range(48):
-        hour, minute = divmod(half * 30, 60)
+        total = (half * 30 + (half % 2)) % (24 * 60)
+        hour, minute = divmod(total, 60)
         generate.reset_gemini_pool_cursor(f"2026-12-08T{hour:02d}:{minute:02d}")
         starts[generate.gemini_call_chain("gemini-3.5-flash-lite")[0]] += 1
     check(
@@ -2237,7 +2239,8 @@ def main() -> int:
     again = generate.gemini_call_chain("gemini-3.5-flash-lite")[0]
     generate.reset_gemini_pool_cursor("2026-12-08T07:30")
     check("same slot same start", generate.gemini_call_chain("gemini-3.5-flash-lite")[0], again)
-    check("slot index", generate.slot_pool_index("2026-12-08T07:30"), 15)
+    check("slot index", generate.slot_pool_index("2026-12-08T07:30"), 450)
+    check("slot index is minute of day", generate.slot_pool_index("2026-12-08T07:07"), 427)
     check("slot index invalid", generate.slot_pool_index("nope"), None)
 
     # 疎通（self-check の 1 回）も巡回に参加させた状態で 1 日を回すと、

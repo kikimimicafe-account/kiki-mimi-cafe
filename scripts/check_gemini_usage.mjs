@@ -260,7 +260,7 @@ async function call(request, env) {
     (
       await post({
         date: todayKey,
-        slot: `${todayKey}T08:15`,
+        slot: `${todayKey}T08:60`,
         usage: { 'gemini-3.5-flash-lite': { calls: 1 } },
       })
     ).body.error,

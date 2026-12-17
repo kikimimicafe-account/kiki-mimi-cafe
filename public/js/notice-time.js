@@ -21,8 +21,8 @@
 
   const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
 
-  /** 枠（`YYYY-MM-DDTHH:00` / `HH:30`）の形式。functions/_lib/time.ts と同じ */
-  const SLOT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):(00|30)$/;
+  /** 回のキー（`YYYY-MM-DDTHH:MM`・分単位）の形式。functions/_lib/time.ts と同じ */
+  const SLOT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):([0-5]\d)$/;
 
   /**
    * 告知を出す status（`app.js` の `NOTICE_STATUSES` と同じ並び＋`live`）。

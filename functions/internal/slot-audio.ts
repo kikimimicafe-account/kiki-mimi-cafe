@@ -25,7 +25,8 @@ import {
   parseJsonBody,
   unauthorizedResponse,
 } from '../_lib/http';
-import { isValidSlot, SLOT_DURATION_MS } from '../_lib/time';
+import { isValidSlot } from '../_lib/time';
+import { MAX_SCENARIO_DURATION_SEC } from '../_lib/playhead';
 import type { Env } from '../_lib/types';
 
 interface SlotAudioRequest {
@@ -52,7 +53,7 @@ const MAX_MP3_BYTES = 200 * 1024 * 1024;
 const MAX_READING_ENTRIES = 4000;
 const MAX_READING_LEN = 60;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
-const SLOT_MS = SLOT_DURATION_MS;
+const SLOT_MS = MAX_SCENARIO_DURATION_SEC * 1000;
 
 export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
   if (request.method !== 'POST') return methodNotAllowed('POST');
