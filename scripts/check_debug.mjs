@@ -752,6 +752,14 @@ check(
   'HTML に直置きプロンプトの欄が揃っていない'
 );
 check(
+  'コンソールに完全キュー型の切り替えがある（時間指定なし・1 回で書き切る）',
+  /id="debug-queue-mode"/.test(adminHtml) &&
+    /id="debug-queue-lines"[^>]*min="40"[^>]*max="500"[^>]*value="200"/.test(adminHtml) &&
+    /queue: queueMode,/.test(adminJs) &&
+    /queueLines: queueMode \? queueLines : 0,/.test(adminJs),
+  'HTML / admin.js に完全キュー型の切り替えが揃っていない'
+);
+check(
   '再生するシナリオの切り替えがある（本番の流用 / デバッグの台本）',
   /id="debug-source"/.test(adminHtml) &&
     /本番環境の流用/.test(adminHtml) &&

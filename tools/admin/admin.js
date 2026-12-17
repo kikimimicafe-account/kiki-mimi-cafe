@@ -392,11 +392,67 @@
     return minutes ? `${hours}時間${minutes}分` : `${hours}時間`;
   }
 
-  /** 1 枠ぶんのキュー行（状態・予約内容・残り時間・進行度） */
-  function queueRow(slot, index, nowMs, beyond, slotMs = SLOT_MS) {
+  /** 秒 → 尺の表示（「45秒」「25分」「1時間5分」）。読めなければ '' */
+  function durationLabel(seconds) {
+    const sec = Number(seconds);
+    if (!Number.isFinite(sec) || sec <= 0) return '';
+    if (sec < 60) return `${Math.round(sec)}秒`;
+    return durationText(sec * 1000);
+  }
+
+  /**
+   * シナリオ 1 本の再生尺（ms）。`durationSec`（配信ログ＝mp3 の実測／台本の尺）を
+   * **そのまま**使う（30 分に丸めない・上限も設けない）。尺がまだ無い枠（未生成・
+   * 尺未記録・案件枠）は null＝未定（30 分で補わない）。
+   */
+  function queueDurationMs(slot) {
+    const seconds = Number(slot && slot.durationSec);
+    return Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1000) : null;
+  }
+
+  /**
+   * その行が次の行へ進むまでに使う時間（ms）。
+   * シナリオの行は `queueDurationMs`（尺が無ければ null＝未定）。
+   * 休止（rest）は再生しない枠の予約なので、枠の長さ（サーバーの `slotMinutes`）
+   * ぶんだけ時間を使う。
+   */
+  function queueRowMs(slot, slotMs = SLOT_MS) {
+    const plan = slot && slot.plan;
+    if (plan && plan.kind === 'rest') {
+      return Number.isFinite(slotMs) && slotMs > 0 ? slotMs : SLOT_MS;
+    }
+    return queueDurationMs(slot);
+  }
+
+  /** epoch ms → JST の時刻「10:35」（端末のタイムゾーンは使わない） */
+  function jstClock(ms) {
+    if (!Number.isFinite(ms)) return '';
+    const jst = new Date(ms + JST_OFFSET_MS);
+    const pad = (num) => String(num).padStart(2, '0');
+    return `${pad(jst.getUTCHours())}:${pad(jst.getUTCMinutes())}`;
+  }
+
+  /**
+   * 1 行ぶんのキュー行（状態・予約内容・尺・再生予定・残り時間・進行度）。
+   *
+   * 完全キュー型（時間で区切らず、シナリオの尺のぶんだけ順に再生する）なので、
+   * 再生予定時刻は枠の頭ではなく **それまでの尺の積み上げ（`predictedStartMs`）** で決まる。
+   * いまの枠は枠の頭を開始時刻とし、進行度・残り時間も枠の長さではなく尺で数える。
+   * 尺は `durationSec` をそのまま使い（30 分に丸めない）、尺が分からない行から先は
+   * 再生予定を「未定」にする（`note: '尺が未定'`）。
+   */
+  function queueRow(slot, context) {
+    const {
+      index = 0,
+      nowMs = 0,
+      beyond = false,
+      slotMs = SLOT_MS,
+      predictedStartMs = 0,
+      promoted = false,
+    } = context || {};
     const plan = slot.plan || null;
     const startMs = typeof slot.startMs === 'number' ? slot.startMs : 0;
-    const lengthMs = Number.isFinite(slotMs) && slotMs > 0 ? slotMs : SLOT_MS;
+    const lengthMs = queueRowMs(slot, slotMs);
     const isCurrent = !beyond && index === 0;
 
     let tone = 'empty';
@@ -425,17 +481,29 @@
       else if (plan.kind === 'script') planText = '台本指定';
     }
 
+    // 再生予定は尺の積み上げだけで決める（無ければ 0＝未定。枠の頭では補わない）
+    const predictedAtMs =
+      beyond ? 0 : Number.isFinite(predictedStartMs) && predictedStartMs > 0 ? predictedStartMs : 0;
     let note = '';
     let progress = null;
     if (beyond) {
       note = '24時間より先';
-    } else if (isCurrent && startMs) {
-      const elapsed = Math.min(lengthMs, Math.max(0, nowMs - startMs));
-      progress = Math.round((elapsed / lengthMs) * 100);
-      note = `残り ${durationText(lengthMs - elapsed)}`;
-    } else if (startMs) {
-      note = nowMs >= startMs ? '配信待ち' : `あと ${durationText(startMs - nowMs)}`;
+    } else if (isCurrent) {
+      if (predictedAtMs && lengthMs) {
+        const elapsed = Math.min(lengthMs, Math.max(0, nowMs - predictedAtMs));
+        progress = Math.round((elapsed / lengthMs) * 100);
+        note = `残り ${durationText(lengthMs - elapsed)}`;
+      } else if (!lengthMs) {
+        note = '尺が未定';
+      }
+    } else if (predictedAtMs) {
+      note = nowMs >= predictedAtMs ? '配信待ち' : `あと ${durationText(predictedAtMs - nowMs)}`;
+    } else {
+      // 前の回の尺が分からないので、この行の開始時刻も決まらない（30 分で補わない）
+      note = plan && plan.kind === 'rest' ? '' : '尺が未定';
     }
+    // 繰り上げた行は理由を出すので、同じことを言う「配信待ち」は重ねない
+    if (promoted && note === '配信待ち') note = '';
 
     return {
       slot: slot.slot,
@@ -460,6 +528,18 @@
       startMs,
       ready: slot.ready === true,
       isSponsor: slot.isSponsor === true,
+      /** 再生尺（秒）。分からなければ null（30 分で補わない＝未定） */
+      durationSec: typeof slot.durationSec === 'number' && slot.durationSec > 0 ? slot.durationSec : null,
+      /** 尺の表示（「25分」。分からなければ ''） */
+      durationLabel: durationLabel(slot.durationSec),
+      /** 再生が始まる予定の時刻（epoch ms。未定・24 時間より先は 0） */
+      predictedStartMs: predictedAtMs,
+      /** 再生予定の JST 時刻（「10:35」。無ければ ''） */
+      predictedLabel: predictedAtMs ? jstClock(predictedAtMs) : '',
+      /** 予約の設定時刻が来たので、枠の順番より前に繰り上げた行 */
+      promoted: Boolean(promoted),
+      /** 繰り上げの理由（1 行。繰り上げでなければ ''） */
+      promotionText: promoted ? '予約の時刻になったので次に再生' : '',
     };
   }
 
@@ -492,15 +572,70 @@
   }
 
   /**
-   * 配信キュー。`data.slots`（いまの枠から 24 時間）をそのまま並べ、
-   * 24 時間より先の予約（`data.plans`）を末尾に足す。時間が来た枠は
-   * API が返さなくなるので、上から消えて自然に消化される。
+   * 配信キュー（完全キュー型）。
+   *
+   * `data.slots`（いまの枠から 24 時間）を 1 本の並びにし、24 時間より先の予約
+   * （`data.plans`）は末尾に足す。再生予定時刻は枠の頭ではなく、**いまの枠の
+   * 開始時刻に各シナリオの尺（`durationSec`）をそのまま足し上げて逆算**する。
+   * 尺は 30 分に丸めない（40 分の回は 40 分ぶん次へ進む）。尺が分からない行
+   * （未生成・尺未記録・案件枠）は 30 分で補わず、その行から先の再生予定を
+   * 未定にする。休止（rest）は再生しない枠の予約なので、枠の長さぶん時間を使う。
+   *
+   * 予約（テーマ・台本）は設定時刻になるまで待ち、再生予定の時計が設定時刻に
+   * 届いたら（前の回が尺いっぱいまで延びたときなど）「次に再生」へ繰り上げる。
+   * 休止（rest）は再生しないので繰り上げない。時間が来た枠は API が返さなく
+   * なるので、上から消えて自然に消化される。
    */
   function queueRows(data) {
     const slots = data && Array.isArray(data.slots) ? data.slots : [];
     const nowMs = data && typeof data.nowMs === 'number' ? data.nowMs : 0;
     const slotMs = slotMsOf(data);
-    const rows = slots.map((slot, index) => queueRow(slot, index, nowMs, false, slotMs));
+    const rows = [];
+    // まだ並べていない枠（枠の順）。`reservedAtMs` は予約の設定時刻（予約が無ければ 0）
+    const pending = slots.slice(1).map((slot) => ({
+      slot,
+      reservedAtMs:
+        slot.plan && slot.plan.kind !== 'rest' && typeof slot.startMs === 'number'
+          ? slot.startMs
+          : 0,
+    }));
+    // 先頭（いまの枠）は必ず先頭。再生予定は枠の頭から
+    let cursorMs = 0;
+    if (slots.length) {
+      const first = slots[0];
+      const firstStart = typeof first.startMs === 'number' ? first.startMs : 0;
+      rows.push(
+        queueRow(first, { index: 0, nowMs, beyond: false, slotMs, predictedStartMs: firstStart })
+      );
+      cursorMs = advanceCursor(firstStart, first, slotMs);
+    }
+    while (pending.length) {
+      // 設定時刻が来た予約（再生しない休止は除く）を、枠の順番より先に「次」へ
+      let pick = 0;
+      let dueAt = 0;
+      if (cursorMs) {
+        for (let index = 0; index < pending.length; index += 1) {
+          const at = pending[index].reservedAtMs;
+          if (!at || at > cursorMs) continue;
+          if (!dueAt || at < dueAt) {
+            dueAt = at;
+            pick = index;
+          }
+        }
+      }
+      const next = pending.splice(pick, 1)[0];
+      rows.push(
+        queueRow(next.slot, {
+          index: rows.length,
+          nowMs,
+          beyond: false,
+          slotMs,
+          predictedStartMs: cursorMs,
+          promoted: dueAt > 0 && pick > 0,
+        })
+      );
+      cursorMs = advanceCursor(cursorMs, next.slot, slotMs);
+    }
     const lastSlot = slots.length ? String(slots[slots.length - 1].slot || '') : '';
     const plans = data && Array.isArray(data.plans) ? data.plans : [];
     for (const plan of plans) {
@@ -529,9 +664,25 @@
         startMs: 0,
         ready: false,
         isSponsor: false,
+        durationSec: null,
+        durationLabel: '',
+        predictedStartMs: 0,
+        predictedLabel: '',
+        promoted: false,
+        promotionText: '',
       });
     }
     return rows;
+  }
+
+  /**
+   * 尺の積み上げを 1 行ぶん進める。開始時刻が分かっていて、その行の時間も
+   * 分かるときだけ進める（どちらかが未定なら 0＝そこから先も未定）。
+   */
+  function advanceCursor(cursorMs, slot, slotMs) {
+    if (!cursorMs) return 0;
+    const lengthMs = queueRowMs(slot, slotMs);
+    return lengthMs ? cursorMs + lengthMs : 0;
   }
 
   /* ---------------------------------------------------------
@@ -904,6 +1055,10 @@
     describeSlot,
     describeStatus,
     durationText,
+    durationLabel,
+    queueDurationMs,
+    queueRowMs,
+    jstClock,
     queueRows,
     canCreateSlot,
     localGenerateKnown,
@@ -1047,6 +1202,8 @@
     debugScenario: byId('debug-scenario'),
     debugScenarioMinutes: byId('debug-scenario-minutes'),
     debugScenarioMembers: byId('debug-scenario-members'),
+    debugQueueMode: byId('debug-queue-mode'),
+    debugQueueLines: byId('debug-queue-lines'),
     debugScenarioTheme: byId('debug-scenario-theme'),
     debugScenarioGenerate: byId('debug-scenario-generate'),
     debugScenarioCopy: byId('debug-scenario-copy'),
@@ -1432,10 +1589,30 @@
         planCell.textContent = item.planText || '';
         row.appendChild(planCell);
 
-        const noteCell = document.createElement('td');
-        noteCell.className = 'nowrap muted';
-        noteCell.textContent = item.note || '';
-        row.appendChild(noteCell);
+        const durationCell = document.createElement('td');
+        durationCell.className = 'nowrap muted';
+        durationCell.textContent = item.durationLabel || '—';
+        row.appendChild(durationCell);
+
+        // 再生予定（完全キュー型）: 尺の積み上げで逆算した開始時刻と、いまからのめやす
+        const timeCell = document.createElement('td');
+        timeCell.className = 'nowrap';
+        const at = document.createElement('div');
+        at.textContent = item.predictedLabel || '—';
+        timeCell.appendChild(at);
+        if (item.note) {
+          const note = document.createElement('div');
+          note.className = 'muted';
+          note.textContent = item.note;
+          timeCell.appendChild(note);
+        }
+        if (item.promotionText) {
+          const promo = document.createElement('div');
+          promo.className = 'promoted';
+          promo.textContent = item.promotionText;
+          timeCell.appendChild(promo);
+        }
+        row.appendChild(timeCell);
 
         row.appendChild(queueActionCell(item));
 
@@ -2899,6 +3076,14 @@
     // 直置きのプロンプト（空なら D1 の base_prompt で作る）
     const prompt = scenarioPrompt();
     const withTimeline = Boolean(ui.debugPromptTimeline && ui.debugPromptTimeline.checked);
+    // 完全キュー型（時間指定なし・1 回で書き切る）。チェックしたときだけ行目標も送る。
+    const queueMode = Boolean(ui.debugQueueMode && ui.debugQueueMode.checked);
+    const queueLines = debugNumber(
+      ui.debugQueueLines ? ui.debugQueueLines.value : 200,
+      200,
+      40,
+      500
+    );
     const data = await runLocalDebug(
       '/local/debug/scenario',
       {
@@ -2907,6 +3092,8 @@
         theme: theme,
         prompt: prompt,
         withTimeline: withTimeline,
+        queue: queueMode,
+        queueLines: queueMode ? queueLines : 0,
       },
       prompt.trim() ? '直置きのプロンプトで台本を生成しています' : '台本を生成しています'
     );
@@ -2927,8 +3114,9 @@
         : data.geminiKey
           ? `開発用キー ${data.geminiKey}`
           : '開発用キー';
+    const queueLabel = data.queue ? `・完全キュー型（目標 ${data.queueLines} 行以上）` : '';
     setScenarioStatus(
-      `台本を生成しました（${data.lineCount} 行 / ${minutesDone} 分 / 効果音 ${data.sfxCount} 個・` +
+      `台本を生成しました（${data.lineCount} 行${queueLabel} / ${minutesDone} 分 / 効果音 ${data.sfxCount} 個・` +
         `${promptLabel} / ${llmLabel}${data.model ? ` / ${data.model}` : ''}）。` +
         '直してから「ボイスオーバー出力」を押してください。'
     );

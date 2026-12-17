@@ -501,6 +501,12 @@ TOP_UP_STYLE_CASUAL_RATIO = 0.4
 # 下限（30 分で 155 行）に届かなかったため、上限を半分までに広げる。
 # それでも元の 80% より低く、本体が目安の半分未満なら追記せず作り直す
 # （`thin_raw_needs_rebuild()`）＋口調・店外・締めのフィルタで混線を抑える。
+# ただし作り直しの機会が無い最後の試行（または枠の残りが少ないとき）は、
+# 半分の上限のままでは整形後の下限に届かず `quality_blocked`＝「無音の枠」に
+# なる（実測 2026-12-15 の 30 分デバッグ: 本体 68 行 + 追記上限 106 行 →
+# 整形 26 行減で 148 行。下限 155 行に 7 行届かず公開できなかった）。
+# そのときは `top_up_max_add()` が上限を目標まで広げる（追記の割合は上がるが、
+# 薄い台本を出さないほうを優先する）。
 TOP_UP_MAX_SHARE = 0.5
 # 生成本体が目安（`pace_min`）のこの割合を下回ったら、追記で埋めずに作り直す
 # （`resolve_meta()`）。50% 未満＝追記が本体の 2 倍以上になる状態で、追記の
@@ -521,6 +527,30 @@ TOP_UP_WINDOW_MERGE_LINES = 2
 # 基本は 1 行ごとに話者を交代する（同じ役の連続は `merge_same_speaker_turns()`
 # でもまとめるが、追記の時点で連続を作らない）。1 人枠（電話・独り言）は判定しない。
 TOP_UP_RUN_MAX_LINES = 1
+# --- 完全キュー型（時間指定なし） ---------------------------------------------
+# 時間で区切る生成は、モデルが範囲の境目で締めたり残り時間へ向けて行を詰めたり
+# して「会話のやり直し」「無言の谷」を作りやすい。完全キュー型は秒数・タイムコード・
+# 1 分あたりの行数を使わず、行数の下限（緩め）と会話の作り方だけで
+# 1 回に書き切らせる（`queue_mode_hint()` / `resolve_meta()`）。
+# `t` は書かせず、並び順から `queue_layout_duration()` で尺を決めて
+# `assign_queue_times()` が仮の時刻を置く（最終的な時刻は `lay_out_timeline()`）。
+#
+# 本番（`/internal/next-slot-config` が `durationMode: "scenario"` を返す）でも
+# 同じ経路を使う。違いは下限行数の出どころ（サーバの `minLines`）と尺の上限
+# （`maxDurationSec`。既定 MAX_SCENARIO_DURATION_SEC＝3 時間）だけ。本番の
+# 尺は 30 分に固定せず、生成された台本の量と TTS の実測で決まる。
+# デバッグ（dryRun）と古いサーバは `durationMode: "fixed"` のまま従来どおり。
+QUEUE_DEFAULT_LINES = 200  # 完全キュー型の行目標（デバッグ・minLines 未指定の既定。緩め）
+# 本番の完全キュー型で尺を止める安全上限（秒）。サーバの `maxDurationSec` が無いとき。
+# `functions/_lib/playhead.ts` の MAX_SCENARIO_DURATION_SEC と同じ値に保つ。
+MAX_SCENARIO_DURATION_SEC = 3 * 60 * 60
+# 完全キュー型のプロンプトで「小話 1 ブロック」の目安にする行数。
+# 200 行なら 40 行 × 5 ブロック。モデルが数往復で締めるのを防ぐ足場にする。
+QUEUE_BLOCK_LINES = 40
+# 完全キュー型で尺を逆算するときの、1 行あたりの間（発話の終わりから次の頭まで）
+QUEUE_GAP_MEAN_SEC = 2.5
+# 最初の行の前と最後の行のあとに残す余白（秒）
+QUEUE_LEAD_TAIL_SEC = 12.0
 # 範囲の行数が下限を割っても、6 割以上あれば作り直さない（作り直しは効かず、
 # 追記のぶんの呼び出しを食う。実測 2026-12-13: 77 行 → 作り直しで 37 行）。
 CHUNK_RETRY_RATIO = 0.6
@@ -818,6 +848,20 @@ def require_env(name: str) -> str:
     if not value:
         raise GenerateError("missing_env", f"{name} が未設定です")
     return value
+
+
+def normalize_site_url(value: str) -> str:
+    """接続先 URL を整える（スキーム省略は https とみなし、末尾スラッシュは落とす）。
+
+    `.env` や OS の環境変数に `example.pages.dev` のようにスキーム無しで入っていても
+    `urllib` が `unknown url type` で落ちないようにする。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if "://" not in text:
+        text = "https://" + text.lstrip("/")
+    return text.rstrip("/")
 
 
 # =========================================================
@@ -1189,7 +1233,7 @@ def build_alert_message(
 
 class InternalApi:
     def __init__(self, base_url: str, token: str) -> None:
-        self.base = base_url.rstrip("/")
+        self.base = normalize_site_url(base_url)
         self.token = token
 
     def post(self, endpoint: str, payload: dict, timeout: float = 60.0) -> dict:
@@ -1868,6 +1912,22 @@ def gemini_slot_budget_left() -> int:
 def gemini_slot_budget_exhausted() -> bool:
     """1 枠の上限に達したか（＝任意の処理を飛ばす合図）。"""
     return gemini_slot_budget_left() <= 0
+
+
+def gemini_retry_available() -> bool:
+    """完全キュー型の全書き直しを 1 回試せるか（別モデルが枯渇しても、使えるモデルがあれば可）。
+
+    `gemini_quota_tight()` は「チェーン内のどれかが枯渇・上限間近」で真になるため、
+    3.5 が日次上限間近でも 3.1 が使えるのに再試行を止めてしまう。完全キュー型は
+    1 回の生成が短く、行数不足の作り直しが結果を左右するので、**実際に呼べる
+    モデルが残っているか**と枠の残り回数だけで判断する。
+    """
+    if llm_backend_is_ollama():
+        return True
+    if gemini_slot_budget_left() <= 1:
+        return False
+    requested = env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+    return bool(gemini_call_chain(requested))
 
 
 def log_gemini_slot_budget(stage: str = "") -> str:
@@ -3166,6 +3226,27 @@ def top_up_goal(pace_min: int, pace_max: int) -> int:
     return max(1, min(int(pace_max), int(pace_min) + TOP_UP_MARGIN_LINES))
 
 
+def top_up_max_add(start_count: int, goal: int, pace_min: int) -> int:
+    """1 枠で追記してよい行数の上限（`fill_line_gaps()` の `max_add`）。
+
+    既定は目標行数の `TOP_UP_MAX_SHARE`（半分）まで。追記は既存の会話の隙間を
+    埋める仕組みなので、それ以上は追記だけで膨らませない（実測 2026-12-15 は
+    198 行中 159 行＝約 80% が追記で混線した）。
+    ただし生成本体が目安の `TOP_UP_MIN_RAW_RATIO`（半分）未満の枠は、作り直しの
+    機会が無い最後の試行で追記しか手段が無い。半分の上限のままだと整形後の
+    下限（30 分・通常 155 行 / 深夜 124 行）に届かず、「ほぼ無音」で公開できなく
+    なる（実測 2026-12-15 の 30 分デバッグ: 本体 68 行 + 上限 106 行 → 整形で
+    26 行減の 148 行）。本体が薄い枠だけは目標（`goal`）まで追記を許す。
+    """
+    max_add = max(0, int(round(int(goal) * TOP_UP_MAX_SHARE)))
+    start = max(0, int(start_count))
+    thin_raw = start < int(round(float(pace_min) * TOP_UP_MIN_RAW_RATIO))
+    if thin_raw:
+        # 目標に届くまでの残り。`max_add` は下限（薄い本体でも通常の割合は下回らない）。
+        return max(max_add, max(0, int(goal) - start))
+    return max_add
+
+
 def fill_line_gaps(
     meta: dict,
     duration: float,
@@ -3192,15 +3273,18 @@ def fill_line_gaps(
     added = 0
     goal = top_up_goal(pace_min, pace_max)
     passes = max(1, int(TOP_UP_PASSES))
-    # 追記は「隙間埋め」の仕組み。目標行数の上限割合（`TOP_UP_MAX_SHARE`）を
-    # 超えて追記だけで膨らませると、追記が別の話題を持ち込んで混線する
-    # （実測 2026-12-15 は 198 行中 159 行が追記）。
-    max_add = max(0, int(round(goal * TOP_UP_MAX_SHARE)))
 
     def count(meta_: dict) -> int:
         return len([item for item in (meta_.get("lines") or []) if isinstance(item, dict)])
 
     start_count = count(meta)
+    # 追記は「隙間埋め」の仕組み。目標行数の上限割合（`TOP_UP_MAX_SHARE`）を
+    # 超えて追記だけで膨らませると、追記が別の話題を持ち込んで混線する
+    # （実測 2026-12-15 は 198 行中 159 行が追記）。ただし本体が目安の半分未満の
+    # 枠は、作り直しの機会が無いときに下限へ届かせるため目標まで許す
+    # （`top_up_max_add()`）。
+    max_add = top_up_max_add(start_count, goal, pace_min)
+    share_cap = max(0, int(round(goal * TOP_UP_MAX_SHARE)))
 
     for index in range(passes):
         lines_now = count(meta)
@@ -3212,8 +3296,12 @@ def fill_line_gaps(
                 if index == 0:
                     print(
                         f"[INFO] 追記の上限に達しました（追加 {added}/{max_add} 行・"
-                        f"目標 {goal} 行の {TOP_UP_MAX_SHARE * 100:.0f}%）。"
-                        "残りは作り直しで補います"
+                        f"目標 {goal} 行の {max_add * 100 // max(1, goal)}%）。"
+                        + (
+                            "生成本体が薄いため上限を目標まで広げています"
+                            if max_add > share_cap
+                            else "残りは作り直しで補います"
+                        )
                     )
                 break
             if index == 0:
@@ -9960,6 +10048,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="2 分以上あいた無言へショートエピソードを差し込まない（Gemini を最大 3 回節約）",
     )
+    parser.add_argument(
+        "--queue-lines",
+        type=int,
+        default=0,
+        help=(
+            "完全キュー型（時間指定なし）で 1 回に書く行目標。"
+            "0 で通常（本番は 0 のまま）。デバッグは scripts/debug_track.py の --queue で使う"
+        ),
+    )
     parser.add_argument("--strict-validate", action="store_true", help="警告も NG として扱う")
     parser.add_argument("--work-dir", help="作業ディレクトリ（既定: .tmp/generate/<slot>）")
     parser.add_argument("--keep-work", action="store_true", help="作業ディレクトリを残す")
@@ -10042,6 +10139,234 @@ def thin_raw_needs_rebuild(
     )
 
 
+def queue_mode_lines(args: argparse.Namespace | None) -> int:
+    """完全キュー型（時間指定なし）の行目標。0 なら通常の時間割りモード。
+
+    `--queue-lines N` を付けたときだけ有効（デバッグは --queue。本番はサーバの
+    `durationMode: "scenario"` で `scenario_min_lines()` が下限行数を返す）。
+    """
+    raw = getattr(args, "queue_lines", 0) if args is not None else 0
+    return max(0, int(round(to_float(raw, 0.0))))
+
+
+def scenario_duration_mode(config: dict) -> bool:
+    """本番の完全キュー型（尺はシナリオ次第）で作るか。
+
+    `/internal/next-slot-config` が `durationMode: "scenario"` を返したときだけ真。
+    デバッグ（dryRun）と古いサーバは `fixed`（従来どおり時間ベース）。
+    内容（時間帯・季節）は従来どおり `slot` / `timeOfDay` / `season` で渡される。
+    """
+    return str(config.get("durationMode") or "").strip().lower() == "scenario"
+
+
+def scenario_min_lines(config: dict) -> int:
+    """完全キュー型の下限行数（サーバの `minLines`。無ければ既定 200）。"""
+    return max(20, int(round(to_float(config.get("minLines"), QUEUE_DEFAULT_LINES))))
+
+
+def scenario_max_duration(config: dict) -> float:
+    """完全キュー型の尺の安全上限（秒）。未設定は MAX_SCENARIO_DURATION_SEC。"""
+    value = to_float(config.get("maxDurationSec"), MAX_SCENARIO_DURATION_SEC)
+    return value if value > 0 else float(MAX_SCENARIO_DURATION_SEC)
+
+
+def queue_block_plan(min_lines: int) -> tuple[int, int]:
+    """完全キュー型の行目標を「小話ブロック」に割る（数往復で終わるのを防ぐ足場）。"""
+    min_lines = max(20, int(min_lines))
+    blocks = max(2, (min_lines + QUEUE_BLOCK_LINES - 1) // QUEUE_BLOCK_LINES)
+    per_block = max(1, (min_lines + blocks - 1) // blocks)
+    return blocks, per_block
+
+
+def queue_mode_hint(min_lines: int) -> str:
+    """完全キュー型（時間指定なし・1 回で書き切る）の指示。
+
+    秒数・タイムコード・1 分あたりの行数を一切使わず、行数目標（緩め）と
+    「会話を混乱させない作り方」だけを指定する。`t` は書かせず、機械側
+    （`assign_queue_times()`）が並び順のまま時刻を割り当てる。
+
+    D1 の base_prompt には時間前提の文面が残っているので、この欄で
+    **秒数の指示は使わない**と明示して上書きする。さらに基底プロンプトの
+    「1つの話題を 8 往復ほど」「短めで終わってよい」「1 グループ 10 分」も
+    打ち消す（実測: 3.1-flash-lite は基底の終了ルールに従い 38 行で終わった）。
+    目標行数を小話ブロックに割り、各ブロックを 1 つの関連する小話として書かせる。
+    """
+    min_lines = max(20, int(min_lines))
+    target = min_lines + max(10, int(round(min_lines * 0.2)))
+    blocks, per_block = queue_block_plan(min_lines)
+    return "\n".join(
+        [
+            "",
+            "",
+            "【完全キュー型（時間指定なし・1 回で書き切る）】",
+            "- この依頼では**時間で区切らない**。上の【タイムコード】や秒数"
+            "（0〜…秒）、「1 分あたりの行数」「行の間隔○秒」「無言○秒」の指示は"
+            "使わない（この欄の指示が優先）。",
+            "- `lines[].t` と `se[].t` は**書かなくてよい**（書いても使わない。"
+            "並び順のまま機械側が時刻を割り当てる）。lines と se は会話の順に並べる。",
+            f"- 行数は **{min_lines} 行以上**（{target} 行前後を目安にする。上限は無い）。"
+            f"話し手は 2 人なので **約 {max(1, min_lines // 2)} 往復**。"
+            f"**{min_lines} 行に届くまで書き終えない**。"
+            "出力は長くなってよい（上限は 65,536 トークン）。途中で要約・省略しない。",
+            "- **上の基底プロンプトの次の指示は、この依頼では適用しない**:"
+            "「1つの話題を8往復ほど続け」「行数の数字を名指しで合わせない」"
+            "「時間は目安。収まるなら短めで終わってよい」「引き延ばしや冗長なやり取りは作らない」"
+            "「1 グループの目安（導入→本題→オチ→退き方）」「別の話題へ切り替えてよいのは 1 グループで 1 回まで」"
+            "「話題を増やして尺を埋めない」「同じ話題を同枠内で何度も繰り返さない」。"
+            "この依頼では**行数が成果物**なので、数往復で締めずに目標行数まで会話を続ける。"
+            "**グループごとにオチ・退き方で締める形にはしない**（1 本の会話として最後まで続ける）。",
+            f"- 書き方: {min_lines} 行を **{blocks} ブロック（1 ブロック約 {per_block} 行）**に分ける。"
+            "ブロックは台本の構造ではなく**行数の目安**で、各ブロックは独立した会話ではない。"
+            "同じ店・同じ席・同じ 2 人のまま、軸の話題から連想でつながる"
+            "小話を 1 つずつ進める（時間の跳び・場面転換・入退店・席の移動は入れない）。"
+            "小話は前の話に出た物・言葉・感覚から連想して入り、無関係な話題へ飛ばさない。"
+            "**ブロックの切れ目でも挨拶・お礼・まとめ・「それでは」「ではまた」で仕切らず、"
+            "前の小話の最後の具体物に触れて次の小話へ続ける**（切れ目で会話を終わらせない）。"
+            "締めと別れの挨拶は台本全体の最後の 1〜2 行にだけ置く。",
+            f"- **{min_lines} 行に届く前に会話を終わらせない・締めない・別れの挨拶を書かない。**"
+            "書き終える前に `lines` 配列の個数を数え、"
+            f"{min_lines} 個未満なら最後の小話を続けてから返す。",
+            "- 「ありがとうございます」「そうですね」「なるほど」「失礼します」だけの"
+            "短い相槌を単独行にしない（必ず具体的な内容や相手への質問を続ける）。"
+            "短いお礼・別れの相槌のラリーで行数を増やさない。"
+            "**「……」だけの行で行数を増やさない（機械側で削除される）**。",
+            "- **1 つの場面・1 組のまま**、最初から最後まで書く。場面転換・時間の跳び・"
+            "入退店の繰り返し・途中参加・席の移動を入れない。",
+            "- 話し手は **2 人だけ**を使い、ほぼ 1 行ごとに交代する"
+            "（同じ話者を 2 行続けない）。",
+            "- 軸の話題（例: 窓際の席と朝の時間）は最後まで保つ。各ブロックの小話は"
+            "軸の話題を深めるもので、**同じ話題を最初からやり直さない**。"
+            "脱線しても相手の一言・店内の物から元の話へ戻る。",
+            "- **役割を決めたら最後まで変えない**（相談する側・聞き役／設定を手伝う側）。"
+            "途中で立場や役割を入れ替えない。",
+            "- **中盤で会話を締めない**。別れ・退店の言葉（「失礼します」「お疲れ様」"
+            "「お会計」「帰りましょう」「また明日」「お気をつけて」など）は"
+            "台本全体の最後の 1〜2 行だけにし、中盤に 1 行も書かない。"
+            "「また近いうちに」「そろそろ準備をしよう」で仕切らない。"
+            "中盤で一度解散してから「そういえば、さっきの…」と**同じ話題を最初から"
+            "やり直さない**（続きは同じ場のまま、直前の行への返事として書く）。",
+            "- 1 行は 1〜2 文・"
+            f"{LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字。1 文目で直前の行に必ず応答する。"
+            "直前に自分が言った台詞と同じ内容・ほぼ同じ言い回しを繰り返さない。",
+            "- 締めは**最後の 1〜2 行だけ**。その前の 5 行は具体の会話を続け、"
+            "早めに締めの空気にしない。別れの挨拶は各人物 1 行までにし、"
+            "中盤では別れ・退店の言葉を出さない。同じ別れの言い回しを繰り返さない"
+            "（「良い一日を」「お気をつけて」「失礼します」「ありがとうございました」を"
+            "別々の行に並べない・2 回使わない）。",
+            "- 出力は JSON のまま、lines と se を最後まで省略せずに返す（途中で切らない）。",
+            f"- 【最重要】`lines` 配列は **{min_lines} 個以上**。"
+            f"{blocks} 個の小話を 1 つも省略せず最後の小話の締めまで書き、"
+            f"{min_lines} 行未満のまま JSON を閉じるのは失敗（契約違反）。",
+        ]
+    )
+
+
+def queue_retry_hint(
+    count: int, min_lines: int, blockers: list[str] | None = None
+) -> str:
+    """完全キュー型で行数が目標に届かなかったときの再指示（追記ではなく書き直し）。
+
+    `blockers` は `script_quality_blockers()` が返した崩れの説明（セリフ本文は
+    含まない）。渡されたときは、その崩れも直すよう名指しする。
+    """
+    min_lines = max(20, int(min_lines))
+    target = min_lines + max(10, int(round(min_lines * 0.2)))
+    blocks, per_block = queue_block_plan(min_lines)
+    done_blocks = max(0, min(blocks, int(count) // max(1, per_block)))
+    remaining_blocks = max(1, blocks - done_blocks)
+    parts = [
+        "",
+        "",
+        "【再指示（前回の出力は作り直しが必要）】",
+        f"- 前回は {int(count)} 行でした（{blocks} ブロック中 約 {done_blocks} ブロックで終了）。"
+        f"今回は **{min_lines} 行以上**（{target} 行前後）書くこと。"
+        f"**{min_lines} 行に届く前に終わらせるのは失敗**。",
+        f"- {min_lines} 行を **{blocks} ブロック（約 {per_block} 行ずつ）**に分け、"
+        "同じ店・同じ席・同じ 2 人のまま、軸の話題から連想する小話を 1 ブロック 1 つ進める。"
+        f"**残り {remaining_blocks} ブロックも省略せず、{blocks} ブロック全部書く**。"
+        "ブロックは行数の目安で、各ブロックは独立した会話ではない。"
+        "**ブロックの切れ目でも挨拶・お礼・まとめ・「それでは」「ではまた」で仕切らず、"
+        "前の小話の最後の具体物に触れて次の小話へ続ける**（切れ目で会話を終わらせない）。",
+        "- 数往復で締めず、直前の行への返事を重ねて目標行数に届くまで往復を増やす。",
+        "- 「ありがとうございます」「そうですね」「なるほど」だけの短い相槌を"
+        "単独行にしない（具体的な内容や質問を続ける）。"
+        "**「……」だけの行で行数を増やさない（機械側で削除される）**。",
+        f"- 書き終える前に lines 配列の個数を数え、{min_lines} 個未満なら書き足す。",
+        "- 最後の締め・別れの挨拶は最後の 1〜2 行だけにし、"
+        "その前の 5 行は具体の会話を続ける。"
+        "別れ・退店の言葉（「失礼します」「お疲れ様」「お会計」「帰りましょう」"
+        "「また明日」「お気をつけて」など）は中盤に 1 行も書かない。",
+        "- 同じ話題のやり直し・別の組・場面転換・退店の繰り返し・同じ台詞の言い直しは入れない。",
+        "- 役割（相談する側・聞き役）は最後まで入れ替えず、"
+        "中盤で解散・退店の言葉を出さない。",
+    ]
+    if blockers:
+        parts.append(f"- 前回の崩れ: {' / '.join(blockers)}")
+    parts.append(f"- 【最重要】`lines` 配列は **{min_lines} 個以上**。{min_lines} 行未満のまま JSON を閉じない。")
+    parts.append("- `lines[].t` と `se[].t` は書かなくてよい（並び順だけ）。")
+    return "\n".join(parts) + "\n"
+
+
+def queue_layout_duration(
+    lines: list[dict],
+    voices: dict[str, dict] | None = None,
+    max_duration: float = SLOT_DURATION_SEC,
+) -> float:
+    """完全キュー型の台本（秒数の指定なし）から、自然な尺を決める。
+
+    `t` を指定させないので、行数と発話の見積もり（`estimate_line_sec()`）に
+    間の目安を足して尺にする。長い無言を作らず、枠の尺は上限として使う。
+    """
+    items = [line for line in (lines or []) if isinstance(line, dict)]
+    cap = float(max_duration) if max_duration else SLOT_DURATION_SEC
+    if not items:
+        return round(max(60.0, min(cap, SLOT_DURATION_SEC)), 2)
+    speech = sum(estimate_line_sec(line, voices) for line in items) * 1.08
+    gaps = max(0, len(items) - 1) * QUEUE_GAP_MEAN_SEC
+    natural = speech + gaps + QUEUE_LEAD_TAIL_SEC
+    return round(max(60.0, min(cap, natural)), 2)
+
+
+def assign_queue_times(raw: dict, duration: float) -> dict:
+    """完全キュー型の出力（`t` なしの並び順）へ仮の `t` を置く。
+
+    モデルには秒数を書かせない。`normalize_meta()` は `t` で並べ替え・区間の
+    判定をするため、**並び順を保ったまま** 0〜duration へ均等に置いて渡す
+    （最終的な時刻は `normalize_meta()` 内の `lay_out_timeline()` が決める）。
+    `se` に時刻らしい値が入っていれば、その比率を保って会話の途中へ置く。
+    """
+    out = dict(raw)
+    span = max(1.0, float(duration))
+    raw_lines = raw.get("lines") if isinstance(raw.get("lines"), list) else []
+    lines = [item for item in raw_lines if isinstance(item, dict)]
+    line_step = span / max(1, len(lines) + 1)
+    out["lines"] = [
+        dict(item, t=round(line_step * (index + 1), 2))
+        for index, item in enumerate(lines)
+    ]
+    raw_se = raw.get("se") if isinstance(raw.get("se"), list) else []
+    se_items = [item for item in raw_se if isinstance(item, dict)]
+    given = [to_float(item.get("t"), -1.0) for item in se_items]
+    top = max(given) if given else -1.0
+    if se_items and top > 0:
+        out["se"] = [
+            dict(
+                item,
+                t=round(
+                    min(span - 1.0, max(1.0, (max(0.0, value) / top) * span)), 2
+                ),
+            )
+            for item, value in zip(se_items, given)
+        ]
+    else:
+        se_step = span / max(1, len(se_items) + 1)
+        out["se"] = [
+            dict(item, t=round(se_step * (index + 1), 2))
+            for index, item in enumerate(se_items)
+        ]
+    return out
+
+
 def resolve_meta(
     args: argparse.Namespace,
     config: dict,
@@ -10062,14 +10387,23 @@ def resolve_meta(
     # slot_scripts.source に残す生成元（差し込み枠は後から監査できるようにする）
     plan_kind = str((config.get("plan") or {}).get("kind") or "")
     generated_source = "theme" if plan_kind == "theme" else "script" if plan_kind == "script" else "llm"
-    duration = to_float(args.max_seconds, 0.0) or to_float(config.get("durationSec"), SLOT_DURATION_SEC)
+    slot_duration = to_float(args.max_seconds, 0.0) or to_float(
+        config.get("durationSec"), SLOT_DURATION_SEC
+    )
+    duration = slot_duration
     # 検査（警告）と追記の判断は、どちらも自然なペース（normal は 1 行 7.5〜9 秒）の
     # 目安を使う。旧 `density_target()`（30 分 310〜340 行）は 4〜8 秒時代の詰めた
     # 目安で、5.5〜8.5 秒へ移したあとに 200〜240 行の正常な台本まで「310 行未満」と
     # 警告していた。310 行は「ほぼ無音」の判定（`is_thin_script()`）にだけ残す。
     profile = scene_profile_for(config)
+    # 完全キュー型は時間で区切らず、行数の下限だけで判定する。
+    #   - デバッグ: `--queue-lines N`（`scripts/debug_track.py --queue`）
+    #   - 本番: サーバの `durationMode: "scenario"`（尺はシナリオ次第。下限は `minLines`）
+    # どちらでもないときは、今までどおり時間の目安（`pace_min`）を使う。
+    scenario_mode = scenario_duration_mode(config)
+    queue_lines = queue_mode_lines(args) or (scenario_min_lines(config) if scenario_mode else 0)
     pace_min, pace_max = pacing_target(duration, profile)
-    min_lines = pace_min
+    min_lines = queue_lines if queue_lines else pace_min
     cast_gender = cast_gender_arg(config)
     voices = voice_map(config)
     phone_slot = is_phone_slot(config)
@@ -10102,7 +10436,15 @@ def resolve_meta(
         model = resolve_gemini_model(args, api_key, str(config.get("slot") or args.slot or ""))
     # 枠を「本編 + ショートエピソード」の並びへ分ける（同じ枠なら毎回同じ並び）。
     # --no-episodes のときは従来の 15 分等分割へ戻せるようにしておく。
-    if getattr(args, "no_episodes", False):
+    if queue_lines:
+        # 完全キュー型: 時間で区切らず、1 回の呼び出しで最後まで書く（範囲の境目で
+        # 締めてしまう「会話のやり直し」を作らない）。
+        episode_list = [(0.0, round(duration, 2), "major", 1, 1)]
+        print(
+            f"[INFO] 完全キュー型: 時間分割なし・1 回生成"
+            f"（目標 {queue_lines} 行以上・追記なし）"
+        )
+    elif getattr(args, "no_episodes", False):
         windows = chunk_windows(duration)
         episode_list = [
             (start, end, "major", index, len(windows))
@@ -10133,12 +10475,18 @@ def resolve_meta(
         )
     else:
         include_timeline = len(episode_list) <= 1
+    if queue_lines:
+        # 完全キュー型は秒数を渡さない（`timeline_hint()` を足さず、
+        # `queue_mode_hint()` で D1 のテンプレートの時間指定も上書きする）。
+        include_timeline = False
     prompt = build_prompt(
         config,
         include_timeline=include_timeline,
         duration=duration,
         base=base_override or None,
     )
+    if queue_lines:
+        prompt += queue_mode_hint(queue_lines)
     if len(episode_list) > 1:
         short_total = sum(
             1 for segment in episode_list if len(segment) > 2 and segment[2] == "short"
@@ -10164,12 +10512,17 @@ def resolve_meta(
     # 「無音の枠」よりは「薄いが成立している枠」を配信する（D1 の 11:00 失敗対策）。
     best_valid: tuple[dict, int, float] | None = None
     for attempt in range(1, attempts + 1):
+        # 完全キュー型は「別モデルが枯渇した」だけで止めない（使えるモデルが
+        # 残っていれば書き直せる）。通常は従来どおり `gemini_quota_tight()`。
+        quota_stop = (
+            not gemini_retry_available() if queue_lines else gemini_quota_tight()
+        )
         if (
             attempt > 1
             and best_valid is not None
             and not getattr(args, "force_retry", False)
             and (
-                gemini_quota_tight()
+                quota_stop
                 or gemini_slot_budget_left()
                 < len(episode_list) + TOP_UP_RESERVE_CALLS
             )
@@ -10184,24 +10537,43 @@ def resolve_meta(
             log_gemini_usage("script")
             break
         try:
-            meta = normalize_meta(
-                generate_raw_meta(
-                    prompt,
-                    model,
-                    api_key,
-                    duration,
-                    dense_hint,
-                    episode_list,
-                    cast_size=len(config.get("cast") or []),
-                    profile=profile,
-                ),
-                config,
-                args.max_seconds,
+            raw = generate_raw_meta(
+                prompt,
+                model,
+                api_key,
+                duration,
+                dense_hint,
+                episode_list,
+                cast_size=len(config.get("cast") or []),
+                profile=profile,
             )
+            if queue_lines:
+                # 完全キュー型: モデルは `t` を書かない（並び順だけ）。行数から自然な尺を
+                # 逆算し、並び順を保ったまま仮の `t` を置いてから整える。
+                raw_lines = [
+                    item for item in (raw.get("lines") or []) if isinstance(item, dict)
+                ]
+                duration = queue_layout_duration(
+                    raw_lines,
+                    voices,
+                    max_duration=scenario_max_duration(config) if scenario_mode else slot_duration,
+                )
+                print(
+                    f"[INFO] gemini queue lines={len(raw_lines)}/{queue_lines}"
+                    f" → duration={duration:.0f}s（秒数は機械側で割り当て）"
+                )
+                raw = assign_queue_times(raw, duration)
+                meta = normalize_meta(raw, config, duration)
+            else:
+                meta = normalize_meta(
+                    raw,
+                    config,
+                    args.max_seconds,
+                )
             meta = write_and_validate(meta)
             # 2 分以上あいた無言は、既存キャストの「入店→会話→退店」1 話で埋める
             # （環境音だけでは「店に誰も居ない」ように聞こえる。Gemini を隙間 1 つにつき最大 1 回）。
-            if not getattr(args, "no_short_fill", False):
+            if not getattr(args, "no_short_fill", False) and not queue_lines:
                 meta, short_filled = fill_short_episodes(
                     meta, config, model, api_key, duration
                 )
@@ -10218,43 +10590,51 @@ def resolve_meta(
             # 回して**全体の作り直しの前に**戻す（smoke-37: 追記 207 → 整形 197 →
             # 作り直し 102 行。作り直しの 8 回が丸ごと無駄になった）。
             lines_before_gaps = len(meta.get("lines") or [])
-            # 生成本体が薄すぎる枠は、追記で埋めずに作り直す（追記が別の話題を
-            # 並べて混線するのを防ぐ）。作り直しの余力があるときだけ。
-            thin_raw = thin_raw_needs_rebuild(
-                lines_before_gaps, pace_min, attempt, attempts
-            )
-            retry_affordable = (
-                attempt < attempts
-                and (
-                    llm_backend_is_ollama()
-                    or (
-                        not gemini_quota_tight()
-                        and gemini_slot_budget_left()
-                        >= len(episode_list) + TOP_UP_RESERVE_CALLS
+            if queue_lines:
+                # 完全キュー型は「後から行を挿入しない」。足りないときは追記で
+                # 埋めず、次の試行で丸ごと書き直す（`queue_retry_hint()`）。
+                top_up_added = 0
+                print(
+                    f"[INFO] 完全キュー型: 追記なし lines={lines_before_gaps}/{queue_lines}"
+                )
+            else:
+                # 生成本体が薄すぎる枠は、追記で埋めずに作り直す（追記が別の話題を
+                # 並べて混線するのを防ぐ）。作り直しの余力があるときだけ。
+                thin_raw = thin_raw_needs_rebuild(
+                    lines_before_gaps, pace_min, attempt, attempts
+                )
+                retry_affordable = (
+                    attempt < attempts
+                    and (
+                        llm_backend_is_ollama()
+                        or (
+                            not gemini_quota_tight()
+                            and gemini_slot_budget_left()
+                            >= len(episode_list) + TOP_UP_RESERVE_CALLS
+                        )
                     )
                 )
-            )
-            if thin_raw and retry_affordable:
-                print(
-                    "[WARN] 生成が薄すぎるため追記で埋めずに作り直します"
-                    f"（lines={lines_before_gaps}/{pace_min}・{attempt}/{attempts} 回目）"
-                )
-                meta, repaired = reapply_line_repairs(meta, duration, config=config)
-                if repaired:
-                    meta = write_and_validate(meta)
-                top_up_added = 0
-            else:
-                meta, top_up_added = fill_line_gaps(
-                    meta,
-                    duration,
-                    pace_min,
-                    pace_max,
-                    model,
-                    api_key,
-                    validate=write_and_validate,
-                    profile=profile,
-                    config=config,
-                )
+                if thin_raw and retry_affordable:
+                    print(
+                        "[WARN] 生成が薄すぎるため追記で埋めずに作り直します"
+                        f"（lines={lines_before_gaps}/{pace_min}・{attempt}/{attempts} 回目）"
+                    )
+                    meta, repaired = reapply_line_repairs(meta, duration, config=config)
+                    if repaired:
+                        meta = write_and_validate(meta)
+                    top_up_added = 0
+                else:
+                    meta, top_up_added = fill_line_gaps(
+                        meta,
+                        duration,
+                        pace_min,
+                        pace_max,
+                        model,
+                        api_key,
+                        validate=write_and_validate,
+                        profile=profile,
+                        config=config,
+                    )
             if top_up_added:
                 print(f"[INFO] 追記で {top_up_added} 行を足しました")
             # 追記は `lay_out_timeline()` の**あと**に走るため、足した行の `t` は
@@ -10344,6 +10724,56 @@ def resolve_meta(
         lines = list(meta.get("lines") or [])
         count = len(lines)
         est_coverage = estimate_speech_sec(lines, voices) / max(1.0, duration)
+        if queue_lines:
+            # 完全キュー型: 時間の目安（`pace_min` / 発話量）ではなく、指定した行目標で
+            # 判定する。目標に届かなくても「緩め」なので、行の追記はせずにそのまま返す
+            # （再試行する余力があるときは、追記ではなく全書き直しで 1 回だけ頼む）。
+            if is_better_candidate(best_valid, count, float(count)):
+                best_valid = (meta, count, float(count))
+            if count < queue_lines:
+                print(
+                    f"[WARN] 完全キュー型: lines={count}/{queue_lines}"
+                    "（目標未満・追記なしでこのまま使います）"
+                )
+                if (
+                    attempt < attempts
+                    and not getattr(args, "force_retry", False)
+                    and gemini_retry_available()
+                ):
+                    dense_hint = base_hint + queue_retry_hint(count, queue_lines)
+                    print(
+                        f"[INFO] 完全キュー型: 全書き直しで再試行します"
+                        f"（{attempt}/{attempts} 回目）"
+                    )
+                    time.sleep(2 * attempt)
+                    continue
+            final_blockers = script_quality_blockers(meta, duration, profile)
+            if (
+                final_blockers
+                and attempt < attempts
+                and not getattr(args, "force_retry", False)
+                and gemini_retry_available()
+            ):
+                # 行数は足りていても、締め・再開・重複などの崩れが残るときは
+                # 追記で直さず、崩れを名指しして全書き直しを 1 回だけ頼む。
+                dense_hint = base_hint + queue_retry_hint(
+                    count, queue_lines, blockers=final_blockers
+                )
+                print(
+                    f"[WARN] 完全キュー型: 崩れあり（{' / '.join(final_blockers)}）・"
+                    f"全書き直しで再試行します（{attempt}/{attempts} 回目）"
+                )
+                time.sleep(2 * attempt)
+                continue
+            if final_blockers:
+                raise GenerateError("quality_blocked", " / ".join(final_blockers))
+            print(
+                f"[INFO] 完全キュー型 lines={count}/{queue_lines}"
+                f" duration={duration:.0f}s（時間分割なし・追記なし）"
+            )
+            if topic_window is not None:
+                topic_window = (0.0, float(duration))
+            return meta, generated_source, topic_window
         if is_script_too_dense(count, duration):
             # 生成は止めない（行を削ると話が飛ぶ）。次回のプロンプト／D1 の
             # base_prompt を直すための手がかりとして行数だけ残す。
@@ -10446,10 +10876,16 @@ def resolve_meta(
         if final_blockers:
             raise GenerateError("quality_blocked", " / ".join(final_blockers))
         meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(
-            f"[WARN] 会話量が不足したまま採用します lines={count}"
-            f" est_coverage={est_coverage * 100:.1f}%"
-        )
+        if queue_lines:
+            print(
+                f"[WARN] 完全キュー型: lines={count}/{queue_lines}"
+                "（目標未満のまま採用・追記なし）"
+            )
+        else:
+            print(
+                f"[WARN] 会話量が不足したまま採用します lines={count}"
+                f" est_coverage={est_coverage * 100:.1f}%"
+            )
         return meta, generated_source, topic_window
     raise last_error or GenerateError("gemini_failed")
 

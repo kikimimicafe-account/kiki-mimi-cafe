@@ -26,6 +26,8 @@
 import { isAuthorized } from '../_lib/auth';
 import { readGeneration } from '../_lib/config';
 import { errorResponse, jsonResponse, methodNotAllowed, NO_STORE, unauthorizedResponse } from '../_lib/http';
+import { parsePlayhead } from '../_lib/playhead';
+import { readPlayheadRow } from '../_lib/playhead-store';
 import { isStockSlotReady, stockWindow, summarizeStock } from '../_lib/stock';
 import { loadStockCandidates, readStockDepth } from '../_lib/stock-store';
 import { isValidSlot, slotFromMs, slotStartMs } from '../_lib/time';
@@ -40,7 +42,13 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
   // 「いまの枠」。?slot= で任意の枠を「いま」とみなせる（読み取り専用）
   const asked = (new URL(request.url).searchParams.get('slot') || '').trim();
   if (asked && !isValidSlot(asked)) return errorResponse(400, 'invalid_slot');
-  const currentSlot = asked || slotFromMs(nowMs);
+  // 完全キュー型: 再生位置（broadcast_playhead）が壁時計の枠より先へ進んでいるときは、
+  // その枠を「いまの枠」として窓を見る（尺の短い回を続けて消化しても在庫が尽きないように）。
+  let currentSlot = asked || slotFromMs(nowMs);
+  if (!asked) {
+    const playhead = parsePlayhead(await readPlayheadRow(env));
+    if (playhead && playhead.slot > currentSlot) currentSlot = playhead.slot;
+  }
 
   try {
     const stockDepth = await readStockDepth(env);

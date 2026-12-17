@@ -21,11 +21,15 @@ import {
   parseJsonBody,
   unauthorizedResponse,
 } from '../_lib/http';
+import {
+  FALLBACK_DURATION_SEC,
+  MAX_SCENARIO_DURATION_SEC,
+  MIN_SCENARIO_DURATION_SEC,
+} from '../_lib/playhead';
 import { isSfxKey, sfxCaption } from '../_lib/sfx';
-import { isValidSlot, jstDateKey, slotStartMs, SLOT_DURATION_MS } from '../_lib/time';
+import { isValidSlot, jstDateKey, slotStartMs } from '../_lib/time';
 import type { Env, SlotMetaFile } from '../_lib/types';
 
-const SLOT_SEC = SLOT_DURATION_MS / 1000;
 const MAX_CAST = 8;
 const MAX_PRESENT = 4;
 const MAX_LINES = 2000;
@@ -276,7 +280,14 @@ function parseRequest(body: SaveScriptRequest): ParseResult {
   const sceneNoteRaw =
     typeof meta.sceneNote === 'string' ? meta.sceneNote.replace(/\s+/g, ' ').trim() : '';
   const sceneNote = sceneNoteRaw ? sceneNoteRaw.slice(0, MAX_SCENE_NOTE) : null;
-  const durationSec = clampInt(meta.durationSec, 60, SLOT_SEC, SLOT_SEC);
+  // 尺はシナリオ次第（完全キュー型）。30 分に丸めない。下限 60 秒・上限は安全装置の
+  // MAX_SCENARIO_DURATION_SEC（3 時間）。未指定の古い入力だけ枠の長さ（30 分）で補う。
+  const durationSec = clampInt(
+    meta.durationSec,
+    MIN_SCENARIO_DURATION_SEC,
+    MAX_SCENARIO_DURATION_SEC,
+    FALLBACK_DURATION_SEC
+  );
 
   return {
     ok: true,
@@ -316,10 +327,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** 枠内の絶対秒（0〜SLOT_SEC＝1800）。範囲外・NaN は null */
+/**
+ * 枠内の絶対秒（0〜MAX_SCENARIO_DURATION_SEC＝3 時間）。
+ * 尺はシナリオ次第なので 30 分（1800 秒）では切らない。範囲外・NaN は null。
+ */
 function toSeconds(value: unknown): number | null {
   const num = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(num) || num < 0 || num > SLOT_SEC) return null;
+  if (!Number.isFinite(num) || num < 0 || num > MAX_SCENARIO_DURATION_SEC) return null;
   return Math.round(num * 100) / 100;
 }
 

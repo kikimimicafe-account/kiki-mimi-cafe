@@ -47,6 +47,10 @@ CREATE INDEX IF NOT EXISTS idx_characters_active ON characters (is_active, sort_
 --   base_prompt / style_rules / ng_words / topic_seeds（旧 seasonal_topics）/ tts_settings / ambience_key
 --   tts_readings（VOICEVOX の読みの上書き JSON）/ solo_mode（'phone' 既定・'off' で1人枠なし）
 --   topic_history（直近の本題の JSON 配列。生成側が書き戻し、次枠の種の再出演を防ぐ）
+--   再生位置（完全キュー型）: broadcast_playhead（JSON `{"slot":"2026-12-16T14:00","startedAtMs":…}`。
+--                       `/api/current` が「どの枠をいつ流し始めたか」を保存し、各枠の実尺
+--                       （`duration_sec`。mp3 の実測 → 台本の尺の順で補う）を積み上げて
+--                       いま流している枠と経過秒を出す。枠の頭では揃えない。メンテナンス開始時に消す）
 --   運用スイッチ（公開）: maintenance_mode（'true' で公開ページを停止。**生成は止めない**）
 --                       maintenance_message（休止中の一文）
 --                       maintenance_until（再開予定 ISO8601 UTC。過ぎれば自動で通常配信へ戻る。無ければ「未定」）
@@ -112,7 +116,7 @@ CREATE TABLE IF NOT EXISTS broadcast_logs (
   is_sponsor    INTEGER NOT NULL DEFAULT 0,
   status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'done', 'failed')),
   attempts      INTEGER NOT NULL DEFAULT 0,
-  duration_sec  INTEGER,
+  duration_sec  INTEGER,                                -- 再生尺（秒。mp3 の実測）。シナリオ次第で 30 分に丸めない（60〜10800）
   error_code    TEXT,                                   -- quality_blocked / gemini_* / tts_* など 1 語のコード
   error_detail  TEXT,                                   -- 失敗の理由（どの検査で落ちたか。最大 300 文字）
   created_at    TEXT NOT NULL DEFAULT (datetime('now')),
@@ -145,7 +149,7 @@ CREATE TABLE IF NOT EXISTS slot_scripts (
   meta_json       TEXT NOT NULL,                      -- meta/{slot}.json と同一
   line_count      INTEGER NOT NULL DEFAULT 0,
   sfx_count       INTEGER NOT NULL DEFAULT 0,
-  duration_sec    INTEGER,
+  duration_sec    INTEGER,                            -- 台本の尺（秒）。シナリオ次第で 30 分に丸めない（60〜10800）
   source          TEXT NOT NULL DEFAULT 'llm',        -- 生成元の識別子（llm / manual など）
   created_at      TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at      TEXT NOT NULL DEFAULT (datetime('now'))

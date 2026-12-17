@@ -15,6 +15,7 @@ import {
   parseJsonBody,
   unauthorizedResponse,
 } from '../_lib/http';
+import { MAX_SCENARIO_DURATION_SEC, MIN_SCENARIO_DURATION_SEC } from '../_lib/playhead';
 import { isValidSlot } from '../_lib/time';
 import type { Env } from '../_lib/types';
 
@@ -55,9 +56,15 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 
   const castIds = normalizeCastIds(body.castIds);
   const isSponsor = body.isSponsor === true ? 1 : 0;
-  // 上限は 60 分（3600）のまま。配信は 30 分枠だが、切り替え前に生成した 60 分枠の
-  // 復元（--rebuild）を通すため。新規の生成は 1800 秒で届く。
-  const durationSec = toBoundedInt(body.durationSec, 60, 3600);
+
+
+  // 尺はシナリオ次第（完全キュー型）。30 分に丸めない。下限 60 秒・上限は安全装置の
+  // MAX_SCENARIO_DURATION_SEC（3 時間。TTS と R2 を守る）。
+  const durationSec = toBoundedInt(
+    body.durationSec,
+    MIN_SCENARIO_DURATION_SEC,
+    MAX_SCENARIO_DURATION_SEC
+  );
   const errorCode = normalizeErrorCode(body.errorCode);
   // 失敗の理由（quality_blocked のときの検査名など）。本文は生成側で入れないが、
   // 念のため 1 行に潰して長さを切る（通知・D1・管理画面の表示を壊さない）。

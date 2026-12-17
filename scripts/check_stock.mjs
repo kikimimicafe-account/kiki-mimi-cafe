@@ -345,11 +345,23 @@ const sourceCheck = (label, ok) => {
   }
 };
 
-const stockCall = 'stockSummaryForRequest(env, slotFromMs(Date.now()), stockDepth)';
+// 完全キュー型: 窓の起点は「壁時計の枠」と「再生位置（broadcast_playhead）の枠」の
+// 遅い方（短い回が続いて再生が先へ進んでも在庫が尽きないように）。
+const stockCall = 'stockSummaryForRequest(env, stockBaseSlot, stockDepth)';
 sourceCheck('深さは system_configs.generation_stock_slots から読む', /generation_stock_slots/.test(source));
 sourceCheck('先読みは「枠の指定なし」だけに効かせる', /!\s*askedSlot\s*&&\s*!\s*dryRun/.test(source));
 sourceCheck('応答に stockDepth を返す', /stockDepth\s*,/.test(source));
 sourceCheck('窓の先頭は「次の枠」（いまの枠を渡す＝1 枠ずらさない）', source.includes(stockCall));
+sourceCheck(
+  '起点は壁時計の枠と再生位置の遅い方（broadcast_playhead）',
+  /stockBaseSlot\s*=\s*wallSlot/.test(source) &&
+    /readPlayheadRow\(env\)/.test(source) &&
+    /playhead\.slot\s*>\s*stockBaseSlot/.test(source)
+);
+sourceCheck(
+  '指定なしの枠も起点（stockBaseSlot）から解決する',
+  /resolveSlot\(\s*body\.slot\s*,\s*stockBaseSlot\s*\)/.test(source)
+);
 sourceCheck(
   '次の枠（requested）を渡していない（渡すと窓が 1 枠ずれて次の枠を飛ばす）',
   !/stockSummaryForRequest\(\s*env\s*,\s*requested\s*,/.test(source)

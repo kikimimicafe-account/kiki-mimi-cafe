@@ -8,7 +8,14 @@
  * `dryRun: true` は**デバッグ（収録用）の台本**を作るときの読み出し専用モード。
  * 本番の台帳（broadcast_logs の attempts・status）には**書かない**ので、
  * 何度呼んでも枠を消費しない。尺（durationSec）・人数（members）・お題（theme）
- * だけをデバッグ側の指定で差し替えて返す（本番の枠は 30 分・抽選のまま）。
+ * だけをデバッグ側の指定で差し替えて返す（デバッグの尺は 30 分に固定）。
+ *
+ * 本番（dryRun でない）の尺は**シナリオ次第**（`durationMode: 'scenario'`・
+ * `minLines`・`maxDurationSec`）。30 分に固定せず、生成側が台本の行数と
+ * TTS の実測から決める。配信は完全キュー型なので、再生位置
+ * （`system_configs.broadcast_playhead`）が壁時計より先へ進んでいるときは、
+ * 先読みの窓と「次の枠」をその枠から数える（尺の短い回を続けて消化しても
+ * 在庫が尽きないように）。
  *
  * 生成しない枠（`skipGeneration: true`）は 3 種類。呼び出し側は
  * status / plan.kind を見て complete-slot を呼ぶかどうかを変える。
@@ -36,6 +43,8 @@ import {
   parseJsonBody,
   unauthorizedResponse,
 } from '../_lib/http';
+import { MAX_SCENARIO_DURATION_SEC, parsePlayhead } from '../_lib/playhead';
+import { readPlayheadRow } from '../_lib/playhead-store';
 import { SFX_KEYS } from '../_lib/sfx';
 import { stockWindow, summarizeStock, type StockSummary } from '../_lib/stock';
 import { loadStockCandidates, readStockDepth } from '../_lib/stock-store';
@@ -110,11 +119,20 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
   if (!env || !env.DB) return errorResponse(503, 'database_not_configured');
 
   const body = (await parseJsonBody<NextSlotRequest>(request)) ?? {};
-  const requested = resolveSlot(body.slot);
+  const wallSlot = slotFromMs(Date.now());
   // body.slot を明示されたか（先読みで枠を進めてよいのは「おまかせ」のときだけ）
   const askedSlot = typeof body.slot === 'string' && body.slot.trim() !== '';
   // デバッグ（収録用）の読み出し。本番の生成バッチはこのフラグを付けない
   const dryRun = body.dryRun === true;
+  // 完全キュー型: 尺が短い回を続けて消化すると、再生位置（broadcast_playhead）が
+  // 壁時計の枠より先へ進む。先読みの窓と「次の枠」は壁時計の枠と再生位置の
+  // 遅い方から数える（再生が先へ進んだぶんだけ次の枠を作り続けられるように）。
+  let stockBaseSlot = wallSlot;
+  if (!askedSlot && !dryRun) {
+    const playhead = parsePlayhead(await readPlayheadRow(env));
+    if (playhead && playhead.slot > stockBaseSlot) stockBaseSlot = playhead.slot;
+  }
+  const requested = resolveSlot(body.slot, stockBaseSlot);
   if (!requested) return errorResponse(400, 'invalid_slot');
 
   // 先読み（ストック）で枠を進めることがあるため再代入できるようにする
@@ -155,7 +173,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       // 数えるので、ここには「いまの枠」を渡す。requested（＝次の枠）を渡すと窓が
       // 1 枠ずれ、直近の次の枠を飛ばして 1 枠先だけを作ってしまう（2026-12-13 に
       // Actions の停止後、12:00 枠が飛ばされた原因）。
-      const stock = await stockSummaryForRequest(env, slotFromMs(Date.now()), stockDepth);
+      // 「いまの枠」は壁時計の枠と再生位置の遅い方（`stockBaseSlot`）。
+      const stock = await stockSummaryForRequest(env, stockBaseSlot, stockDepth);
       if (stock.nextSlotToBuild && stock.nextSlotToBuild !== slot) {
         slot = stock.nextSlotToBuild;
         slotStart = slotStartMs(slot);
@@ -306,6 +325,19 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       slotStartUnix: Math.floor(slotStart / 1000),
       slotEndUnix: Math.floor(slotEndMs(slot) / 1000),
       durationSec,
+      /*
+       * 完全キュー型（本番）: 尺は**シナリオ次第**（30 分に固定しない）。
+       * 生成側（scripts/generate.py）はこの印を見て、秒数・タイムコードを書かせず
+       * 行数だけを下限に 1 回で書き切る。尺は台本の量と TTS の実測で決まり、
+       * そのまま配信の尺（duration_sec）になる。
+       * 内容は従来どおり `slot` / `timeOfDay` / `season` で枠の時刻に合わせる。
+       * デバッグ（dryRun）は従来どおり固定尺（30 分）。
+       */
+      durationMode: dryRun ? 'fixed' : 'scenario',
+      // 完全キュー型の下限行数（本番のみ。時間帯で変える）
+      minLines: dryRun ? null : scenarioMinLines(slot),
+      // 尺の安全上限（秒）。シナリオが長くなっても TTS と R2 を守る
+      maxDurationSec: MAX_SCENARIO_DURATION_SEC,
       timeOfDay: timeOfDay(slot),
       // 季節感（月・行事）。生成側はプロンプトの {season_label} / {month}
       // （互換で {season} / {season_note}）へ差し込む（docs/SPEC.md §3.4）。
@@ -416,12 +448,26 @@ function noStoreJson(payload: unknown): Response {
   return jsonResponse(payload, 200, { 'cache-control': NO_STORE });
 }
 
-/** body の slot を検証。未指定なら「次の枠」を返す */
-function resolveSlot(value: unknown): string | null {
+/** body の slot を検証。未指定なら「いまの枠（baseSlot）の次の枠」を返す */
+function resolveSlot(value: unknown, baseSlot: string): string | null {
   if (value === undefined || value === null || value === '') {
-    return nextSlot(slotFromMs(Date.now()));
+    return nextSlot(baseSlot);
   }
   return isValidSlot(value) ? value : null;
+}
+
+/**
+ * 完全キュー型（本番）の下限行数。
+ *
+ * 尺はシナリオ次第（行数と TTS の実測で決まり、30 分に固定しない）。
+ * 下限だけは「薄い台本を配信しない」ために置く。深夜（quiet と同じ
+ * 21:00〜04:59）は 1 行の間が長いので少なめにする。
+ */
+const SCENARIO_MIN_LINES = 200;
+const SCENARIO_MIN_LINES_NIGHT = 160;
+
+function scenarioMinLines(slot: string): number {
+  return timeOfDay(slot) === 'night' ? SCENARIO_MIN_LINES_NIGHT : SCENARIO_MIN_LINES;
 }
 
 /**

@@ -11,6 +11,9 @@
         … テキストを読み、VOICEVOX で声を作って公開する（id を返す）
     python scripts/debug_track.py scenario --prompt-file .tmp/debug/prompt.txt
         … D1 の base_prompt を使わず、**貼り付けたプロンプト**（直置き）で作る
+    python scripts/debug_track.py scenario --queue [--queue-lines 200]
+        … 完全キュー型。秒数・タイムコードを書かせず、行数目標だけで 1 回で
+          書き切る（時間分割・ショート・追記なし。話し手は 2 人）
 
 台本の生成は必ず **`.env` の開発用キー**で走る（`GEMINI_API_KEY_DEV` → 無ければ
 `GEMINI_API_KEY`）。本番の GitHub Secret とは別のキーにしておくと、試行錯誤で
@@ -95,6 +98,10 @@ TEXT_VERSION = "kikimimi-debug-scenario-v1"
 # 「本編 + ショート + 本編」の 3 範囲になり、分割・ヒント・行数の目安が別物になる
 # （＝本番と同じ耳で確かめられない）。短く試すときだけ `--minutes` で縮める。
 DEFAULT_MINUTES = int(gen.SLOT_DURATION_SEC // 60)
+# 完全キュー型の試行回数（未指定時）。1 回の出力は 100〜160 行で止まることも
+# あるため、3 回目まで全書き直しを許して目標行数へ寄せる（実測 2026-12-15:
+# 2 回目で 146 行）。`--llm-attempts` で上書きできる。
+QUEUE_ATTEMPTS = 3
 # 30 分まで試せる（30 分枠の目安 = 310〜340 行（検査）／1 行 5.5〜8.5 秒（平均 7.5 秒）を耳で確かめるため）。
 # API 側の上限（`/internal/next-slot-config` の dryRun / `/internal/debug-track`）と揃える。
 MAX_MINUTES = 30
@@ -402,7 +409,7 @@ def open_api(args: argparse.Namespace) -> tuple["gen.InternalApi", str, str]:
     """
     explicit = (getattr(args, "site_base_url", "") or "").strip()
     override = explicit or gen.env(SITE_OVERRIDE_ENV)
-    site = override or gen.require_env("SITE_BASE_URL")
+    site = gen.normalize_site_url(override or gen.require_env("SITE_BASE_URL"))
     token = gen.require_env("INTERNAL_TOKEN")
     if override:
         where = "--site-base-url" if explicit else SITE_OVERRIDE_ENV
@@ -453,6 +460,14 @@ def run_scenario(args: argparse.Namespace) -> dict:
     minutes = int(args.minutes or DEFAULT_MINUTES)
     minutes = max(1, min(MAX_MINUTES, minutes))
     duration_sec = minutes * 60
+    # 完全キュー型（時間指定なし）: `--queue` で有効。行目標は `--queue-lines`。
+    queue_lines = (
+        max(0, int(getattr(args, "queue_lines", gen.QUEUE_DEFAULT_LINES) or 0))
+        if getattr(args, "queue", False)
+        else 0
+    )
+    # 完全キュー型は 2 人だけの会話にする（人数が多いほど会話が混乱しやすい）。
+    members = args.members or (2 if queue_lines else None)
 
     # 直置きのプロンプト（貼り付けた本文）。空なら D1 の base_prompt で作る。
     prompt_text = read_prompt(args)
@@ -468,7 +483,13 @@ def run_scenario(args: argparse.Namespace) -> dict:
     model = debug_gemini_model(args) if llm == "gemini" else gen.ollama_model(args.model)
 
     api, _site, _token = open_api(args)
-    print(f"[INFO] mode=scenario minutes={minutes} members={args.members or 'all'}")
+    queue_note = f" queue=1 lines>={queue_lines}" if queue_lines else ""
+    print(f"[INFO] mode=scenario minutes={minutes} members={members or 'all'}{queue_note}")
+    if queue_lines:
+        print(
+            f"[INFO] 完全キュー型: 時間指定なし・時間分割なし・ショート差し込みなし・"
+            f"追記なし（目標 {queue_lines} 行以上・話し手 2 人）"
+        )
     if llm == "ollama":
         print(f"[INFO] llm=ollama url={gen.ollama_url()} model={model}（キーは不要）")
     else:
@@ -479,7 +500,7 @@ def run_scenario(args: argparse.Namespace) -> dict:
     if prompt_text:
         print(f"[INFO] prompt=直置き（{len(prompt_text)} 文字・D1 の base_prompt は使わない）")
     config = fetch_debug_config(
-        api, duration_sec=duration_sec, members=args.members, theme=args.theme or ""
+        api, duration_sec=duration_sec, members=members, theme=args.theme or ""
     )
     print(
         f"[INFO] cast={len(config.get('cast') or [])} duration={config.get('durationSec')}s"
@@ -505,6 +526,19 @@ def run_scenario(args: argparse.Namespace) -> dict:
     gen_args.prompt = prompt_text
     gen_args.prompt_file = None
     gen_args.prompt_timeline = bool(getattr(args, "prompt_timeline", True))
+    # 完全キュー型: `resolve_meta()` が `queue_lines` を見て、時間分割・ショート・追記を
+    # 止め、秒数の代わりに行数目標で判定する。試行は既定 3 回（不足・崩れは全書き直し）。
+    gen_args.queue_lines = queue_lines
+    explicit_attempts = int(getattr(args, "llm_attempts", 0) or 0)
+    if queue_lines:
+        gen_args.prompt_timeline = False
+        gen_args.no_short_fill = True
+        gen_args.no_episodes = True
+        # 完全キュー型は 1 回が短く失敗すると全体が薄くなるので、未指定なら 3 回
+        # （行数不足・崩れのとき、名指しの再指示で丸ごと書き直す）。
+        gen_args.llm_attempts = explicit_attempts if explicit_attempts > 0 else QUEUE_ATTEMPTS
+    elif explicit_attempts > 0:
+        gen_args.llm_attempts = explicit_attempts
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     work = WORK_ROOT / stamp / "work"
@@ -527,7 +561,19 @@ def run_scenario(args: argparse.Namespace) -> dict:
         meta_duration = gen.to_float(meta.get("durationSec"), 0.0) or float(
             gen.SLOT_DURATION_SEC
         )
-        if gen.is_thin_script(len(meta.get("lines") or []), meta_duration):
+        if queue_lines:
+            # 完全キュー型は時間の目安（`is_thin_script`）ではなく、行数目標で知らせる。
+            queue_count = len(meta.get("lines") or [])
+            print(
+                f"[INFO] queue lines={queue_count}/{queue_lines}"
+                f" duration={meta_duration:.0f}s（時間分割なし・追記なし）"
+            )
+            if queue_count < queue_lines:
+                print(
+                    f"[WARN] status=queue_short lines={queue_count}/{queue_lines}"
+                    "（目標未満。追記はしていません）"
+                )
+        elif gen.is_thin_script(len(meta.get("lines") or []), meta_duration):
             print(
                 f"[WARN] status=thin lines={len(meta.get('lines') or [])}"
                 f"（目安 {gen.density_target(meta_duration)[0]} 行）"
@@ -581,6 +627,9 @@ def run_scenario(args: argparse.Namespace) -> dict:
         "llm": llm,
         "geminiKey": key_source,
         "model": model,
+        # 完全キュー型（時間指定なし）で作ったかどうかと、その行目標
+        "queue": bool(queue_lines),
+        "queueLines": queue_lines,
     }
 
 
@@ -770,6 +819,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "直置きのプロンプトにも行数・タイムコードの指示を足す"
             "（既定は本番と同じく足す。--no-prompt-timeline で外す）"
+        ),
+    )
+    scenario.add_argument(
+        "--queue",
+        action="store_true",
+        help=(
+            "完全キュー型（時間指定なし）で台本を作る。時間分割・ショート差し込み・追記を"
+            "せず、行数目標だけで 1 回に書き切る（既定は OFF = 本番と同じ）"
+        ),
+    )
+    scenario.add_argument(
+        "--queue-lines",
+        type=int,
+        default=gen.QUEUE_DEFAULT_LINES,
+        help=(
+            f"完全キュー型の行目標（既定: {gen.QUEUE_DEFAULT_LINES}）。"
+            "--queue のときだけ使う"
+        ),
+    )
+    scenario.add_argument(
+        "--llm-attempts",
+        type=int,
+        default=0,
+        help=(
+            "台本の試行回数（既定: 0 = 本番と同じ 2 回）。"
+            f"--queue は未指定なら {QUEUE_ATTEMPTS} 回（不足・崩れのとき全書き直し）"
         ),
     )
     scenario.add_argument(

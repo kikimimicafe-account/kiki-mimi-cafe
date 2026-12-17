@@ -124,7 +124,8 @@
     th { color: var(--on-surface-variant); font-weight: 500; font-size: 12px; }
     .nowrap { white-space: nowrap; }
     .muted { color: var(--on-surface-variant); }
-    /* 配信キュー（いまの枠から時間ごとに消化していく並び） */
+    /* 配信キュー（完全キュー型: 尺の積み上げで順に消化していく並び） */
+    .promoted { font-size: 12px; color: var(--primary); }
     .badge.ready { border-color: var(--primary); color: var(--primary); }
     .badge.pending { color: var(--on-surface-variant); }
     .badge.failed { border-color: var(--error); color: var(--error); }
@@ -367,15 +368,15 @@
         <ul class="warnings" id="admin-warnings" hidden></ul>
       </section>
 
-      <!-- 3. 配信キュー（30 分ごとに消化していく並び） -->
+      <!-- 3. 配信キュー（完全キュー型: 尺の積み上げで消化していく並び） -->
       <section class="card" id="queue-card" aria-labelledby="queue-heading">
         <h2 id="queue-heading">配信キュー</h2>
-        <p class="lead">いまの枠から 24 時間ぶん（30 分 × 48 枠）を上から順に消化します（現在の枠は経過バー付き）。テーマ・台本・休止の予約と、24 時間より先の予約も同じ並びに入ります。各行の「台本」で中身を読み、「編集」で予約を直し、「消去」で作り直せます。台本がまだ無い枠は「作成」で、その場で生成を 1 本だけ起こせます（毎時 10/40 分の自動生成を待たずに埋め直すとき）。60 秒ごとに自動で読み直します。</p>
+        <p class="lead">完全キュー型です。いまの枠から 24 時間ぶん（30 分 × 48 枠）を上から順に、枠の頭ではなく <strong>尺（台本の再生時間）のぶんだけ再生して次へ</strong>進みます。「再生予定」の時刻は、いまの枠の開始時刻に各シナリオの実尺（配信ログ＝mp3 の実測 → 台本の尺の順で補う）を<strong>そのまま足し上げて</strong>逆算した目安です（30 分に丸めません。尺がまだ分からない行は 30 分で補わず、その先の再生予定を「—」にします。休止だけは枠の長さぶん時間を使います）。テーマ・台本の予約は設定時刻まで待ち、再生予定の時計がその時刻に届いたら「次に再生」へ繰り上がります（休止は再生しないので繰り上がりません）。現在の枠は経過バー付きで、残り時間も尺から出します。24 時間より先の予約も同じ並びの末尾に入ります。各行の「台本」で中身を読み、「編集」で予約を直し、「消去」で作り直せます。台本がまだ無い枠は「作成」で、その場で生成を 1 本だけ起こせます（毎時 10/40 分の自動生成を待たずに埋め直すとき）。60 秒ごとに自動で読み直します。</p>
         <p class="hint" id="queue-create-note">「作成」は admin.bat から開いたときだけ使えます（.env の GITHUB_DISPATCH_TOKEN が必要）。</p>
         <p class="hint" id="queue-slot-warn" hidden></p>
         <table>
           <thead>
-            <tr><th scope="col">枠</th><th scope="col">状態</th><th scope="col">内容</th><th scope="col">めやす</th><th scope="col">操作</th></tr>
+            <tr><th scope="col">枠</th><th scope="col">状態</th><th scope="col">内容</th><th scope="col">尺</th><th scope="col">再生予定</th><th scope="col">操作</th></tr>
           </thead>
           <tbody id="queue-rows"></tbody>
         </table>
@@ -719,6 +720,19 @@
             </select>
           </label>
         </div>
+        <div class="grid two">
+          <label class="field">
+            <span>
+              <input type="checkbox" id="debug-queue-mode">
+              完全キュー型（時間指定なし・1 回で書き切る）
+            </span>
+          </label>
+          <label class="field">
+            <span>完全キュー型の行目標（40〜500。緩め）</span>
+            <input type="number" id="debug-queue-lines" min="40" max="500" step="10" value="200">
+          </label>
+        </div>
+
         <label class="field">
           <span>お題（任意。空なら日常の雑談）</span>
           <input

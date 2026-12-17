@@ -1,16 +1,24 @@
 /* =========================================================
  * GET /api/current
  * ---------------------------------------------------------
- * プレイヤー向け公開 API。現在の JST 枠の音声・字幕イベント・
+ * プレイヤー向け公開 API。いま配信中の音声・字幕イベント・
  * PR 表記・キャスト（属性名のみ）を返す。
  * 秘匿情報（プロンプト・人格・VOICEVOX の話者割当）は返さない。
  *
+ * 配信は**完全キュー型**（30 分の枠で区切らない）。どの枠をどの位置で
+ * 流しているかは再生位置（`system_configs.broadcast_playhead`）から
+ * 各枠の実尺（`duration_sec`。配信ログ＝mp3 の実測 → 台本の尺の順で補う）を
+ * 積み上げて求める（`_lib/playhead.ts`）。
+ *   - slotStartMs / slotEndMs … その回を実際に流し始めた時刻と終わる時刻
+ *     （枠の頭ではない。尺は 30 分に丸めない）
+ *   - elapsedSec / startOffsetSec … その回の冒頭からの経過秒
+ *
  * status:
  *   live        … 配信中（audioUrl / events あり）
- *   pending     … 生成前の枠（プレイヤーは 60 秒ごとに再取得）
+ *   pending     … 次に流せる回がまだ無い（プレイヤーは 60 秒ごとに再取得）
  *   maintenance … 公開ページの停止（system_configs.maintenance_mode = 'true'）。
  *                 生成は裏で続く（台本と音声は用意される）
- *   paused      … その枠だけ休止（slot_plans.kind = 'rest'）
+ *   paused      … 休止（slot_plans.kind = 'rest'）の時間帯
  * maintenance / paused は audioUrl を返さず、message に店内アナウンスを入れる。
  * 再開の目処が立っている（＝再開後の枠の台本と音声が用意済み）ときは
  * resumeAt（枠）と resumeLabel（「2026年12月6日 19時00分より営業を再開いたします」）
@@ -39,7 +47,19 @@ import { memo } from '../_lib/edge-cache';
 import { buildPublicEvents } from '../_lib/events';
 import { errorResponse, jsonResponse } from '../_lib/http';
 import {
-  elapsedSeconds,
+  elapsedSecInItem,
+  parsePlayhead,
+  PLAYHEAD_CONFIG_KEY,
+  resolvePlayhead,
+  type PlayheadState,
+} from '../_lib/playhead';
+import {
+  clearPlayhead,
+  loadAirCandidates,
+  writePlayhead,
+  type AirItem,
+} from '../_lib/playhead-store';
+import {
   jstDateTimeLabel,
   jstSlotLabel,
   nextSlot,
@@ -47,14 +67,12 @@ import {
   slotEndMs,
   slotFromMs,
   slotStartMs,
+  SLOT_DURATION_MS,
 } from '../_lib/time';
 import type {
-  BroadcastLogRow,
   CharacterRow,
   Env,
   SlotMetaFile,
-  SlotPlanRow,
-  SponsorRow,
 } from '../_lib/types';
 
 const CACHE_CONTROL = 'public, max-age=15';
@@ -75,10 +93,7 @@ const SNAPSHOT_TTL_MS = 5000;
  */
 const RESUME_TTL_MS = 30000;
 
-interface CurrentSnapshot {
-  sponsor: SponsorRow | null;
-  log: BroadcastLogRow | null;
-  plan: SlotPlanRow | null;
+interface AirSnapshot {
   characters: CharacterRow[];
   ambienceKey: string | null;
   maintenance: boolean;
@@ -90,6 +105,16 @@ interface CurrentSnapshot {
    * 公開ページの停止（maintenance）とは独立。
    */
   generationPaused: boolean;
+  /** 再生中の枠の基準（どの枠を・いつ始めたか）。待機中は最後に消化した基準 */
+  anchor: PlayheadState | null;
+  /** いま流している枠（待機中・メンテナンス中は null） */
+  item: AirItem | null;
+  /** 再生中の枠の字幕契約（R2 の meta）。休止・待機・メンテナンスは null */
+  meta: SlotMetaFile | null;
+  /** 休止（rest）の次に流す用意済みの枠（再開告知用） */
+  nextItem: AirItem | null;
+  /** 待機中に「次に開く枠」（pending の slot / nextSlot） */
+  waitingSlot: string | null;
 }
 
 /** 停止中に出す「再開の目処」（台本と音声が用意済みの枠だけを対象にする） */
@@ -111,140 +136,174 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   if (!env || !env.DB) return errorResponse(503, 'database_not_configured');
 
   const nowMs = Date.now();
-  const slot = slotFromMs(nowMs);
+  const wallSlot = slotFromMs(nowMs);
 
-  let sponsor: SponsorRow | null = null;
-  let log: BroadcastLogRow | null = null;
-  let plan: SlotPlanRow | null = null;
-  let characters: CharacterRow[] = [];
-  let ambienceKey: string | null = null;
-  let maintenance = false;
-  let maintenanceMessage: string | null = null;
-  let maintenanceUntil: string | null = null;
-  let generationPaused = false;
-
+  let snapshot: AirSnapshot;
   try {
     // 同時アクセスが集中しても D1 読み取りは 5 秒に 1 回で済む（L2 防御）
-    const snapshot = await memo(`current:${slot}`, SNAPSHOT_TTL_MS, () => readSnapshot(env, slot));
-    sponsor = snapshot.sponsor;
-    log = snapshot.log;
-    plan = snapshot.plan;
-    characters = snapshot.characters;
-    ambienceKey = snapshot.ambienceKey;
-    maintenance = snapshot.maintenance;
-    maintenanceMessage = snapshot.maintenanceMessage;
-    maintenanceUntil = snapshot.maintenanceUntil;
-    generationPaused = snapshot.generationPaused;
+    snapshot = await memo(`current:${wallSlot}`, SNAPSHOT_TTL_MS, () =>
+      buildAirSnapshot(env, nowMs, wallSlot)
+    );
   } catch {
     // 詳細はログに出さない（秘匿情報の漏洩防止）
     return errorResponse(500, 'database_error');
   }
 
-  const credits = uniqueCredits(characters);
+  const credits = uniqueCredits(snapshot.characters);
 
   // ---------------------------------------------------------
   // 1) 公開ページの停止: 音声もイベントも返さない（生成は裏で続けている）
+  //    再開したら壁時計の枠から始め直すので、再生位置は消しておく。
   // ---------------------------------------------------------
-  if (maintenance) {
+  if (snapshot.maintenance) {
+    await clearPlayheadForMaintenance(env);
     // 解除予定（maintenance_until）が無い＝再開予定は未定。生成は裏で続いているので
     // 「用意済みの枠」を再開時刻として出すと、決めていない再開を約束してしまう。
-    const resume = maintenanceUntil
-      ? await resolveResume(env, slot, nowMs, maintenanceUntil)
+    const resume = snapshot.maintenanceUntil
+      ? await resolveResume(env, wallSlot, nowMs, snapshot.maintenanceUntil)
       : null;
     return offlineResponse(
       'maintenance',
-      slot,
+      wallSlot,
       nowMs,
-      maintenanceMessage,
+      snapshot.maintenanceMessage,
       REFRESH_HINT_SEC,
       credits,
       resume,
-      maintenanceUntil,
-      generationPaused
+      snapshot.maintenanceUntil,
+      snapshot.generationPaused
     );
   }
 
+  const mediaBase = resolveMediaBase(env, request);
+  const nameById = new Map(
+    snapshot.characters.map((character) => [character.id, character.display_name])
+  );
+
   // ---------------------------------------------------------
-  // 2) 休止枠（slot_plans.kind = 'rest'）: その枠だけ静かにする
+  // 2) 休止（slot_plans.kind = 'rest'）: その時間帯だけ静かにする
+  //    休止は再生しない予約なので、時間だけ枠の長さ（30 分）を使う。
   // ---------------------------------------------------------
-  if (plan && plan.kind === 'rest') {
-    const untilSlotEnd = Math.max(60, Math.round((slotEndMs(slot) - nowMs) / 1000));
-    const resume = await resolveResume(env, slot, nowMs, null);
+  if (snapshot.anchor && snapshot.item && snapshot.item.kind === 'rest') {
+    const item = snapshot.item;
+    const anchor = snapshot.anchor;
+    const endAtMs = anchor.startedAtMs + item.durationMs;
+    const untilEnd = Math.max(60, Math.ceil((endAtMs - nowMs) / 1000));
+    const nextItem = snapshot.nextItem;
+    const resume: ResumeInfo | null = nextItem
+      ? {
+          slot: nextItem.slot,
+          atMs: endAtMs,
+          label: `${jstSlotLabel(nextItem.slot)}より営業を再開いたします`,
+        }
+      : null;
     return offlineResponse(
       'paused',
-      slot,
+      item.slot,
       nowMs,
-      normalizeMessage(plan.message, DEFAULT_REST_MESSAGE),
-      untilSlotEnd,
+      normalizeMessage(item.message, DEFAULT_REST_MESSAGE),
+      untilEnd,
       credits,
       resume,
       null,
-      generationPaused
+      snapshot.generationPaused,
+      { startMs: anchor.startedAtMs, endMs: endAtMs, elapsedSec: elapsedSecInItem(anchor, item.durationMs, nowMs) }
     );
   }
 
-  const isSponsor = sponsor !== null;
-  const isReady = isSponsor || log?.status === 'done';
-  const mp3Key = sponsor
-    ? sponsor.r2_mp3_key
-    : isReady
-      ? log?.r2_mp3_key || `audio/${slot}.mp3`
-      : null;
-  const metaKey = sponsor
-    ? sponsor.r2_json_key
-    : isReady
-      ? log?.r2_meta_key || `meta/${slot}.json`
-      : null;
+  // ---------------------------------------------------------
+  // 3) 配信中: 再生位置（基準）から経過秒を出し、その位置の字幕を返す
+  // ---------------------------------------------------------
+  if (snapshot.anchor && snapshot.item) {
+    const item = snapshot.item;
+    const anchor = snapshot.anchor;
+    const meta = snapshot.meta;
+    // 枠ごとの属性名（生成側が決める）。無ければ display_name を既定値として使う。
+    const attributeById = resolveAttributes(meta);
+    const sceneNote = resolveSceneNote(meta);
+    const fromSec = elapsedSecInItem(anchor, item.durationMs, nowMs);
+    const castIds = resolveCastIds(meta, item.castIds);
+    const cast: PublicCastMember[] = castIds
+      .map((id) => ({ id, name: attributeById.get(id) ?? nameById.get(id) ?? UNKNOWN_SPEAKER }))
+      .filter((member) => member.id.length > 0);
 
-  const meta =
-    isReady && metaKey
-      ? await memo(`meta:${metaKey}`, SNAPSHOT_TTL_MS, () => loadMeta(env, metaKey))
-      : null;
+    return jsonResponse(
+      {
+        status: 'live',
+        channel: 'cafe-mary',
+        slot: item.slot,
+        serverNowMs: nowMs,
+        // 枠の頭ではなく「その回を実際に流し始めた時刻」と「尺のぶん先の終わり」
+        slotStartMs: anchor.startedAtMs,
+        slotEndMs: anchor.startedAtMs + item.durationMs,
+        durationSec: Math.round(item.durationMs / 1000),
+        nextSlot: nextSlot(item.slot),
+        elapsedSec: fromSec,
+        startOffsetSec: fromSec,
+        audioUrl: item.mp3Key ? `${mediaBase}/${item.mp3Key}` : null,
+        metaUrl: item.metaKey ? `${mediaBase}/${item.metaKey}` : null,
+        ambienceUrl: resolveAmbienceUrl(snapshot.ambienceKey),
+        isSponsor: item.kind === 'sponsor',
+        prLabel: normalizeMessage(item.prLabel, null),
+        cast,
+        credits,
+        sceneNote,
+        // 休止・メンテナンス以外は追加情報なし（プレイヤーはキーの有無だけ見る）
+        message: null,
+        resumeAt: null,
+        resumeLabel: null,
+        // 台本の自動生成を止めているか（配信の状態は変えない。生成バッチだけが見る）
+        generationPaused: snapshot.generationPaused,
+        retryAfterSec: REFRESH_HINT_SEC,
+        events: buildPublicEvents(meta, nameById, attributeById, fromSec),
+      },
+      200,
+      { 'cache-control': CACHE_CONTROL }
+    );
+  }
 
-  const nameById = new Map(characters.map((character) => [character.id, character.display_name]));
-  // 枠ごとの属性名（生成側が決める）。無ければ display_name を既定値として使う。
-  const attributeById = resolveAttributes(meta);
-  const sceneNote = resolveSceneNote(meta);
-  const fromSec = elapsedSeconds(slot, nowMs);
-  const castIds = resolveCastIds(meta, log);
-  const cast: PublicCastMember[] = castIds
-    .map((id) => ({ id, name: attributeById.get(id) ?? nameById.get(id) ?? UNKNOWN_SPEAKER }))
-    .filter((member) => member.id.length > 0);
-
-  const mediaBase = resolveMediaBase(env, request);
-
+  // ---------------------------------------------------------
+  // 4) 準備中: 次に流せる回がまだ無い（生成待ち）。次の枠の時刻を添える
+  // ---------------------------------------------------------
+  const waitingSlot = snapshot.waitingSlot ?? nextSlot(wallSlot);
   return jsonResponse(
     {
-      status: isReady ? 'live' : 'pending',
+      status: 'pending',
       channel: 'cafe-mary',
-      slot,
+      slot: waitingSlot,
       serverNowMs: nowMs,
-      slotStartMs: slotStartMs(slot),
-      slotEndMs: slotEndMs(slot),
-      nextSlot: nextSlot(slot),
-      elapsedSec: fromSec,
-      startOffsetSec: fromSec,
-      audioUrl: mp3Key ? `${mediaBase}/${mp3Key}` : null,
-      metaUrl: metaKey ? `${mediaBase}/${metaKey}` : null,
-      ambienceUrl: resolveAmbienceUrl(ambienceKey),
-      isSponsor,
-      prLabel: sponsor ? sponsor.pr_label : normalizeMessage(plan?.pr_label, null),
-      cast,
-      credits: uniqueCredits(characters),
-      sceneNote,
-      // 休止・メンテナンス以外は追加情報なし（プレイヤーはキーの有無だけ見る）
+      slotStartMs: slotStartMs(waitingSlot),
+      slotEndMs: slotEndMs(waitingSlot),
+      nextSlot: waitingSlot,
+      elapsedSec: 0,
+      startOffsetSec: 0,
+      audioUrl: null,
+      metaUrl: null,
+      ambienceUrl: null,
+      isSponsor: false,
+      prLabel: null,
+      cast: [],
+      credits,
+      sceneNote: null,
       message: null,
       resumeAt: null,
       resumeLabel: null,
-      // 台本の自動生成を止めているか（配信の状態は変えない。生成バッチだけが見る）
-      generationPaused,
+      generationPaused: snapshot.generationPaused,
       retryAfterSec: REFRESH_HINT_SEC,
-      events: isReady ? buildPublicEvents(meta, nameById, attributeById, fromSec) : [],
+      events: [],
     },
     200,
     { 'cache-control': CACHE_CONTROL }
   );
 };
+
+/** メンテナンス中の再生位置の削除（同じ isolate では 5 秒に 1 回だけ書く） */
+async function clearPlayheadForMaintenance(env: Env): Promise<void> {
+  await memo('current:clear-playhead', SNAPSHOT_TTL_MS, async () => {
+    await clearPlayhead(env);
+    return true;
+  });
+}
 
 /**
  * メンテナンス／休止中のレスポンス。
@@ -261,18 +320,23 @@ function offlineResponse(
   credits: string[],
   resume: ResumeInfo | null = null,
   maintenanceUntil: string | null = null,
-  generationPaused = false
+  generationPaused = false,
+  /** 再生位置の窓（休止は実際の開始・終了を渡す）。省略時は枠の頭から */
+  timing: { startMs: number; endMs: number; elapsedSec: number } | null = null
 ): Response {
+  const startMs = timing ? timing.startMs : slotStartMs(slot);
+  const endMs = timing ? timing.endMs : slotEndMs(slot);
+  const elapsedSec = timing ? timing.elapsedSec : elapsedInSlot(slot, nowMs);
   return jsonResponse(
     {
       status,
       channel: 'cafe-mary',
       slot,
       serverNowMs: nowMs,
-      slotStartMs: slotStartMs(slot),
-      slotEndMs: slotEndMs(slot),
+      slotStartMs: startMs,
+      slotEndMs: endMs,
       nextSlot: nextSlot(slot),
-      elapsedSec: elapsedSeconds(slot, nowMs),
+      elapsedSec,
       startOffsetSec: 0,
       audioUrl: null,
       metaUrl: null,
@@ -371,42 +435,117 @@ async function isSlotPrepared(env: Env, slot: string): Promise<boolean> {
  * 内部処理
  * ------------------------------------------------------- */
 
-/** D1 から現在枠の材料をまとめて読む（`memo` 経由で 5 秒だけ使い回す） */
-async function readSnapshot(env: Env, slot: string): Promise<CurrentSnapshot> {
-  const [sponsorResult, logResult, planResult, charactersResult, configs] = await Promise.all([
-    env.DB.prepare(
-      'SELECT target_slot, r2_mp3_key, r2_json_key, pr_label FROM sponsor_schedules WHERE target_slot = ? AND is_active = 1'
-    )
-      .bind(slot)
-      .first<SponsorRow>(),
-    env.DB.prepare(
-      'SELECT slot, cast_ids, r2_mp3_key, r2_meta_key, r2_log_key, is_sponsor, status, attempts FROM broadcast_logs WHERE slot = ?'
-    )
-      .bind(slot)
-      .first<BroadcastLogRow>(),
-    env.DB.prepare(
-      'SELECT target_slot, kind, theme, brief, script_text, message, pr_label, is_active FROM slot_plans WHERE target_slot = ? AND is_active = 1'
-    )
-      .bind(slot)
-      .first<SlotPlanRow>(),
+/** 枠の頭からの経過秒（告知用。0 以上枠長未満に丸める） */
+function elapsedInSlot(slot: string, nowMs: number): number {
+  const elapsed = Math.floor((nowMs - slotStartMs(slot)) / 1000);
+  return Math.min(Math.max(elapsed, 0), SLOT_DURATION_MS / 1000 - 1);
+}
+
+/**
+ * 配信の材料をまとめて読む（`memo` 経由で 5 秒だけ使い回す）。
+ *
+ * 再生位置（`broadcast_playhead`）から「いまどの枠を流しているか」を決め、
+ * 進んでいれば保存し直す（進んだときだけ D1 に書く）。
+ * 尺は配信ログ（mp3 の実測）→ 台本の尺の順で補い、30 分に丸めない。
+ * 休止（rest）は再生しない予約なので、時間だけ枠の長さ（30 分）を使う。
+ */
+async function buildAirSnapshot(
+  env: Env,
+  nowMs: number,
+  wallSlot: string
+): Promise<AirSnapshot> {
+  const [charactersResult, configs] = await Promise.all([
     env.DB.prepare(
       'SELECT id, display_name, voicevox_credit_name FROM characters WHERE is_active = 1 ORDER BY sort_order'
     ).all<CharacterRow>(),
-    readSystemConfigs(env, ['ambience_key', ...MAINTENANCE_KEYS, ...GENERATION_KEYS]),
+    readSystemConfigs(env, [
+      'ambience_key',
+      ...MAINTENANCE_KEYS,
+      ...GENERATION_KEYS,
+      PLAYHEAD_CONFIG_KEY,
+    ]),
   ]);
 
-  const maintenanceState = parseMaintenance(configs);
+  const maintenanceState = parseMaintenance(configs, nowMs);
   const generationState = parseGeneration(configs);
-  return {
-    sponsor: sponsorResult,
-    log: logResult,
-    plan: planResult,
+  const base = {
     characters: charactersResult.results ?? [],
     ambienceKey: configs.get('ambience_key') ?? null,
-    maintenance: maintenanceState.active,
-    maintenanceMessage: maintenanceState.message,
-    maintenanceUntil: maintenanceState.until,
     generationPaused: generationState.blocked,
+  };
+
+  if (maintenanceState.active) {
+    return {
+      ...base,
+      maintenance: true,
+      maintenanceMessage: maintenanceState.message,
+      maintenanceUntil: maintenanceState.until,
+      anchor: null,
+      item: null,
+      meta: null,
+      nextItem: null,
+      waitingSlot: null,
+    };
+  }
+
+  // 再生位置（どの枠を・いつ始めたか）。無ければ壁時計の枠から始め直す。
+  const saved = parsePlayhead(configs.get(PLAYHEAD_CONFIG_KEY));
+  const candidates = await loadAirCandidates(env, saved ? saved.slot : wallSlot);
+  const resolution = resolvePlayhead({
+    nowMs,
+    anchor: saved,
+    candidates,
+    baseSlot: wallSlot,
+  });
+  if (resolution.next) await writePlayhead(env, resolution.next);
+
+  const anchor = resolution.anchor;
+  const item = resolution.item;
+  if (!anchor || !item) {
+    // 待機中（次に流せる枠がまだ無い）: 最後に消化した枠の次の枠を「次に開く枠」に
+    const cursorSlot = anchor && anchor.slot > wallSlot ? anchor.slot : wallSlot;
+    return {
+      ...base,
+      maintenance: false,
+      maintenanceMessage: null,
+      maintenanceUntil: null,
+      anchor,
+      item: null,
+      meta: null,
+      nextItem: null,
+      waitingSlot: nextSlot(cursorSlot),
+    };
+  }
+
+  const nextItem = candidates.find((candidate) => candidate.slot > item.slot) ?? null;
+  if (item.kind === 'rest') {
+    return {
+      ...base,
+      maintenance: false,
+      maintenanceMessage: null,
+      maintenanceUntil: null,
+      anchor,
+      item,
+      meta: null,
+      nextItem,
+      waitingSlot: null,
+    };
+  }
+
+  const meta =
+    item.metaKey
+      ? await memo(`meta:${item.metaKey}`, SNAPSHOT_TTL_MS, () => loadMeta(env, item.metaKey as string))
+      : null;
+  return {
+    ...base,
+    maintenance: false,
+    maintenanceMessage: null,
+    maintenanceUntil: null,
+    anchor,
+    item,
+    meta,
+    nextItem,
+    waitingSlot: null,
   };
 }
 
@@ -422,12 +561,12 @@ async function loadMeta(env: Env, key: string): Promise<SlotMetaFile | null> {
   }
 }
 
-function resolveCastIds(meta: SlotMetaFile | null, log: BroadcastLogRow | null): string[] {
+function resolveCastIds(meta: SlotMetaFile | null, castIds: string | null): string[] {
   if (meta && Array.isArray(meta.cast)) {
     const ids = meta.cast.filter((id): id is string => typeof id === 'string' && id.length > 0);
     if (ids.length > 0) return ids;
   }
-  return parseIdList(log?.cast_ids);
+  return parseIdList(castIds);
 }
 
 function parseIdList(raw: string | null | undefined): string[] {

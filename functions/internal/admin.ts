@@ -122,15 +122,19 @@ interface LogRow {
   status: string;
   is_sponsor: number;
   r2_mp3_key: string | null;
+  /** 再生尺（秒。mp3 の実測）。完全キュー型の再生予定の逆算に使う */
+  duration_sec?: number | null;
   /** 失敗の理由（1 語。quality_blocked / gemini_* / tts_*）。成功時は null */
   error_code?: string | null;
   /** どの検査で落ちたか（失敗時のみ・1 行）。古い DB では列が無いので任意 */
   error_detail?: string | null;
 }
 
-/** 台本・音声があるかだけを見る行（存在確認用） */
+/** 台本があるか（存在確認）と、その再生尺を見る行 */
 interface ScriptSlotRow {
   slot: string;
+  /** 台本の尺（秒）。古い行・未設定は null（画面が配信ログで補う） */
+  duration_sec?: number | null;
 }
 
 /* ---------------------------------------------------------
@@ -288,6 +292,12 @@ export interface AdminState {
     ready: boolean;
     /** 台本（slot_scripts）がある＝「台本」で中身を読め、「消去」で作り直せる */
     hasGenerated: boolean;
+    /**
+     * 再生尺（秒）。配信ログ（mp3 の実測）→ 台本の尺の順で補い、無ければ null。
+     * 30 分に丸めない（尺はそのまま）。画面は完全キュー型の再生予定時刻を
+     * 「いまの枠の開始＋尺の積み上げ」で逆算する（尺が無い行から先は未定）
+     */
+    durationSec: number | null;
     plan: {
       kind: string;
       theme: string | null;
@@ -304,6 +314,8 @@ export interface AdminState {
   plans: Array<{
     slot: string;
     label: string;
+    /** 予約の設定時刻（枠の頭・epoch ms）。画面は「設定時刻が来たか」の判定に使う */
+    startMs: number;
     kind: string;
     theme: string | null;
     brief: string | null;
@@ -433,8 +445,8 @@ async function buildState(env: Env): Promise<AdminState> {
     )
       .bind(currentSlot, PLANS_LIMIT)
       .all<PlanDbRow>(),
-    // 台本そのものがある枠（「台本」で読める・「消去」で作り直せる）
-    env.DB.prepare('SELECT slot FROM slot_scripts WHERE slot >= ? AND slot <= ?')
+    // 台本そのものがある枠（「台本」で読める・「消去」で作り直せる）と、その再生尺
+    env.DB.prepare('SELECT slot, duration_sec FROM slot_scripts WHERE slot >= ? AND slot <= ?')
       .bind(currentSlot, lastSlot)
       .all<ScriptSlotRow>(),
   ]);
@@ -445,6 +457,12 @@ async function buildState(env: Env): Promise<AdminState> {
   for (const row of plansInRange.results ?? []) planBySlot.set(row.target_slot, row);
   const sponsorSlots = new Set<string>((sponsors.results ?? []).map((row) => row.target_slot));
   const generatedSlots = new Set<string>((generated.results ?? []).map((row) => row.slot));
+  // 台本の尺（秒）。完全キュー型の再生予定時刻の逆算に使う（音声ができたら配信ログの実測を優先）
+  const scriptDurationBySlot = new Map<string, number>();
+  for (const row of generated.results ?? []) {
+    const seconds = numberOrNull(row.duration_sec);
+    if (seconds !== null && seconds > 0) scriptDurationBySlot.set(row.slot, seconds);
+  }
 
   return {
     ok: true,
@@ -491,6 +509,10 @@ async function buildState(env: Env): Promise<AdminState> {
         // done = 生成とアップロードが終わっている（案件枠は固定 MP3 なので常に用意済み）
         ready: isSponsor || logStatus === 'done',
         hasGenerated: generatedSlots.has(slot),
+        // 再生尺（秒）。実際に鳴る長さ（配信ログ＝mp3 の実測）を優先し、音声がまだ
+        // 無い枠は台本の尺（slot_scripts.duration_sec）で補う。どちらも無ければ null（未定。
+        // 何分で補うかは画面側の判断に任せ、ここでは丸めない）
+        durationSec: numberOrNull(log?.duration_sec) ?? scriptDurationBySlot.get(slot) ?? null,
         plan: plan
           ? {
               kind: plan.kind,
@@ -508,6 +530,8 @@ async function buildState(env: Env): Promise<AdminState> {
     plans: (plans.results ?? []).map((row) => ({
       slot: row.target_slot,
       label: jstSlotLabel(row.target_slot),
+      // 予約の設定時刻（画面は「設定時刻が来たか」の判定に使う）
+      startMs: slotStartMs(row.target_slot),
       kind: row.kind,
       theme: row.theme,
       brief: row.brief,
@@ -529,7 +553,7 @@ async function buildState(env: Env): Promise<AdminState> {
 async function readLogRows(env: Env, fromSlot: string, toSlot: string): Promise<LogRow[]> {
   try {
     const result = await env.DB.prepare(
-      'SELECT slot, status, is_sponsor, r2_mp3_key, error_code, error_detail ' +
+      'SELECT slot, status, is_sponsor, r2_mp3_key, error_code, error_detail, duration_sec ' +
         'FROM broadcast_logs WHERE slot >= ? AND slot <= ?'
     )
       .bind(fromSlot, toSlot)
@@ -537,7 +561,7 @@ async function readLogRows(env: Env, fromSlot: string, toSlot: string): Promise<
     return result.results ?? [];
   } catch {
     const fallback = await env.DB.prepare(
-      'SELECT slot, status, is_sponsor, r2_mp3_key FROM broadcast_logs WHERE slot >= ? AND slot <= ?'
+      'SELECT slot, status, is_sponsor, r2_mp3_key, duration_sec FROM broadcast_logs WHERE slot >= ? AND slot <= ?'
     )
       .bind(fromSlot, toSlot)
       .all<LogRow>();

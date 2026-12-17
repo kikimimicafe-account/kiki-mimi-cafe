@@ -468,7 +468,7 @@ export function tailText(text, limit) {
 /**
  * デバッグの実行（`scripts/debug_track.py`）の引数を組み立てる。
  *
- * 画面からは `{minutes, members, theme, prompt, withTimeline}`（台本の生成）か
+ * 画面からは `{minutes, members, theme, prompt, withTimeline, queue, queueLines}`（台本の生成）か
  * `{text}`（ボイスオーバー）を受け取る。**直置きのプロンプトと台本テキストは
  * ファイルで渡す**（コマンドライン長の上限を踏まない）。書き出しは呼び出し側が行う。
  *
@@ -508,6 +508,14 @@ export function buildDebugArgs(options = {}) {
   }
   if (typeof payload.theme === 'string' && payload.theme.trim()) {
     args.push('--theme', payload.theme.trim().slice(0, 120));
+  }
+  // 完全キュー型（時間指定なし）: 画面でチェックしたときだけ渡す（既定 OFF = 本番と同じ）。
+  if (payload.queue === true) {
+    args.push('--queue');
+    const queueLines = Number(payload.queueLines);
+    if (Number.isInteger(queueLines) && queueLines >= 40 && queueLines <= 500) {
+      args.push('--queue-lines', String(queueLines));
+    }
   }
 
   const prompt = typeof payload.prompt === 'string' ? payload.prompt : '';

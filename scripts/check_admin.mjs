@@ -223,6 +223,7 @@ const queueData = {
       label: '12月8日 09:00',
       ready: true,
       logStatus: 'done',
+      durationSec: 30 * 60,
       isSponsor: false,
       hasGenerated: true,
       plan: null,
@@ -233,6 +234,7 @@ const queueData = {
       label: '12月8日 09:30',
       ready: false,
       logStatus: 'pending',
+      durationSec: 30 * 60,
       isSponsor: false,
       hasGenerated: true,
       plan: { kind: 'theme', theme: '雨の日の珈琲豆' },
@@ -324,6 +326,281 @@ eq(
   'true/false'
 );
 
+// 完全キュー型: 再生予定は枠の頭ではなく、シナリオの尺（durationSec）の積み上げで逆算する
+eq('尺の表示（20 分）', A.durationLabel(20 * 60), '20分');
+eq('尺の表示（1 分未満は秒）', A.durationLabel(45), '45秒');
+eq('尺が無ければ空', A.durationLabel(null), '');
+eq('再生尺は durationSec をそのまま使う', A.queueDurationMs({ durationSec: 1200 }), 20 * 60 * 1000);
+eq('再生尺は 30 分を超えてもそのまま（上限なし）', A.queueDurationMs({ durationSec: 45 * 60 }), 45 * 60 * 1000);
+eq('尺が無ければ null（30 分で補わない）', A.queueDurationMs({}), null);
+eq(
+  '休止の行は枠の長さぶん時間を使う',
+  A.queueRowMs({ plan: { kind: 'rest' } }, 30 * 60 * 1000),
+  30 * 60 * 1000
+);
+eq(
+  '休止でない行は尺をそのまま使う',
+  A.queueRowMs({ durationSec: 1200 }, 30 * 60 * 1000),
+  20 * 60 * 1000
+);
+eq('JST の時刻表示', A.jstClock(qBase), '09:00');
+
+const fullQueue = A.queueRows({
+  nowMs: qBase + 10 * 60 * 1000, // 09:10
+  slotMinutes: 30,
+  slots: [
+    {
+      slot: '2026-12-08T09:00',
+      startMs: qBase,
+      label: '12月8日 09:00',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 20 * 60,
+      plan: null,
+    },
+    {
+      slot: '2026-12-08T09:30',
+      startMs: qBase + 30 * 60 * 1000,
+      label: '12月8日 09:30',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 25 * 60,
+      plan: null,
+    },
+    {
+      slot: '2026-12-08T10:00',
+      startMs: qBase + 60 * 60 * 1000,
+      label: '12月8日 10:00',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 15 * 60,
+      plan: null,
+    },
+  ],
+  plans: [],
+});
+eq('尺が分かる枠はその尺で進行度を出す', fullQueue[0].progress, 50);
+eq('現在の枠の残りは尺から出す', fullQueue[0].note, '残り 10分');
+eq('現在の枠の尺の表示', fullQueue[0].durationLabel, '20分');
+eq('次の枠の再生予定は 09:00 + 20 分 = 09:20', fullQueue[1].predictedLabel, '09:20');
+eq('次の枠までのめやすは逆算した時刻から', fullQueue[1].note, 'あと 10分');
+eq('その次の枠は 09:20 + 25 分 = 09:45', fullQueue[2].predictedLabel, '09:45');
+eq('予約が無ければ繰り上げない', fullQueue.map((row) => row.promoted).join(','), 'false,false,false');
+
+// 尺は 30 分に限定しない（40 分の回は 40 分ぶん、12 分の回は 12 分ぶん積む）
+const longQueue = A.queueRows({
+  nowMs: qBase,
+  slotMinutes: 30,
+  slots: [
+    {
+      slot: '2026-12-08T09:00',
+      startMs: qBase,
+      label: '12月8日 09:00',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 40 * 60,
+      plan: null,
+    },
+    {
+      slot: '2026-12-08T09:30',
+      startMs: qBase + 30 * 60 * 1000,
+      label: '12月8日 09:30',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 12 * 60,
+      plan: null,
+    },
+    {
+      slot: '2026-12-08T10:00',
+      startMs: qBase + 60 * 60 * 1000,
+      label: '12月8日 10:00',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 45 * 60,
+      plan: null,
+    },
+  ],
+  plans: [],
+});
+eq('40 分の回はそのまま 40 分ぶん積む（09:00 + 40 分 = 09:40）', longQueue[1].predictedLabel, '09:40');
+eq('12 分の回の次は 09:52', longQueue[2].predictedLabel, '09:52');
+eq('尺の表示もそのまま（40分）', longQueue[0].durationLabel, '40分');
+
+// 尺が分からない行は 30 分で補わず、そこから先の再生予定を未定にする
+const unknownQueue = A.queueRows({
+  nowMs: qBase + 10 * 60 * 1000, // 09:10
+  slotMinutes: 30,
+  slots: [
+    {
+      slot: '2026-12-08T09:00',
+      startMs: qBase,
+      label: '12月8日 09:00',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 20 * 60,
+      plan: null,
+    },
+    {
+      slot: '2026-12-08T09:30',
+      startMs: qBase + 30 * 60 * 1000,
+      label: '12月8日 09:30',
+      ready: true,
+      logStatus: 'done', // 尺だけが無い（古いサーバー・尺未記録）
+      plan: null,
+    },
+    {
+      slot: '2026-12-08T10:00',
+      startMs: qBase + 60 * 60 * 1000,
+      label: '12月8日 10:00',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 25 * 60,
+      plan: null,
+    },
+  ],
+  plans: [],
+});
+eq('尺が無い行の開始は前の尺の続き（09:00 + 20 分 = 09:20）', unknownQueue[1].predictedLabel, '09:20');
+eq('尺が無い行の尺は —', unknownQueue[1].durationLabel, '');
+eq('尺が無い行の先は未定（30 分で補わない）', unknownQueue[2].predictedLabel, '');
+eq('未定の行は理由を出す', unknownQueue[2].note, '尺が未定');
+eq('尺が無い行の予定時刻は残る（あと 10分）', unknownQueue[1].note, 'あと 10分');
+
+// 尺が無い行が先頭（いまの枠）なら、進行度も残り時間も出さない
+const unknownCurrent = A.queueRows({
+  nowMs: qBase + 10 * 60 * 1000,
+  slotMinutes: 30,
+  slots: [
+    { slot: '2026-12-08T09:00', startMs: qBase, label: '12月8日 09:00', ready: false, plan: null },
+    {
+      slot: '2026-12-08T09:30',
+      startMs: qBase + 30 * 60 * 1000,
+      label: '12月8日 09:30',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 20 * 60,
+      plan: null,
+    },
+  ],
+  plans: [],
+});
+eq('尺が未定の現在枠は進行度なし', unknownCurrent[0].progress, null);
+eq('尺が未定の現在枠は「尺が未定」', unknownCurrent[0].note, '尺が未定');
+eq('先頭の尺が未定なら次も未定', unknownCurrent[1].predictedLabel, '');
+
+// 完全キュー型: 予約は設定時刻が来たら「次に再生」へ繰り上げる（休止は再生しない）
+const promotedQueue = A.queueRows({
+  nowMs: qBase + 10 * 60 * 1000, // 09:10
+  slotMinutes: 30,
+  slots: [
+    {
+      slot: '2026-12-08T09:00',
+      startMs: qBase,
+      label: '12月8日 09:00',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 90 * 60, // 長めの回 → 10:30 まで
+      plan: null,
+    },
+    {
+      slot: '2026-12-08T09:30',
+      startMs: qBase + 30 * 60 * 1000,
+      label: '12月8日 09:30',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 25 * 60,
+      plan: null,
+    },
+    {
+      slot: '2026-12-08T10:00',
+      startMs: qBase + 60 * 60 * 1000,
+      label: '12月8日 10:00',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 20 * 60,
+      plan: { kind: 'theme', theme: '雨の日の珈琲豆' },
+    },
+    {
+      slot: '2026-12-08T10:30',
+      startMs: qBase + 90 * 60 * 1000,
+      label: '12月8日 10:30',
+      ready: false,
+      logStatus: null,
+      plan: { kind: 'rest', message: '静かな時間' },
+    },
+  ],
+  plans: [],
+});
+eq('設定時刻（10:00）が来た予約は次に再生へ繰り上がる', promotedQueue[1].slot, '2026-12-08T10:00');
+eq(
+  '繰り上げた行に印と理由を付ける',
+  `${promotedQueue[1].promoted}/${promotedQueue[1].promotionText}`,
+  'true/予約の時刻になったので次に再生'
+);
+eq(
+  '繰り上げた行の予定時刻は前の尺の続き（09:00 + 90 分 = 10:30）',
+  promotedQueue[1].predictedLabel,
+  '10:30'
+);
+eq(
+  '繰り上げた後の並びは残りの枠の順',
+  promotedQueue
+    .slice(2)
+    .map((row) => row.slot)
+    .join(','),
+  '2026-12-08T09:30,2026-12-08T10:30'
+);
+eq('休止は繰り上げない', promotedQueue[3].promoted, false);
+
+// 設定時刻がまだ来ていない予約は、枠の順番のまま
+const waitingQueue = A.queueRows({
+  nowMs: qBase + 10 * 60 * 1000, // 09:10
+  slotMinutes: 30,
+  slots: [
+    {
+      slot: '2026-12-08T09:00',
+      startMs: qBase,
+      label: '12月8日 09:00',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 10 * 60,
+      plan: null,
+    },
+    {
+      slot: '2026-12-08T09:30',
+      startMs: qBase + 30 * 60 * 1000,
+      label: '12月8日 09:30',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 20 * 60,
+      plan: null,
+    },
+    {
+      slot: '2026-12-08T10:00',
+      startMs: qBase + 60 * 60 * 1000,
+      label: '12月8日 10:00',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 20 * 60,
+      plan: { kind: 'script', hasScript: true, scriptText: '台本' },
+    },
+  ],
+  plans: [],
+});
+eq(
+  '設定時刻より前なら繰り上げない',
+  waitingQueue.map((row) => row.slot).join(','),
+  '2026-12-08T09:00,2026-12-08T09:30,2026-12-08T10:00'
+);
+eq('予約の行の予定時刻も尺の積み上げ（09:10 + 20 分 = 09:30）', waitingQueue[2].predictedLabel, '09:30');
+check(
+  '画面は尺・再生予定・繰り上げの理由を描く',
+  /item\.durationLabel/.test(read('tools/admin/admin.js')) &&
+    /item\.predictedLabel/.test(read('tools/admin/admin.js')) &&
+    /item\.promotionText/.test(read('tools/admin/admin.js')) &&
+    /<th scope="col">尺<\/th><th scope="col">再生予定<\/th>/.test(read('tools/admin/admin.html'))
+);
+
 // 生成失敗の理由（error_code / error_detail）を画面に出す。失敗時は R2 のログが
 // 残らないので、これが無いと管理画面では「生成失敗」としか分からない。
 const failQueue = A.queueRows({
@@ -406,13 +683,41 @@ check(
   'サーバーが 60 分枠のままなら案内を出す（未デプロイ検知）',
   A.slotWarning({ slotMinutes: 60 }).includes('60 分枠のまま')
 );
+// 休止は再生しない枠の予約なので、時間の積み上げだけは枠の長さ（サーバーの slotMinutes）を使う
 const staleQueue = A.queueRows({
-  nowMs: qBase + 40 * 60 * 1000, // 09:40
+  nowMs: qBase + 20 * 60 * 1000, // 09:20
   slotMinutes: 60,
-  slots: [{ slot: '2026-12-08T09:00', startMs: qBase, label: '12月8日 09:00', ready: true }],
+  slots: [
+    {
+      slot: '2026-12-08T09:00',
+      startMs: qBase,
+      label: '12月8日 09:00',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 15 * 60,
+      plan: null,
+    },
+    {
+      slot: '2026-12-08T09:30',
+      startMs: qBase + 30 * 60 * 1000,
+      label: '12月8日 09:30',
+      ready: false,
+      logStatus: null,
+      plan: { kind: 'rest', message: '静かな時間' },
+    },
+    {
+      slot: '2026-12-08T10:00',
+      startMs: qBase + 60 * 60 * 1000,
+      label: '12月8日 10:00',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 15 * 60,
+      plan: null,
+    },
+  ],
   plans: [],
 });
-eq('60 分枠を返すサーバーでは残り時間も 60 分基準', staleQueue[0].note, '残り 20分');
+eq('60 分枠を返すサーバーでは休止の時間も 60 分（09:15 + 60 分 = 10:15）', staleQueue[2].predictedLabel, '10:15');
 
 /* --- 4. エラー表示 --- */
 check('401 はトークンの案内', A.errorText('', 401).includes('INTERNAL_TOKEN'));
@@ -481,7 +786,7 @@ check(
 check(
   'error_detail 列が無い古い DB でも読める（従来の列で読み直す）',
   /async function readLogRows/.test(apiSource) &&
-    /SELECT slot, status, is_sponsor, r2_mp3_key FROM broadcast_logs/.test(apiSource)
+    /SELECT slot, status, is_sponsor, r2_mp3_key, duration_sec FROM broadcast_logs/.test(apiSource)
 );
 check(
   '消去は始まった枠・案件枠を受け付けない',
@@ -499,6 +804,14 @@ check(
 check(
   'キューは台本の有無（hasGenerated）を返す',
   /hasGenerated: generatedSlots\.has\(slot\)/.test(apiSource)
+);
+check(
+  '再生尺（durationSec）と予約の設定時刻（startMs）を返す（完全キュー型）',
+  /SELECT slot, duration_sec FROM slot_scripts/.test(apiSource) &&
+    /durationSec: numberOrNull\(log\?\.duration_sec\) \?\? scriptDurationBySlot\.get\(slot\) \?\? null/.test(
+      apiSource
+    ) &&
+    /startMs: slotStartMs\(row\.target_slot\)/.test(apiSource)
 );
 check(
   '自動生成の停止（action=generation）は配信を止めない別操作',

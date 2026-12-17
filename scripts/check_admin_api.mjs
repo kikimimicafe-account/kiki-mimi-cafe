@@ -212,6 +212,27 @@ check('トークン無しは 401', (await call('GET', null, '')).status === 401)
 check('違うトークンは 401', (await call('GET', null, 'wrong')).status === 401);
 check('PUT は 405', (await call('PUT', {})).status === 405);
 
+/* --- 1b. 完全キュー型の材料（再生尺 durationSec・予約の設定時刻 startMs） --- */
+const durationScriptSlot = slotOf(nowMs + 9 * 60 * 60 * 1000);
+const durationLogSlot = slotOf(nowMs + 10 * 60 * 60 * 1000);
+const durationBothSlot = slotOf(nowMs + 11 * 60 * 60 * 1000);
+store.scripts.push({ slot: durationScriptSlot, duration_sec: 1234 });
+store.scripts.push({ slot: durationBothSlot, duration_sec: 1800 });
+store.logs.push({
+  slot: durationLogSlot,
+  status: 'done',
+  is_sponsor: 0,
+  r2_mp3_key: `audio/${durationLogSlot}.mp3`,
+  duration_sec: 1450,
+});
+store.logs.push({
+  slot: durationBothSlot,
+  status: 'done',
+  is_sponsor: 0,
+  r2_mp3_key: `audio/${durationBothSlot}.mp3`,
+  duration_sec: 1845, // 30 分（1800）を超えても丸めない（mp3 の実測）
+});
+
 /* --- 2. 状態の読み取り --- */
 const initial = await call('GET');
 check('GET は 200', initial.status === 200, JSON.stringify(initial.json));
@@ -227,6 +248,27 @@ check(
   'no-store',
   initial.headers.get('cache-control') === 'no-store, max-age=0',
   initial.headers.get('cache-control')
+);
+const initialSlot = (slot) => (initial.json.slots || []).find((row) => row.slot === slot) || {};
+check(
+  '台本しか無い枠は台本の尺（durationSec）を返す',
+  initialSlot(durationScriptSlot).durationSec === 1234,
+  String(initialSlot(durationScriptSlot).durationSec)
+);
+check(
+  '音声がある枠は mp3 の実測（配信ログの尺）を返す',
+  initialSlot(durationLogSlot).durationSec === 1450,
+  String(initialSlot(durationLogSlot).durationSec)
+);
+check(
+  '台本と音声の両方がある枠は実測を優先（30 分を超えても丸めない）',
+  initialSlot(durationBothSlot).durationSec === 1845,
+  String(initialSlot(durationBothSlot).durationSec)
+);
+check(
+  '尺が無い枠は durationSec = null',
+  initialSlot(currentSlot).durationSec === null,
+  JSON.stringify(initialSlot(currentSlot).durationSec)
 );
 
 /* --- 3. 停止（解除予定つき） --- */
@@ -334,6 +376,11 @@ check(
   (plan.json.slots || []).some((row) => row.slot === soonSlot && row.plan?.kind === 'theme')
 );
 check('予約一覧に出る', (plan.json.plans || []).some((row) => row.slot === soonSlot));
+check(
+  '予約に設定時刻（startMs）を付ける',
+  typeof ((plan.json.plans || []).find((row) => row.slot === soonSlot) || {}).startMs === 'number',
+  JSON.stringify((plan.json.plans || []).find((row) => row.slot === soonSlot))
+);
 check(
   'お題なしは 400',
   (await call('POST', { action: 'plan', slot: soonSlot, kind: 'theme' })).status === 400

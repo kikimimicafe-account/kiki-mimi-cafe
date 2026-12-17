@@ -1341,6 +1341,44 @@ def main() -> int:
         check("本体 120 行は追記してよい", generate.thin_raw_needs_rebuild(120, 200, 1, 2), False)
         check("最終試行は追記を許す", generate.thin_raw_needs_rebuild(39, 200, 2, 2), False)
         check("本体 39 行は目安の 50% 未満", generate.TOP_UP_MIN_RAW_RATIO, 0.5)
+        # 3b) 生成本体が目安の半分未満の枠は、追記の上限を目標まで広げる。
+        # 最後の試行で半分の上限（目標 212 行の 106 行）のままだと、整形で
+        # 減ったあとに「ほぼ無音」の下限 155 行へ届かない（実測 2026-12-15:
+        # 本体 68 行 + 追記 106 行 → 整形 26 行減で 148 行＝公開できなかった）。
+        goal_thick = generate.top_up_goal(200, 240)
+        share_thick = int(round(goal_thick * generate.TOP_UP_MAX_SHARE))
+        check(
+            "薄い本体は追記の上限を目標まで広げる",
+            generate.top_up_max_add(68, goal_thick, 200),
+            goal_thick - 68,
+        )
+        check(
+            "厚い本体の追記上限は目標の割合ぶん",
+            generate.top_up_max_add(190, goal_thick, 200),
+            share_thick,
+        )
+        check(
+            "深夜の薄い本体も目標まで追記できる",
+            generate.top_up_max_add(60, generate.top_up_goal(164, 200), 164),
+            generate.top_up_goal(164, 200) - 60,
+        )
+        check(
+            "薄い本体の上限は下限 155 行を超える",
+            68 + generate.top_up_max_add(68, goal_thick, 200) >= 155,
+            True,
+        )
+        check(
+            "厚い本体の上限は 190 行に半分を足すだけ",
+            190 + generate.top_up_max_add(190, goal_thick, 200),
+            190 + share_thick,
+        )
+        # 実際の `fill_line_gaps()` にも薄い本体の上限が渡る
+        fill_calls.clear()
+        fill_goals.clear()
+        fill_caps.clear()
+        fill_grow[0] = 30
+        generate.fill_line_gaps(tall_meta(68), 1800.0, 200, 240, "model", "key")
+        check("薄い台本は上限を目標まで広げて追記する", fill_caps[0], goal_thick - 68)
         # 3) もう十分に厚ければ追記を呼ばない（整形だけ通す）
         fill_calls.clear()
         fill_grow[0] = 30

@@ -963,6 +963,11 @@
         nextSlot: typeof payload.nextSlot === 'string' && payload.nextSlot ? payload.nextSlot : null,
         // 告知のカウントダウンをサーバ基準で出すための現在時刻（epoch ms）
         serverNowMs: Number(payload.serverNowMs) > 0 ? Number(payload.serverNowMs) : 0,
+        // いま流している回が終わる時刻（epoch ms・サーバ基準）。
+        // 完全キュー型では 30 分の枠の頭ではなく「その回の尺のぶん」で終わる
+        slotEndMs: Number(payload.slotEndMs) > 0 ? Number(payload.slotEndMs) : 0,
+        // その回の尺（秒）。尺はシナリオ次第（30 分に丸めない）
+        durationSec: Number(payload.durationSec) > 0 ? Number(payload.durationSec) : 0,
         // 自動停止の解除予定（ISO8601 UTC）。手動停止・休止枠は null
         maintenanceUntil:
           typeof payload.maintenanceUntil === 'string' && payload.maintenanceUntil ? payload.maintenanceUntil : null,
@@ -1868,38 +1873,42 @@
   // =========================================================
   const REFRESH_INTERVAL_MS = 60000;
 
-  // 枠の終わり際の待ち方（2026-12）
-  // 最後のセリフを出し切ったあと 60 秒おきに見に行っていたため、枠の変わり目
-  // （毎時 00 分）で最大 1 分の「無言の間」ができていた。次の枠の開始時刻までは
-  // その時刻に合わせて待ち、越えたら 10 秒おきに取り直す（生成が遅れている枠でも
-  // 始まり次第すぐ入れる）。
-  const SLOT_WAIT_NEAR_MS = 5000; // 残りがこれ未満なら「枠の変わり目に居る」とみなす
+  // 回の終わり際の待ち方（完全キュー型）
+  // 最後のセリフを出し切ったあと 60 秒おきに見に行っていたため、回の変わり目で
+  // 最大 1 分の「無言の間」ができていた。いま流している回が終わる時刻
+  // （`/api/current` の `slotEndMs`＝その回を始めた時刻＋尺）まではその時刻に
+  // 合わせて待ち、越えたら 10 秒おきに取り直す（生成が遅れている回でも始まり
+  // 次第すぐ入れる）。尺はシナリオ次第で、30 分に丸めない。
+  const SLOT_WAIT_NEAR_MS = 5000; // 残りがこれ未満なら「変わり目に居る」とみなす
   const SLOT_WAIT_RETRY_MS = 10000; // 変わり目を越えたあとの取り直し間隔
-  const SLOT_WAIT_MAX_MS = 5 * 60 * 1000; // 1 回の待ちの上限（早く終わった枠でも 5 分おき）
+  const SLOT_WAIT_MAX_MS = 5 * 60 * 1000; // 1 回の待ちの上限（早く終わった回でも 5 分おき）
 
   /**
-   * 次の枠（毎時 00 分・30 分・JST）の開始時刻（epoch ms）。
-   * `/api/current` の `nextSlot` を優先し、無ければ端末時計から次の 30 分の頭を出す
-   * （サーバ時刻とのズレは `state.serverSkewMs` で補正済み）。
+   * いま流している回が終わる時刻（epoch ms・サーバ基準）。
+   * `/api/current` の `slotEndMs`（＝実際に始めた時刻＋その回の尺）を優先し、
+   * 無ければ次の枠（30 分の頭）を端末時計から出す（サーバ時刻とのズレは
+   * `state.serverSkewMs` で補正済み）。
    */
   function nextSlotStartMs() {
-    const fromPayload =
+    const fromPayload = currentPayload && Number(currentPayload.slotEndMs);
+    if (Number.isFinite(fromPayload) && fromPayload > 0) return fromPayload;
+    const slotStart =
       window.cafeNoticeTime && currentPayload
         ? window.cafeNoticeTime.slotStartMs(currentPayload.nextSlot)
         : 0;
-    if (fromPayload > 0) return fromPayload;
+    if (slotStart > 0) return slotStart;
     const now = nowMs();
     const jst = now + JST_OFFSET_MS;
     const slotMs = 30 * 60 * 1000;
     return Math.floor(jst / slotMs) * slotMs + slotMs - JST_OFFSET_MS;
   }
 
-  /** 枠の終わり際に、次の枠を取りに行くまでの待ち時間 */
+  /** 回の終わり際に、次の回を取りに行くまでの待ち時間 */
   function slotWaitDelayMs() {
     const boundary = nextSlotStartMs();
     if (!boundary) return REFRESH_INTERVAL_MS;
     const remaining = boundary - nowMs();
-    // 変わり目に居る（または越えた）: 短い間隔で「次の枠ができたか」を見る
+    // 変わり目に居る（または越えた）: 短い間隔で「次の回ができたか」を見る
     if (remaining <= SLOT_WAIT_NEAR_MS) return SLOT_WAIT_RETRY_MS;
     // 変わり目ちょうどではなく、少し過ぎてから見る（サーバ側の切り替えを待つ）
     return Math.min(remaining + 1500, SLOT_WAIT_MAX_MS);

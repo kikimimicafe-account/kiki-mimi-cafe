@@ -146,6 +146,105 @@ def main() -> int:
         debug_track.parse_args(["scenario", "--prompt-timeline"]).prompt_timeline,
         True,
     )
+    # 完全キュー型（時間指定なし・1 回で書き切る）は既定 OFF（本番と同じ）。
+    check(
+        "完全キュー型は既定 OFF（本番と同じ）",
+        (debug_track.parse_args(["scenario"]).queue, debug_track.parse_args(["scenario"]).queue_lines),
+        (False, gen.QUEUE_DEFAULT_LINES),
+    )
+    check(
+        "--queue-lines で行目標を変えられる",
+        debug_track.parse_args(["scenario", "--queue", "--queue-lines", "240"]).queue_lines,
+        240,
+    )
+    # 完全キュー型（本番）: durationMode=scenario はサーバの minLines を下限にし、
+    # 尺の上限は maxDurationSec（既定 3 時間）。デバッグ（durationMode なし）は従来どおり。
+    check(
+        "本番の完全キュー型は durationMode=scenario で有効",
+        (
+            gen.scenario_duration_mode({"durationMode": "scenario"}),
+            gen.scenario_duration_mode({"durationMode": "fixed"}),
+            gen.scenario_duration_mode({}),
+        ),
+        (True, False, False),
+    )
+    check(
+        "下限行数はサーバの minLines（無ければ既定 200）",
+        (gen.scenario_min_lines({"minLines": 160}), gen.scenario_min_lines({})),
+        (160, gen.QUEUE_DEFAULT_LINES),
+    )
+    check(
+        "尺の上限はサーバの maxDurationSec（無ければ 3 時間）",
+        (
+            gen.scenario_max_duration({"maxDurationSec": 3600}),
+            gen.scenario_max_duration({}),
+        ),
+        (3600.0, float(gen.MAX_SCENARIO_DURATION_SEC)),
+    )
+    check(
+        "本番の尺の上限は playhead の MAX_SCENARIO_DURATION_SEC（3 時間）と同じ",
+        gen.MAX_SCENARIO_DURATION_SEC,
+        3 * 60 * 60,
+    )
+    # 完全キュー型の指示: 中盤の解散・同じ話題のやり直し・役割の入れ替えを禁じる
+    queue_hint = gen.queue_mode_hint(200)
+    check(
+        "完全キュー型の指示は中盤の解散と話題のやり直しを禁じる",
+        "中盤で会話を締めない" in queue_hint
+        and "同じ話題を最初から" in queue_hint
+        and "役割を決めたら最後まで変えない" in queue_hint,
+        True,
+    )
+    check(
+        "完全キュー型の指示は基底プロンプトの8往復・短め終了を上書きする",
+        "1つの話題を8往復ほど続け" in queue_hint
+        and "収まるなら短めで終わってよい" in queue_hint
+        and "200 行に届く前に会話を終わらせない" in queue_hint,
+        True,
+    )
+    check("完全キュー型は 200 行を 40 行 × 5 ブロックに割る", gen.queue_block_plan(200), (5, 40))
+    check(
+        "完全キュー型の指示はブロックと往復数を明示する",
+        "5 ブロック（1 ブロック約 40 行）" in queue_hint
+        and "約 100 往復" in queue_hint,
+        True,
+    )
+    check(
+        "完全キュー型の指示は最重要の行数契約を末尾に置く",
+        "【最重要】`lines` 配列は **200 個以上**" in queue_hint
+        and "65,536 トークン" in queue_hint,
+        True,
+    )
+    check(
+        "完全キュー型の指示はブロックの切れ目で締めない",
+        "ブロックは台本の構造ではなく**行数の目安**" in queue_hint
+        and "ブロックの切れ目でも挨拶・お礼・まとめ" in queue_hint
+        and "ブロックの切れ目でも挨拶・お礼・まとめ"
+        in gen.queue_retry_hint(120, 200)
+        and "中盤に 1 行も書かない" in gen.queue_retry_hint(120, 200),
+        True,
+    )
+    check(
+        "完全キュー型の再指示もブロックと行数の数え直しを名指しする",
+        "5 ブロック（約 40 行ずつ）" in gen.queue_retry_hint(38, 200)
+        and "200 個未満なら書き足す" in gen.queue_retry_hint(38, 200)
+        and "残り 5 ブロックも省略せず" in gen.queue_retry_hint(38, 200),
+        True,
+    )
+    check(
+        "完全キュー型の再指示は残りブロック数と最重要の行数契約を末尾に置く",
+        "残り 2 ブロックも省略せず" in gen.queue_retry_hint(120, 200)
+        and gen.queue_retry_hint(120, 200).rstrip().splitlines()[-2].startswith(
+            "- 【最重要】`lines` 配列は **200 個以上**"
+        ),
+        True,
+    )
+    check(
+        "完全キュー型の再指示は崩れを名指しできる",
+        "前回の崩れ: 別れの挨拶のあとに同じ組が会話を再開している"
+        in gen.queue_retry_hint(120, 200, blockers=["別れの挨拶のあとに同じ組が会話を再開している"]),
+        True,
+    )
     # 生成中の `[INFO] gemini chunk=… lines=…` / `追記で N 行` を残す
     # （2026-12-15 のデバッグはログが無く、latest.meta.json の present 有無から
     #  元の生成と追記の行数を逆算した）。
@@ -230,6 +329,30 @@ def main() -> int:
             )
         check("--no-prompt-timeline で補足を外す", captured["args"].prompt_timeline, False)
         check("--minutes は設定の尺へ渡す", captured["payload"].get("durationSec"), 900)
+        # 完全キュー型: 時間分割・ショート・追記・タイムコード補足を止め、2 人に絞る。
+        with tempfile.TemporaryDirectory() as tmp:
+            debug_track.WORK_ROOT = Path(tmp)
+            queue_result = debug_track.run_scenario(
+                debug_track.parse_args(["scenario", "--queue", "--queue-lines", "240"])
+            )
+        queue_args = captured["args"]
+        check(
+            "--queue は時間分割・ショート・追記を止める",
+            (queue_args.queue_lines, queue_args.no_episodes, queue_args.no_short_fill),
+            (240, True, True),
+        )
+        check("--queue はタイムコード補足を外す", queue_args.prompt_timeline, False)
+        check(
+            "--queue の試行は既定 3 回（不足・崩れは全書き直し）",
+            queue_args.llm_attempts,
+            debug_track.QUEUE_ATTEMPTS,
+        )
+        check("--queue は 2 人に絞る", captured["payload"].get("members"), 2)
+        check(
+            "--queue は結果に queue と行目標を残す",
+            (queue_result.get("queue"), queue_result.get("queueLines")),
+            (True, 240),
+        )
     finally:
         (
             debug_track.open_api,
@@ -455,6 +578,18 @@ def main() -> int:
         "README に直置きのプロンプトの説明がある",
         "直置き" in readme and debug_track.DEV_KEY_ENV in readme,
     )
+    check_true(
+        "コンソールに完全キュー型の切り替えがある",
+        'id="debug-queue-mode"' in admin_html and 'id="debug-queue-lines"' in admin_html,
+    )
+    check_true(
+        "コンソールは完全キュー型を配線する",
+        "queue: queueMode," in admin_js and "queueLines: queueMode ? queueLines : 0," in admin_js,
+    )
+    check_true(
+        "ローカル中継は --queue / --queue-lines を渡す",
+        "'--queue'" in local and "'--queue-lines'" in local,
+    )
 
     # 古い配信（dryRun 未対応）で止まったときの逃げ道
     env_example = read(".env.example")
@@ -497,6 +632,16 @@ def main() -> int:
         gen.env = lambda name, default="": default  # type: ignore[assignment]
         _, site, _ = debug_track.open_api(debug_track.parse_args(["scenario"]))
         check("未指定なら SITE_BASE_URL（本番）", site, "https://prod.example")
+        gen.require_env = lambda name, default="": {  # type: ignore[assignment]
+            "SITE_BASE_URL": "kiki-mimi-cafe.pages.dev",
+            "INTERNAL_TOKEN": "tok",
+        }.get(name) or default
+        _, site, _ = debug_track.open_api(debug_track.parse_args(["scenario"]))
+        check(
+            "スキーム省略の SITE_BASE_URL は https として扱う",
+            site,
+            "https://kiki-mimi-cafe.pages.dev",
+        )
     finally:
         gen.env, gen.require_env, gen.InternalApi = original_env, original_require, original_api
 
