@@ -46,12 +46,14 @@ const {
   QUALITY_RETRY_MIN_COOLDOWN_MIN,
   STOCK_DEPTH_DEFAULT,
   STOCK_DEPTH_MAX,
+  STOCK_SCAN_EXTRA_SLOTS,
   isQualityRetryBlocked,
   isQualityRetryExhausted,
   isStockSlotReady,
   parseStockDepth,
   pickStockSlot,
   qualityRetryCooldownMin,
+  stockScanWindow,
   stockWindow,
   summarizeStock,
 } = require(path.join(OUT, 'stock.js'));
@@ -107,6 +109,20 @@ check('年をまたぐ', stockWindow('2026-12-31T23:00', 2), [
   '2027-01-01T00:00',
 ]);
 check('深さ 1 は従来どおり 1 枠', stockWindow('2026-12-10T18:00', 1), ['2026-12-10T18:30']);
+
+/* --- 3b. 読み込みの窓（自動リトライ待ちの枠を飛ばす余白つき） --- */
+check('余白は最大の深さ（6 枠）', STOCK_SCAN_EXTRA_SLOTS, 6);
+check('読み込みは深さ＋余白（既定は 12 枠）', stockScanWindow('2026-12-10T18:00').length, 12);
+check(
+  '読み込みの先頭は窓と同じ（次の枠）',
+  stockScanWindow('2026-12-10T18:00', 2).slice(0, 2),
+  stockWindow('2026-12-10T18:00', 2)
+);
+check(
+  '深さ 1 の読み込みは 7 枠',
+  stockScanWindow('2026-12-10T18:00', 1).length,
+  1 + STOCK_SCAN_EXTRA_SLOTS
+);
 
 /* --- 4. 用意済みの判定 --- */
 check('done は用意済み', isStockSlotReady({ slot: 'a', status: 'done', planKind: null }), true);
@@ -302,11 +318,11 @@ check(
   '2026-12-10T19:00'
 );
 check(
-  '待ち時間中でも「欠け」には数える（在庫の数え方は変えない）',
+  '待ち時間中の枠は窓の数に入れない（在庫を減らさない）',
   summarizeStock([row(window2[0], 'failed', null, true), row(window2[1], 'done')]),
   {
     readyCount: 1,
-    missingSlots: ['2026-12-10T18:30'],
+    missingSlots: [],
     blockedSlots: ['2026-12-10T18:30'],
     nextSlotToBuild: null,
   }
@@ -319,6 +335,55 @@ check(
 check(
   '待ち時間中の枠しか無ければ何も作らない（同じ枠を繰り返さない）',
   pickStockSlot(window2.map((slot) => row(slot, 'failed', null, true))),
+  null
+);
+// 2026-12-17 の本番: 窓 6 枠のうち 2 枠が quality_blocked の待ち時間中で、残り 4 枠は
+// done。以前は欠け 2 枠が窓を埋めて nextSlotToBuild が null になり、キューが残って
+// いるのに生成が skip_blocked で止まっていた。今は飛ばした先の枠で 6 枠を数える。
+const window6Scan = stockScanWindow('2026-12-10T18:00', 6);
+// 窓 6 枠のうち 2 枠（先頭と 4 枠目）が待ち時間中、飛ばした先の 7 枠目がまだ未生成
+const blockedIndexes = new Set([0, 3]);
+const missingIndex = 7;
+const prodWindow = window6Scan.map((slot, index) =>
+  row(
+    slot,
+    blockedIndexes.has(index) ? 'failed' : index === missingIndex ? null : 'done',
+    null,
+    blockedIndexes.has(index)
+  )
+);
+check(
+  '待ち時間中の枠を飛ばして、その先の枠を作る（キューが残っていても止まらない）',
+  pickStockSlot(prodWindow, 6),
+  window6Scan[missingIndex]
+);
+check(
+  '待ち時間中の枠は窓の数に入れない（飛ばした先の 6 枠で数える）',
+  summarizeStock(prodWindow, 6),
+  {
+    readyCount: 5,
+    missingSlots: [window6Scan[missingIndex]],
+    blockedSlots: [window6Scan[0], window6Scan[3]],
+    nextSlotToBuild: window6Scan[missingIndex],
+  }
+);
+check(
+  '飛ばした先まで含めて 6 枠そろっていれば何も作らない',
+  pickStockSlot(
+    window6Scan.map((slot, index) =>
+      row(slot, blockedIndexes.has(index) ? 'failed' : 'done', null, blockedIndexes.has(index))
+    ),
+    6
+  ),
+  null
+);
+check(
+  '深さ 6 で読み込む枠が足りないと埋められない（読み込みは深さ＋余白）',
+  pickStockSlot(
+    // 余白を付けずに 6 枠だけ読んだ場合（呼び出し側が stockWindow を使ったとき）
+    window6.map((slot) => row(slot, slot === window6[0] ? 'failed' : 'done', null, slot === window6[0])),
+    6
+  ),
   null
 );
 

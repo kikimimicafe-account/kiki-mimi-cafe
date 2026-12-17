@@ -84,19 +84,33 @@ check(
   probe({ body: JSON.stringify({ ok: true, action: 'skip_paused', nextSlotToBuild: '2026-12-13T12:30' }) }),
   { action: 'skip', reason: 'generation_paused', slot: null }
 );
-// quality_blocked の待ち時間中（欠けはあるが作り直さない）
+// quality_blocked の待ち時間中（窓はそろっているが、次の枠は作り直し待ち）
 check(
   '作り直しの待ち時間中（action=skip_blocked）→ 起こさない',
   probe({
     body: JSON.stringify({
       ok: true,
       action: 'skip_blocked',
-      missingSlots: ['2026-12-13T12:30'],
+      missingSlots: [],
       blockedSlots: ['2026-12-13T12:30'],
       nextSlotToBuild: null,
     }),
   }),
   { action: 'skip', reason: 'retry_blocked', slot: null }
+);
+// 待ち時間中の枠は窓の数に入れない（2026-12-17）。飛ばした先の枠が欠けていれば起こす。
+check(
+  '待ち時間中の枠を飛ばした先が欠けている（action=dispatch）→ 起こす',
+  probe({
+    body: JSON.stringify({
+      ok: true,
+      action: 'dispatch',
+      missingSlots: ['2026-12-13T16:30'],
+      blockedSlots: ['2026-12-13T12:30', '2026-12-13T14:00'],
+      nextSlotToBuild: '2026-12-13T16:30',
+    }),
+  }),
+  { action: 'check_runs', reason: 'stock_missing', slot: '2026-12-13T16:30' }
 );
 check('GITHUB_DISPATCH_TOKEN 未設定 → 起こさない', probe({ hasGithubToken: false }), {
   action: 'skip',
@@ -248,7 +262,11 @@ sourceCheck(
 );
 sourceCheck(
   '集計は stock.ts の純粋関数を使う（判定を 2 か所に書かない）',
-  /summarizeStock/.test(endpoint) && /stockWindow/.test(endpoint)
+  /summarizeStock/.test(endpoint) && /stockScanWindow/.test(endpoint)
+);
+sourceCheck(
+  '窓は読み込みの窓（自動リトライ待ちの枠を飛ばす余白つき）で読む',
+  /loadStockCandidates\(env, window\)/.test(endpoint) && !/\bstockWindow\(/.test(endpoint)
 );
 
 /* --- 4. Worker（公開ルートを持たない・トークンを出さない） --- */

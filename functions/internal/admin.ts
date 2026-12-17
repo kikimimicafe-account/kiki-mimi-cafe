@@ -426,6 +426,8 @@ export interface AdminState {
    * 末尾に**開始予定時刻がまだ決まらないもの**（予約・生成中・24 時間より先）を
    * 設定時刻順でまとめる。30 分の空枠（何も無い枠）と、生成失敗だけの枠
    * （再生されずスキップされる。理由は `failures` の履歴）は含めない。
+   * 再生位置（プレイヘッド）より前の枠も含めない（流し終わりなので二度と流れない。
+   * 一覧は 48 枠の `slots` に残る）。
    */
   queue: AdminQueueRow[];
   plans: Array<{
@@ -701,12 +703,21 @@ async function buildState(env: Env): Promise<AdminState> {
   }));
 
   // 配信キューの表示リスト。30 分の空枠は含めない（画面はこれをそのまま並べる）
+  // 「未定」に出す下限は再生位置（プレイヘッド）。完全キュー型では尺の短い回を
+  // 続けて消化してプレイヘッドが壁時計より先へ進むので、壁時計の枠で切ると
+  // 流し終わった枠（音声あり）が未定に残り続ける（2026-12-17 の本番: 未定 6 行）。
+  // 再生中はその枠、待機中（基準はあるが流せる回が無い）は基準の次の枠、停止中
+  // （基準を読まない）は壁時計の枠から。
+  const queueFloorSlot = airItem
+    ? airItem.slot
+    : airAnchor && airAnchor.slot > currentSlot
+      ? nextSlot(airAnchor.slot)
+      : currentSlot;
   const queue = buildQueueRows({
     timeline,
     slotRows,
     plans: planRows,
-    currentSlot,
-    airSlot: airItem ? airItem.slot : null,
+    floorSlot: queueFloorSlot,
   });
 
   return {
@@ -821,15 +832,19 @@ function queueRowFromPlan(plan: AdminState['plans'][number]): AdminSlotRow {
  * 何も無い枠（音声も台本も予約も無い 30 分の空枠）は 1〜3 のどれにも入らない。
  * 生成失敗だけの枠も入れない（再生されずスキップされる。理由は `failures` の履歴。
  * 失敗しても台本・予約・進行中など、ほかに中身がある枠は残す）。
+ *
+ * `floorSlot`（＝再生位置）より前の枠は「流し終わり」なので 2 に入れない。再生候補は
+ * プレイヘッドの枠から読む（`playhead-store.ts` の `loadAirCandidates`）ので、
+ * 再生位置より前の枠は音声があっても二度と流れない。
  */
 function buildQueueRows(params: {
   timeline: ReadonlyArray<{ slot: string; startMs: number; endMs: number; live: boolean }>;
   slotRows: readonly AdminSlotRow[];
   plans: AdminState['plans'];
-  currentSlot: string;
-  airSlot: string | null;
+  /** 未定に出す下限（再生位置。再生中ならその枠、待機中なら最後に流した枠の次） */
+  floorSlot: string;
 }): AdminQueueRow[] {
-  const { timeline, slotRows, plans, currentSlot, airSlot } = params;
+  const { timeline, slotRows, plans, floorSlot } = params;
   const bySlot = new Map(slotRows.map((row) => [row.slot, row]));
   const used = new Set<string>();
   const queue: AdminQueueRow[] = [];
@@ -843,8 +858,7 @@ function buildQueueRows(params: {
     queue.push({ ...row, scheduled: true, beyondHorizon: false });
   }
 
-  // 2) 未定（予約・生成中・台本だけある回）。再生中の回より前の枠は流し終わりなので出さない
-  const floorSlot = airSlot && airSlot < currentSlot ? airSlot : currentSlot;
+  // 2) 未定（予約・生成中・台本だけある回）。再生位置より前の枠は流し終わりなので出さない
   for (const row of slotRows) {
     if (used.has(row.slot)) continue;
     if (row.slot < floorSlot) continue;

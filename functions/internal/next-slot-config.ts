@@ -46,7 +46,7 @@ import {
 import { MAX_SCENARIO_DURATION_SEC, parsePlayhead } from '../_lib/playhead';
 import { readPlayheadRow } from '../_lib/playhead-store';
 import { SFX_KEYS } from '../_lib/sfx';
-import { stockWindow, summarizeStock, type StockSummary } from '../_lib/stock';
+import { stockScanWindow, summarizeStock, type StockSummary } from '../_lib/stock';
 import { loadStockCandidates, readStockDepth } from '../_lib/stock-store';
 import {
   isValidSlot,
@@ -482,9 +482,9 @@ function scenarioMinLines(slot: string): number {
  * 返すのは集計そのもの（`nextSlotToBuild` と `blockedSlots`）。作る枠が無ければ
  * `nextSlotToBuild` は null で、そのとき呼び出し側は「次の枠」のまま進むので、
  * 生成バッチは alreadyGenerated で数秒で終わる（＝余計な生成をしない）。
- * 欠けがすべて `retryBlocked`（quality_blocked の待ち時間中または試行回数上限）の
- * ときは呼び出し側が `retryBlocked: true` を返し、同じ枠を作り直さない。
- * 読み取りに失敗したときも null（従来どおり 1 枠先で進める）。
+ * `retryBlocked`（quality_blocked の待ち時間中または試行回数上限）の枠は窓の数に
+ * 入れずに飛ばし、その先の枠で depth 枠ぶんを数える（窓を読み切っても埋められる枠が
+ * 無いときだけ null）。読み取りに失敗したときも null（従来どおり 1 枠先で進める）。
  */
 async function stockSummaryForRequest(
   env: Env,
@@ -492,7 +492,7 @@ async function stockSummaryForRequest(
   depth: number
 ): Promise<StockSummary> {
   const empty: StockSummary = { readyCount: 0, missingSlots: [], blockedSlots: [], nextSlotToBuild: null };
-  const window = stockWindow(fromSlot, depth);
+  const window = stockScanWindow(fromSlot, depth);
   if (!window.length) return empty;
   const candidates = await loadStockCandidates(env, window);
   if (!candidates) return empty;

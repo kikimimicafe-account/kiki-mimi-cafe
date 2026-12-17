@@ -12,9 +12,13 @@
  * 返す `action` は 4 種類:
  *   - dispatch    … 窓に欠けがある。次の枠を作るべき（nextSlotToBuild）
  *   - skip_full   … 窓が満ちている（在庫 stockDepth 枠そろっている）
- *   - skip_blocked … 欠けはあるが、quality_blocked の自動リトライ待ち
- *                    （待ち時間中または試行回数上限）の枠だけ
+ *   - skip_blocked … 窓を埋められる枠が無い（先の枠まで quality_blocked の自動
+ *                    リトライ待ち＝待ち時間中または試行回数上限で埋まっている）
  *   - skip_paused … 自動生成の停止中（generation_paused / hold の期限内）
+ *
+ * 自動リトライ待ちの枠（`retryBlocked`）は窓の数に入れない（飛ばしてその先の枠で
+ * 数える）。キューが残っているのに待ち時間中の 2 枠が窓を埋めて `skip_blocked` で
+ * 止まったのが 2026-12-17 の不具合なので、飛ばせる限り飛ばす。
  *
  * 生成を始める（attempts を増やす）のは `/internal/next-slot-config` だけ。
  * ここは「見る」だけなので、何度呼んでも枠を消費しない。
@@ -28,7 +32,7 @@ import { readGeneration } from '../_lib/config';
 import { errorResponse, jsonResponse, methodNotAllowed, NO_STORE, unauthorizedResponse } from '../_lib/http';
 import { parsePlayhead } from '../_lib/playhead';
 import { readPlayheadRow } from '../_lib/playhead-store';
-import { isStockSlotReady, stockWindow, summarizeStock } from '../_lib/stock';
+import { isStockSlotReady, stockScanWindow, summarizeStock } from '../_lib/stock';
 import { loadStockCandidates, readStockDepth } from '../_lib/stock-store';
 import { isValidSlot, slotFromMs, slotStartMs } from '../_lib/time';
 import type { Env } from '../_lib/types';
@@ -52,7 +56,9 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 
   try {
     const stockDepth = await readStockDepth(env);
-    const window = stockWindow(currentSlot, stockDepth);
+    // 窓（depth 枠）＋自動リトライ待ちの枠を飛ばすぶんの余白を読む。
+    // 飛ばした枠は窓の数に入れない（数え方は summarizeStock が決める）。
+    const window = stockScanWindow(currentSlot, stockDepth);
     const candidates = await loadStockCandidates(env, window);
     // 読めなかったときに「全部欠けている」と答えると、外から生成を
     // 起こされてしまう。判定できないことは 503 で明示する。
@@ -60,13 +66,18 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 
     const summary = summarizeStock(candidates, stockDepth);
     const generation = await readGeneration(env);
+    // 窓（埋められる枠で stockDepth 枠）がそろっていれば、待ち時間中の枠を飛ばしていても
+    // 在庫は足りている（＝skip_full。飛ばした枠は blockedSlots に残る）。
+    const windowFull = summary.missingSlots.length === 0 && summary.readyCount >= stockDepth;
     const action = generation.blocked
       ? 'skip_paused'
       : summary.nextSlotToBuild
         ? 'dispatch'
-        : summary.blockedSlots.length
-          ? 'skip_blocked'
-          : 'skip_full';
+        : windowFull
+          ? 'skip_full'
+          : summary.blockedSlots.length
+            ? 'skip_blocked'
+            : 'skip_full';
 
     return jsonResponse(
       {
@@ -78,7 +89,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
         // 自動生成の停止（公開停止＝maintenance_mode は生成を止めない）
         generationPaused: generation.blocked,
         generationHoldUntil: generation.holdUntil,
-        // 窓（いまの枠の次の枠から stockDepth 枠）
+        // 読んだ枠（いまの枠の次の枠から stockDepth 枠＋自動リトライ待ちを飛ばす余白）。
+        // 窓の数（readyCount / missingSlots）は retryBlocked の枠を除いて数える
         window: candidates.map((candidate) => ({
           slot: candidate.slot,
           status: candidate.status,

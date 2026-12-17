@@ -70,7 +70,7 @@ export function evaluateStockProbe(probe) {
 
   if (action === 'skip_paused') return skip('generation_paused');
   if (action === 'skip_full') return skip('stock_full');
-  // 欠けはあるが、直近の quality_blocked の待ち時間中（同じ枠を作り直さない）
+  // 窓の先まで quality_blocked の待ち時間中・試行回数上限の枠ばかり（作る枠が無い）
   if (action === 'skip_blocked') return skip('retry_blocked');
   if (action !== 'dispatch' || !slot) return skip('no_slot_to_build');
   return { action: 'check_runs', reason: 'stock_missing', slot };

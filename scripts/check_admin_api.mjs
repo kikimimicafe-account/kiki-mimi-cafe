@@ -59,7 +59,9 @@ const slotOf = (ms) => {
   return `${jst.toISOString().slice(0, 13)}:${minute}`;
 };
 const currentSlot = slotOf(nowMs);
-const soonSlot = slotOf(nowMs + 2 * 60 * 60 * 1000);
+// 予約テスト用の枠。再生位置（プレイヘッド）より前の枠は流し終わりなので未定に出ないため、
+// 偽 D1 に用意した用意済みの枠（+10h）より後ろに置く。
+const soonSlot = slotOf(nowMs + 18 * 60 * 60 * 1000);
 /** 枠の 1 つ後（30 分後） */
 const nextSlotOf = (slot) => slotOf(Date.parse(`${slot}:00Z`) - JST + 30 * 60 * 1000);
 
@@ -332,6 +334,10 @@ store.logs.push({
   error_detail: '音声の合成に失敗しました',
 });
 
+// 台本だけの枠（壁時計より先・再生位置より手前）: 未定に残る側の枠
+const scriptOnlySlot = slotOf(nowMs + 16 * 60 * 60 * 1000);
+store.scripts.push({ slot: scriptOnlySlot, duration_sec: 900 });
+
 /* --- 2. 状態の読み取り --- */
 const initial = await call('GET');
 check('GET は 200', initial.status === 200, JSON.stringify(initial.json));
@@ -442,13 +448,13 @@ check(
     initialQueue[1].slot === durationBothSlot &&
     initialQueue[1].scheduled === true &&
     initialQueue[1].airStartMs === air0.endMs &&
-    initialQueue[2].slot === durationScriptSlot &&
+    initialQueue[2].slot === failedScriptSlot &&
     initialQueue[2].scheduled === false &&
     initialQueue[2].airStartMs === null &&
-    initialQueue[2].hasGenerated === true &&
-    initialQueue[3].slot === failedScriptSlot &&
+    initialQueue[2].logStatus === 'failed' &&
+    initialQueue[3].slot === scriptOnlySlot &&
     initialQueue[3].scheduled === false &&
-    initialQueue[3].logStatus === 'failed',
+    initialQueue[3].hasGenerated === true,
   JSON.stringify(
     initialQueue.map((row) => ({
       slot: row.slot,
@@ -457,6 +463,13 @@ check(
       airStartMs: row.airStartMs,
     }))
   )
+);
+check(
+  '再生位置より前の枠は未定に出さない（いま配信中の +10h より前の +9h は流し終わり）',
+  !initialQueue.some((row) => row.slot === durationScriptSlot) &&
+    initialSlot(durationScriptSlot).hasGenerated === true &&
+    initialSlot(durationScriptSlot).ready === false,
+  JSON.stringify(initialQueue.map((row) => row.slot))
 );
 check(
   '30 分の空枠はキューに入れない（48 枠のうち中身のある枠だけ）',
@@ -563,6 +576,24 @@ check(
     waitingAir.json.queue.length > 0 &&
     waitingAir.json.queue.every((row) => row.scheduled === false && row.airStartMs === null),
   JSON.stringify((waitingAir.json.queue || []).map((row) => `${row.slot}:${row.scheduled}`))
+);
+check(
+  '再生位置より前の枠は未定に出さない（流し終わった音声ありの枠を残さない）',
+  !(waitingAir.json.queue || []).some(
+    (row) => row.slot === durationLogSlot || row.slot === durationScriptSlot
+  ) &&
+    // 48 枠の一覧には残る（記録としては見える）
+    (waitingAir.json.slots || []).some(
+      (row) => row.slot === durationLogSlot && row.ready === true
+    ),
+  JSON.stringify(
+    (waitingAir.json.queue || []).map((row) => `${row.slot}:${row.scheduled}:${row.ready}`)
+  )
+);
+check(
+  '再生位置より後の枠は未定に残る（台本だけの枠）',
+  (waitingAir.json.queue || []).some((row) => row.slot === scriptOnlySlot && !row.scheduled),
+  JSON.stringify((waitingAir.json.queue || []).map((row) => row.slot))
 );
 
 // 基準が消えた（discard 等）ときは、いまの枠以降の最初の用意済みから始め直す

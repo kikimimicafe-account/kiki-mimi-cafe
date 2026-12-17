@@ -146,16 +146,38 @@ export function parseStockDepth(raw: unknown): number {
   return Math.min(Math.max(value, 1), STOCK_DEPTH_MAX);
 }
 
-/** 枠 `fromSlot` の次から depth 枠ぶんを、古い順に並べて返す */
-export function stockWindow(fromSlot: string, depth: number = STOCK_DEPTH_DEFAULT): string[] {
-  const safeDepth = parseStockDepth(depth);
+/** 枠 `fromSlot` の次から count 枠ぶんを、古い順に並べて返す（丸めなし） */
+function slotSequence(fromSlot: string, count: number): string[] {
   const slots: string[] = [];
   let cursor = nextSlot(fromSlot);
-  for (let index = 0; index < safeDepth; index += 1) {
+  for (let index = 0; index < count; index += 1) {
     slots.push(cursor);
     cursor = nextSlot(cursor);
   }
   return slots;
+}
+
+/** 枠 `fromSlot` の次から depth 枠ぶんを、古い順に並べて返す */
+export function stockWindow(fromSlot: string, depth: number = STOCK_DEPTH_DEFAULT): string[] {
+  return slotSequence(fromSlot, parseStockDepth(depth));
+}
+
+/**
+ * 窓を読むときに余分に先まで見る枠数。
+ *
+ * `summarizeStock` は自動リトライを止めている枠（`retryBlocked`。quality_blocked の
+ * 待ち時間中・試行回数上限）を窓の数に入れず、その先の枠で depth 枠ぶんを数える。
+ * 待ち時間中の枠が重なっても depth 枠ぶんを数えられるように、D1 からはこの枠数だけ
+ * 余分に読む（最大 STOCK_DEPTH_MAX 枠ぶん重なっても足りる）。
+ */
+export const STOCK_SCAN_EXTRA_SLOTS = STOCK_DEPTH_MAX;
+
+/**
+ * 窓を読むときに D1 から読む枠（`stockWindow` ＋ `STOCK_SCAN_EXTRA_SLOTS` の余白）。
+ * 数え方は `summarizeStock` が決めるので、呼び出し側はこちらで読んで渡す。
+ */
+export function stockScanWindow(fromSlot: string, depth: number = STOCK_DEPTH_DEFAULT): string[] {
+  return slotSequence(fromSlot, parseStockDepth(depth) + STOCK_SCAN_EXTRA_SLOTS);
 }
 
 /** その枠が「もう用意できている（生成しなくてよい）」か */
@@ -166,15 +188,18 @@ export function isStockSlotReady(candidate: StockCandidate): boolean {
 
 /** 窓の状態（「あと何枠そろっているか」を外から見るための集計） */
 export interface StockSummary {
-  /** 窓のうち、もう用意できている枠の数 */
+  /** 窓（自動リトライ待ちの枠を除いて depth 枠数えたもの）のうち、用意できている枠の数 */
   readyCount: number;
   /** 窓のうち、まだ用意できていない枠（古い順） */
   missingSlots: string[];
-  /** 欠けているうち、自動リトライを止めている枠（`retryBlocked`＝待ち時間中/上限） */
+  /**
+   * 窓を数えるときに飛ばした枠（自動リトライを止めている枠＝`retryBlocked`。
+   * 待ち時間中または試行回数上限）。窓の数には数えない（`missingSlots` にも入らない）
+   */
   blockedSlots: string[];
   /**
-   * 次に作るべき枠（＝missingSlots のうち retryBlocked でない先頭）。
-   * 全部そろっている／欠けはすべて待ち時間中なら null
+   * 次に作るべき枠（＝`missingSlots` の先頭）。
+   * 窓がそろっている（または飛ばした枠の先まで読み切れていない）なら null
    */
   nextSlotToBuild: string | null;
 }
@@ -187,7 +212,15 @@ export interface StockSummary {
  * 「用意できている数」と「欠けている枠」が要る。判定基準は `pickStockSlot` と
  * 同じ（done と休止枠だけを用意済みとみなす）。
  *
- * @param candidates 窓の枠（順序は不問。slot の昇順に直してから見る）
+ * 窓は**埋められる枠で depth 枠ぶん**数える。自動リトライを止めている枠
+ * （`retryBlocked`＝quality_blocked の待ち時間中・試行回数上限）は「いまは
+ * 埋められない枠」なので窓の数に入れず、飛ばしたうえでその先の枠で数える
+ * （2026-12-17 の本番: 待ち時間中の 2 枠が窓 6 枠を埋めて `nextSlotToBuild` が
+ * null になり、キューが残っているのに生成が `skip_blocked` で止まった）。
+ * 飛ばした枠は `blockedSlots` に残す（何を飛ばしたかは外から見えるように）。
+ *
+ * @param candidates 読んだ枠（順序は不問。slot の昇順に直してから見る。
+ *   `retryBlocked` の枠を飛ばすぶん先まで読むので `stockScanWindow` で読んだ枠を渡す）
  * @param depth 見る枠数（`parseStockDepth` と同じ丸め）
  */
 export function summarizeStock(
@@ -195,26 +228,36 @@ export function summarizeStock(
   depth: number = STOCK_DEPTH_DEFAULT
 ): StockSummary {
   const safeDepth = parseStockDepth(depth);
-  const ordered = [...candidates]
-    .sort((a, b) => (a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0))
-    .slice(0, safeDepth);
-  const missing = ordered.filter((candidate) => !isStockSlotReady(candidate));
-  const blockedSlots = missing.filter((candidate) => candidate.retryBlocked).map((c) => c.slot);
+  const ordered = [...candidates].sort((a, b) =>
+    a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0
+  );
+
+  const counted: StockCandidate[] = [];
+  const blockedSlots: string[] = [];
+  for (const candidate of ordered) {
+    if (counted.length >= safeDepth) break;
+    if (!isStockSlotReady(candidate) && candidate.retryBlocked) {
+      blockedSlots.push(candidate.slot);
+      continue;
+    }
+    counted.push(candidate);
+  }
+  const missing = counted.filter((candidate) => !isStockSlotReady(candidate));
   return {
-    readyCount: ordered.length - missing.length,
+    readyCount: counted.length - missing.length,
     missingSlots: missing.map((c) => c.slot),
     blockedSlots,
-    nextSlotToBuild: missing.find((candidate) => !candidate.retryBlocked)?.slot ?? null,
+    nextSlotToBuild: missing[0]?.slot ?? null,
   };
 }
 
 /**
  * 窓のうち、生成が要る一番早い枠を返す（純粋関数・単体テスト対象）。
  *
- * `retryBlocked`（直近の `quality_blocked`）の枠は飛ばす。飛ばした枠は
- * `missingSlots` に残るので、在庫の数え方は変わらない。
+ * `retryBlocked`（直近の `quality_blocked`）の枠は飛ばし、その先の枠で窓を
+ * 数える（飛ばした枠は `blockedSlots` に入り、窓の数には入らない）。
  *
- * @param candidates 窓の枠（順序は不問。slot の昇順に直してから見る）
+ * @param candidates 読んだ枠（順序は不問。slot の昇順に直してから見る）
  * @param depth 見る枠数（`parseStockDepth` と同じ丸め）
  * @returns 生成する枠。作る枠が無ければ null
  */
