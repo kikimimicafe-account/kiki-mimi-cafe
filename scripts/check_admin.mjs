@@ -7,7 +7,7 @@
  *
  *   - tools/admin/admin.js の JST 変換が端末 TZ に依存しない（+9h 固定）
  *   - 入力の組み立て（未入力＝既定文 / 休止はお題を持たない など）
- *   - 状態の見出し（停止中／休止中／開店中／準備中）
+ *   - 状態の見出し（停止中／休止中／配信中／準備中）
  *   - API（functions/internal/admin.ts）が
  *       * Bearer 認証・no-store を必ず通す
  *       * 書き込むのは system_configs と slot_plans だけ（秘匿プロンプトに触れない）
@@ -107,6 +107,28 @@ check(
     A.describeGeneration(null).startsWith('稼働中')
 );
 
+/* --- 2b2. テストモード（表は入店不可・裏は通常どおり。停止とは別 action） --- */
+const testOn = A.buildTestModePayload('on');
+check(
+  'テストモードを始めるのは action=test-mode / mode=on',
+  testOn.ok && testOn.payload.action === 'test-mode' && testOn.payload.mode === 'on',
+  JSON.stringify(testOn)
+);
+const testOff = A.buildTestModePayload('off');
+check(
+  'テストモードを終えるのは action=test-mode / mode=off',
+  testOff.ok && testOff.payload.action === 'test-mode' && testOff.payload.mode === 'off'
+);
+check('テストモードに未知のモードは拒否', !A.buildTestModePayload('toggle').ok);
+check(
+  'テストモードの状態を 1 行で出す（テスト中／通常／停止中は切り替え案内／停止が優先）',
+  A.describeTestMode({ active: true }, { active: false }).startsWith('テスト中') &&
+    A.describeTestMode({ active: false }, { active: false }).startsWith('通常') &&
+    A.describeTestMode(null, null).startsWith('通常') &&
+    A.describeTestMode({ active: false }, { active: true }).startsWith('停止中（テストモードではありません') &&
+    A.describeTestMode({ active: true }, { active: true }).startsWith('停止中（停止が優先')
+);
+
 const themeMissing = A.buildPlanPayload({ slot: '2026-12-08T09:00', kind: 'theme', theme: '  ' });
 check('テーマ予約はお題が必須', !themeMissing.ok && themeMissing.error === 'theme_required');
 const badSlot = A.buildPlanPayload({ slot: '2026-12-08 09:00', kind: 'theme', theme: '雨' });
@@ -168,26 +190,46 @@ eq('台本が空なら null', A.cleanScriptText(' \n\t\n ', 100), null);
 eq('台本の上限は 2000 文字', A.MAX_SCRIPT_TEXT, 2000);
 eq('台本は上限で切る', A.cleanScriptText('あ'.repeat(3000), A.MAX_SCRIPT_TEXT).length, 2000);
 
-/* --- 3. 状態の見出し --- */
+/* --- 3. 状態の見出し（サーバーのプレイヘッド data.air で決まる） --- */
 const slotBase = { slot: '2026-12-08T09:00', startMs: Date.UTC(2026, 11, 8, 0, 0) };
 const now = slotBase.startMs + 5 * 60 * 1000;
 eq(
   '停止中は「停止中」',
-  A.describeStatus({ maintenance: { active: true }, slots: [slotBase] }).label,
+  A.describeStatus({ maintenance: { active: true }, air: { status: 'live' }, slots: [slotBase] }).label,
   '停止中'
 );
 eq(
-  'この枠が休止なら「休止中」',
-  A.describeStatus({ maintenance: { active: false }, slots: [{ ...slotBase, plan: { kind: 'rest' } }] }).label,
-  '休止中（この枠）'
+  'テストモード中は「テスト中」（裏では配信が続いている）',
+  A.describeStatus({
+    maintenance: { active: false },
+    testMode: { active: true },
+    air: { status: 'live' },
+    slots: [slotBase],
+  }).label,
+  'テスト中'
 );
 eq(
-  '音声ありは「開店中」',
+  '台本か案件の回を流していれば「配信中」',
+  A.describeStatus({ maintenance: { active: false }, air: { status: 'live' }, slots: [slotBase] }).label,
+  '配信中'
+);
+eq(
+  '休止の回を流していれば「休止中」',
+  A.describeStatus({ maintenance: { active: false }, air: { status: 'paused' }, slots: [slotBase] }).label,
+  '休止中'
+);
+eq(
+  '流せる回がまだ無ければ「準備中」',
+  A.describeStatus({ maintenance: { active: false }, air: { status: 'pending' }, slots: [slotBase] }).label,
+  '準備中'
+);
+eq(
+  'air を返さない古いサーバーは今の枠で見る（音声あり）',
   A.describeStatus({ maintenance: { active: false }, slots: [{ ...slotBase, ready: true }] }).label,
-  '開店中'
+  '配信中'
 );
 eq(
-  '音声が無ければ「準備中」',
+  'air を返さない古いサーバーは今の枠で見る（音声なし）',
   A.describeStatus({ maintenance: { active: false }, slots: [{ ...slotBase, ready: false }] }).label,
   '準備中'
 );
@@ -206,16 +248,44 @@ eq(
   A.describeSlot({ ...slotBase, ready: false, logStatus: 'pending' }, now - 7200 * 1000),
   '生成中'
 );
+eq(
+  '再生予定が先なら「まもなく開始」は出さない（枠の頭ではなく再生予定で見る）',
+  A.describeSlot(
+    { ...slotBase, ready: false, logStatus: null, airStartMs: slotBase.startMs + 90 * 60 * 1000 },
+    now
+  ),
+  '未生成'
+);
+eq(
+  '再生予定が近ければ「まもなく開始」',
+  A.describeSlot(
+    { ...slotBase, ready: false, logStatus: null, airStartMs: now + 10 * 60 * 1000 },
+    now
+  ),
+  '未生成・まもなく開始'
+);
 
-/* --- 3b. 配信キュー（いまの枠から時間ごとに消化していく並び） --- */
+/* --- 3b. 配信キュー（サーバーのプレイヘッド: いまの回と、そこから先の再生予定） --- */
 eq('分の表示', A.durationText(65 * 60 * 1000), '1時間5分');
 eq('時間ちょうど', A.durationText(3 * 60 * 60 * 1000), '3時間');
 eq('1 分未満は「まもなく」', A.durationText(20 * 1000), 'まもなく');
 
 const qBase = Date.UTC(2026, 11, 8, 0, 0); // 2026-12-08 09:00 JST
+const MIN = 60 * 1000;
 const queueData = {
-  nowMs: qBase + 15 * 60 * 1000, // 09:15（30 分枠を 50% 消化）
-  slotMinutes: 30,
+  nowMs: qBase + 15 * MIN, // 09:15（09:00 開始の 30 分の回を 50% 消化）
+  air: {
+    status: 'live',
+    slot: '2026-12-08T09:00',
+    label: '12月8日 09:00',
+    kind: 'program',
+    startMs: qBase,
+    endMs: qBase + 30 * MIN,
+    durationSec: 30 * 60,
+    elapsedSec: 15 * 60,
+    waitingSlot: null,
+    waitingLabel: null,
+  },
   slots: [
     {
       slot: '2026-12-08T09:00',
@@ -227,10 +297,14 @@ const queueData = {
       isSponsor: false,
       hasGenerated: true,
       plan: null,
+      airing: true,
+      airStartMs: qBase,
+      airEndMs: qBase + 30 * MIN,
     },
     {
+      // まだ音声が無い（生成中）→ プレイヘッドも再生予定を返さない
       slot: '2026-12-08T09:30',
-      startMs: qBase + 30 * 60 * 1000,
+      startMs: qBase + 30 * MIN,
       label: '12月8日 09:30',
       ready: false,
       logStatus: 'pending',
@@ -238,24 +312,38 @@ const queueData = {
       isSponsor: false,
       hasGenerated: true,
       plan: { kind: 'theme', theme: '雨の日の珈琲豆' },
+      airing: false,
+      airStartMs: null,
+      airEndMs: null,
     },
     {
+      // 案件は常に音声がある → 前の回の尺の続き（09:30）から 15 分
       slot: '2026-12-08T10:00',
-      startMs: qBase + 60 * 60 * 1000,
+      startMs: qBase + 60 * MIN,
       label: '12月8日 10:00',
-      ready: false,
+      ready: true,
       logStatus: null,
+      durationSec: 15 * 60,
       isSponsor: true,
+      hasGenerated: false,
       plan: null,
+      airing: false,
+      airStartMs: qBase + 30 * MIN,
+      airEndMs: qBase + 45 * MIN,
     },
     {
+      // 休止（配信しない）。再生予定はプレイヘッド任せ（尺が無ければ未定）
       slot: '2026-12-08T10:30',
-      startMs: qBase + 90 * 60 * 1000,
+      startMs: qBase + 90 * MIN,
       label: '12月8日 10:30',
       ready: false,
       logStatus: 'failed',
       isSponsor: false,
+      hasGenerated: false,
       plan: { kind: 'rest', message: 'この時間帯の席は静かです' },
+      airing: false,
+      airStartMs: null,
+      airEndMs: null,
     },
   ],
   plans: [
@@ -266,19 +354,28 @@ const queueData = {
   ],
 };
 const queue = A.queueRows(queueData);
-eq('キューは 24 枠ぶん＋先の予約', queue.length, 5);
-eq('先頭は現在の枠（配信中）', `${queue[0].statusText}/${queue[0].current}`, '配信中/true');
-eq('現在の枠は経過 50%', queue[0].progress, 50);
-eq('現在の枠の残り時間', queue[0].note, '残り 15分');
-eq('次の枠は生成中＋テーマ予約', `${queue[1].statusText}/${queue[1].planText}`, '生成中/雨の日の珈琲豆');
-eq('次の枠までのめやす', queue[1].note, 'あと 15分');
-eq('案件枠は「案件」', queue[2].statusText, '案件');
+eq('キューは 再生できる回（2 行）＋未定（2 行）＋24 時間より先（1 行）', queue.length, 5);
+eq('先頭はいま流している回（配信中）', `${queue[0].statusText}/${queue[0].current}`, '配信中/true');
+eq('いま流している回は経過 50%', queue[0].progress, 50);
+eq('いま流している回の残り時間', queue[0].note, '残り 15分');
+eq('いま流している回の開始〜終了', `${queue[0].airStartLabel} 〜 ${queue[0].airEndLabel}`, '09:00 〜 09:30');
+eq('いま流している回の開始予定は日付つき', queue[0].scheduleText, '12/8 09:00 〜 09:30');
+eq('先頭はいま配信中の回で、開始予定ありとして扱う', `${queue[0].slot}/${queue[0].scheduled}`, '2026-12-08T09:00/true');
+eq('案件枠は「案件」', queue[1].statusText, '案件');
+eq('案件枠の再生予定はサーバーの時刻（09:30 〜 09:45）', `${queue[1].airStartLabel} 〜 ${queue[1].airEndLabel}`, '09:30 〜 09:45');
+eq('案件枠までのめやすは予定時刻から', queue[1].note, 'あと 15分');
+eq('次の枠は生成中＋テーマ予約（音声がまだ無いので未定へ）', `${queue[2].statusText}/${queue[2].planText}`, '生成中/雨の日の珈琲豆');
+eq('未定の行は開始予定「未定」で、注記に時刻を出さない', `${queue[2].scheduleText}/${queue[2].note}`, '未定/');
+eq('未定の行の予約枠は title 用に残す（行の文字には出さない）', queue[2].settingLabel, '予約枠 12/8 09:30');
+eq('未定の枠は予定時刻も出さない', `${queue[2].airStartLabel}/${queue[2].airEndLabel}`, '/');
+eq('未定の行は scheduled=false', queue[2].scheduled, false);
 eq('休止枠は止めて見せる', `${queue[3].statusText}/${queue[3].tone}`, '休止/stop');
 eq(
   '24 時間より先の予約を末尾に足す',
   `${queue[4].slot}/${queue[4].note}`,
   '2026-12-20T09:00/24時間より先'
 );
+eq('24 時間より先の行も予約枠は title 用に残す', queue[4].settingLabel, '予約枠 12/20 09:00');
 eq(
   '24 時間内の予約は二重に出さない',
   queue.filter((row) => row.slot === '2026-12-08T10:00').length,
@@ -288,7 +385,7 @@ eq(
 eq(
   '台本がある枠だけ「台本」「消去」を出す',
   queue.map((row) => row.hasGenerated).join(','),
-  'true,true,false,false,false'
+  'true,false,true,false,false'
 );
 eq(
   '始まった枠は「消去」を出さない（started）',
@@ -300,7 +397,7 @@ eq('予約の種類を持ち回る（取消の確認に使う）', queue[3].plan
 eq(
   '生成の成否を持ち回る（「作成」の可否に使う）',
   queue.map((row) => row.logStatus ?? '-').join(','),
-  'done,pending,-,failed,-'
+  'done,-,pending,failed,-'
 );
 check(
   '未生成の未来枠は「作成」を出せる',
@@ -326,28 +423,166 @@ eq(
   'true/false'
 );
 
-// 完全キュー型: 再生予定は枠の頭ではなく、シナリオの尺（durationSec）の積み上げで逆算する
+// 30 分の空枠（音声も台本も予約も無い枠）はキューに出さない。
+// 開始予定時刻が決まる回（再生中＋再生できる回）を先に、未定は末尾にまとめる。
+const sparseQueue = A.queueRows({
+  nowMs: qBase + 10 * MIN, // 09:10
+  slots: [
+    {
+      slot: '2026-12-08T09:00',
+      startMs: qBase,
+      label: '12月8日 09:00',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 20 * 60,
+      isSponsor: false,
+      hasGenerated: false,
+      plan: null,
+      airing: true,
+      airStartMs: qBase,
+      airEndMs: qBase + 20 * MIN,
+    },
+    {
+      // 30 分の空枠（何も無い）→ 出さない
+      slot: '2026-12-08T09:30',
+      startMs: qBase + 30 * MIN,
+      label: '12月8日 09:30',
+      ready: false,
+      logStatus: null,
+      isSponsor: false,
+      hasGenerated: false,
+      plan: null,
+      airing: false,
+      airStartMs: null,
+      airEndMs: null,
+    },
+    {
+      // 予約だけ（音声がまだ無い）→ 末尾の未定
+      slot: '2026-12-08T10:00',
+      startMs: qBase + 60 * MIN,
+      label: '12月8日 10:00',
+      ready: false,
+      logStatus: null,
+      isSponsor: false,
+      hasGenerated: false,
+      plan: { kind: 'theme', theme: '雨の日の珈琲豆' },
+      airing: false,
+      airStartMs: null,
+      airEndMs: null,
+    },
+    {
+      // 30 分の空枠（何も無い）→ 出さない
+      slot: '2026-12-08T10:30',
+      startMs: qBase + 90 * MIN,
+      label: '12月8日 10:30',
+      ready: false,
+      logStatus: null,
+      isSponsor: false,
+      hasGenerated: false,
+      plan: null,
+      airing: false,
+      airStartMs: null,
+      airEndMs: null,
+    },
+  ],
+  plans: [],
+});
+eq(
+  '30 分の空枠は出さない（再生中の回と予約だけ）',
+  sparseQueue.map((row) => row.slot).join(','),
+  '2026-12-08T09:00,2026-12-08T10:00'
+);
+eq(
+  '予約だけの行は「予約」（トーンは plan）',
+  `${sparseQueue[1].statusText}/${sparseQueue[1].tone}`,
+  '予約/plan'
+);
+eq(
+  '予約だけの行は開始予定「未定」（時刻は注記に出さない）',
+  `${sparseQueue[1].scheduled}/${sparseQueue[1].scheduleText}/${sparseQueue[1].note}`,
+  'false/未定/'
+);
+
+// サーバーの queue（開始予定時刻順＋末尾に未定）があれば、画面はそれをそのまま並べる
+const serverQueue = A.queueRows({
+  nowMs: qBase + 10 * MIN,
+  slots: [
+    {
+      // slots 側には 30 分の空枠が居るが、queue があるときは見ない
+      slot: '2026-12-08T09:30',
+      startMs: qBase + 30 * MIN,
+      label: '12月8日 09:30',
+      ready: false,
+      logStatus: null,
+      isSponsor: false,
+      hasGenerated: false,
+      plan: null,
+      airing: false,
+      airStartMs: null,
+      airEndMs: null,
+    },
+  ],
+  queue: [
+    {
+      slot: '2026-12-08T09:00',
+      startMs: qBase,
+      label: '12月8日 09:00',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 20 * 60,
+      isSponsor: false,
+      hasGenerated: false,
+      plan: null,
+      airing: true,
+      airStartMs: qBase,
+      airEndMs: qBase + 20 * MIN,
+      scheduled: true,
+      beyondHorizon: false,
+    },
+    {
+      slot: '2026-12-08T09:30',
+      startMs: qBase + 30 * MIN,
+      label: '12月8日 09:30',
+      ready: false,
+      logStatus: null,
+      isSponsor: false,
+      hasGenerated: false,
+      plan: { kind: 'script' },
+      airing: false,
+      airStartMs: null,
+      airEndMs: null,
+      scheduled: false,
+      beyondHorizon: false,
+    },
+  ],
+  plans: [],
+});
+eq(
+  'サーバーの queue をそのまま並べる（slots の空枠は見ない）',
+  serverQueue.map((row) => row.slot).join(','),
+  '2026-12-08T09:00,2026-12-08T09:30'
+);
+eq(
+  'サーバーの区分（scheduled）をそのまま使う',
+  serverQueue.map((row) => row.scheduled).join(','),
+  'true,false'
+);
+eq(
+  '台本指定の予約は「予約」「台本指定」',
+  `${serverQueue[1].statusText}/${serverQueue[1].planText}`,
+  '予約/台本指定'
+);
+eq('JST の日付つき時刻表示', A.jstShortDateTime(qBase), '12/8 09:00');
+
+// 再生予定はサーバーのプレイヘッドが決める。画面は airStartMs / airEndMs / airing を
+// そのまま使い、枠の頭（30 分）や尺から計算し直さない。
 eq('尺の表示（20 分）', A.durationLabel(20 * 60), '20分');
 eq('尺の表示（1 分未満は秒）', A.durationLabel(45), '45秒');
 eq('尺が無ければ空', A.durationLabel(null), '');
-eq('再生尺は durationSec をそのまま使う', A.queueDurationMs({ durationSec: 1200 }), 20 * 60 * 1000);
-eq('再生尺は 30 分を超えてもそのまま（上限なし）', A.queueDurationMs({ durationSec: 45 * 60 }), 45 * 60 * 1000);
-eq('尺が無ければ null（30 分で補わない）', A.queueDurationMs({}), null);
-eq(
-  '休止の行は枠の長さぶん時間を使う',
-  A.queueRowMs({ plan: { kind: 'rest' } }, 30 * 60 * 1000),
-  30 * 60 * 1000
-);
-eq(
-  '休止でない行は尺をそのまま使う',
-  A.queueRowMs({ durationSec: 1200 }, 30 * 60 * 1000),
-  20 * 60 * 1000
-);
 eq('JST の時刻表示', A.jstClock(qBase), '09:00');
 
 const fullQueue = A.queueRows({
-  nowMs: qBase + 10 * 60 * 1000, // 09:10
-  slotMinutes: 30,
+  nowMs: qBase + 10 * MIN, // 09:10
   slots: [
     {
       slot: '2026-12-08T09:00',
@@ -357,40 +592,49 @@ const fullQueue = A.queueRows({
       logStatus: 'done',
       durationSec: 20 * 60,
       plan: null,
+      airing: true,
+      airStartMs: qBase,
+      airEndMs: qBase + 20 * MIN,
     },
     {
+      // 20 分の回の後ろなので、枠の頭（09:30）ではなく 09:20 から
       slot: '2026-12-08T09:30',
-      startMs: qBase + 30 * 60 * 1000,
+      startMs: qBase + 30 * MIN,
       label: '12月8日 09:30',
       ready: true,
       logStatus: 'done',
       durationSec: 25 * 60,
       plan: null,
+      airing: false,
+      airStartMs: qBase + 20 * MIN,
+      airEndMs: qBase + 45 * MIN,
     },
     {
       slot: '2026-12-08T10:00',
-      startMs: qBase + 60 * 60 * 1000,
+      startMs: qBase + 60 * MIN,
       label: '12月8日 10:00',
       ready: true,
       logStatus: 'done',
       durationSec: 15 * 60,
       plan: null,
+      airing: false,
+      airStartMs: qBase + 45 * MIN,
+      airEndMs: qBase + 60 * MIN,
     },
   ],
   plans: [],
 });
-eq('尺が分かる枠はその尺で進行度を出す', fullQueue[0].progress, 50);
-eq('現在の枠の残りは尺から出す', fullQueue[0].note, '残り 10分');
-eq('現在の枠の尺の表示', fullQueue[0].durationLabel, '20分');
-eq('次の枠の再生予定は 09:00 + 20 分 = 09:20', fullQueue[1].predictedLabel, '09:20');
-eq('次の枠までのめやすは逆算した時刻から', fullQueue[1].note, 'あと 10分');
-eq('その次の枠は 09:20 + 25 分 = 09:45', fullQueue[2].predictedLabel, '09:45');
-eq('予約が無ければ繰り上げない', fullQueue.map((row) => row.promoted).join(','), 'false,false,false');
+eq('尺が分かる回はその尺で進行度を出す', fullQueue[0].progress, 50);
+eq('いま流している回の残りは尺から出す', fullQueue[0].note, '残り 10分');
+eq('いま流している回の尺の表示', fullQueue[0].durationLabel, '20分');
+eq('次の枠の再生予定はサーバーの時刻（09:20）', fullQueue[1].airStartLabel, '09:20');
+eq('次の枠までのめやすは予定時刻から', fullQueue[1].note, 'あと 10分');
+eq('その次の枠は 09:45（25 分の回の後ろ）', fullQueue[2].airStartLabel, '09:45');
+eq('流していない枠は進行度を出さない', fullQueue.map((row) => row.progress ?? '-').join(','), '50,-,-');
 
-// 尺は 30 分に限定しない（40 分の回は 40 分ぶん、12 分の回は 12 分ぶん積む）
+// 尺は 30 分に限定しない（40 分の回は 40 分ぶん進む。枠の頭 09:30 ではなく 09:40）
 const longQueue = A.queueRows({
-  nowMs: qBase,
-  slotMinutes: 30,
+  nowMs: qBase + 20 * MIN, // 09:20（40 分の回の半分）
   slots: [
     {
       slot: '2026-12-08T09:00',
@@ -400,36 +644,47 @@ const longQueue = A.queueRows({
       logStatus: 'done',
       durationSec: 40 * 60,
       plan: null,
+      airing: true,
+      airStartMs: qBase,
+      airEndMs: qBase + 40 * MIN,
     },
     {
       slot: '2026-12-08T09:30',
-      startMs: qBase + 30 * 60 * 1000,
+      startMs: qBase + 30 * MIN,
       label: '12月8日 09:30',
       ready: true,
       logStatus: 'done',
       durationSec: 12 * 60,
       plan: null,
+      airing: false,
+      airStartMs: qBase + 40 * MIN,
+      airEndMs: qBase + 52 * MIN,
     },
     {
       slot: '2026-12-08T10:00',
-      startMs: qBase + 60 * 60 * 1000,
+      startMs: qBase + 60 * MIN,
       label: '12月8日 10:00',
       ready: true,
       logStatus: 'done',
       durationSec: 45 * 60,
       plan: null,
+      airing: false,
+      airStartMs: qBase + 52 * MIN,
+      airEndMs: qBase + 97 * MIN,
     },
   ],
   plans: [],
 });
-eq('40 分の回はそのまま 40 分ぶん積む（09:00 + 40 分 = 09:40）', longQueue[1].predictedLabel, '09:40');
-eq('12 分の回の次は 09:52', longQueue[2].predictedLabel, '09:52');
+eq('40 分の回の次は 09:40（枠の頭 09:30 ではなくプレイヘッドの時刻）', longQueue[1].airStartLabel, '09:40');
+eq('12 分の回の次は 09:52', longQueue[2].airStartLabel, '09:52');
 eq('尺の表示もそのまま（40分）', longQueue[0].durationLabel, '40分');
+eq('30 分より長い回（40 分）の進行度も尺で数える', longQueue[0].progress, 50);
+eq('30 分より長い回の残りも尺から', longQueue[0].note, '残り 20分');
+eq('枠の頭を過ぎても回は続く（終わりは 09:40）', longQueue[0].airEndLabel, '09:40');
 
-// 尺が分からない行は 30 分で補わず、そこから先の再生予定を未定にする
+// 音声がまだ無い枠・尺が未記録の枠はプレイヘッドが再生予定を返さない → 「再生予定は未定」
 const unknownQueue = A.queueRows({
-  nowMs: qBase + 10 * 60 * 1000, // 09:10
-  slotMinutes: 30,
+  nowMs: qBase + 10 * MIN, // 09:10
   slots: [
     {
       slot: '2026-12-08T09:00',
@@ -439,59 +694,50 @@ const unknownQueue = A.queueRows({
       logStatus: 'done',
       durationSec: 20 * 60,
       plan: null,
+      airing: true,
+      airStartMs: qBase,
+      airEndMs: qBase + 20 * MIN,
     },
     {
+      // 台本はあるが尺が未記録 → サーバーは予定を出さない
       slot: '2026-12-08T09:30',
-      startMs: qBase + 30 * 60 * 1000,
+      startMs: qBase + 30 * MIN,
       label: '12月8日 09:30',
       ready: true,
-      logStatus: 'done', // 尺だけが無い（古いサーバー・尺未記録）
+      logStatus: 'done',
       plan: null,
+      airing: false,
+      airStartMs: null,
+      airEndMs: null,
     },
     {
+      // その先の枠も、尺が決まるまで再生予定は未定
       slot: '2026-12-08T10:00',
-      startMs: qBase + 60 * 60 * 1000,
+      startMs: qBase + 60 * MIN,
       label: '12月8日 10:00',
       ready: true,
       logStatus: 'done',
       durationSec: 25 * 60,
       plan: null,
+      airing: false,
+      airStartMs: null,
+      airEndMs: null,
     },
   ],
   plans: [],
 });
-eq('尺が無い行の開始は前の尺の続き（09:00 + 20 分 = 09:20）', unknownQueue[1].predictedLabel, '09:20');
+eq(
+  '尺が無い枠は開始予定「未定」（時刻は注記に出さない）',
+  `${unknownQueue[1].scheduleText}/${unknownQueue[1].note}`,
+  '未定/'
+);
 eq('尺が無い行の尺は —', unknownQueue[1].durationLabel, '');
-eq('尺が無い行の先は未定（30 分で補わない）', unknownQueue[2].predictedLabel, '');
-eq('未定の行は理由を出す', unknownQueue[2].note, '尺が未定');
-eq('尺が無い行の予定時刻は残る（あと 10分）', unknownQueue[1].note, 'あと 10分');
+eq('尺が無い行は予定時刻も出さない', unknownQueue[1].airStartLabel, '');
+eq('その先の枠も開始予定は未定（画面で 30 分を補わない）', unknownQueue[2].note, '');
 
-// 尺が無い行が先頭（いまの枠）なら、進行度も残り時間も出さない
+// いま流している回の尺が分からないときは、進行度も残りも出さない
 const unknownCurrent = A.queueRows({
-  nowMs: qBase + 10 * 60 * 1000,
-  slotMinutes: 30,
-  slots: [
-    { slot: '2026-12-08T09:00', startMs: qBase, label: '12月8日 09:00', ready: false, plan: null },
-    {
-      slot: '2026-12-08T09:30',
-      startMs: qBase + 30 * 60 * 1000,
-      label: '12月8日 09:30',
-      ready: true,
-      logStatus: 'done',
-      durationSec: 20 * 60,
-      plan: null,
-    },
-  ],
-  plans: [],
-});
-eq('尺が未定の現在枠は進行度なし', unknownCurrent[0].progress, null);
-eq('尺が未定の現在枠は「尺が未定」', unknownCurrent[0].note, '尺が未定');
-eq('先頭の尺が未定なら次も未定', unknownCurrent[1].predictedLabel, '');
-
-// 完全キュー型: 予約は設定時刻が来たら「次に再生」へ繰り上げる（休止は再生しない）
-const promotedQueue = A.queueRows({
-  nowMs: qBase + 10 * 60 * 1000, // 09:10
-  slotMinutes: 30,
+  nowMs: qBase + 10 * MIN,
   slots: [
     {
       slot: '2026-12-08T09:00',
@@ -499,63 +745,234 @@ const promotedQueue = A.queueRows({
       label: '12月8日 09:00',
       ready: true,
       logStatus: 'done',
-      durationSec: 90 * 60, // 長めの回 → 10:30 まで
       plan: null,
+      airing: true,
+      airStartMs: qBase,
+      airEndMs: null, // 尺が未記録（古い回）
     },
     {
       slot: '2026-12-08T09:30',
-      startMs: qBase + 30 * 60 * 1000,
+      startMs: qBase + 30 * MIN,
       label: '12月8日 09:30',
+      ready: false,
+      logStatus: null,
+      plan: null,
+      airing: false,
+      airStartMs: null,
+      airEndMs: null,
+    },
+  ],
+  plans: [],
+});
+eq('尺が未定の回は進行度なし', unknownCurrent[0].progress, null);
+eq('尺が未定の回は残りも出さない', unknownCurrent[0].note, '');
+eq('尺が未定でも開始時刻は出す', unknownCurrent[0].scheduleText, '12/8 09:00');
+eq('空枠（次に何も無い 30 分枠）は出さない', unknownCurrent.length, 1);
+
+// 並び順はサーバーが決めた slots の順をそのまま使う（画面で繰り上げ・並べ替えをしない）
+const serverOrderQueue = A.queueRows({
+  nowMs: qBase + 10 * MIN, // 09:10
+  slots: [
+    // 長めの回（90 分）の最中。サーバーは 10:00 の予約枠を次に並べて返してくる
+    {
+      slot: '2026-12-08T09:00',
+      startMs: qBase,
+      label: '12月8日 09:00',
       ready: true,
       logStatus: 'done',
-      durationSec: 25 * 60,
+      durationSec: 90 * 60,
       plan: null,
+      airing: true,
+      airStartMs: qBase,
+      airEndMs: qBase + 90 * MIN,
     },
     {
       slot: '2026-12-08T10:00',
-      startMs: qBase + 60 * 60 * 1000,
+      startMs: qBase + 60 * MIN,
       label: '12月8日 10:00',
       ready: true,
       logStatus: 'done',
       durationSec: 20 * 60,
       plan: { kind: 'theme', theme: '雨の日の珈琲豆' },
+      airing: false,
+      airStartMs: qBase + 90 * MIN,
+      airEndMs: qBase + 110 * MIN,
     },
     {
-      slot: '2026-12-08T10:30',
-      startMs: qBase + 90 * 60 * 1000,
-      label: '12月8日 10:30',
-      ready: false,
-      logStatus: null,
-      plan: { kind: 'rest', message: '静かな時間' },
+      slot: '2026-12-08T09:30',
+      startMs: qBase + 30 * MIN,
+      label: '12月8日 09:30',
+      ready: true,
+      logStatus: 'done',
+      durationSec: 25 * 60,
+      plan: null,
+      airing: false,
+      airStartMs: qBase + 110 * MIN,
+      airEndMs: qBase + 135 * MIN,
     },
   ],
   plans: [],
 });
-eq('設定時刻（10:00）が来た予約は次に再生へ繰り上がる', promotedQueue[1].slot, '2026-12-08T10:00');
 eq(
-  '繰り上げた行に印と理由を付ける',
-  `${promotedQueue[1].promoted}/${promotedQueue[1].promotionText}`,
-  'true/予約の時刻になったので次に再生'
+  '並びはサーバーが返した順（画面で並べ替えない）',
+  serverOrderQueue.map((row) => row.slot).join(','),
+  '2026-12-08T09:00,2026-12-08T10:00,2026-12-08T09:30'
 );
 eq(
-  '繰り上げた行の予定時刻は前の尺の続き（09:00 + 90 分 = 10:30）',
-  promotedQueue[1].predictedLabel,
+  'サーバーが繰り込んだ枠の再生予定は 10:30（90 分の回の後ろ）',
+  serverOrderQueue[1].airStartLabel,
   '10:30'
 );
-eq(
-  '繰り上げた後の並びは残りの枠の順',
-  promotedQueue
-    .slice(2)
-    .map((row) => row.slot)
-    .join(','),
-  '2026-12-08T09:30,2026-12-08T10:30'
-);
-eq('休止は繰り上げない', promotedQueue[3].promoted, false);
+eq('その次の枠もサーバーの時刻（10:50）', serverOrderQueue[2].airStartLabel, '10:50');
 
-// 設定時刻がまだ来ていない予約は、枠の順番のまま
-const waitingQueue = A.queueRows({
-  nowMs: qBase + 10 * 60 * 1000, // 09:10
-  slotMinutes: 30,
+/* --- 3c. いま配信中（カードの一番上に出す data.air の読み取り） --- */
+const airLive = A.describeAir({
+  air: {
+    status: 'live',
+    slot: '2026-12-08T09:00',
+    label: '12月8日 09:00',
+    kind: 'program',
+    startMs: qBase,
+    endMs: qBase + 20 * MIN,
+    durationSec: 20 * 60,
+    elapsedSec: 5 * 60,
+    waitingSlot: null,
+    waitingLabel: null,
+  },
+});
+eq('配信中の見出し', `${airLive.heading}/${airLive.kindText}`, '配信中/通常配信');
+eq('配信中の表示名は実際の開始〜終わり（枠の頭ではない）', airLive.label, '12/8 09:00 〜 09:20');
+eq('配信中の時刻範囲', airLive.range, '09:00 〜 09:20');
+eq('経過は実際に流し始めた時刻から（05:00）', airLive.elapsedText, '05:00');
+eq('残りは尺の残り', airLive.remainText, '残り 15分');
+eq('進行度は経過 / 尺', airLive.progress, 25);
+const airSponsor = A.describeAir({
+  air: {
+    status: 'live',
+    slot: '2026-12-08T10:00',
+    label: '12月8日 10:00',
+    kind: 'sponsor',
+    startMs: qBase,
+    endMs: qBase + 5 * MIN,
+    durationSec: 5 * 60,
+    elapsedSec: 60,
+  },
+});
+eq('案件の回は「案件を配信中」', `${airSponsor.heading}/${airSponsor.kindText}`, '案件を配信中/案件');
+const airPaused = A.describeAir({
+  air: {
+    status: 'paused',
+    slot: '2026-12-08T09:00',
+    label: '12月8日 09:00',
+    kind: 'rest',
+    startMs: qBase,
+    endMs: qBase + 30 * MIN,
+    durationSec: 30 * 60,
+    elapsedSec: 10 * 60,
+  },
+});
+eq('休止の回は「休止中」', `${airPaused.heading}/${airPaused.tone}`, '休止中/stop');
+check('休止の回は注記を出す', airPaused.note.includes('休止の枠'));
+eq('休止の回も残りは尺から', airPaused.remainText, '残り 20分');
+const airPending = A.describeAir({
+  air: {
+    status: 'pending',
+    slot: null,
+    label: null,
+    kind: null,
+    startMs: null,
+    endMs: null,
+    waitingSlot: '2026-12-08T09:30',
+    waitingLabel: '12月8日 09:30',
+  },
+});
+eq('流せる回が無ければ「準備中」', `${airPending.heading}/${airPending.tone}`, '準備中/pending');
+check('準備中は待機中の枠を案内する', airPending.note.includes('12月8日 09:30'), airPending.note);
+eq('準備中は進行度なし', airPending.progress, null);
+const airMaintenance = A.describeAir({ air: { status: 'maintenance', slot: null, label: null } });
+eq('停止中は「停止中」', `${airMaintenance.heading}/${airMaintenance.tone}`, '停止中/stop');
+eq('air が無ければ「不明」', A.describeAir({}).heading, '不明');
+eq('air が null でも落ちない', A.describeAir(null).heading, '不明');
+eq(
+  '開始時刻を返さない古いサーバーは枠の見出しに戻す（表示名）',
+  A.describeAir({
+    air: { status: 'live', slot: '2026-12-08T09:00', label: '12月8日 09:00', kind: 'program' },
+  }).label,
+  '12月8日 09:00'
+);
+eq(
+  '開始時刻だけ分かる回は「12/8 09:00 〜」',
+  A.describeAir({
+    air: {
+      status: 'live',
+      slot: '2026-12-08T09:00',
+      label: '12月8日 09:00',
+      kind: 'program',
+      startMs: qBase,
+      endMs: null,
+    },
+  }).label,
+  '12/8 09:00 〜'
+);
+
+/* --- 3d. 「いまの状態」の 1 行（いま流している回）: 枠の頭ではなく実際の開始時刻 --- */
+eq(
+  'いま流している回は実際の開始〜終わり＋種類',
+  A.currentSlotText({
+    air: { status: 'live', slot: '2026-12-08T09:00', kind: 'program', startMs: qBase + 12 * MIN, endMs: qBase + 32 * MIN },
+    slots: [{ slot: '2026-12-08T09:00', label: '12月8日 09:00', ready: true }],
+    nowMs: qBase + 20 * MIN,
+  }),
+  '12/8 09:12 〜 09:32（通常配信）'
+);
+eq(
+  '案件の回は「案件」',
+  A.currentSlotText({
+    air: { status: 'live', slot: '2026-12-08T10:00', kind: 'sponsor', startMs: qBase, endMs: qBase + 5 * MIN },
+  }),
+  '12/8 09:00 〜 09:05（案件）'
+);
+eq(
+  '休止の回は「休止」',
+  A.currentSlotText({
+    air: { status: 'paused', slot: '2026-12-08T09:00', kind: 'rest', startMs: qBase, endMs: qBase + 30 * MIN },
+  }),
+  '12/8 09:00 〜 09:30（休止）'
+);
+eq(
+  '流せる回が無いときは「準備中」',
+  A.currentSlotText({ air: { status: 'pending', slot: null, waitingSlot: '2026-12-08T09:30' } }),
+  '準備中（いま流せる回がありません）'
+);
+eq('停止中は「停止中」', A.currentSlotText({ air: { status: 'maintenance', slot: null } }), '停止中');
+eq(
+  'air を返さない古いサーバーはいまの枠（枠の頭）で見る',
+  A.currentSlotText({
+    slots: [{ slot: '2026-12-08T09:00', label: '2026年12月8日 09時00分', ready: true, logStatus: 'done' }],
+    nowMs: qBase,
+  }),
+  '2026年12月8日 09時00分（音声あり）'
+);
+eq('何も無ければ「—」', A.currentSlotText({}), '—');
+eq(
+  '経過が尺を超えても進行度は 100% で止める',
+  A.describeAir({
+    air: {
+      status: 'live',
+      slot: '2026-12-08T09:00',
+      label: '12月8日 09:00',
+      kind: 'program',
+      startMs: qBase,
+      endMs: qBase + 20 * MIN,
+      elapsedSec: 99999,
+    },
+  }).progress,
+  100
+);
+
+// 24 時間より先の予約（data.plans）は末尾に足すだけ（再生予定は未定・状態は「予約」）
+const plansQueue = A.queueRows({
+  nowMs: qBase,
   slots: [
     {
       slot: '2026-12-08T09:00',
@@ -563,46 +980,128 @@ const waitingQueue = A.queueRows({
       label: '12月8日 09:00',
       ready: true,
       logStatus: 'done',
-      durationSec: 10 * 60,
-      plan: null,
-    },
-    {
-      slot: '2026-12-08T09:30',
-      startMs: qBase + 30 * 60 * 1000,
-      label: '12月8日 09:30',
-      ready: true,
-      logStatus: 'done',
       durationSec: 20 * 60,
       plan: null,
-    },
-    {
-      slot: '2026-12-08T10:00',
-      startMs: qBase + 60 * 60 * 1000,
-      label: '12月8日 10:00',
-      ready: true,
-      logStatus: 'done',
-      durationSec: 20 * 60,
-      plan: { kind: 'script', hasScript: true, scriptText: '台本' },
+      airing: true,
+      airStartMs: qBase,
+      airEndMs: qBase + 20 * MIN,
     },
   ],
-  plans: [],
+  plans: [
+    // 窓の中（slots に居る枠）は二重に足さない
+    { slot: '2026-12-08T09:00', label: '12月8日 09:00', kind: 'theme', theme: '重複' },
+    { slot: '2026-12-10T10:00', label: '12月10日 10:00', kind: 'rest', message: '静かな時間' },
+    { slot: '2026-12-10T11:00', label: '12月10日 11:00', kind: 'script' },
+  ],
 });
 eq(
-  '設定時刻より前なら繰り上げない',
-  waitingQueue.map((row) => row.slot).join(','),
-  '2026-12-08T09:00,2026-12-08T09:30,2026-12-08T10:00'
+  '24 時間より先の予約は末尾に足す（窓の中は二重にしない）',
+  plansQueue.map((row) => row.slot).join(','),
+  '2026-12-08T09:00,2026-12-10T10:00,2026-12-10T11:00'
 );
-eq('予約の行の予定時刻も尺の積み上げ（09:10 + 20 分 = 09:30）', waitingQueue[2].predictedLabel, '09:30');
+eq('24 時間より先の休止は「休止」', `${plansQueue[1].statusText}/${plansQueue[1].tone}`, '休止/stop');
+eq('休止の理由をそのまま出す', plansQueue[1].planText, '静かな時間');
+eq('24 時間より先の行は理由を出す', plansQueue[1].note, '24時間より先');
+eq('24 時間より先の行も予約枠は title 用に残す', plansQueue[1].settingLabel, '予約枠 12/10 10:00');
+eq(
+  '24 時間より先の行は再生予定も尺も出さない',
+  `${plansQueue[1].airStartLabel}/${plansQueue[1].durationLabel}`,
+  '/'
+);
+eq('台本指定の予約は「台本指定」', plansQueue[2].planText, '台本指定');
+eq('台本指定の予約も状態は「予約」', `${plansQueue[2].statusText}/${plansQueue[2].tone}`, '予約/plan');
+
+const queueJsSrc = read('tools/admin/admin.js');
+const queueHtmlSrc = read('tools/admin/admin.html');
 check(
-  '画面は尺・再生予定・繰り上げの理由を描く',
-  /item\.durationLabel/.test(read('tools/admin/admin.js')) &&
-    /item\.predictedLabel/.test(read('tools/admin/admin.js')) &&
-    /item\.promotionText/.test(read('tools/admin/admin.js')) &&
-    /<th scope="col">尺<\/th><th scope="col">再生予定<\/th>/.test(read('tools/admin/admin.html'))
+  '画面は開始予定・尺・いま配信中を描く',
+  /item\.durationLabel/.test(queueJsSrc) &&
+    /item\.scheduleText/.test(queueJsSrc) &&
+    /describeAir\(data\)/.test(queueJsSrc) &&
+    /currentSlotText\(data\)/.test(queueJsSrc) &&
+    /queue-now/.test(queueHtmlSrc) &&
+    /<th scope="col">開始予定<\/th><th scope="col">状態<\/th>/.test(queueHtmlSrc)
 );
+check(
+  '「いまの状態」の 1 行は枠の頭ではなく実際の開始時刻（見出しも「いま流している回」）',
+  !/現在の枠/.test(queueHtmlSrc) &&
+    /<dt>いま流している回<\/dt>/.test(queueHtmlSrc) &&
+    /function currentSlotText/.test(queueJsSrc) &&
+    /ui\.currentSlot\.textContent = currentSlotText\(data\)/.test(queueJsSrc)
+);
+
+/* --- 3e. カードの概要文だけを畳んでおく（タイトル・操作・表は畳まない・既定は閉じる） --- */
+const countOf = (src, re) => (src.match(re) || []).length;
+const cardCount = countOf(queueHtmlSrc, /<section class="card"/g);
+const foldBlocks = queueHtmlSrc.match(/<details class="fold">[\s\S]*?<\/details>/g) || [];
+check(
+  `概要文は details.fold で畳む（${foldBlocks.length} か所・カードは ${cardCount} 枚）`,
+  foldBlocks.length >= cardCount && cardCount === 9,
+  `${foldBlocks.length}/${cardCount}`
+);
+check(
+  '既定は閉じている（details に open を付けない）',
+  !/<details class="fold"[^>]*\bopen\b/.test(queueHtmlSrc)
+);
+check(
+  'タイトル（h2）は畳まない（summary の中に h2 を入れず、h2 の直下に折りたたみを置く）',
+  !/<summary>\s*<h2/.test(queueHtmlSrc) &&
+    /<h2>接続<\/h2>\s*<details class="fold">/.test(queueHtmlSrc) &&
+    /<h2 id="queue-heading">配信キュー<\/h2>\s*<details class="fold">/.test(queueHtmlSrc) &&
+    /<h2 id="plan-heading">枠の予約（テーマ・台本・休止）<\/h2>\s*<details class="fold">/.test(queueHtmlSrc)
+);
+check(
+  '畳むのは概要文だけ（各 fold は「概要」の summary と p.lead だけ。h2・表・フォーム・kv は入らない）',
+  foldBlocks.every(
+    (b) =>
+      /<summary>概要<\/summary>/.test(b) &&
+      /<p class="lead"/.test(b) &&
+      !/<h2\b|<table\b|<form\b|<dl\b/.test(b)
+  )
+);
+check(
+  '配信キューの「作成」の注記も概要文と同じ折りたたみに入れる',
+  /「作成」は admin\.bat[^<]*<\/p>\s*<\/details>/.test(queueHtmlSrc)
+);
+check(
+  '折りたたみの見た目（▸ / 開いたら ▾・p.lead の余白は .card と .fold の両方で持つ）',
+  /\.fold > summary::before/.test(queueHtmlSrc) &&
+    /\.fold\[open\] > summary::before \{ content: "▾"; \}/.test(queueHtmlSrc) &&
+    /\.fold > p\.lead/.test(queueHtmlSrc) &&
+    /\.card > p\.lead/.test(queueHtmlSrc)
+);
+check(
+  '予約フォームは畳まないので「編集」は折りたたみを開かない（操作タブを開くだけ）',
+  !/openFold/.test(queueJsSrc) &&
+    !/openFold/.test(queueHtmlSrc) &&
+    /activateTab\('ops'\)/.test(queueJsSrc)
+);
+check(
+  '30 分の枠（枠の列・再生予定の列・「再生予定は未定」）はキューから消した',
+  !/<th scope="col">枠<\/th><th scope="col">状態<\/th>/.test(queueHtmlSrc) &&
+    !/<th scope="col">再生予定<\/th>/.test(queueHtmlSrc) &&
+    !/再生予定は未定/.test(queueHtmlSrc) &&
+    !/再生予定は未定/.test(queueJsSrc) &&
+    /queue-group/.test(queueJsSrc)
+);
+check(
+  '未定の行に 30 分の枠（設定時刻）を出さない（予約枠は title にだけ）',
+  !/設定時刻/.test(queueJsSrc) &&
+    !/設定時刻/.test(queueHtmlSrc) &&
+    /item\.settingLabel/.test(queueJsSrc) &&
+    /でだけ|だけ|予約した順/.test(queueJsSrc)
+);
+check(
+  '画面は枠の長さ・尺から再生予定を作らない（古い計算を消した）',
+  !/SLOT_MS|queueRowMs|queueDurationMs|slotMsOf|slotWarning|predictedStartMs/.test(queueJsSrc)
+);
+check('画面は 24 時間より先の予約も同じ行の形で末尾に足す', /queuePlanRow/.test(queueJsSrc));
 
 // 生成失敗の理由（error_code / error_detail）を画面に出す。失敗時は R2 のログが
 // 残らないので、これが無いと管理画面では「生成失敗」としか分からない。
+// ただし生成失敗だけの枠は再生されずスキップされるのでキューには出さない（2026-12-17。
+// 失敗の理由は「生成失敗の履歴」に出す）。台本がある失敗枠（TTS で落ちた等、
+// キューから操作できる枠）だけ残す。
 const failQueue = A.queueRows({
   nowMs: qBase,
   slots: [
@@ -618,6 +1117,7 @@ const failQueue = A.queueRows({
         '／同じ話者が 92 行続けている（会話が独白になっている）' +
         '／同じ一文を 12 回繰り返している（締めの挨拶で尺を増やしている）',
       isSponsor: false,
+      hasGenerated: true,
       plan: null,
     },
     {
@@ -629,6 +1129,7 @@ const failQueue = A.queueRows({
       errorCode: 'gemini_quota_day',
       errorDetail: null,
       isSponsor: false,
+      hasGenerated: true,
       plan: null,
     },
     {
@@ -638,12 +1139,26 @@ const failQueue = A.queueRows({
       ready: false,
       logStatus: 'failed',
       isSponsor: false,
+      hasGenerated: true,
       plan: null,
     },
     {
+      // 失敗だけ（台本・予約・音声なし）→ スキップされるのでキューに出さない
       slot: '2026-12-08T10:30',
       startMs: qBase + 90 * 60 * 1000,
       label: '12月8日 10:30',
+      ready: false,
+      logStatus: 'failed',
+      errorCode: 'quality_blocked',
+      errorDetail: '別れの挨拶「お気をつけて」を 1 回使っている（締めの挨拶で尺を増やしている）',
+      isSponsor: false,
+      hasGenerated: false,
+      plan: null,
+    },
+    {
+      slot: '2026-12-08T11:00',
+      startMs: qBase + 120 * 60 * 1000,
+      label: '12月8日 11:00',
       ready: true,
       logStatus: 'done',
       errorCode: null,
@@ -654,6 +1169,11 @@ const failQueue = A.queueRows({
   ],
   plans: [],
 });
+check(
+  '生成失敗だけの枠はキューに出さない（スキップされるので読む意味が無い）',
+  failQueue.length === 4 && !failQueue.some((row) => row.slot === '2026-12-08T10:30'),
+  failQueue.map((row) => row.slot).join(',')
+);
 check(
   '生成失敗の理由（error_detail）を出す',
   failQueue[0].failure.includes('隣の行と話題がつながっていない'),
@@ -667,6 +1187,63 @@ check(
 eq('理由が無ければ code を出す', failQueue[1].failure, 'gemini_quota_day');
 eq('理由も code も無ければ「不明」と出す', failQueue[2].failure, '理由は不明（旧版の失敗）');
 eq('成功した枠には失敗の理由を出さない', failQueue[3].failure, '');
+
+// サーバーが `data.queue` で返す古い形（生成失敗だけの枠が混ざる）でも画面側で落とす。
+// 台本がある失敗枠は操作できるので残す（2026-12-17）。
+const legacyFailQueue = A.queueRows({
+  nowMs: qBase,
+  slots: [],
+  queue: [
+    {
+      slot: '2026-12-08T09:00',
+      startMs: qBase,
+      label: '12月8日 09:00',
+      ready: false,
+      logStatus: 'failed',
+      errorCode: 'quality_blocked',
+      errorDetail: '別れの挨拶「お気をつけて」を 1 回使っている',
+      isSponsor: false,
+      hasGenerated: false,
+      plan: null,
+      scheduled: false,
+      beyondHorizon: false,
+    },
+    {
+      slot: '2026-12-08T09:30',
+      startMs: qBase + 30 * 60 * 1000,
+      label: '12月8日 09:30',
+      ready: false,
+      logStatus: 'failed',
+      errorCode: 'tts_failed',
+      errorDetail: '音声の合成に失敗しました',
+      isSponsor: false,
+      hasGenerated: true,
+      plan: null,
+      scheduled: false,
+      beyondHorizon: false,
+    },
+    {
+      slot: '2026-12-08T10:00',
+      startMs: qBase + 60 * 60 * 1000,
+      label: '12月8日 10:00',
+      ready: true,
+      logStatus: 'done',
+      isSponsor: false,
+      hasGenerated: true,
+      plan: null,
+      scheduled: true,
+      beyondHorizon: false,
+      airStartMs: qBase,
+      airEndMs: qBase + 20 * MIN,
+    },
+  ],
+  plans: [],
+});
+eq(
+  'サーバーの queue に失敗だけの枠が残っていても画面で落とす（台本がある失敗枠は残す）',
+  legacyFailQueue.map((row) => row.slot).join(','),
+  '2026-12-08T09:30,2026-12-08T10:00'
+);
 check(
   '画面は失敗の理由を描く（fail-detail）',
   /fail-detail/.test(read('tools/admin/admin.js')) &&
@@ -674,18 +1251,66 @@ check(
     /\.fail-detail/.test(read('tools/admin/admin.html'))
 );
 
-// 枠の長さはサーバーの値を使う（古いサーバー＝60 分枠でも残り時間が狂わない）
-eq('枠の長さはサーバーの 30 分', A.slotMsOf({ slotMinutes: 30 }), 30 * 60 * 1000);
-eq('枠の長さはサーバーの 60 分', A.slotMsOf({ slotMinutes: 60 }), 60 * 60 * 1000);
-eq('slotMinutes が無ければ 30 分', A.slotMsOf({}), 30 * 60 * 1000);
-eq('30 分枠なら案内は出さない', A.slotWarning({ slotMinutes: 30 }), '');
+// 生成失敗の履歴（generation_failures）。broadcast_logs は 1 枠 1 行で、
+// 同じ枠を作り直して done になると error_code / error_detail は消える。
+// 失敗の理由はあとから見返せるように履歴の表へ出す。
+const failureRows = A.failureHistoryRows({
+  failures: [
+    {
+      slot: '2026-12-10T12:00',
+      label: '2026年12月10日 12時00分',
+      errorCode: 'quality_blocked',
+      errorDetail: '別れの挨拶が合計 6 回\n（一番多い「お気をつけて」が 4 回）',
+      attempts: 2,
+      createdAtLabel: '12/10 11:55',
+    },
+    {
+      slot: '2026-12-10T12:30',
+      label: '2026年12月10日 12時30分',
+      errorCode: 'gemini_quota_day',
+      errorDetail: null,
+      attempts: null,
+      createdAtLabel: null,
+    },
+    {
+      slot: '2026-12-10T13:00',
+      label: '',
+      errorCode: null,
+      errorDetail: null,
+      attempts: null,
+      createdAtLabel: null,
+    },
+  ],
+});
+eq('履歴の行数をそのまま返す', failureRows.length, 3);
+eq('履歴の理由は改行を 1 行に潰す', failureRows[0].detail, '別れの挨拶が合計 6 回 （一番多い「お気をつけて」が 4 回）');
+eq('履歴の記録時刻を出す', failureRows[0].at, '12/10 11:55');
+eq('履歴の枠ラベルを出す', failureRows[0].label, '2026年12月10日 12時00分');
+eq('履歴の理由が無ければ code を出し「（詳細なし）」と添える', failureRows[1].detail, '（詳細なし）');
+eq('履歴の記録時刻が無ければ「—」', failureRows[1].at, '—');
+eq('履歴の code が無ければ「—」', failureRows[2].code, '—');
+eq('履歴の理由も code も無ければ「理由は不明（詳細なし）」', failureRows[2].detail, '理由は不明（詳細なし）');
+eq('履歴のラベルが無ければ枠で代用する', failureRows[2].label, '2026-12-10T13:00');
+eq('履歴が無い data でも空配列', A.failureHistoryRows(null).length, 0);
+eq('failures が無い data でも空配列', A.failureHistoryRows({}).length, 0);
 check(
-  'サーバーが 60 分枠のままなら案内を出す（未デプロイ検知）',
-  A.slotWarning({ slotMinutes: 60 }).includes('60 分枠のまま')
+  '画面は生成失敗の履歴を描く（queue-failures-block）',
+  /queueFailuresBlock/.test(read('tools/admin/admin.js')) &&
+    /renderFailures/.test(read('tools/admin/admin.js')) &&
+    /queue-failures-block/.test(read('tools/admin/admin.html')) &&
+    /queue-failure-rows/.test(read('tools/admin/admin.html'))
 );
-// 休止は再生しない枠の予約なので、時間の積み上げだけは枠の長さ（サーバーの slotMinutes）を使う
+
+// 枠の長さ（slotMinutes）は画面の計算に使わない。再生予定・進行度はサーバーの
+// プレイヘッドが返す airStartMs / airEndMs / airing をそのまま出す（枠の長さの案内も不要）。
+check(
+  '画面は slotMinutes で計算しない（枠の長さの案内も消した）',
+  !/slotMinutes/.test(read('tools/admin/admin.js')) &&
+    !/queue-slot-warn/.test(read('tools/admin/admin.html'))
+);
+// サーバーが 60 分枠を返しても、画面はサーバーの時刻をそのまま出すだけ
 const staleQueue = A.queueRows({
-  nowMs: qBase + 20 * 60 * 1000, // 09:20
+  nowMs: qBase + 20 * MIN, // 09:20
   slotMinutes: 60,
   slots: [
     {
@@ -696,28 +1321,38 @@ const staleQueue = A.queueRows({
       logStatus: 'done',
       durationSec: 15 * 60,
       plan: null,
+      airing: true,
+      airStartMs: qBase,
+      airEndMs: qBase + 15 * MIN,
     },
     {
       slot: '2026-12-08T09:30',
-      startMs: qBase + 30 * 60 * 1000,
+      startMs: qBase + 30 * MIN,
       label: '12月8日 09:30',
       ready: false,
       logStatus: null,
       plan: { kind: 'rest', message: '静かな時間' },
+      airing: false,
+      airStartMs: qBase + 15 * MIN,
+      airEndMs: qBase + 75 * MIN,
     },
     {
       slot: '2026-12-08T10:00',
-      startMs: qBase + 60 * 60 * 1000,
+      startMs: qBase + 60 * MIN,
       label: '12月8日 10:00',
       ready: true,
       logStatus: 'done',
       durationSec: 15 * 60,
       plan: null,
+      airing: false,
+      airStartMs: qBase + 75 * MIN,
+      airEndMs: qBase + 90 * MIN,
     },
   ],
   plans: [],
 });
-eq('60 分枠を返すサーバーでは休止の時間も 60 分（09:15 + 60 分 = 10:15）', staleQueue[2].predictedLabel, '10:15');
+eq('休止の枠はサーバーの時刻どおり（09:15 〜 10:15）', `${staleQueue[1].airStartLabel} 〜 ${staleQueue[1].airEndLabel}`, '09:15 〜 10:15');
+eq('60 分枠のサーバーでも次はサーバーの時刻（10:15）', staleQueue[2].airStartLabel, '10:15');
 
 /* --- 4. エラー表示 --- */
 check('401 はトークンの案内', A.errorText('', 401).includes('INTERNAL_TOKEN'));
@@ -817,6 +1452,37 @@ check(
   '自動生成の停止（action=generation）は配信を止めない別操作',
   /'generation'/.test(apiSource) && /generation_paused/.test(apiSource)
 );
+check(
+  'テストモード（action=test-mode）は test_mode を書き、公開の停止とは別操作（停止中から始めると停止を解除する）',
+  /'test-mode'/.test(apiSource) &&
+    /function normalizeTestMode/.test(apiSource) &&
+    /test_mode/.test(apiSource) &&
+    /readTestMode\(env\)/.test(apiSource) &&
+    /testMode: \{/.test(apiSource) &&
+    /\['maintenance_mode', null\]/.test(apiSource) &&
+    /\['maintenance_until', null\]/.test(apiSource) &&
+    /releasedStop/.test(apiSource)
+);
+check(
+  'テストモードの公開 API（/api/current）は入店不可を返しつつ配信は進める（停止が優先）',
+  (() => {
+    const currentSource = read('functions/api/current.ts');
+    const maintenanceAt = currentSource.indexOf('if (snapshot.maintenance)');
+    const testModeAt = currentSource.indexOf('if (snapshot.testMode)');
+    const clearAt = currentSource.indexOf('clearPlayheadForMaintenance(env)');
+    return (
+      /TEST_MODE_KEYS/.test(currentSource) &&
+      /if \(snapshot\.testMode\)/.test(currentSource) &&
+      maintenanceAt >= 0 &&
+      testModeAt > maintenanceAt &&
+      clearAt > maintenanceAt &&
+      clearAt < testModeAt &&
+      !/if \(snapshot\.testMode\)[\s\S]{0,400}clearPlayhead/.test(currentSource) &&
+      /testMode: testModeState\.active/.test(currentSource) &&
+      /testMessage: normalizeMessage/.test(currentSource)
+    );
+  })()
+);
 check('予約は 31 日先まで', /const MAX_PLAN_DAYS = 31;/.test(apiSource));
 check('解除予定も 31 日先まで', /const MAX_UNTIL_DAYS = 31;/.test(apiSource));
 check('枠の形式を検証する', /isValidSlot\(slot\)/.test(apiSource));
@@ -851,8 +1517,35 @@ check(
   ['on', 'schedule', 'off'].every((mode) => new RegExp(`data-maintenance-mode="${mode}"`).test(html))
 );
 check(
+  '停止の 3 ボタンは状態で押せるものだけ（稼働中は「中断する」だけ・停止中は「再開予定だけ更新」と「解除する」）',
+  /function syncMaintenanceButtons\(\)/.test(adminJs) &&
+    /data\.maintenance && data\.maintenance\.active === true/.test(adminJs) &&
+    /mode === 'on' \? !active : active/.test(adminJs)
+);
+check(
+  '停止カードにもいまの状態を出し、未接続・読み込み前は 3 ボタンを押せない',
+  /id="maintenance-view">—<\/p>/.test(html) &&
+    ['on', 'schedule', 'off'].every((mode) =>
+      new RegExp(`data-maintenance-mode="${mode}"[^>]*\\bdisabled\\b`).test(html)
+    ) &&
+    /if \(ui\.maintenanceCardView\) ui\.maintenanceCardView\.textContent = maintenanceText/.test(adminJs) &&
+    /if \(ui\.maintenanceCardView\) ui\.maintenanceCardView\.textContent = '—'/.test(adminJs)
+);
+check(
   '自動生成の停止／再開のボタンがある（配信は止めない）',
   /id="generation-pause"/.test(html) && /id="generation-resume"/.test(html)
+);
+check(
+  'テストモードのボタン・状態表示がある（未接続・読み込み前は両方押せない・停止中からでも開始できる）',
+  /id="test-mode-view">—<\/p>/.test(html) &&
+    /id="admin-test-mode-view">—<\/dd>/.test(html) &&
+    /id="test-mode-on"[^>]*\bdisabled\b/.test(html) &&
+    /id="test-mode-off"[^>]*\bdisabled\b/.test(html) &&
+    /function syncTestModeButtons\(\)/.test(adminJs) &&
+    /data\.testMode && data\.testMode\.active === true/.test(adminJs) &&
+    /const usable = !!data && !active;/.test(adminJs) &&
+    /停止を解除してテストモードに切り替えます/.test(adminJs) &&
+    /action: 'test-mode'/.test(adminJs)
 );
 check(
   '予約フォームに「一字一句の台本」がある（本文は 2000 文字まで）',

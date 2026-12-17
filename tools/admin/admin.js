@@ -182,23 +182,74 @@
     else if (slot.logStatus === 'pending') parts.push('生成中');
     else if (slot.logStatus === 'failed') parts.push('生成失敗');
     else parts.push('未生成');
-    // 30 分枠なので「まもなく開始」は枠の長さ（30 分）以内を目安にする
+    // 「まもなく開始」は再生予定（サーバーのプレイヘッドの開始時刻）が近いとき。
+    // 再生予定が無い古いサーバーは枠の頭（startMs）をそのまま目安にする。
+    const startRef =
+      typeof slot.airStartMs === 'number' && slot.airStartMs > 0
+        ? slot.airStartMs
+        : typeof slot.startMs === 'number'
+          ? slot.startMs
+          : NaN;
     const soon =
-      typeof nowMs === 'number' &&
-      typeof slot.startMs === 'number' &&
-      slot.startMs - nowMs < 30 * 60 * 1000;
+      typeof nowMs === 'number' && Number.isFinite(startRef) && startRef - nowMs < 30 * 60 * 1000;
     if (soon && !slot.ready) parts.push('まもなく開始');
     return parts.join('・');
   }
 
-  /** 配信状況の見出し（停止中／休止中／開店中／準備中） */
+  /**
+   * 「いまの状態」タブの 1 行（いま流している回）。
+   *
+   * 枠の頭（30 分）ではなく**実際に流し始めた時刻**（`data.air.startMs`）〜 終わり
+   * （`endMs`）を出す。`data.air` を返さない古いサーバーは、いまの枠（`slots[0]`）の
+   * 枠の頭で見る（従来どおり）。
+   */
+  function currentSlotText(data) {
+    const air = data && data.air ? data.air : null;
+    const status = air && typeof air.status === 'string' ? air.status : '';
+    if (status === 'maintenance') return '停止中';
+    if (status === 'pending') return '準備中（いま流せる回がありません）';
+    if (air && air.slot) {
+      const startMs = typeof air.startMs === 'number' && air.startMs > 0 ? air.startMs : 0;
+      const endMs = typeof air.endMs === 'number' && air.endMs > 0 ? air.endMs : 0;
+      const kind =
+        status === 'paused' || air.kind === 'rest'
+          ? '休止'
+          : air.kind === 'sponsor'
+            ? '案件'
+            : '通常配信';
+      if (startMs) {
+        const range = endMs
+          ? `${jstShortDateTime(startMs)} 〜 ${jstClock(endMs)}`
+          : `${jstShortDateTime(startMs)} 〜`;
+        return `${range}（${kind}）`;
+      }
+    }
+    const slot = (data && Array.isArray(data.slots) ? data.slots[0] : null) || null;
+    return slot ? `${slot.label}（${describeSlot(slot, data && data.nowMs)}）` : '—';
+  }
+
+  /**
+   * 配信状況の見出し（停止中／配信中／休止中／準備中）。
+   * サーバーのプレイヘッド（`data.air`）を見る＝いま流している回の種類で決まる
+   * （壁時計の枠や `slots[0]` の状態ではない）。`air` を返さない古いサーバーは
+   * いまの枠（`slots[0]`）で見る。
+   */
   function describeStatus(data) {
+    if (data && data.maintenance && data.maintenance.active) return { label: '停止中', tone: 'stop' };
+    // テストモードは表の公開ページだけ入店不可（配信は裏で続いているため air は live のまま）
+    if (data && data.testMode && data.testMode.active) return { label: 'テスト中', tone: 'stop' };
+    const air = data && data.air ? data.air : null;
+    if (air && typeof air.status === 'string') {
+      if (air.status === 'live') return { label: '配信中', tone: 'live' };
+      if (air.status === 'paused') return { label: '休止中', tone: 'stop' };
+      if (air.status === 'pending') return { label: '準備中', tone: '' };
+      return { label: '停止中', tone: 'stop' };
+    }
     const slots = data && Array.isArray(data.slots) ? data.slots : [];
     if (!slots.length) return { label: '不明', tone: '' };
     const current = slots[0];
-    if (data.maintenance && data.maintenance.active) return { label: '停止中', tone: 'stop' };
-    if (current.plan && current.plan.kind === 'rest') return { label: '休止中（この枠）', tone: 'stop' };
-    if (current.ready) return { label: '開店中', tone: 'live' };
+    if (current.plan && current.plan.kind === 'rest') return { label: '休止中', tone: 'stop' };
+    if (current.ready) return { label: '配信中', tone: 'live' };
     return { label: '準備中', tone: '' };
   }
 
@@ -219,6 +270,26 @@
       return `停止中（クォータ枯渇のため${until}。解除予定を過ぎると自動で再開します）`;
     }
     return '稼働中（毎時 10 分・40 分に、1 時間先まで＝2 枠先まで用意します）';
+  }
+
+  /**
+   * テストモードの状態を 1 行で（いまの状態カードと停止カードの両方に出す）。
+   *
+   *   - テスト中         公開ページは入店不可・裏では台本づくりと配信を通常どおり
+   *   - 停止が優先       停止（maintenance）を押している間（解除するとテストモードに戻る）
+   *   - それ以外         通常（テストモードではない）
+   */
+  function describeTestMode(testMode, maintenance) {
+    if (!(testMode && testMode.active === true)) {
+      if (maintenance && maintenance.active === true) {
+        return '停止中（テストモードではありません。「テストモードを始める」で停止を解除して切り替えられます）';
+      }
+      return '通常（テストモードではありません）';
+    }
+    if (maintenance && maintenance.active === true) {
+      return '停止中（停止が優先されています。解除するとテストモードに戻ります）';
+    }
+    return 'テスト中（公開ページは入店不可・裏では台本づくりと配信を通常どおり続けています）';
   }
 
   /** 停止の操作ペイロード（mode: 'on' | 'off' | 'schedule'） */
@@ -259,6 +330,16 @@
   function buildGenerationPayload(mode) {
     if (mode !== 'on' && mode !== 'off') return { ok: false, error: 'invalid_mode' };
     return { ok: true, payload: { action: 'generation', mode } };
+  }
+
+  /**
+   * テストモードのペイロード（mode: 'on' | 'off'）。
+   * 表の公開ページだけ入店不可にし、生成・配信は通常どおり続ける
+   * （公開の停止 `maintenance` とは別の action。停止が優先される）。
+   */
+  function buildTestModePayload(mode) {
+    if (mode !== 'on' && mode !== 'off') return { ok: false, error: 'invalid_mode' };
+    return { ok: true, payload: { action: 'test-mode', mode } };
   }
 
   /** 枠プランの操作ペイロード（kind: 'theme' | 'script' | 'rest'） */
@@ -357,31 +438,6 @@
    * 配信キュー（いまの枠から時間ごとに消化していく並び）
    * ------------------------------------------------------- */
 
-  /** 1 枠の長さ（ms）。配信は 30 分枠（サーバーが `slotMinutes` を返すのでそちらを優先） */
-  const SLOT_MS = 30 * 60 * 1000;
-
-  /**
-   * サーバーが返す 1 枠の長さ（ms）。
-   * 枠の長さを決めるのはサーバー（`functions/_lib/time.ts` の `SLOT_MINUTES`）なので、
-   * 画面は `slotMinutes` に従う。古いサーバー（60 分枠）を相手にしても、残り時間や
-   * 経過バーが 30 分で頭打ちにならない。読めないときだけ 30 分とみなす。
-   */
-  function slotMsOf(data) {
-    const minutes = Number(data && data.slotMinutes);
-    return Number.isFinite(minutes) && minutes > 0 ? minutes * 60 * 1000 : SLOT_MS;
-  }
-
-  /**
-   * サーバーの枠の長さが 30 分でないときの案内（未デプロイの発見用）。
-   * 30 分なら空文字（画面には出さない）。
-   */
-  function slotWarning(data) {
-    const minutes = Number(data && data.slotMinutes);
-    if (!Number.isFinite(minutes) || minutes <= 0) return '';
-    if (minutes === SLOT_MS / 60000) return '';
-    return `サーバーは ${minutes} 分枠のままです（この画面は 30 分枠）。functions/ をデプロイすると 30 分 × 48 枠になります。`;
-  }
-
   /** ms を「1時間5分」「12分」「まもなく」の形にする */
   function durationText(ms) {
     const total = Math.max(0, Math.round(Number(ms) / 60000));
@@ -400,30 +456,6 @@
     return durationText(sec * 1000);
   }
 
-  /**
-   * シナリオ 1 本の再生尺（ms）。`durationSec`（配信ログ＝mp3 の実測／台本の尺）を
-   * **そのまま**使う（30 分に丸めない・上限も設けない）。尺がまだ無い枠（未生成・
-   * 尺未記録・案件枠）は null＝未定（30 分で補わない）。
-   */
-  function queueDurationMs(slot) {
-    const seconds = Number(slot && slot.durationSec);
-    return Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1000) : null;
-  }
-
-  /**
-   * その行が次の行へ進むまでに使う時間（ms）。
-   * シナリオの行は `queueDurationMs`（尺が無ければ null＝未定）。
-   * 休止（rest）は再生しない枠の予約なので、枠の長さ（サーバーの `slotMinutes`）
-   * ぶんだけ時間を使う。
-   */
-  function queueRowMs(slot, slotMs = SLOT_MS) {
-    const plan = slot && slot.plan;
-    if (plan && plan.kind === 'rest') {
-      return Number.isFinite(slotMs) && slotMs > 0 ? slotMs : SLOT_MS;
-    }
-    return queueDurationMs(slot);
-  }
-
   /** epoch ms → JST の時刻「10:35」（端末のタイムゾーンは使わない） */
   function jstClock(ms) {
     if (!Number.isFinite(ms)) return '';
@@ -432,28 +464,135 @@
     return `${pad(jst.getUTCHours())}:${pad(jst.getUTCMinutes())}`;
   }
 
+  /** epoch ms → JST の「12/8 10:35」（日付つき。24 時間先まで跨ぐので日付を出す） */
+  function jstShortDateTime(ms) {
+    if (!Number.isFinite(ms)) return '';
+    const jst = new Date(ms + JST_OFFSET_MS);
+    const pad = (num) => String(num).padStart(2, '0');
+    return (
+      `${jst.getUTCMonth() + 1}/${jst.getUTCDate()} ` +
+      `${pad(jst.getUTCHours())}:${pad(jst.getUTCMinutes())}`
+    );
+  }
+
   /**
-   * 1 行ぶんのキュー行（状態・予約内容・尺・再生予定・残り時間・進行度）。
+   * いま流している回（`data.air`）。`/api/current` と同じプレイヘッド判定の結果で、
+   * 画面の一番上に出す「いま配信中」の表示に使う（DOM は触らない）。
    *
-   * 完全キュー型（時間で区切らず、シナリオの尺のぶんだけ順に再生する）なので、
-   * 再生予定時刻は枠の頭ではなく **それまでの尺の積み上げ（`predictedStartMs`）** で決まる。
-   * いまの枠は枠の頭を開始時刻とし、進行度・残り時間も枠の長さではなく尺で数える。
-   * 尺は `durationSec` をそのまま使い（30 分に丸めない）、尺が分からない行から先は
-   * 再生予定を「未定」にする（`note: '尺が未定'`）。
+   *   live        … 台本か案件の回を再生中
+   *   paused      … 休止（rest）の回を再生中（時間だけ使う）
+   *   pending     … 次に流せる回がまだ無い（準備中。`waitingLabel` の枠から用意する）
+   *   maintenance … 停止中
+   *
+   * 経過・残り・進行度は枠の頭ではなく、実際に流し始めた時刻（`startMs`）から数える。
+   * 表示名（`label`）も同じく実際の開始〜終わり（`12/8 09:12 〜 09:32`）。
+   * `air.label`（枠の見出し）は開始時刻が分からない古いサーバーのときだけ使う。
+   */
+  function describeAir(data) {
+    const air = data && data.air ? data.air : null;
+    const status = air && typeof air.status === 'string' ? air.status : '';
+    if (status === 'maintenance') {
+      return {
+        status: 'maintenance',
+        tone: 'stop',
+        heading: '停止中',
+        label: '',
+        kindText: '',
+        range: '',
+        elapsedText: '',
+        remainText: '',
+        progress: null,
+        note: '配信を止めています（停止カードの「解除」で再開します）。',
+      };
+    }
+    if (status === 'pending') {
+      const next = air && typeof air.waitingLabel === 'string' ? air.waitingLabel : '';
+      return {
+        status: 'pending',
+        tone: 'pending',
+        heading: '準備中',
+        label: '',
+        kindText: '',
+        range: '',
+        elapsedText: '',
+        remainText: '',
+        progress: null,
+        note: next
+          ? `いま流せる回がありません（${next} の枠から用意でき次第始めます）。`
+          : 'いま流せる回がありません（台本ができると始まります）。',
+      };
+    }
+    if (!air || !air.slot) {
+      return {
+        status: '',
+        tone: '',
+        heading: '不明',
+        label: '',
+        kindText: '',
+        range: '',
+        elapsedText: '',
+        remainText: '',
+        progress: null,
+        note: '再生位置を読めませんでした。',
+      };
+    }
+
+    const paused = status === 'paused' || air.kind === 'rest';
+    const startMs = typeof air.startMs === 'number' && air.startMs > 0 ? air.startMs : 0;
+    const endMs = typeof air.endMs === 'number' && air.endMs > 0 ? air.endMs : 0;
+    const totalMs = endMs > startMs ? endMs - startMs : 0;
+    const elapsedSec = Number(air.elapsedSec) >= 0 ? Number(air.elapsedSec) : 0;
+    const elapsedMs = totalMs ? Math.min(totalMs, Math.max(0, elapsedSec * 1000)) : 0;
+    // 表示名は枠の頭（`air.label` は 30 分枠の見出し＝`2026年12月8日 09時00分`）ではなく、
+    // 実際に流し始めた時刻から（`12/8 09:12 〜 09:32`）。開始時刻が分からない古い
+    // サーバーだけ枠の見出しに戻す
+    const range = startMs && endMs ? `${jstClock(startMs)} 〜 ${jstClock(endMs)}` : '';
+    const label = startMs
+      ? range
+        ? `${jstShortDateTime(startMs)} 〜 ${jstClock(endMs)}`
+        : `${jstShortDateTime(startMs)} 〜`
+      : air.label || air.slot || '';
+    return {
+      status: paused ? 'paused' : 'live',
+      tone: paused ? 'stop' : 'live',
+      heading: paused ? '休止中' : air.kind === 'sponsor' ? '案件を配信中' : '配信中',
+      label,
+      kindText: paused ? '休止' : air.kind === 'sponsor' ? '案件' : '通常配信',
+      range,
+      elapsedText: totalMs ? timecode(elapsedSec) : '',
+      remainText: totalMs ? `残り ${durationText(totalMs - elapsedMs)}` : '',
+      progress: totalMs ? Math.round((elapsedMs / totalMs) * 100) : null,
+      note: paused ? '休止の枠です（時間だけ使って次へ進みます）。' : '',
+    };
+  }
+
+  /**
+   * 1 行ぶんのキュー行（開始予定時刻・状態・予約内容・尺・残り・進行度）。
+   *
+   * 並びと開始予定時刻は**サーバーのプレイヘッド**（`/api/current` と同じ判定）が決める。
+   * 各行の `airStartMs` / `airEndMs` / `airing` をそのまま使い、画面では枠の頭から
+   * 逆算し直さない（尺の積み上げ・生成の遅れはサーバー側で反映済み）。
+   * `airStartMs` が無い行（音声がまだ無い予約など）は開始予定が「未定」。
+   * 予約の枠（内部キーの 30 分）は行に出さず、`settingLabel` に残して title でだけ
+   * 読ませる（シナリオの尺は 30 分に満たない・超えることが普通なので、時刻として見せない）。
    */
   function queueRow(slot, context) {
-    const {
-      index = 0,
-      nowMs = 0,
-      beyond = false,
-      slotMs = SLOT_MS,
-      predictedStartMs = 0,
-      promoted = false,
-    } = context || {};
+    const { nowMs = 0 } = context || {};
     const plan = slot.plan || null;
     const startMs = typeof slot.startMs === 'number' ? slot.startMs : 0;
-    const lengthMs = queueRowMs(slot, slotMs);
-    const isCurrent = !beyond && index === 0;
+    const airing = slot.airing === true;
+    const airStartMs =
+      typeof slot.airStartMs === 'number' && slot.airStartMs > 0 ? slot.airStartMs : 0;
+    const airEndMs = typeof slot.airEndMs === 'number' && slot.airEndMs > 0 ? slot.airEndMs : 0;
+    const beyondHorizon = slot.beyondHorizon === true;
+    /** 開始予定時刻が決まっている回か（サーバーの区分・再生中の回・再生予定あり） */
+    const scheduled = slot.scheduled === true || airStartMs > 0;
+    /**
+     * 未定の行に残す予約の枠（内部キー。`slot_plans.target_slot` の頭）。
+     * 実際の開始時刻は尺の積み上げで決まり 30 分の枠とは一致しないので、行には出さず
+     * `title`（マウスを載せたときだけ）で読めるようにする。
+     */
+    const settingLabel = !scheduled && startMs > 0 ? `予約枠 ${jstShortDateTime(startMs)}` : '';
 
     let tone = 'empty';
     let statusText = '未生成';
@@ -465,13 +604,17 @@
       statusText = '案件';
     } else if (slot.ready) {
       tone = 'live';
-      statusText = isCurrent ? '配信中' : '待機';
+      statusText = airing ? '配信中' : '待機';
     } else if (slot.logStatus === 'failed') {
       tone = 'failed';
       statusText = '生成失敗';
     } else if (slot.logStatus === 'pending') {
       tone = 'pending';
       statusText = '生成中';
+    } else if (plan) {
+      // 音声がまだ無い予約（テーマ・台本指定）
+      tone = 'plan';
+      statusText = '予約';
     }
 
     let planText = '';
@@ -481,29 +624,30 @@
       else if (plan.kind === 'script') planText = '台本指定';
     }
 
-    // 再生予定は尺の積み上げだけで決める（無ければ 0＝未定。枠の頭では補わない）
-    const predictedAtMs =
-      beyond ? 0 : Number.isFinite(predictedStartMs) && predictedStartMs > 0 ? predictedStartMs : 0;
+    // 開始予定の表示（「12/8 09:20 〜 09:30」）と注記。進行度・残りは実際に
+    // 流し始めた時刻から数える。未定の行は注記に時刻を出さない（予約枠は title だけ）
+    let scheduleText = '未定';
     let note = '';
     let progress = null;
-    if (beyond) {
-      note = '24時間より先';
-    } else if (isCurrent) {
-      if (predictedAtMs && lengthMs) {
-        const elapsed = Math.min(lengthMs, Math.max(0, nowMs - predictedAtMs));
-        progress = Math.round((elapsed / lengthMs) * 100);
-        note = `残り ${durationText(lengthMs - elapsed)}`;
-      } else if (!lengthMs) {
-        note = '尺が未定';
+    if (scheduled && airStartMs) {
+      const endLabel = airEndMs ? jstClock(airEndMs) : '';
+      scheduleText = endLabel
+        ? `${jstShortDateTime(airStartMs)} 〜 ${endLabel}`
+        : jstShortDateTime(airStartMs);
+      if (airing) {
+        // 尺が分かる回だけ進行度と残りを出す（分からなければ何も出さない）
+        if (airEndMs > airStartMs) {
+          const totalMs = airEndMs - airStartMs;
+          const elapsedMs = Math.min(totalMs, Math.max(0, nowMs - airStartMs));
+          progress = Math.round((elapsedMs / totalMs) * 100);
+          note = `残り ${durationText(totalMs - elapsedMs)}`;
+        }
+      } else {
+        note = nowMs >= airStartMs ? 'まもなく' : `あと ${durationText(airStartMs - nowMs)}`;
       }
-    } else if (predictedAtMs) {
-      note = nowMs >= predictedAtMs ? '配信待ち' : `あと ${durationText(predictedAtMs - nowMs)}`;
-    } else {
-      // 前の回の尺が分からないので、この行の開始時刻も決まらない（30 分で補わない）
-      note = plan && plan.kind === 'rest' ? '' : '尺が未定';
+    } else if (beyondHorizon) {
+      note = '24時間より先';
     }
-    // 繰り上げた行は理由を出すので、同じことを言う「配信待ち」は重ねない
-    if (promoted && note === '配信待ち') note = '';
 
     return {
       slot: slot.slot,
@@ -513,9 +657,32 @@
       /** 落ちた理由（生成失敗のときだけ。1 行に切って出し、全文は title で読む） */
       failure: failureText(slot),
       planText,
+      /** 開始予定の表示（「12/8 09:20 〜 09:30」。未定は「未定」） */
+      scheduleText,
+      /** 開始予定の注記（残り・あと 〜分・24時間より先） */
       note,
+      /** 未定の行の予約枠（`予約枠 12/17 15:30`。行には出さず title でだけ読ませる） */
+      settingLabel,
       progress,
-      current: isCurrent,
+      /** いま流している行（`airing` と同じ。表の強調に使う） */
+      current: airing,
+      /** いま流している行か（サーバーのプレイヘッド） */
+      airing,
+      /** 開始予定時刻が決まっている回か（false は末尾にまとめる「未定」） */
+      scheduled,
+      /** 24 時間より先の予約か */
+      beyondHorizon,
+      /**
+       * 中身がある行か（30 分の空枠・生成失敗だけの枠を落とすのに使う）。
+       * 生成失敗は再生されずスキップされるのでキューに出さない（理由は
+       * 「生成失敗の履歴」）。失敗しても台本・予約・進行中などがあれば残す。
+       */
+      hasContent:
+        slot.ready === true ||
+        Boolean(plan) ||
+        slot.hasGenerated === true ||
+        slot.isSponsor === true ||
+        slot.logStatus === 'pending',
       /** 予約がある（「編集」で読み込む・「取消」で消す） */
       hasPlan: Boolean(plan),
       planKind: plan ? plan.kind : null,
@@ -528,18 +695,18 @@
       startMs,
       ready: slot.ready === true,
       isSponsor: slot.isSponsor === true,
-      /** 再生尺（秒）。分からなければ null（30 分で補わない＝未定） */
+      /** 再生尺（秒）。分からなければ null（未定） */
       durationSec: typeof slot.durationSec === 'number' && slot.durationSec > 0 ? slot.durationSec : null,
       /** 尺の表示（「25分」。分からなければ ''） */
       durationLabel: durationLabel(slot.durationSec),
-      /** 再生が始まる予定の時刻（epoch ms。未定・24 時間より先は 0） */
-      predictedStartMs: predictedAtMs,
+      /** 再生が始まる時刻（epoch ms。未定・24 時間より先は 0） */
+      airStartMs,
+      /** 再生が終わる時刻（epoch ms。未定は 0） */
+      airEndMs,
       /** 再生予定の JST 時刻（「10:35」。無ければ ''） */
-      predictedLabel: predictedAtMs ? jstClock(predictedAtMs) : '',
-      /** 予約の設定時刻が来たので、枠の順番より前に繰り上げた行 */
-      promoted: Boolean(promoted),
-      /** 繰り上げの理由（1 行。繰り上げでなければ ''） */
-      promotionText: promoted ? '予約の時刻になったので次に再生' : '',
+      airStartLabel: airStartMs ? jstClock(airStartMs) : '',
+      /** 再生が終わる JST 時刻（「11:00」。無ければ ''） */
+      airEndLabel: airEndMs ? jstClock(airEndMs) : '',
     };
   }
 
@@ -559,6 +726,27 @@
   }
 
   /**
+   * 生成失敗の履歴（`data.failures`）を表の行に直す（DOM を触らない純粋関数）。
+   * 失敗の理由は `errorDetail` → `errorCode` の順で出し、どちらも無ければ
+   * 「理由は不明（詳細なし）」と書く（旧版の失敗・履歴が空の行）。
+   */
+  function failureHistoryRows(data) {
+    const list = data && Array.isArray(data.failures) ? data.failures : [];
+    return list.map((row) => {
+      const detail =
+        typeof row.errorDetail === 'string' ? row.errorDetail.replace(/\s+/g, ' ').trim() : '';
+      const code = typeof row.errorCode === 'string' ? row.errorCode.trim() : '';
+      return {
+        slot: typeof row.slot === 'string' ? row.slot : '',
+        label: typeof row.label === 'string' && row.label ? row.label : String(row.slot || ''),
+        at: typeof row.createdAtLabel === 'string' && row.createdAtLabel ? row.createdAtLabel : '—',
+        code: code || '—',
+        detail: detail || (code ? '（詳細なし）' : '理由は不明（詳細なし）'),
+      };
+    });
+  }
+
+  /**
    * 行の「作成」を出してよいか（まだ台本が無い・始まっていない・案件/休止でない）。
    * 押せるかどうかは、ローカル中継と GITHUB_DISPATCH_TOKEN の有無も見る（画面側）。
    */
@@ -572,117 +760,69 @@
   }
 
   /**
-   * 配信キュー（完全キュー型）。
+   * 配信キュー（30 分の枠は出さない）。
    *
-   * `data.slots`（いまの枠から 24 時間）を 1 本の並びにし、24 時間より先の予約
-   * （`data.plans`）は末尾に足す。再生予定時刻は枠の頭ではなく、**いまの枠の
-   * 開始時刻に各シナリオの尺（`durationSec`）をそのまま足し上げて逆算**する。
-   * 尺は 30 分に丸めない（40 分の回は 40 分ぶん次へ進む）。尺が分からない行
-   * （未生成・尺未記録・案件枠）は 30 分で補わず、その行から先の再生予定を
-   * 未定にする。休止（rest）は再生しない枠の予約なので、枠の長さぶん時間を使う。
+   * サーバーが並べた `data.queue` をそのまま使う。先頭がいま配信中で、そこから
+   * **再生できる回**が開始予定時刻順（尺の積み上げ）に並び、末尾に開始予定時刻が
+   * まだ決まらないもの（予約・生成中・24 時間より先）が予約した順
+   * （内部キーの枠順）で続く。予約の枠そのものは行に出さない。
+   * 並べ替えも時刻の計算も画面ではしない（`/api/current` と同じプレイヘッドの結果）。
    *
-   * 予約（テーマ・台本）は設定時刻になるまで待ち、再生予定の時計が設定時刻に
-   * 届いたら（前の回が尺いっぱいまで延びたときなど）「次に再生」へ繰り上げる。
-   * 休止（rest）は再生しないので繰り上げない。時間が来た枠は API が返さなく
-   * なるので、上から消えて自然に消化される。
+   * `queue` を返さない古いサーバーは、`data.slots` の 30 分の空枠を落として
+   * 同じ並び（再生予定のある回 → 未定 → 24 時間より先の予約）に組み直す。
+   *
+   * 生成失敗だけの枠は、`queue` を返す古いサーバーでも画面側で落とす
+   * （再生されずスキップされるので、キューに残しても読む意味が無い。
+   * 失敗の理由は「生成失敗の履歴」に出す）。
    */
   function queueRows(data) {
-    const slots = data && Array.isArray(data.slots) ? data.slots : [];
     const nowMs = data && typeof data.nowMs === 'number' ? data.nowMs : 0;
-    const slotMs = slotMsOf(data);
-    const rows = [];
-    // まだ並べていない枠（枠の順）。`reservedAtMs` は予約の設定時刻（予約が無ければ 0）
-    const pending = slots.slice(1).map((slot) => ({
-      slot,
-      reservedAtMs:
-        slot.plan && slot.plan.kind !== 'rest' && typeof slot.startMs === 'number'
-          ? slot.startMs
-          : 0,
-    }));
-    // 先頭（いまの枠）は必ず先頭。再生予定は枠の頭から
-    let cursorMs = 0;
-    if (slots.length) {
-      const first = slots[0];
-      const firstStart = typeof first.startMs === 'number' ? first.startMs : 0;
-      rows.push(
-        queueRow(first, { index: 0, nowMs, beyond: false, slotMs, predictedStartMs: firstStart })
-      );
-      cursorMs = advanceCursor(firstStart, first, slotMs);
+    if (data && Array.isArray(data.queue)) {
+      return data.queue
+        .map((row) => queueRow(row, { nowMs }))
+        .filter((row) => !(row.logStatus === 'failed' && !row.hasContent));
     }
-    while (pending.length) {
-      // 設定時刻が来た予約（再生しない休止は除く）を、枠の順番より先に「次」へ
-      let pick = 0;
-      let dueAt = 0;
-      if (cursorMs) {
-        for (let index = 0; index < pending.length; index += 1) {
-          const at = pending[index].reservedAtMs;
-          if (!at || at > cursorMs) continue;
-          if (!dueAt || at < dueAt) {
-            dueAt = at;
-            pick = index;
-          }
-        }
-      }
-      const next = pending.splice(pick, 1)[0];
-      rows.push(
-        queueRow(next.slot, {
-          index: rows.length,
-          nowMs,
-          beyond: false,
-          slotMs,
-          predictedStartMs: cursorMs,
-          promoted: dueAt > 0 && pick > 0,
-        })
-      );
-      cursorMs = advanceCursor(cursorMs, next.slot, slotMs);
+    const slots = data && Array.isArray(data.slots) ? data.slots : [];
+    const scheduled = [];
+    const unscheduled = [];
+    for (const slot of slots) {
+      const row = queueRow(slot, { nowMs });
+      if (row.scheduled) scheduled.push(row);
+      else if (row.hasContent) unscheduled.push(row);
     }
     const lastSlot = slots.length ? String(slots[slots.length - 1].slot || '') : '';
     const plans = data && Array.isArray(data.plans) ? data.plans : [];
     for (const plan of plans) {
       if (!plan || typeof plan.slot !== 'string' || !plan.slot) continue;
       if (lastSlot && plan.slot <= lastSlot) continue;
-      rows.push({
-        slot: plan.slot,
-        label: plan.label || plan.slot,
-        tone: plan.kind === 'rest' ? 'stop' : 'plan',
-        statusText: plan.kind === 'rest' ? '休止' : '予約',
-        planText:
-          plan.kind === 'rest'
-            ? plan.message || '配信しない'
-            : plan.kind === 'script'
-              ? '台本指定'
-              : plan.theme || '',
-        note: '24時間より先',
-        progress: null,
-        current: false,
-        hasPlan: true,
-        planKind: plan.kind || null,
-        // 24 時間より先の枠は API が台本の有無を返さない（生成前なので無い扱い）
-        hasGenerated: false,
-        logStatus: null,
-        started: false,
-        startMs: 0,
-        ready: false,
-        isSponsor: false,
-        durationSec: null,
-        durationLabel: '',
-        predictedStartMs: 0,
-        predictedLabel: '',
-        promoted: false,
-        promotionText: '',
-      });
+      unscheduled.push(queuePlanRow(plan));
     }
-    return rows;
+    return [...scheduled, ...unscheduled];
   }
 
-  /**
-   * 尺の積み上げを 1 行ぶん進める。開始時刻が分かっていて、その行の時間も
-   * 分かるときだけ進める（どちらかが未定なら 0＝そこから先も未定）。
-   */
-  function advanceCursor(cursorMs, slot, slotMs) {
-    if (!cursorMs) return 0;
-    const lengthMs = queueRowMs(slot, slotMs);
-    return lengthMs ? cursorMs + lengthMs : 0;
+  /** 24 時間より先の予約（1 行）。開始予定は未定（予約枠は title にだけ入る） */
+  function queuePlanRow(plan) {
+    const iso = jstInputToIso(plan.slot);
+    const startMs = iso ? Date.parse(iso) : 0;
+    return queueRow(
+      {
+        slot: plan.slot,
+        startMs: Number.isFinite(startMs) && startMs > 0 ? startMs : 0,
+        label: plan.label || plan.slot,
+        ready: false,
+        logStatus: null,
+        isSponsor: false,
+        // 24 時間より先の枠は API が台本の有無を返さない（生成前なので無い扱い）
+        hasGenerated: false,
+        airing: false,
+        airStartMs: null,
+        airEndMs: null,
+        scheduled: false,
+        beyondHorizon: true,
+        plan,
+      },
+      {}
+    );
   }
 
   /* ---------------------------------------------------------
@@ -1053,17 +1193,17 @@
     cleanScriptText,
     MAX_SCRIPT_TEXT,
     describeSlot,
+    currentSlotText,
     describeStatus,
+    describeAir,
     durationText,
     durationLabel,
-    queueDurationMs,
-    queueRowMs,
     jstClock,
+    jstShortDateTime,
     queueRows,
+    failureHistoryRows,
     canCreateSlot,
     localGenerateKnown,
-    slotMsOf,
-    slotWarning,
     timecode,
     describeArchive,
     formatScriptText,
@@ -1083,8 +1223,10 @@
     buildDebugUrl,
     normalizeDebugTrack,
     describeGeneration,
+    describeTestMode,
     buildMaintenancePayload,
     buildGenerationPayload,
+    buildTestModePayload,
     buildPlanPayload,
     errorText,
     authHeaders,
@@ -1119,15 +1261,23 @@
     statusNote: byId('admin-status-note'),
     currentSlot: byId('admin-current-slot'),
     maintenanceView: byId('admin-maintenance-view'),
+    maintenanceCardView: byId('maintenance-view'),
     generationView: byId('admin-generation-view'),
+    testModeView: byId('admin-test-mode-view'),
+    testModeViewInCard: byId('test-mode-view'),
     messageView: byId('admin-message-view'),
     updated: byId('admin-updated'),
     refresh: byId('admin-refresh'),
     result: byId('admin-result'),
     warnings: byId('admin-warnings'),
+    queueNow: byId('queue-now'),
+    queueNowBadge: byId('queue-now-badge'),
+    queueNowLabel: byId('queue-now-label'),
+    queueNowDetail: byId('queue-now-detail'),
+    queueNowBar: byId('queue-now-bar'),
+    queueNowFill: byId('queue-now-fill'),
     queueBody: byId('queue-rows'),
     queueEmpty: byId('queue-empty'),
-    queueSlotWarn: byId('queue-slot-warn'),
     queueCreateNote: byId('queue-create-note'),
     queueScriptBlock: byId('queue-script-block'),
     queueScriptNote: byId('queue-script-note'),
@@ -1135,6 +1285,8 @@
     queueScriptCopy: byId('queue-script-copy'),
     queueScriptSave: byId('queue-script-save'),
     queueScriptClose: byId('queue-script-close'),
+    queueFailuresBlock: byId('queue-failures-block'),
+    queueFailureRows: byId('queue-failure-rows'),
     maintenanceForm: byId('maintenance-form'),
     maintenanceMessage: byId('maintenance-message'),
     untilMode: byId('maintenance-until-mode'),
@@ -1146,6 +1298,8 @@
     generationViewInCard: byId('generation-view'),
     generationPause: byId('generation-pause'),
     generationResume: byId('generation-resume'),
+    testModeOn: byId('test-mode-on'),
+    testModeOff: byId('test-mode-off'),
     planForm: byId('plan-form'),
     planSlot: byId('plan-slot'),
     planThemeField: byId('plan-theme-field'),
@@ -1329,7 +1483,7 @@
 
   function setBusy(busy) {
     state.busy = busy;
-    for (const button of ui.maintenanceForm.querySelectorAll('button')) button.disabled = busy;
+    syncMaintenanceButtons();
     ui.planSubmit.disabled = busy;
     ui.refresh.disabled = busy;
     // キューの行の操作と、台本の読み出し（押した直後の二度押しを防ぐ）
@@ -1348,6 +1502,29 @@
       button.disabled = busy;
     }
     syncGenerationButtons();
+    syncTestModeButtons();
+  }
+
+  /**
+   * 停止（公開ページの停止）の 3 ボタンは、いまの状態に合わせて押せるものだけにする。
+   * 稼働中に使えるのは「中断する」だけ。停止中は「再開予定だけ更新」と「解除する」。
+   * 未接続（状態が分からない）ときは 3 つとも押せない。
+   */
+  function syncMaintenanceButtons() {
+    const data = state.data;
+    const active = !!(data && data.maintenance && data.maintenance.active === true);
+    for (const button of ui.maintenanceForm.querySelectorAll('button[data-maintenance-mode]')) {
+      const mode = button.dataset.maintenanceMode;
+      const usable = data ? (mode === 'on' ? !active : active) : false;
+      button.disabled = state.busy || !usable;
+      button.title = !data
+        ? '接続すると押せます'
+        : usable
+          ? ''
+          : mode === 'on'
+            ? 'すでに停止中です（解除するときに押します）'
+            : 'いまは稼働中です（停止していません）';
+    }
   }
 
   /** 自動生成の 2 ボタンは、いまの状態に合わせて片方だけ押せるようにする */
@@ -1358,6 +1535,40 @@
     const paused = generation.blocked === true || generation.paused === true;
     if (ui.generationPause) ui.generationPause.disabled = state.busy || paused;
     if (ui.generationResume) ui.generationResume.disabled = state.busy || !paused;
+  }
+
+  /**
+   * テストモードの 2 ボタンは、いまの状態に合わせて押せるものだけにする。
+   * 通常時・停止中に使えるのは「テストモードを始める」だけ（停止中に押すと
+   * 停止を解除してテストモードへ切り替える。サーバー側で解除する）。
+   * テスト中は「テストモードを終える」だけ。未接続では両方押せない。
+   */
+  function syncTestModeButtons() {
+    const data = state.data;
+    const testMode = data && data.testMode ? data.testMode : null;
+    const active = !!(testMode && testMode.active === true);
+    const maintenanceActive = !!(data && data.maintenance && data.maintenance.active === true);
+    if (ui.testModeOn) {
+      // 停止（maintenance）中でも押せる（押すと停止を解除して切り替える）
+      const usable = !!data && !active;
+      ui.testModeOn.disabled = state.busy || !usable;
+      ui.testModeOn.title = !data
+        ? '接続すると押せます'
+        : active
+          ? 'すでにテストモード中です（終えるときに押します）'
+          : maintenanceActive
+            ? '停止を解除してテストモードに切り替えます'
+            : '';
+    }
+    if (ui.testModeOff) {
+      const usable = !!data && active;
+      ui.testModeOff.disabled = state.busy || !usable;
+      ui.testModeOff.title = !data
+        ? '接続すると押せます'
+        : usable
+          ? ''
+          : 'テストモードではありません';
+    }
   }
 
   function setConn(text) {
@@ -1540,92 +1751,166 @@
     }
   }
 
-  /** 配信キューを描く（いまの枠から順に、状態・予約内容・残り時間） */
+  /**
+   * いま流している回（カードの一番上）。サーバーのプレイヘッド判定（`data.air`）を
+   * そのまま出す。経過・残り・進行度は実際に流し始めた時刻から数えた値。
+   */
+  function renderAir(data) {
+    if (!ui.queueNow) return;
+    const air = describeAir(data);
+    ui.queueNow.className = `onair${air.tone ? ` ${air.tone}` : ''}`;
+    ui.queueNowBadge.className = `badge${air.tone ? ` ${air.tone}` : ''}`;
+    ui.queueNowBadge.textContent = air.heading;
+    ui.queueNowLabel.textContent = air.label || '';
+    const parts = [];
+    if (air.kindText) parts.push(air.kindText);
+    if (air.elapsedText) parts.push(`経過 ${air.elapsedText}`);
+    if (air.remainText) parts.push(air.remainText);
+    if (air.note) parts.push(air.note);
+    ui.queueNowDetail.textContent = parts.join('　／　');
+    if (ui.queueNowBar) {
+      const show = typeof air.progress === 'number';
+      ui.queueNowBar.hidden = !show;
+      if (show) {
+        ui.queueNowBar.setAttribute('aria-label', `${air.label} は ${air.progress}% 経過`);
+        ui.queueNowFill.style.width = `${air.progress}%`;
+      }
+    }
+  }
+
+  /** 配信キューを描く（いまの回 → 再生できる回を開始予定時刻順、末尾に未定） */
   function renderQueue(data) {
+    renderAir(data);
     const rows = queueRows(data);
-    ui.queueBody.replaceChildren(
+    const nodes = [];
+    let groupShown = false;
+    for (const item of rows) {
+      if (!item.scheduled && !groupShown) {
+        groupShown = true;
+        nodes.push(queueGroupRow());
+      }
+      nodes.push(queueTableRow(item));
+    }
+    ui.queueBody.replaceChildren(...nodes);
+    ui.queueEmpty.hidden = rows.length > 0;
+  }
+
+  /** 「開始予定は未定」の見出し行（予約・生成待ちのまとまりの先頭に 1 回だけ） */
+  function queueGroupRow() {
+    const row = document.createElement('tr');
+    row.className = 'queue-group';
+    const cell = document.createElement('td');
+    cell.colSpan = 5;
+    cell.textContent = '開始予定は未定（音声ができると決まります）— 予約した順';
+    row.appendChild(cell);
+    return row;
+  }
+
+  /** キュー 1 行（開始予定・状態・内容・尺・操作） */
+  function queueTableRow(item) {
+    const row = document.createElement('tr');
+    if (item.current) row.className = 'current-row';
+
+    // 開始予定: サーバーのプレイヘッドが決めた開始〜終了時刻（枠の頭ではない）。
+    // 未定の行は「未定」だけ。予約の枠（内部キー）は title でだけ読めるようにする
+    const timeCell = document.createElement('td');
+    timeCell.className = 'nowrap';
+    const at = document.createElement('div');
+    at.textContent = item.scheduleText;
+    if (!item.scheduled) at.className = 'muted';
+    if (item.current) {
+      const tag = document.createElement('span');
+      tag.className = 'muted';
+      tag.textContent = ' ← いま';
+      at.appendChild(tag);
+    }
+    timeCell.appendChild(at);
+    if (item.note) {
+      const note = document.createElement('div');
+      note.className = 'muted';
+      note.textContent = item.note;
+      timeCell.appendChild(note);
+    }
+    // 未定の行にだけ、予約の枠（内部キー）を title で残す（行の文字には出さない）
+    if (!item.scheduled && item.settingLabel) timeCell.title = item.settingLabel;
+    row.appendChild(timeCell);
+
+    const statusCell = document.createElement('td');
+    statusCell.className = 'nowrap';
+    const badge = document.createElement('span');
+    badge.className = `badge${item.tone && item.tone !== 'empty' ? ` ${item.tone}` : ''}`;
+    badge.textContent = item.statusText;
+    statusCell.appendChild(badge);
+    if (item.failure) {
+      const fail = document.createElement('div');
+      fail.className = 'fail-detail';
+      fail.textContent = item.failure;
+      // 切った全文は title で読めるようにする（コピーもできる）
+      fail.title = item.failure;
+      statusCell.appendChild(fail);
+    }
+    if (typeof item.progress === 'number') {
+      const bar = document.createElement('div');
+      bar.className = 'progress';
+      bar.setAttribute('role', 'img');
+      bar.setAttribute('aria-label', `${item.label} は ${item.progress}% 経過`);
+      const fill = document.createElement('span');
+      fill.style.width = `${item.progress}%`;
+      bar.appendChild(fill);
+      statusCell.appendChild(bar);
+    }
+    row.appendChild(statusCell);
+
+    const planCell = document.createElement('td');
+    planCell.textContent = item.planText || '';
+    row.appendChild(planCell);
+
+    const durationCell = document.createElement('td');
+    durationCell.className = 'nowrap muted';
+    durationCell.textContent = item.durationLabel || '—';
+    row.appendChild(durationCell);
+
+    row.appendChild(queueActionCell(item));
+    return row;
+  }
+
+  /**
+   * 生成失敗の履歴（配信キューカードの下）。0 件のときは節ごと隠す。
+   * 失敗の理由（error_detail）は枠の行から消える（作り直して done になると
+   * broadcast_logs が上書きされる）ので、あとから見返すのはここ。
+   */
+  function renderFailures(data) {
+    const rows = failureHistoryRows(data);
+    if (!ui.queueFailuresBlock || !ui.queueFailureRows) return;
+    ui.queueFailureRows.replaceChildren(
       ...rows.map((item) => {
         const row = document.createElement('tr');
-        if (item.current) row.className = 'current-row';
+
+        const atCell = document.createElement('td');
+        atCell.className = 'nowrap muted';
+        atCell.textContent = item.at;
+        row.appendChild(atCell);
 
         const slotCell = document.createElement('td');
         slotCell.className = 'nowrap';
         slotCell.textContent = item.label;
-        if (item.current) {
-          const tag = document.createElement('span');
-          tag.className = 'muted';
-          tag.textContent = ' ← いま';
-          slotCell.appendChild(tag);
-        }
         row.appendChild(slotCell);
 
-        const statusCell = document.createElement('td');
-        statusCell.className = 'nowrap';
-        const badge = document.createElement('span');
-        badge.className = `badge${item.tone && item.tone !== 'empty' ? ` ${item.tone}` : ''}`;
-        badge.textContent = item.statusText;
-        statusCell.appendChild(badge);
-        if (item.failure) {
-          const fail = document.createElement('div');
-          fail.className = 'fail-detail';
-          fail.textContent = item.failure;
-          // 切った全文は title で読めるようにする（コピーもできる）
-          fail.title = item.failure;
-          statusCell.appendChild(fail);
-        }
-        if (typeof item.progress === 'number') {
-          const bar = document.createElement('div');
-          bar.className = 'progress';
-          bar.setAttribute('role', 'img');
-          bar.setAttribute('aria-label', `${item.label} は ${item.progress}% 経過`);
-          const fill = document.createElement('span');
-          fill.style.width = `${item.progress}%`;
-          bar.appendChild(fill);
-          statusCell.appendChild(bar);
-        }
-        row.appendChild(statusCell);
+        const codeCell = document.createElement('td');
+        codeCell.className = 'nowrap';
+        codeCell.textContent = item.code;
+        row.appendChild(codeCell);
 
-        const planCell = document.createElement('td');
-        planCell.textContent = item.planText || '';
-        row.appendChild(planCell);
-
-        const durationCell = document.createElement('td');
-        durationCell.className = 'nowrap muted';
-        durationCell.textContent = item.durationLabel || '—';
-        row.appendChild(durationCell);
-
-        // 再生予定（完全キュー型）: 尺の積み上げで逆算した開始時刻と、いまからのめやす
-        const timeCell = document.createElement('td');
-        timeCell.className = 'nowrap';
-        const at = document.createElement('div');
-        at.textContent = item.predictedLabel || '—';
-        timeCell.appendChild(at);
-        if (item.note) {
-          const note = document.createElement('div');
-          note.className = 'muted';
-          note.textContent = item.note;
-          timeCell.appendChild(note);
-        }
-        if (item.promotionText) {
-          const promo = document.createElement('div');
-          promo.className = 'promoted';
-          promo.textContent = item.promotionText;
-          timeCell.appendChild(promo);
-        }
-        row.appendChild(timeCell);
-
-        row.appendChild(queueActionCell(item));
+        const detailCell = document.createElement('td');
+        detailCell.className = 'failure-detail';
+        detailCell.textContent = item.detail;
+        detailCell.title = item.detail;
+        row.appendChild(detailCell);
 
         return row;
       })
     );
-    ui.queueEmpty.hidden = rows.length > 0;
-    // サーバーの枠の長さが 30 分でない（＝古いコードのまま）なら、その旨を出す
-    const warn = slotWarning(data);
-    if (ui.queueSlotWarn) {
-      ui.queueSlotWarn.textContent = warn;
-      ui.queueSlotWarn.hidden = !warn;
-    }
+    ui.queueFailuresBlock.hidden = rows.length === 0;
   }
 
   /**
@@ -1729,20 +2014,25 @@
     ui.statusBadge.className = `badge${status.tone ? ` ${status.tone}` : ''}`;
 
     const maintenance = data.maintenance || {};
+    const testModeActive = !!(data.testMode && data.testMode.active === true);
     ui.statusNote.textContent = maintenance.active
       ? `再開予定: ${maintenance.untilLabel || '未定（解除するまで止まります）'}`
-      : '';
+      : testModeActive
+        ? '公開: 入店不可（台本の生成と配信は通常どおり）'
+        : '';
 
-    const current = (data.slots || [])[0] || null;
-    ui.currentSlot.textContent = current
-      ? `${current.label}（${describeSlot(current, data.nowMs)}）`
-      : '—';
-    ui.maintenanceView.textContent = maintenance.active
+    ui.currentSlot.textContent = currentSlotText(data);
+    const maintenanceText = maintenance.active
       ? `停止中（${maintenance.untilLabel ? `${maintenance.untilLabel} に再開予定` : '再開予定: 未定'}）`
       : '稼働中';
+    ui.maintenanceView.textContent = maintenanceText;
+    if (ui.maintenanceCardView) ui.maintenanceCardView.textContent = maintenanceText;
     const generationText = describeGeneration(data.generation);
     ui.generationView.textContent = generationText;
     if (ui.generationViewInCard) ui.generationViewInCard.textContent = generationText;
+    const testModeText = describeTestMode(data.testMode, maintenance);
+    ui.testModeView.textContent = testModeText;
+    if (ui.testModeViewInCard) ui.testModeViewInCard.textContent = testModeText;
     ui.messageView.textContent = maintenance.message || '（既定文）';
     ui.updated.textContent = `${data.nowLabel} 時点の状態`;
 
@@ -1755,11 +2045,14 @@
     fillSlotSelect(ui.planSlot, data.slots || [], data.nowMs);
     fillSlotSelect(ui.untilSlot, data.slots || [], data.nowMs);
     renderQueue(data);
+    renderFailures(data);
     renderPlans(data);
     syncMaintenanceFields();
     syncPlanFields();
     updatePlanHint();
     syncGenerationButtons();
+    syncTestModeButtons();
+    syncMaintenanceButtons();
     renderCreateNote();
   }
 
@@ -2313,6 +2606,26 @@
     await apply({ action: 'cancel-plan', slot: plan.slot }, '予約を取り消しました');
   }
 
+  async function submitTestMode(mode) {
+    const built = buildTestModePayload(mode);
+    if (!built.ok) {
+      showError(errorText(built.error));
+      return;
+    }
+    const stopped = !!(state.data && state.data.maintenance && state.data.maintenance.active === true);
+    if (
+      mode === 'on' &&
+      !confirm(
+        stopped
+          ? '停止を解除してテストモードに切り替えます（公開ページは入店不可のまま、台本の生成と配信は通常どおり続きます）。よろしいですか？'
+          : 'テストモードを始めます（公開ページは入店不可になりますが、台本の生成と配信は通常どおり続きます）。よろしいですか？'
+      )
+    ) {
+      return;
+    }
+    await apply(built.payload, mode === 'on' ? 'テストモードを始めました' : 'テストモードを終えました');
+  }
+
   /* ---------------------------------------------------------
    * 配信キューの操作（台本を読む・予約を直す・消して作り直す）
    * ---------------------------------------------------------
@@ -2609,12 +2922,17 @@
     ui.statusNote.textContent = '';
     ui.currentSlot.textContent = '—';
     ui.maintenanceView.textContent = '—';
+    if (ui.maintenanceCardView) ui.maintenanceCardView.textContent = '—';
     ui.generationView.textContent = '—';
     if (ui.generationViewInCard) ui.generationViewInCard.textContent = '—';
+    ui.testModeView.textContent = '—';
+    if (ui.testModeViewInCard) ui.testModeViewInCard.textContent = '—';
     ui.messageView.textContent = '—';
     ui.updated.textContent = '—';
     ui.queueBody.replaceChildren();
     ui.queueEmpty.hidden = false;
+    ui.queueFailureRows.replaceChildren();
+    ui.queueFailuresBlock.hidden = true;
     closeQueueScript();
     ui.planRows.replaceChildren();
     ui.plansEmpty.hidden = false;
@@ -2632,6 +2950,10 @@
     // 未接続では「止める」も「再開する」も押せない（状態が分からないため）
     if (ui.generationPause) ui.generationPause.disabled = true;
     if (ui.generationResume) ui.generationResume.disabled = true;
+    if (ui.testModeOn) ui.testModeOn.disabled = true;
+    if (ui.testModeOff) ui.testModeOff.disabled = true;
+    syncTestModeButtons();
+    syncMaintenanceButtons();
   }
 
   /* --- タブ（1 枚ずつ出す。URL の #archive などで直接開ける） --- */
@@ -3318,6 +3640,8 @@
 
   ui.generationPause.addEventListener('click', () => submitGeneration('on'));
   ui.generationResume.addEventListener('click', () => submitGeneration('off'));
+  ui.testModeOn.addEventListener('click', () => submitTestMode('on'));
+  ui.testModeOff.addEventListener('click', () => submitTestMode('off'));
 
   ui.planForm.addEventListener('submit', (event) => {
     event.preventDefault();

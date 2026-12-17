@@ -10,6 +10,8 @@
  *   - 停止（解除予定つき）→ 解除 → メッセージは残す
  *   - 自動生成の停止（generation）→ 再開（キーを消す・公開の停止は変えない）
  *   - クォータ枯渇の自動停止（generation_hold_until）: 期限内は止まり、過ぎれば解除扱い
+ *   - テストモード（test-mode）: 公開は入店不可（/api/current は maintenance）だが、
+ *     生成・配信は通常どおり（再生位置を消さず進める）。停止を押すと停止が優先
  *   - 再開予定の検証（過去・解除予定なしは 400）
  *   - 枠のテーマ予約／休止／取消（過去の枠・31 日より先は 400）
  *   - アーカイブ（過去の台本）: GET ?archive=<日数> の一覧と GET ?script=<枠> の本文
@@ -34,8 +36,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = path.join(ROOT, '.tmp', 'admin-api');
 
 execSync(
-  `npx tsc functions/internal/admin.ts --outDir "${OUT}" --target es2022 ` +
-    '--module commonjs --moduleResolution node10 --skipLibCheck --strict ' +
+  `npx tsc functions/internal/admin.ts functions/api/current.ts --outDir "${OUT}" --target es2022 ` +
+    '--lib es2022 --module commonjs --moduleResolution node10 --skipLibCheck --strict ' +
     '--types @cloudflare/workers-types',
   { cwd: ROOT, stdio: 'inherit' }
 );
@@ -43,6 +45,7 @@ fs.writeFileSync(path.join(OUT, 'package.json'), JSON.stringify({ type: 'commonj
 
 const require = createRequire(import.meta.url);
 const { onRequest } = require(path.join(OUT, 'internal', 'admin.js'));
+const { onRequestGet: currentOnRequestGet } = require(path.join(OUT, 'api', 'current.js'));
 
 /* ---------------------------------------------------------
  * 偽の D1（メモリ上のテーブル）
@@ -57,6 +60,8 @@ const slotOf = (ms) => {
 };
 const currentSlot = slotOf(nowMs);
 const soonSlot = slotOf(nowMs + 2 * 60 * 60 * 1000);
+/** 枠の 1 つ後（30 分後） */
+const nextSlotOf = (slot) => slotOf(Date.parse(`${slot}:00Z`) - JST + 30 * 60 * 1000);
 
 const store = {
   configs: new Map(),
@@ -65,11 +70,36 @@ const store = {
   sponsors: [],
   scripts: [],
   audio: [],
+  failures: [],
   writes: [],
   deletedFiles: [],
 };
 
 function query(sql, params) {
+  // 公開 API（/api/current）が読むキャスト
+  if (sql.includes('FROM characters')) {
+    return [{ id: 'char-1', display_name: 'マリィ', voicevox_credit_name: 'マリィ' }];
+  }
+  // 再生できる枠（playhead-store の loadAirCandidates）。JOIN あり／なしの 2 形
+  if (sql.includes('FROM broadcast_logs b') && sql.includes("b.status = 'done'")) {
+    const [from] = params;
+    const limit = Number(params[params.length - 1]) || 400;
+    const scriptBySlot = new Map(store.scripts.map((row) => [row.slot, row]));
+    return store.logs
+      .filter((row) => row.slot >= from && row.status === 'done' && row.r2_mp3_key)
+      .sort((a, b) => (a.slot < b.slot ? -1 : 1))
+      .slice(0, limit)
+      .map((row) => ({
+        slot: row.slot,
+        cast_ids: row.cast_ids ?? null,
+        is_sponsor: row.is_sponsor ?? 0,
+        r2_mp3_key: row.r2_mp3_key,
+        r2_meta_key: row.r2_meta_key ?? null,
+        log_duration_sec: row.duration_sec ?? null,
+        completed_at: row.completed_at ?? null,
+        script_duration_sec: scriptBySlot.get(row.slot)?.duration_sec ?? null,
+      }));
+  }
   if (sql.includes('FROM broadcast_logs')) {
     // 1 枠だけ見る（WHERE slot = ?）か、期間で絞る（slot >= ? AND slot <= ?）
     if (/WHERE slot = \?/.test(sql)) return store.logs.filter((row) => row.slot === params[0]);
@@ -90,6 +120,21 @@ function query(sql, params) {
       .sort((a, b) => (a.target_slot < b.target_slot ? -1 : 1));
   }
   if (sql.includes('FROM sponsor_schedules')) {
+    // 再生できる案件枠（playhead-store）。LIMIT 付き（ORDER BY target_slot ASC LIMIT ?）
+    if (/ORDER BY target_slot ASC LIMIT/.test(sql)) {
+      const [from] = params;
+      const limit = Number(params[params.length - 1]) || 400;
+      return store.sponsors
+        .filter((row) => row.is_active !== 0 && row.target_slot >= from)
+        .sort((a, b) => (a.target_slot < b.target_slot ? -1 : 1))
+        .slice(0, limit)
+        .map((row) => ({
+          target_slot: row.target_slot,
+          r2_mp3_key: row.r2_mp3_key ?? null,
+          r2_json_key: row.r2_json_key ?? null,
+          pr_label: row.pr_label ?? null,
+        }));
+    }
     // 1 枠だけ見る（WHERE target_slot = ?）か、期間で絞る（target_slot >= ? AND <= ?）
     if (/WHERE target_slot = \?/.test(sql)) {
       return store.sponsors.filter(
@@ -98,6 +143,16 @@ function query(sql, params) {
     }
     const [from, to] = params;
     return store.sponsors.filter((row) => row.target_slot >= from && row.target_slot <= to);
+  }
+  if (sql.includes('FROM generation_failures')) {
+    // 新しい順（created_at DESC, id DESC）で LIMIT 件
+    const limit = Number(params[0]) || store.failures.length;
+    return [...store.failures]
+      .sort((a, b) => {
+        if (a.created_at !== b.created_at) return a.created_at < b.created_at ? 1 : -1;
+        return (b.id || 0) - (a.id || 0);
+      })
+      .slice(0, limit);
   }
   if (sql.includes('FROM system_configs')) {
     const keys = params.length ? params : [...store.configs.keys()];
@@ -233,6 +288,50 @@ store.logs.push({
   duration_sec: 1845, // 30 分（1800）を超えても丸めない（mp3 の実測）
 });
 
+/* --- 1c. 生成失敗の履歴（generation_failures） --- */
+const failureSlot = slotOf(nowMs + 12 * 60 * 60 * 1000);
+store.failures.push({
+  id: 1,
+  slot: failureSlot,
+  error_code: 'quality_blocked',
+  error_detail: '別れの挨拶が合計 6 回（一番多い「お気をつけて」が 4 回）',
+  attempts: 2,
+  created_at: '2026-12-10 05:30:00', // UTC → JST は 12/10 14:30
+});
+store.failures.push({
+  id: 2,
+  slot: failureSlot,
+  error_code: 'gemini_quota_day',
+  error_detail: null,
+  attempts: null,
+  created_at: '2026-12-10 06:00:00', // 新しい順で先頭に来る
+});
+
+/* --- 1d. 生成失敗だけの枠は配信キューに出さない（2026-12-17） --- */
+// 失敗枠は再生されずスキップされるので、配信キューに積み上げない（理由は
+// `failures` の履歴）。台本がある失敗枠（TTS で落ちた等、キューから操作できる）は残す。
+const failedOnlySlot = slotOf(nowMs + 13 * 60 * 60 * 1000);
+store.logs.push({
+  slot: failedOnlySlot,
+  status: 'failed',
+  is_sponsor: 0,
+  r2_mp3_key: null,
+  duration_sec: null,
+  error_code: 'quality_blocked',
+  error_detail: '別れの挨拶「お気をつけて」を 1 回使っている（締めの挨拶で尺を増やしている）',
+});
+const failedScriptSlot = slotOf(nowMs + 14 * 60 * 60 * 1000);
+store.scripts.push({ slot: failedScriptSlot, duration_sec: 600 });
+store.logs.push({
+  slot: failedScriptSlot,
+  status: 'failed',
+  is_sponsor: 0,
+  r2_mp3_key: null,
+  duration_sec: null,
+  error_code: 'tts_failed',
+  error_detail: '音声の合成に失敗しました',
+});
+
 /* --- 2. 状態の読み取り --- */
 const initial = await call('GET');
 check('GET は 200', initial.status === 200, JSON.stringify(initial.json));
@@ -270,6 +369,204 @@ check(
   initialSlot(currentSlot).durationSec === null,
   JSON.stringify(initialSlot(currentSlot).durationSec)
 );
+const failures = initial.json.failures || [];
+check(
+  '生成失敗の履歴を新しい順で返す',
+  failures.length === 2 && failures[0].errorCode === 'gemini_quota_day',
+  JSON.stringify(failures)
+);
+check(
+  '生成失敗の履歴に枠・理由・試行回数・JST の記録時刻を返す',
+  failures[1] &&
+    failures[1].slot === failureSlot &&
+    failures[1].errorCode === 'quality_blocked' &&
+    failures[1].errorDetail.startsWith('別れの挨拶が合計 6 回') &&
+    failures[1].attempts === 2 &&
+    failures[1].createdAtLabel === '12/10 14:30' &&
+    typeof failures[1].label === 'string' &&
+    failures[1].label.length > 0,
+  JSON.stringify(failures[1])
+);
+check(
+  '生成失敗の履歴が無いときも failures は空配列（旧い DB でも 500 にしない）',
+  Array.isArray(initial.json.failures),
+  JSON.stringify(initial.json.failures)
+);
+
+/* --- 2b. いま流している回（プレイヘッド）と再生予定 --- */
+// 保存された基準が無ければ「いまの枠以降で最初に用意できた回」が「いま」始まる
+// （用意済みは durationLogSlot（+10h・1450 秒）と durationBothSlot（+11h・1845 秒））
+const air0 = initial.json.air || {};
+check(
+  'いま流している回を返す（air.status = live）',
+  air0.status === 'live' && air0.kind === 'program' && air0.slot === durationLogSlot,
+  JSON.stringify(air0)
+);
+check(
+  '再生は枠の頭ではなく「流し始めた時刻」から（尺は mp3 の実測）',
+  typeof air0.startMs === 'number' &&
+    air0.endMs === air0.startMs + 1450 * 1000 &&
+    air0.durationSec === 1450 &&
+    typeof air0.elapsedSec === 'number',
+  JSON.stringify(air0)
+);
+check(
+  '再生中の枠は airing = true・再生予定＝実開始時刻',
+  initialSlot(durationLogSlot).airing === true &&
+    initialSlot(durationLogSlot).airStartMs === air0.startMs &&
+    initialSlot(durationLogSlot).airEndMs === air0.endMs,
+  JSON.stringify(initialSlot(durationLogSlot))
+);
+check(
+  '次の回は前の回の終わりから始まる（枠の頭に揃えない）',
+  initialSlot(durationBothSlot).airing === false &&
+    initialSlot(durationBothSlot).airStartMs === air0.endMs &&
+    initialSlot(durationBothSlot).airEndMs === air0.endMs + 1845 * 1000,
+  JSON.stringify(initialSlot(durationBothSlot))
+);
+check(
+  '用意がまだの枠は再生予定を返さない（airStartMs = null）',
+  initialSlot(currentSlot).airStartMs === null && initialSlot(currentSlot).airEndMs === null,
+  JSON.stringify(initialSlot(currentSlot))
+);
+
+/* --- 2c. 配信キューの表示リスト（30 分の空枠は入れない） --- */
+const initialQueue = initial.json.queue || [];
+check(
+  'キューは「開始予定あり（再生中→次）→未定（台本だけの枠）」の順で返す',
+  initialQueue.length === 4 &&
+    initialQueue[0].slot === durationLogSlot &&
+    initialQueue[0].scheduled === true &&
+    initialQueue[0].airing === true &&
+    initialQueue[0].airStartMs === air0.startMs &&
+    initialQueue[1].slot === durationBothSlot &&
+    initialQueue[1].scheduled === true &&
+    initialQueue[1].airStartMs === air0.endMs &&
+    initialQueue[2].slot === durationScriptSlot &&
+    initialQueue[2].scheduled === false &&
+    initialQueue[2].airStartMs === null &&
+    initialQueue[2].hasGenerated === true &&
+    initialQueue[3].slot === failedScriptSlot &&
+    initialQueue[3].scheduled === false &&
+    initialQueue[3].logStatus === 'failed',
+  JSON.stringify(
+    initialQueue.map((row) => ({
+      slot: row.slot,
+      scheduled: row.scheduled,
+      airing: row.airing,
+      airStartMs: row.airStartMs,
+    }))
+  )
+);
+check(
+  '30 分の空枠はキューに入れない（48 枠のうち中身のある枠だけ）',
+  initialQueue.length < (initial.json.slots || []).length &&
+    !initialQueue.some((row) => row.slot === currentSlot) &&
+    initialQueue.every(
+      (row) =>
+        row.scheduled === true ||
+        row.ready === true ||
+        Boolean(row.plan) ||
+        row.hasGenerated === true ||
+        row.logStatus === 'pending'
+    ),
+  JSON.stringify(initialQueue.map((row) => row.slot))
+);
+check(
+  '生成失敗だけの枠はキューに出さない（スキップされるので意味が無い）',
+  !initialQueue.some((row) => row.slot === failedOnlySlot) &&
+    initialSlot(failedOnlySlot).logStatus === 'failed' &&
+    initialSlot(failedOnlySlot).errorCode === 'quality_blocked' &&
+    typeof initialSlot(failedOnlySlot).errorDetail === 'string' &&
+    initialSlot(failedOnlySlot).errorDetail.includes('別れの挨拶'),
+  JSON.stringify(initialSlot(failedOnlySlot))
+);
+check(
+  '台本がある失敗枠はキューに残す（台本・消去で操作できる）',
+  initialQueue.some((row) => row.slot === failedScriptSlot) &&
+    initialSlot(failedScriptSlot).hasGenerated === true &&
+    initialSlot(failedScriptSlot).errorCode === 'tts_failed',
+  JSON.stringify(initialSlot(failedScriptSlot))
+);
+check(
+  '並びの区分（scheduled / beyondHorizon）はキューの行だけに付ける',
+  initialSlot(durationLogSlot).scheduled === undefined &&
+    initialQueue[0].beyondHorizon === false &&
+    initialQueue[2].beyondHorizon === false,
+  JSON.stringify({
+    slotScheduled: initialSlot(durationLogSlot).scheduled,
+    queueBeyond: initialQueue.map((row) => row.beyondHorizon),
+  })
+);
+
+// 保存された基準（broadcast_playhead）があるとき: 経過はその時刻から数える
+const playheadStartedAtMs = nowMs - 5 * 60 * 1000; // 5 分前に流し始めた
+store.configs.set(
+  'broadcast_playhead',
+  JSON.stringify({ slot: durationLogSlot, startedAtMs: playheadStartedAtMs })
+);
+const writesBeforeAir = store.writes.length;
+const aired = await call('GET');
+const air1 = aired.json.air || {};
+const airedRow = (aired.json.slots || []).find((row) => row.slot === durationLogSlot) || {};
+check(
+  '保存された基準の時刻をそのまま使う（枠の頭ではない）',
+  air1.status === 'live' &&
+    air1.startMs === playheadStartedAtMs &&
+    airedRow.airing === true &&
+    airedRow.airStartMs === playheadStartedAtMs,
+  JSON.stringify({ air1, airedRow })
+);
+check(
+  '経過秒は流し始めた時刻から数える（5 分 = 300 秒）',
+  air1.elapsedSec >= 300 && air1.elapsedSec <= 302,
+  String(air1.elapsedSec)
+);
+check(
+  '次の回は再生中の回の終わりから（180 秒後の遅れも尺でつながる）',
+  (aired.json.slots || []).find((row) => row.slot === durationBothSlot).airStartMs ===
+    playheadStartedAtMs + 1450 * 1000,
+  JSON.stringify((aired.json.slots || []).find((row) => row.slot === durationBothSlot))
+);
+check(
+  '再生位置は D1 に書き戻さない（読むだけ）',
+  !store.writes
+    .slice(writesBeforeAir)
+    .some((write) => String(write.params?.[0] ?? '').includes('broadcast_playhead')),
+  JSON.stringify(store.writes.slice(writesBeforeAir).map((write) => write.params))
+);
+
+// 用意済みの回をすべて消化したら準備中（次に開く枠を返す）
+store.configs.set(
+  'broadcast_playhead',
+  JSON.stringify({ slot: durationBothSlot, startedAtMs: nowMs - 2000 * 1000 })
+);
+const waitingAir = await call('GET');
+const air2 = waitingAir.json.air || {};
+check(
+  '消化しきったら準備中（次に開く枠を返す）',
+  air2.status === 'pending' &&
+    air2.slot === null &&
+    air2.startMs === null &&
+    air2.elapsedSec === null &&
+    air2.waitingSlot === nextSlotOf(durationBothSlot),
+  JSON.stringify(air2)
+);
+check(
+  '準備中はどの枠も airing にしない',
+  (waitingAir.json.slots || []).every((row) => row.airing !== true),
+  JSON.stringify((waitingAir.json.slots || []).filter((row) => row.airing === true))
+);
+check(
+  '準備中（流せる回が無い）のときは、キューに開始予定ありの行が無い',
+  Array.isArray(waitingAir.json.queue) &&
+    waitingAir.json.queue.length > 0 &&
+    waitingAir.json.queue.every((row) => row.scheduled === false && row.airStartMs === null),
+  JSON.stringify((waitingAir.json.queue || []).map((row) => `${row.slot}:${row.scheduled}`))
+);
+
+// 基準が消えた（discard 等）ときは、いまの枠以降の最初の用意済みから始め直す
+store.configs.delete('broadcast_playhead');
 
 /* --- 3. 停止（解除予定つき） --- */
 const untilIso = new Date(Date.parse(`${soonSlot}:00Z`) - JST).toISOString();
@@ -281,6 +578,13 @@ const stop = await call('POST', {
 });
 check('停止は 200', stop.status === 200, JSON.stringify(stop.json));
 check('停止が反映される', stop.json.maintenance.active === true);
+check(
+  '停止中はキューに開始予定ありの行が無い（すべて未定にまとめる）',
+  Array.isArray(stop.json.queue) &&
+    stop.json.queue.length > 0 &&
+    stop.json.queue.every((row) => row.scheduled === false && row.airStartMs === null),
+  JSON.stringify((stop.json.queue || []).map((row) => `${row.slot}:${row.scheduled}`))
+);
 check('解除予定が入る', stop.json.maintenance.until === untilIso, stop.json.maintenance.until);
 check('メッセージを保存する（空白は潰す）', store.configs.get('maintenance_message') === '* 調整中です *');
 check(
@@ -347,6 +651,237 @@ const clearHold = await call('POST', { action: 'generation', mode: 'off' });
 check('再開で期限つきの自動停止も消える', store.configs.get('generation_hold_until') === undefined);
 check('状態も再開になる', clearHold.json.generation.blocked === false);
 
+/* --- 4d. テストモード（表は入店不可・裏は生成も配信も通常どおり） --- */
+check('テストモードは通常は切っている', initial.json.testMode.active === false);
+const testPlayhead = JSON.stringify({
+  slot: durationLogSlot,
+  startedAtMs: nowMs - 5 * 60 * 1000,
+});
+store.configs.set('broadcast_playhead', testPlayhead);
+const writesBeforeTestMode = store.writes.length;
+const testModeOn = await call('POST', { action: 'test-mode', mode: 'on' });
+check('テストモード開始は 200', testModeOn.status === 200, JSON.stringify(testModeOn.json));
+check('test_mode = true を書く', store.configs.get('test_mode') === 'true');
+check('状態に反映される', testModeOn.json.testMode.active === true);
+check('公開の停止（maintenance）は変わらない', testModeOn.json.maintenance.active === false);
+check(
+  'テストモード中も裏の配信は止めない（air は live・キューに開始予定あり）',
+  testModeOn.json.air.status === 'live' &&
+    testModeOn.json.air.slot === durationLogSlot &&
+    testModeOn.json.air.startMs === nowMs - 5 * 60 * 1000 &&
+    (testModeOn.json.queue || []).some((row) => row.scheduled === true && row.airing === true),
+  JSON.stringify({
+    air: testModeOn.json.air,
+    queue: (testModeOn.json.queue || []).map((row) => [row.slot, row.scheduled]),
+  })
+);
+check(
+  'テストモードは再生位置（broadcast_playhead）を消さない・変えない',
+  store.configs.get('broadcast_playhead') === testPlayhead &&
+    !store.writes
+      .slice(writesBeforeTestMode)
+      .some((write) => String(write.params?.[0] ?? '').includes('broadcast_playhead')),
+  JSON.stringify(store.writes.slice(writesBeforeTestMode).map((write) => write.params))
+);
+const testModeGet = await call('GET');
+check(
+  'GET（読み取り）でもテストモード中は配信の状態をそのまま返す',
+  testModeGet.json.testMode.active === true &&
+    testModeGet.json.air.status === 'live' &&
+    testModeGet.json.air.startMs === nowMs - 5 * 60 * 1000,
+  JSON.stringify({ testMode: testModeGet.json.testMode, air: testModeGet.json.air })
+);
+
+// 停止（公開ページの停止）を押したら停止が優先（配信も止まる）。解除するとテストモードに戻る
+const stopDuringTest = await call('POST', { action: 'maintenance', mode: 'on' });
+check(
+  'テストモード中に停止すると停止が優先（air は maintenance・開始予定なし）',
+  stopDuringTest.json.maintenance.active === true &&
+    stopDuringTest.json.air.status === 'maintenance' &&
+    Array.isArray(stopDuringTest.json.queue) &&
+    stopDuringTest.json.queue.length > 0 &&
+    stopDuringTest.json.queue.every((row) => row.scheduled === false),
+  JSON.stringify({
+    air: stopDuringTest.json.air,
+    queue: (stopDuringTest.json.queue || []).map((row) => row.scheduled),
+  })
+);
+check('停止を押してもテストモードの設定は残る', store.configs.get('test_mode') === 'true');
+check(
+  'テストモード中に停止したことを注意で返す',
+  (stopDuringTest.json.warnings || []).some((line) => line.includes('テストモード')),
+  JSON.stringify(stopDuringTest.json.warnings)
+);
+const stopOffDuringTest = await call('POST', { action: 'maintenance', mode: 'off' });
+check(
+  '停止を解除するとテストモードに戻る（maintenance=false・testMode=true・配信は live）',
+  stopOffDuringTest.json.maintenance.active === false &&
+    stopOffDuringTest.json.testMode.active === true &&
+    stopOffDuringTest.json.air.status === 'live',
+  JSON.stringify({
+    maintenance: stopOffDuringTest.json.maintenance,
+    testMode: stopOffDuringTest.json.testMode,
+    air: stopOffDuringTest.json.air,
+  })
+);
+check(
+  'テストモードの未知のモードは 400',
+  (await call('POST', { action: 'test-mode', mode: 'toggle' })).status === 400
+);
+const testModeOff = await call('POST', { action: 'test-mode', mode: 'off' });
+check('テストモード終了は 200', testModeOff.status === 200, JSON.stringify(testModeOff.json));
+check('キーを消して既定へ戻す', store.configs.get('test_mode') === undefined);
+check('状態に反映される（終了）', testModeOff.json.testMode.active === false);
+check(
+  '終了の注意を返す',
+  (testModeOff.json.warnings || []).some((line) => line.includes('テストモードを終えました')),
+  JSON.stringify(testModeOff.json.warnings)
+);
+
+// 停止中に「テストモードを始める」を押したら、停止を解除してテストモードへ切り替える
+const stopForSwitch = await call('POST', {
+  action: 'maintenance',
+  mode: 'on',
+  message: '* 停止中 *',
+  until: new Date(nowMs + 60 * 60 * 1000).toISOString(),
+});
+check(
+  '切り替え確認用に停止した（再開予定つき）',
+  stopForSwitch.status === 200 &&
+    stopForSwitch.json.maintenance.active === true &&
+    store.configs.get('maintenance_mode') === 'true' &&
+    store.configs.has('maintenance_until'),
+  JSON.stringify(stopForSwitch.json.maintenance)
+);
+const switchToTest = await call('POST', { action: 'test-mode', mode: 'on' });
+check(
+  '停止中にテストモードを始めると停止を解除して切り替える（maintenance=false・testMode=true・再開予定も消える）',
+  switchToTest.status === 200 &&
+    switchToTest.json.maintenance.active === false &&
+    switchToTest.json.testMode.active === true &&
+    store.configs.get('test_mode') === 'true' &&
+    !store.configs.has('maintenance_mode') &&
+    !store.configs.has('maintenance_until') &&
+    switchToTest.json.air.status === 'live',
+  JSON.stringify({
+    maintenance: switchToTest.json.maintenance,
+    testMode: switchToTest.json.testMode,
+    air: switchToTest.json.air,
+    warnings: switchToTest.json.warnings,
+  })
+);
+check(
+  '店内アナウンスは残す（公開ページの文面はそのまま使える）',
+  store.configs.get('maintenance_message') === '* 停止中 *',
+  store.configs.get('maintenance_message')
+);
+check(
+  '停止を解除して切り替えたことを注意で返す',
+  (switchToTest.json.warnings || []).some((line) =>
+    line.includes('停止を解除してテストモードに切り替えました')
+  ),
+  JSON.stringify(switchToTest.json.warnings)
+);
+const switchOff = await call('POST', { action: 'test-mode', mode: 'off' });
+check(
+  '切り替え確認のあと片付け（終了）',
+  switchOff.status === 200 && store.configs.get('test_mode') === undefined
+);
+store.configs.delete('maintenance_message');
+store.configs.delete('broadcast_playhead');
+
+/* --- 4e. 公開 API（/api/current）: テストモードは表だけ閉じて配信は進める --- */
+// 保存済みの店内アナウンスと、次の枠へ進む再生位置を用意する
+store.configs.set('test_mode', 'true');
+store.configs.set('maintenance_message', '* テスト中のお知らせ *');
+store.configs.delete('maintenance_mode');
+store.configs.delete('maintenance_until');
+const currentStartAtMs = nowMs - 1500 * 1000; // durationLogSlot（1450 秒）を越えて次へ進む位置
+store.configs.set(
+  'broadcast_playhead',
+  JSON.stringify({ slot: durationLogSlot, startedAtMs: currentStartAtMs })
+);
+
+/**
+ * /api/current を呼ぶ。snapshot は 5 秒メモ化されるので、Date.now をずらして
+ * 別のスナップショットを読む（shift は呼ぶたびに増やす）。
+ */
+async function callCurrent(shiftMs) {
+  const realNow = Date.now;
+  Date.now = () => realNow() + shiftMs;
+  try {
+    const request = new Request('https://example.com/api/current', { method: 'GET' });
+    const response = await currentOnRequestGet({ request, env: makeEnv() });
+    const text = await response.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+    return { status: response.status, json, headers: response.headers };
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+const currentTest = await callCurrent(6000);
+check('/api/current のテストモードは 200', currentTest.status === 200, JSON.stringify(currentTest.json));
+check(
+  'テストモード中は公開に maintenance（入店不可）を返し、音声・イベントを渡さない',
+  currentTest.json?.status === 'maintenance' &&
+    currentTest.json.audioUrl === null &&
+    Array.isArray(currentTest.json.events) &&
+    currentTest.json.events.length === 0 &&
+    currentTest.json.resumeLabel === null,
+  JSON.stringify(currentTest.json)
+);
+check(
+  '店内アナウンスは停止と同じもの（設定した一文）を出す',
+  currentTest.json?.message === '* テスト中のお知らせ *',
+  JSON.stringify(currentTest.json?.message)
+);
+check(
+  '公開向けの応答は no-store（テストモードの切り替えを残さない）',
+  currentTest.headers.get('cache-control') === 'no-store',
+  currentTest.headers.get('cache-control')
+);
+check(
+  '裏では配信が進む（再生位置が次の枠へ書き戻される）',
+  store.configs.get('broadcast_playhead') ===
+    JSON.stringify({ slot: durationBothSlot, startedAtMs: currentStartAtMs + 1450 * 1000 }),
+  store.configs.get('broadcast_playhead')
+);
+check('テストモードは再生位置を消さない（次も続きから）', store.configs.has('broadcast_playhead'));
+
+// 停止（maintenance_mode）を押している間は停止が優先（再生位置を消して止める）
+store.configs.set('maintenance_mode', 'true');
+const currentStopped = await callCurrent(12000);
+check(
+  '停止中はテストモードでも停止が優先（再生位置を消す）',
+  currentStopped.json?.status === 'maintenance' &&
+    currentStopped.json.audioUrl === null &&
+    store.configs.get('broadcast_playhead') === undefined,
+  JSON.stringify({
+    status: currentStopped.json?.status,
+    playhead: store.configs.get('broadcast_playhead'),
+  })
+);
+
+// テストモードを終えると通常の配信に戻る（入店できる）
+store.configs.delete('maintenance_mode');
+store.configs.delete('test_mode');
+const currentNormal = await callCurrent(18000);
+check(
+  'テストモードを終えると通常の配信に戻る（live・音声 URL あり）',
+  currentNormal.json?.status === 'live' &&
+    typeof currentNormal.json.audioUrl === 'string' &&
+    currentNormal.json.audioUrl.includes(`audio/${durationLogSlot}.mp3`),
+  JSON.stringify({ status: currentNormal.json?.status, audioUrl: currentNormal.json?.audioUrl })
+);
+store.configs.delete('broadcast_playhead');
+store.configs.delete('maintenance_message');
+
 /* --- 5. 再開予定の検証 --- */
 check(
   '解除予定なしの「再開予定だけ更新」は 400',
@@ -381,6 +916,49 @@ check(
   typeof ((plan.json.plans || []).find((row) => row.slot === soonSlot) || {}).startMs === 'number',
   JSON.stringify((plan.json.plans || []).find((row) => row.slot === soonSlot))
 );
+check(
+  '音声がまだ無い予約はキューの末尾に「未定」で入る（scheduled=false・airStartMs=null）',
+  (() => {
+    const queue = plan.json.queue || [];
+    const row = queue.find((item) => item.slot === soonSlot) || {};
+    const scheduledCount = queue.filter((item) => item.scheduled === true).length;
+    const index = queue.findIndex((item) => item.slot === soonSlot);
+    return (
+      row.scheduled === false &&
+      row.beyondHorizon === false &&
+      row.airStartMs === null &&
+      row.plan?.kind === 'theme' &&
+      index >= scheduledCount &&
+      index >= 0 &&
+      queue.slice(scheduledCount).every((item) => item.scheduled === false)
+    );
+  })(),
+  JSON.stringify((plan.json.queue || []).map((row) => `${row.slot}:${row.scheduled}`))
+);
+
+// 24 時間より先の予約も、同じ末尾のまとまりに「24時間より先」として入る
+const farSlot = slotOf(nowMs + 30 * 60 * 60 * 1000);
+const farPlan = await call('POST', {
+  action: 'plan',
+  slot: farSlot,
+  kind: 'theme',
+  theme: '先の予約',
+});
+const farQueue = farPlan.json.queue || [];
+const farRow = farQueue.find((row) => row.slot === farSlot) || {};
+check(
+  '24 時間より先の予約は末尾に「24時間より先」（scheduled=false・beyondHorizon=true）で入る',
+  farPlan.status === 200 &&
+    farRow.scheduled === false &&
+    farRow.beyondHorizon === true &&
+    farRow.ready === false &&
+    farRow.airStartMs === null &&
+    farRow.plan?.kind === 'theme' &&
+    farQueue.length > 0 &&
+    farQueue[farQueue.length - 1].slot === farSlot,
+  JSON.stringify(farQueue.map((row) => `${row.slot}:${row.scheduled}:${row.beyondHorizon}`))
+);
+await call('POST', { action: 'cancel-plan', slot: farSlot });
 check(
   'お題なしは 400',
   (await call('POST', { action: 'plan', slot: soonSlot, kind: 'theme' })).status === 400

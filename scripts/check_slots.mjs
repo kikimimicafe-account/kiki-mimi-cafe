@@ -10,7 +10,7 @@
  *   - slot 形式（:00 / :30）と 30 分への切り下げ
  *   - 次の枠・前の枠・枠の終わり・枠内の経過秒
  *   - 生成 cron（:10 / :40、2 本目・再試行 :25 / :55）
- *   - 管理画面のキュー（SLOT_MS 30 分・24 時間 = 48 枠）
+ *   - 管理画面のキュー（再生予定はサーバーのプレイヘッド。枠の頭から計算しない）
  *   - デバッグの上限（尺 30 分・目標時間 30 分・seek 1800 秒）
  *   - 告知（public/js/notice-time.js）の :30 表記
  *   - 生成・レポート側の既定尺 1800 秒
@@ -107,11 +107,13 @@ check('60 分ごとの cron は残っていない', /cron:\s*'(10|25|40|55) \* \
 const adminJs = fs.readFileSync(path.join(ROOT, 'tools/admin/admin.js'), 'utf8');
 const adminTs = fs.readFileSync(path.join(ROOT, 'functions/internal/admin.ts'), 'utf8');
 const adminHtml = fs.readFileSync(path.join(ROOT, 'tools/admin/admin.html'), 'utf8');
-check('キューの 1 枠は 30 分', /const SLOT_MS = 30 \* 60 \* 1000;/.test(adminJs), true);
-check('キューの枠長はサーバーの slotMinutes に従う', /slotMsOf\(data\)/.test(adminJs), true);
+// 管理画面の配信キューは、枠の頭（30 分）ではなくサーバーのプレイヘッドが決めた
+// 再生予定（airStartMs / airEndMs / airing）をそのまま出す。枠の長さから足し直さない。
+check('キューはサーバーの再生予定（airStartMs）をそのまま使う', /airStartMs/.test(adminJs), true);
+check('キューは枠の長さ（SLOT_MS / slotMsOf）から計算し直さない', /SLOT_MS|slotMsOf/.test(adminJs), false);
 check('サーバーは枠の長さ（slotMinutes）を返す', /slotMinutes: SLOT_MINUTES/.test(adminTs), true);
 check('予約フォームの枠は :00 / :30', /T\(\[01\]\\d\|2\[0-3\]\):\(00\|30\)\$/.test(adminJs), true);
-check('キューに枠長の案内（未デプロイ検知）を出す場所がある', /id="queue-slot-warn"/.test(adminHtml), true);
+check('キューの先頭に「いま配信中」のカードがある', /id="queue-now"/.test(adminHtml), true);
 check('24 時間の枠数は SLOT_MINUTES から', /\(HORIZON_HOURS \* 60\) \/ SLOT_MINUTES/.test(adminTs), true);
 check('デバッグの尺は 0〜30 分', /id="debug-duration"[^>]*min="0"[^>]*max="30"/.test(adminHtml), true);
 check('デバッグの開始位置は 0〜1800 秒', /id="debug-seek"[^>]*min="0"[^>]*max="1800"/.test(adminHtml), true);

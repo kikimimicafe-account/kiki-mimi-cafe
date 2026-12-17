@@ -43,6 +43,7 @@ const {
   elapsedSecInItem,
   parseD1UtcMs,
   parsePlayhead,
+  projectPlayheadTimeline,
   resolvePlayhead,
 } = require(path.join(OUT, 'playhead.js'));
 
@@ -257,6 +258,90 @@ const cand = (slot, minutes, readyAtMs = 0) => ({ slot, durationMs: minutes * MI
   check('候補なしは待機', res.waiting, true);
   check('候補なしは item なし', res.item, null);
   check('候補なしは基準なし', res.next, null);
+}
+
+/* --- 5b. 再生予定（projectPlayheadTimeline・管理画面の曲） --- */
+const planOf = (timeline) =>
+  timeline.map((entry) => [entry.slot, entry.startMs, entry.endMs, entry.live, entry.aired]);
+
+// 5b-1. 再生中の回と、その後に用意済みの回を尺でつなぐ（枠の頭に揃えない）
+{
+  const anchor = { slot: '2026-12-16T14:00', startedAtMs: at(14, 10) };
+  const item = cand('2026-12-16T14:00', 20);
+  const timeline = projectPlayheadTimeline({
+    nowMs: at(14, 20),
+    anchor,
+    item,
+    // 並びは不問（slot 昇順に直す）
+    candidates: [cand('2026-12-16T15:00', 15), item, cand('2026-12-16T14:30', 25)],
+  });
+  check('再生予定は尺の積み上げで並ぶ', planOf(timeline), [
+    ['2026-12-16T14:00', at(14, 10), at(14, 30), true, false],
+    ['2026-12-16T14:30', at(14, 30), at(14, 55), false, false],
+    ['2026-12-16T15:00', at(14, 55), at(15, 10), false, false],
+  ]);
+}
+
+// 5b-2. 休止（30 分）も時間だけ使って次へ進む／流し終わった回は aired
+{
+  const anchor = { slot: '2026-12-16T14:00', startedAtMs: at(14, 0) };
+  const item = cand('2026-12-16T14:00', 15);
+  const timeline = projectPlayheadTimeline({
+    nowMs: at(14, 40),
+    anchor,
+    item,
+    candidates: [item, cand('2026-12-16T14:30', 30), cand('2026-12-16T15:00', 12)],
+  });
+  check('流し終わった回は aired・次の回が live', planOf(timeline), [
+    ['2026-12-16T14:00', at(14, 0), at(14, 15), false, true],
+    ['2026-12-16T14:30', at(14, 15), at(14, 45), true, false],
+    ['2026-12-16T15:00', at(14, 45), at(14, 57), false, false],
+  ]);
+}
+
+// 5b-3. 遅れて届いた回は「届いた時刻」から（前の回の終わりより後なら届いた時刻）
+{
+  const anchor = { slot: '2026-12-16T14:00', startedAtMs: at(14, 0) };
+  const item = cand('2026-12-16T14:00', 10);
+  const timeline = projectPlayheadTimeline({
+    nowMs: at(14, 5),
+    anchor,
+    item,
+    candidates: [
+      item,
+      { slot: '2026-12-16T14:30', durationMs: 20 * MIN, readyAtMs: at(14, 20) },
+      { slot: '2026-12-16T15:00', durationMs: 20 * MIN, readyAtMs: at(14, 15) },
+    ],
+  });
+  check('遅れて届いた回の開始は届いた時刻', planOf(timeline), [
+    ['2026-12-16T14:00', at(14, 0), at(14, 10), true, false],
+    ['2026-12-16T14:30', at(14, 20), at(14, 40), false, false],
+    ['2026-12-16T15:00', at(14, 40), at(15, 0), false, false],
+  ]);
+}
+
+// 5b-4. 待機中（再生中の回が無い）は再生予定を出さない
+{
+  check(
+    '再生中の回が無ければ空',
+    projectPlayheadTimeline({
+      nowMs: at(14, 40),
+      anchor: { slot: '2026-12-16T14:00', startedAtMs: at(14, 0) },
+      item: null,
+      candidates: [cand('2026-12-16T14:00', 30)],
+    }).length,
+    0
+  );
+  check(
+    '基準が無ければ空',
+    projectPlayheadTimeline({
+      nowMs: at(14, 10),
+      anchor: null,
+      item: cand('2026-12-16T14:00', 30),
+      candidates: [cand('2026-12-16T14:00', 30)],
+    }).length,
+    0
+  );
 }
 
 /* --- 6. 経過秒の丸め（elapsedSecInItem） --- */

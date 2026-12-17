@@ -11,6 +11,9 @@
  *   maintenance_until   = ISO8601  再開予定。過ぎれば自動で復旧する（止めっぱなし防止）
  *   generation_paused   = 'true'   台本の自動生成を止める（公開・配信はそのまま）
  *   generation_hold_until = ISO8601 クォータ枯渇の自動停止の解除予定。過ぎれば自動で生成を再開
+ *   test_mode           = 'true'   テストモード。公開ページだけ入店不可にし、
+ *                                  台本の生成・作り置き・配信は通常どおり続ける
+ *                                  （停止の maintenance_mode とは別。停止が優先）
  *   topic_history       = JSON     直近の本題（種の id）。生成側が書き戻し、
  *                                  次の枠の `pick_for_slot()` のクールダウンに使う
  *
@@ -19,7 +22,12 @@
  * ========================================================= */
 
 import { isAuthorized } from '../_lib/auth';
-import { GENERATION_KEYS, MAINTENANCE_KEYS, readMaintenance } from '../_lib/config';
+import {
+  GENERATION_KEYS,
+  MAINTENANCE_KEYS,
+  readMaintenance,
+  TEST_MODE_KEYS,
+} from '../_lib/config';
 import {
   errorResponse,
   jsonResponse,
@@ -34,6 +42,7 @@ import type { Env } from '../_lib/types';
 const ALLOWED_KEYS: readonly string[] = [
   ...MAINTENANCE_KEYS,
   ...GENERATION_KEYS,
+  ...TEST_MODE_KEYS,
   'tts_readings',
   // 生成側（scripts/generate.py）が生成成功後に書き戻す本題の履歴。
   // 読み出し（GET）は next-slot-config が使うため、ここでも許可する。
@@ -194,6 +203,13 @@ function normalizeValue(key: string, raw: unknown, nowMs: number): string | null
     }
     // 台本の自動生成を止める（公開・配信は止めない）。maintenance_mode と同じ真偽値だけを受ける。
     case 'generation_paused': {
+      const flag = value.toLowerCase();
+      if (TRUE_TOKENS.includes(flag)) return 'true';
+      if (FALSE_TOKENS.includes(flag)) return 'false';
+      return false;
+    }
+    // テストモード（公開ページだけ入店不可。生成・配信は通常どおり）。真偽値だけを受ける。
+    case 'test_mode': {
       const flag = value.toLowerCase();
       if (TRUE_TOKENS.includes(flag)) return 'true';
       if (FALSE_TOKENS.includes(flag)) return 'false';

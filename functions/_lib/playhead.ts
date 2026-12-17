@@ -183,6 +183,63 @@ export function resolvePlayhead<T extends PlayheadCandidate>(params: {
   return { anchor: cursor, next: cursor, item: items[index], waiting: false };
 }
 
+/** 再生予定 1 件（いま流している回と、その後に用意済みの回の並び） */
+export interface PlayheadTimelineEntry<T extends PlayheadCandidate> {
+  slot: string;
+  item: T;
+  /** その回を流し始める（流し始めた）時刻（epoch ms）。枠の頭ではない */
+  startMs: number;
+  /** 尺のぶん先の終わり（epoch ms） */
+  endMs: number;
+  /** いま再生中（startMs <= nowMs < endMs） */
+  live: boolean;
+  /** すでに流し終わっている（endMs <= nowMs） */
+  aired: boolean;
+}
+
+/**
+ * 再生予定（プレイヘッドの投影・純粋関数）。
+ *
+ * いま流している回（`item` / `anchor`）から先へ、**用意済みの回**を尺の積み上げで
+ * つなぐ（`resolvePlayhead` と同じ規則: 次の回は「前の回の終わり」と「用意できた
+ * 時刻（readyAtMs）」の遅い方から始める）。枠の頭には揃えない。
+ * 用意がまだの回は候補に入らないので、この並びにも入らない（管理画面は
+ * 「再生予定は未定」として別に出す）。待機中（`item` が無い）は空配列。
+ */
+export function projectPlayheadTimeline<T extends PlayheadCandidate>(params: {
+  nowMs: number;
+  anchor: PlayheadState | null;
+  item: T | null;
+  candidates: readonly T[];
+}): PlayheadTimelineEntry<T>[] {
+  const { nowMs, anchor, item } = params;
+  if (!item || !anchor) return [];
+  const items = [...params.candidates].sort((a, b) =>
+    a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0
+  );
+  const startIndex = items.findIndex((entry) => entry.slot === item.slot);
+  if (startIndex < 0) return [];
+
+  const timeline: PlayheadTimelineEntry<T>[] = [];
+  let startMs = anchor.startedAtMs;
+  for (let index = startIndex; index < items.length; index += 1) {
+    const entry = items[index];
+    if (index > startIndex) {
+      startMs = nextStartMs(timeline[timeline.length - 1].endMs, entry.readyAtMs);
+    }
+    const endMs = startMs + entry.durationMs;
+    timeline.push({
+      slot: entry.slot,
+      item: entry,
+      startMs,
+      endMs,
+      live: nowMs >= startMs && nowMs < endMs,
+      aired: nowMs >= endMs,
+    });
+  }
+  return timeline;
+}
+
 /** 再生中の枠の経過秒（0〜尺-1 に丸める） */
 export function elapsedSecInItem(anchor: PlayheadState, durationMs: number, nowMs: number): number {
   const elapsed = Math.floor((nowMs - anchor.startedAtMs) / 1000);

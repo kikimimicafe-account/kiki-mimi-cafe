@@ -133,6 +133,28 @@ CREATE INDEX IF NOT EXISTS idx_broadcast_logs_status ON broadcast_logs (status, 
 
 
 -- ------------------------------------------------------------
+-- 生成失敗の履歴（あとから理由を見返すための追記専用ログ）
+--   POST /internal/complete-slot が status='failed' のとき 1 行足す。
+--   broadcast_logs は 1 枠 1 行で、同じ枠を作り直して done になると
+--   error_code / error_detail が上書きされて消える（消去→作成・再試行）。
+--   失敗の理由（品質ゲートの検査名など）はここに残し、管理画面の
+--   「生成失敗の履歴」で読む。台本本文は入れない（最大 300 文字）。
+--   古い行は 90 日で消す（complete-slot が追記時に掃除する）。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS generation_failures (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  slot         TEXT NOT NULL,                         -- 例: 2026-12-17T14:30
+  error_code   TEXT,                                  -- quality_blocked / gemini_* / tts_* など 1 語のコード
+  error_detail TEXT,                                  -- 失敗の理由（どの検査で落ちたか。最大 300 文字）
+  attempts     INTEGER,                               -- その枠を何回目に作ろうとしたか（分かるときだけ）
+  created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_generation_failures_created ON generation_failures (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_generation_failures_slot ON generation_failures (slot, created_at DESC);
+
+
+-- ------------------------------------------------------------
 -- 台本アーカイブ（生成した会話脚本そのもの）
 --   POST /internal/save-script が UPSERT する。
 --   meta_json は R2 の meta/{slot}.json と同一内容（再配信・再調査用）。

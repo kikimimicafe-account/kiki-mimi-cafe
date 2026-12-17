@@ -101,6 +101,12 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       )
       .run();
 
+    // 失敗の理由は履歴にも 1 行残す（同じ枠をあとで作り直して done になると
+    // broadcast_logs の error_code / error_detail は上書きされて消えるため）。
+    if (status === 'failed') {
+      await recordFailure(env, body.slot, errorCode, errorDetail);
+    }
+
     return jsonResponse(
       { ok: true, slot: body.slot, status },
       200,
@@ -110,6 +116,40 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
     return errorResponse(500, 'internal_error');
   }
 };
+
+/** 失敗の履歴を残す日数（これより古い行は追記時に掃除する） */
+const FAILURE_HISTORY_KEEP_DAYS = 90;
+
+/**
+ * 失敗の履歴（generation_failures）へ 1 行足す。
+ * テーブルがまだ無い古い DB でも complete-slot（failed の確定）は成功させる
+ * （履歴は「あとで見返す」ためのもので、記録の成否で生成の後始末を止めない）。
+ */
+async function recordFailure(
+  env: Env,
+  slot: string,
+  errorCode: string | null,
+  errorDetail: string | null
+): Promise<void> {
+  try {
+    const row = await env.DB.prepare('SELECT attempts FROM broadcast_logs WHERE slot = ?')
+      .bind(slot)
+      .first<{ attempts?: number | null }>();
+    const attempts = Number.isFinite(Number(row?.attempts)) ? Number(row?.attempts) : null;
+    await env.DB.prepare(
+      'INSERT INTO generation_failures (slot, error_code, error_detail, attempts) VALUES (?, ?, ?, ?)'
+    )
+      .bind(slot, errorCode, errorDetail, attempts)
+      .run();
+    await env.DB.prepare(
+      "DELETE FROM generation_failures WHERE created_at < datetime('now', ?)"
+    )
+      .bind(`-${FAILURE_HISTORY_KEEP_DAYS} days`)
+      .run();
+  } catch {
+    // 履歴が残せなくても failed の確定（broadcast_logs）は済んでいる
+  }
+}
 
 /* ---------------------------------------------------------
  * 入力の正規化

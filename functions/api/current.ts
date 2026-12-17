@@ -19,6 +19,10 @@
  *   maintenance … 公開ページの停止（system_configs.maintenance_mode = 'true'）。
  *                 生成は裏で続く（台本と音声は用意される）
  *   paused      … 休止（slot_plans.kind = 'rest'）の時間帯
+ * テストモード（system_configs.test_mode = 'true'）の間も、公開へは同じ
+ * status: "maintenance"（入店不可）を返す。ただし**生成も配信も通常どおり**で、
+ * 再生位置は消さずに進め続ける（解除すればその時点で流れている回からそのまま
+ * 入店できる）。停止（maintenance_mode）を押している間は停止が優先される。
  * maintenance / paused は audioUrl を返さず、message に店内アナウンスを入れる。
  * 再開の目処が立っている（＝再開後の枠の台本と音声が用意済み）ときは
  * resumeAt（枠）と resumeLabel（「2026年12月6日 19時00分より営業を再開いたします」）
@@ -35,13 +39,16 @@
  * ========================================================= */
 
 import {
+  DEFAULT_MAINTENANCE_MESSAGE,
   DEFAULT_REST_MESSAGE,
   GENERATION_KEYS,
   MAINTENANCE_KEYS,
   normalizeMessage,
   parseGeneration,
   parseMaintenance,
+  parseTestMode,
   readSystemConfigs,
+  TEST_MODE_KEYS,
 } from '../_lib/config';
 import { memo } from '../_lib/edge-cache';
 import { buildPublicEvents } from '../_lib/events';
@@ -100,6 +107,14 @@ interface AirSnapshot {
   maintenanceMessage: string | null;
   /** 公開の再開予定（ISO8601 UTC）。手動停止・未設定は null＝再開予定は未定 */
   maintenanceUntil: string | null;
+  /**
+   * テストモード（system_configs.test_mode）。公開ページだけ入店不可にするが、
+   * 生成・配信は通常どおり続ける（maintenance とは違い再生位置を消さない）。
+   * maintenance が優先。
+   */
+  testMode: boolean;
+  /** テストモード中に公開へ出す一文（停止と同じ店内アナウンス。未設定なら既定文） */
+  testMessage: string | null;
   /**
    * 台本の自動生成を止めている（generation_paused または generation_hold_until の期限内）。
    * 公開ページの停止（maintenance）とは独立。
@@ -171,6 +186,26 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
       credits,
       resume,
       snapshot.maintenanceUntil,
+      snapshot.generationPaused
+    );
+  }
+
+  // ---------------------------------------------------------
+  // 1b) テストモード: 表（公開ページ）は入店不可（status は停止と同じ）。
+  //     ただし生成も配信も通常どおり続ける。buildAirSnapshot が通常どおり
+  //     再生位置を進めて D1 へ書き戻しているので、解除すればその続きから開く
+  //     （maintenance と違い playhead は消さない）。
+  // ---------------------------------------------------------
+  if (snapshot.testMode) {
+    return offlineResponse(
+      'maintenance',
+      wallSlot,
+      nowMs,
+      snapshot.testMessage,
+      REFRESH_HINT_SEC,
+      credits,
+      null,
+      null,
       snapshot.generationPaused
     );
   }
@@ -462,16 +497,21 @@ async function buildAirSnapshot(
       'ambience_key',
       ...MAINTENANCE_KEYS,
       ...GENERATION_KEYS,
+      ...TEST_MODE_KEYS,
       PLAYHEAD_CONFIG_KEY,
     ]),
   ]);
 
   const maintenanceState = parseMaintenance(configs, nowMs);
   const generationState = parseGeneration(configs);
+  const testModeState = parseTestMode(configs);
   const base = {
     characters: charactersResult.results ?? [],
     ambienceKey: configs.get('ambience_key') ?? null,
     generationPaused: generationState.blocked,
+    testMode: testModeState.active,
+    // テストモードで公開へ出す一文（停止と同じ店内アナウンス。未設定なら既定文）
+    testMessage: normalizeMessage(maintenanceState.message, DEFAULT_MAINTENANCE_MESSAGE),
   };
 
   if (maintenanceState.active) {

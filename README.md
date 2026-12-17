@@ -1468,6 +1468,11 @@ npm run dev     # http://localhost:8788
     手で今すぐ作り直したいときは `admin.bat` の「作成」（枠を明示するので待ち時間・回数上限は効きません）。
     `error_detail` 列は 2026-12-14 に足したので、古い DB では
     `npx wrangler d1 execute kiki-mimi --remote --command "ALTER TABLE broadcast_logs ADD COLUMN error_detail TEXT"` が 1 回だけ必要です。
+    失敗の理由は `generation_failures`（2026-12-16 追加・追記専用・90 日で掃除）にも残り、`admin.bat` の「生成失敗の履歴」で新しい順に見返せます
+    （`broadcast_logs` は 1 枠 1 行なので、同じ枠を作り直して `done` になると理由が消えるため）。
+    `npx wrangler d1 execute kiki-mimi --remote --json --command "SELECT slot, error_code, error_detail, attempts, created_at FROM generation_failures ORDER BY created_at DESC LIMIT 20"`。
+    この表が無い古い DB でも `complete-slot` と管理画面は失敗しません（記録・表示は best effort）。
+
 
   - **品質ゲートの較正（2026-12-14）**: `quality_blocked` が続いた原因は GitHub の停止ではなく**ゲートの誤検知**でした。
     `scripts/generate.py` の `TOPIC_SCATTER_BLOCK_RUN` が 20 行で、公開済みの台本 40 本を測ると **32 本が落ちる**状態でした
@@ -1889,13 +1894,15 @@ mp3 の実体（サイズ・sha256・実測長）と行ごとの TTS 文字を�
 - **画面はタブで切り替えます**: 「いまの状態」（接続・状態・配信キュー）／「操作（停止・予約）」／
   「過去の台本」。1 枚ずつ表示し、`admin.html#archive` のように `#名前` を付けるとそのタブで開きます
   （`←`/`→` キーでも切り替わり、選んだタブは URL の `#` に残るが履歴は増やさない）。
-- **いまの状態**: 現在枠・停止中か・解除予定・次の開店時刻・48 枠（24 時間）の見込み（配信済み／案件／台本と音声が揃ったか／予約）。
-- **配信キュー**: 完全キュー型。配信（`/api/current`）も同じ考え方で、`system_configs.broadcast_playhead`（どの枠をいつ流し始めたか）に各回の実尺（`duration_sec`。mp3 の実測 → 台本の尺の順で補い、30 分に丸めない）を積み上げて、いま流している回と経過秒を出します（`slotStartMs`＝実際に始めた時刻、`slotEndMs`＝尺のぶん先の終わり、`elapsedSec`／`startOffsetSec`＝その回の冒頭からの経過秒。用意できた回をすべて消化したら `pending`、休止（`rest`）は再生しない予約なので枠の長さ 30 分ぶん時間を使います）。生成は `durationMode: "scenario"`（尺はシナリオ次第。秒数・タイムコードを書かせず、下限行数だけ決めて台本の量と TTS の実測で尺を決める。内容は枠の時刻・季節に合わせる）。管理画面の予測（配信キュー）も同じ「いまの枠から 24 時間ぶんを上から順に、枠の頭ではなく尺（台本の再生時間）のぶんだけ再生して次へ進む」並び。
-  各行に「尺」と「再生予定」（いまの枠の開始＋尺の積み上げで逆算した JST の時刻。いまの枠は経過バーと「残り◯分」、次以降は「あと◯時間◯分」）を出す。
-  尺は `durationSec`（配信ログ＝mp3 の実測 → 台本の尺の順で補う）をそのまま使い、30 分に丸めない（40 分の回は 40 分ぶん積む）。
-  尺がまだ分からない行（未生成・尺未記録・案件枠）は 30 分で補わず、その行から先の再生予定は「—」（「尺が未定」）になる。休止だけは枠の長さぶん時間を使う。
-  テーマ・台本の予約は設定時刻が来たら「次に再生」へ繰り上がる（休止は繰り上がらない）。
-  24 時間より先の予約も同じ並びの末尾に入り、時間が来た枠から消えて自然に消化されていく。
+- **各カードの概要文は折りたたみが既定です**: 概要文（`p.lead`）が長く画面が埋まるため、タイトルの下に「概要」だけを置き、押すと開きます（`details.fold`。`open` は付けない＝既定は閉じる）。配信キューの「作成」の注記も同じ折りたたみに入れます。タイトル・状態・表・フォーム・操作は畳まずにそのまま出し、60 秒ごとの自動更新も走ります（「いまの状態」の `p.lead` は状態バッジなので畳みません）。
+- **いまの状態**: いま流している回（実際に流し始めた時刻〜終わり＋種類。枠の頭ではありません）・停止中か・解除予定・自動生成の状態・テストモードの状態。その下に「いま配信中」と配信キュー。
+- **配信キュー**: 完全キュー型。配信（`/api/current`）も同じ考え方で、`system_configs.broadcast_playhead`（どの枠をいつ流し始めたか）に各回の実尺（`duration_sec`。mp3 の実測 → 台本の尺の順で補い、30 分に丸めない）を積み上げて、いま流している回と経過秒を出します（`slotStartMs`＝実際に始めた時刻、`slotEndMs`＝尺のぶん先の終わり、`elapsedSec`／`startOffsetSec`＝その回の冒頭からの経過秒。用意できた回をすべて消化したら `pending`、休止（`rest`）は再生しない予約なので枠の長さ 30 分ぶん時間を使います）。生成は `durationMode: "scenario"`（尺はシナリオ次第。秒数・タイムコードを書かせず、下限行数だけ決めて台本の量と TTS の実測で尺を決める。内容は枠の時刻・季節に合わせる）。管理画面の配信キューは **30 分ごとの枠を出しません**。サーバーが同じ判定で作った「いま流している回 → 再生できる回（尺の積み上げ順＝開始予定時刻順）」の並び（`data.queue`）を出し、音声がまだ無い予約・生成中・生成失敗・24 時間より先の予約は末尾に**未定（音声ができると決まります）**として**予約した順**にまとめます（`scheduled=false`。何も無い 30 分の空枠は `data.queue` に含めません）。
+  その並びと開始予定時刻は**サーバーが決めます**（`/internal/admin` の `data.air` と、各行の `airing` / `airStartMs` / `airEndMs` / `scheduled`。
+  `/api/current` と同じプレイヘッド判定）。画面は枠の頭から足し直さず、届いた値をそのまま出します。
+  一番上に「いま配信中」のカード（状態・実際の開始〜終わり `12/8 09:12 〜 09:32`・種類・経過 `[mm:ss]`・残り・進行度。開始〜終わりも経過も枠の頭ではなく実際に流し始めた時刻から）、
+  各行に「開始予定」（`12/8 09:20 〜 09:40` と「あと◯分」／「残り◯分」／「まもなく」。未定の行は「未定」だけで、予約の 30 分枠は行に出さず `title` に `予約枠 12/17 15:30` として残します。シナリオの尺は 30 分に満たない・超えることが普通で、枠の頭は実際の開始時刻と一致しないためです）と「尺」（`durationSec`。配信ログ＝mp3 の実測 → 台本の尺の順で補い、30 分に丸めない）を出します。
+  尺がまだ分からない行（未生成・尺未記録）は開始予定が「未定」になります（画面で 30 分を補わない）。
+  24 時間より先の予約は同じ末尾のまとまりに入り（注記は「24時間より先」。予約枠は `title` にだけ）、時間が来た枠から消えて自然に消化されていく。
   各行の右端から **台本**（生成済みの本文を読む・コピー・`.txt` 保存）／**編集**（予約内容をフォームへ写す）／
   **取消**（予約を消す）／**消去**（未来の枠の台本と音声を消して「準備中」に戻し、次の生成で作り直す）／
   **作成**（台本がまだ無い枠の生成を、その場で 1 本だけ起こす）ができる。
@@ -1916,13 +1923,17 @@ mp3 の実体（サイズ・sha256・実測長）と行ごとの TTS 文字を�
   画面の案内が**「ローカル中継が古いままです（/local/generate がありません）」**なら、`admin.bat` を起動したまま
   コードを更新した状態（中継が `POST /local/generate` を知らない＝押しても 405）。`admin.bat` を Ctrl+C で止めて
   起動し直す（画面だけ新しくなって中継が古いと、ボタンは出るのに反応しないように見える）。
-- **停止（公開ページの停止）**: 停止（再開予定は JST で入力。**未定**も選べる）／解除／再開予定だけ更新。メッセージは空なら既定文。
+- **停止（公開ページの停止）**: 停止（再開予定は JST で入力。**未定**も選べる）／解除／再開予定だけ更新。押せるのは状態に合うボタンだけ（稼働中は「中断する」、停止中は「再開予定だけ更新」と「解除する」）。カードの上に稼働中／停止中（再開予定）を出し、未接続では 3 つとも押せない。メッセージは空なら既定文。
   **止めている間も生成は続く**ので、解除すれば用意済みの枠からすぐ開く（`maintenance_mode` は `/api/current` の `status` と告知だけを変える）。
 - **シナリオの自動生成の停止**: 同じカードの「自動生成を止める／再開する」で、**公開は止めずに台本の生成だけ**を止める
   （`system_configs.generation_paused`。Gemini のポリシー違反・障害・クォータで使えないとき）。毎時 10 分・40 分のバッチは
   VOICEVOX を起動する前にスキップし、`next-slot-config` も `status: "generation_paused"` を早期返却する。
   止めている間に始まる枠は音声が無くなるので、その間だけ公開を止めたければ「中断する」も使う（**併用は必須ではない**）。
   手動の停止は期限なし（解除は手動）。クォータ枯渇の自動停止は `generation_hold_until` までで、過ぎれば自動で戻る。
+- **テストモード（表だけ閉じる）**: 同じカードの「テストモードを始める／終える」で、**表の公開ページだけを入店不可**（`system_configs.test_mode`）にし、
+  **台本の生成・作り置き（スタック）・配信（再生位置）は通常どおり**続ける。停止（`maintenance_mode`）と違い**再生位置を消さず、配信も止めない**ので、
+  テストを終えるとお客様はその時点で流れている回からそのまま入店できる（公開の入店前画面は停止と同じお知らせで「再開予定は未定」）。
+  停止中に「テストモードを始める」を押すと、**停止を解除してテストモードに切り替わる**（お知らせの文面は残る）。テスト中に停止を押したときは停止が優先され（配信も止まり、再生位置も消える）、解除するとテストモードに戻る。
 - **枠の予約**: `theme`（お題＋ひとことメモ）／`script`（一字一句の台本・2000 文字）／`rest`（休止の一文）を登録・取消。
   同じ枠に登録し直すと上書きし、種類ごとに使わない列（`theme` / `brief` / `script_text` / `message`）は消す。有効な予約 50 件を一覧。
 - **過去の台本（アーカイブ）**: さかのぼる日数（1〜30 日）を選ぶと、過去の枠を**状態つきで一覧**する
@@ -1931,7 +1942,7 @@ mp3 の実体（サイズ・sha256・実測長）と行ごとの TTS 文字を�
   台本は D1 `slot_scripts` から**読むだけ**（本文は書き換えない。音声と字幕がずれるため）。音声 `mp3` は容量対策で 7 日ほどで消えるが、台本は残るので聞き直せない枠もここで読める。
   未来の枠の台本はキューの行の「台本」から読め、直したいときは「消去」で消して次の生成に作り直させる（`slot_scripts` / `slot_audio` / `broadcast_logs` の行と R2 の `audio/` `meta/` を消す。未来の枠だけ・`logs/` は残す）。
 - **トークンは画面に置きません**（`admin.bat` の中継がサーバー側で付けます）。手元で貼った場合だけ `sessionStorage`（タブを閉じれば消える。URL・localStorage・Cookie には残さない）。**欄は `type="password"` の伏字で、保存した値は入力欄に書き戻しません**（`••••••••` と読み込み元だけを表示。ブラウザの「表示」ボタン・パスワード保存の誘いも出しません）。ローカル配信も `noindex, nofollow` ＋ `no-store` ＋ `Referrer-Policy: no-referrer` ＋ CSP `default-src 'none'`（外部スクリプトを 1 本も読まない）。
-- 触れるのは `system_configs`（停止の 3 キー＋自動生成の `generation_paused`）と `slot_plans`（`theme` / `brief` / `script_text` / `message` / `pr_label` / `note` / `is_active`）だけ。`base_prompt` 等の秘匿キーは変更できない＝SQL のみ。
+- 触れるのは `system_configs`（停止の 3 キー＋自動生成の 2 キー＋テストモードの `test_mode`）と `slot_plans`（`theme` / `brief` / `script_text` / `message` / `pr_label` / `note` / `is_active`）だけ。`base_prompt` 等の秘匿キーは変更できない＝SQL のみ。
   読み取りは `slot_scripts`（台本）と `broadcast_logs`（生成の成否）を参照し（アーカイブ）、**「消去」のときだけ** `slot_scripts` / `slot_audio` / `broadcast_logs` の行を消す（未来の枠だけ・R2 の `audio/` `meta/` も消す。`logs/` は残す）。
 - 期限は 31 日先まで、過去の枠・過去の解除予定は 400。レート制限は `/internal/admin` だけ 60 回 / 分
   （画面は 60 秒ごとに自動更新する。`/internal/*` の 30 回 / 5 分とは別枠）。
@@ -1975,7 +1986,7 @@ mp3 の実体（サイズ・sha256・実測長）と行ごとの TTS 文字を�
 ### 1) 全枠を緊急停止する（メンテナンス）
 
 ```bash
-# 停止（status: "maintenance" を返し、生成バッチも動かなくなる）
+# 停止（status: "maintenance" を返し、配信も止まる。生成バッチは止めない）
 npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('maintenance_mode','true',datetime('now')),('maintenance_message','* 本日は店内の調整のため、隣の席はお休みしています *',datetime('now'))"
 
 # 期限つき停止（ISO8601 UTC を過ぎたら自動で再開＝止めっぱなし防止）
@@ -2069,9 +2080,28 @@ npx wrangler d1 execute kiki-mimi --remote --command "DELETE FROM system_configs
   見直し、**停止中（告知を出している間）は 15 秒ごと**に見直して開店を早く見つける（`NOTICE_POLL_MS`）。
 - **公開の停止と生成の停止は別スイッチ**: 公開ページの停止（`maintenance_mode`）は `/api/current` の `status` と告知だけを変える。**止めている間も台本と音声は作り続ける**（解除した瞬間に用意済みの枠から開ける。再開予定が「未定」でも同じ）。生成を止めるのは下の `generation_paused` と `generation_hold_until` だけ。
 - **期限つき停止（自動復旧）**: `maintenance_mode='true'` に `maintenance_until`（ISO8601 UTC）を併記すると、その時刻を過ぎた時点で `/api/current` は通常配信へ自動で戻る（止めっぱなし防止）。`maintenance_until` が無ければ「再開予定は未定」として止まったまま。
+- **テストモード（`test_mode`）**: `'true'` の間は**公開ページだけを入店不可**（`/api/current` は `status: "maintenance"`。音声・イベントは返さない）にし、**生成・作り置き・配信（再生位置）は通常どおり**続ける。停止（`maintenance_mode`）と違い再生位置を消さず、`/api/current` は裏で再生位置を進めて書き戻す。管理画面の「テストモードを始める」（`action=test-mode` / `mode=on`）は**停止（`maintenance_mode` / `maintenance_until`）も一緒に消して切り替える**。テスト中に停止を押した場合は停止が優先され（再生位置を消して止まる）、停止を解除するとテストモードに戻る。
 - **自動生成の停止（`generation_paused`）**: `'true'` の間は**公開を止めずに台本の生成だけ**を止める（Gemini のポリシー違反・障害・クォータ用）。`/api/current` が `generationPaused: true` を返し、`scripts/should_skip_generation.py` はそれを `skip` にする（VOICEVOX を起動しない）。`next-slot-config` も `status: "generation_paused"` を早期返却し、`generate.py` は `status=skip generation_paused` で終わる（`attempts` は汚れない）。`--rebuild` とデバッグ（`dryRun`）は止めない。
 - **クォータ枯渇時の自動停止（`generation_hold_until`）**: 生成バッチが Gemini の **日次クォータ枯渇（429 / `PerDay`）** を検知すると、`POST /internal/system-config` で `generation_hold_until`（次の PT 深夜 + 15 分。冬 08:15 UTC / 夏 07:15 UTC）を書き、**生成だけ**を止める（`generation_paused` は人の操作専用なので書かない）。同時に公開も `maintenance_mode` ＋ `maintenance_message` ＋ `maintenance_until`（同じ時刻）で「臨時休業」にし、用意済みの枠が尽きる前に告知へ切り替える（`/api/current` の `resumeLabel` が再開予定を出せる）。期限を過ぎると自動で生成が戻り、公開も通常配信へ戻る（`/api/current` の `generationPaused` が `false` に、管理画面は「クォータ枯渇のため ◯◯ まで停止」を表示）。**毎分のレート制限（`PerMinute`）では停止しない**（次の枠で自然回復するため）。`GEMINI_MODEL_POOL` を使っているときは、**プールの全モデルが尽きた場合だけ**停止する（1 本尽きても他のモデルで生成を続ける。`gemini_quota_day`）。止めたくないときは `scripts/generate.py --no-auto-stop`。
-- **D1 を直接触らずに切り替える**: 同じ更新は `POST /internal/system-config`（Bearer）でもできる。公開の停止は `{"updates":{"maintenance_mode":"true","maintenance_message":"…","maintenance_until":"…"}}`（`maintenance_until` を省く／`null` にすると再開予定は未定）、生成の停止は `{"updates":{"generation_paused":"true"}}` と `{"updates":{"generation_paused":"false","generation_hold_until":null}}` で戻す（キーは allowlist のみ・それ以外は 400）。
+- **D1 を直接触らずに切り替える**: 同じ更新は `POST /internal/system-config`（Bearer）でもできる。公開の停止は `{"updates":{"maintenance_mode":"true","maintenance_message":"…","maintenance_until":"…"}}`（`maintenance_until` を省く／`null` にすると再開予定は未定）、生成の停止は `{"updates":{"generation_paused":"true"}}` と `{"updates":{"generation_paused":"false","generation_hold_until":null}}` で戻す、テストモードは `{"updates":{"test_mode":"true"}}` と `{"updates":{"test_mode":null}}`（キーは allowlist のみ・それ以外は 400）。
+
+#### 1c) テストモード（表は入店不可・裏は通常どおり）
+
+公開ページだけを閉じて「入店できない」状態にしつつ、**台本の生成・作り置き（スタック）・配信（再生位置）は通常どおり**続ける（管理画面の「テストモードを始める／終える」と同じ）。収録や調整の確認用。
+
+```bash
+# テストモードを始める（公開は入店不可。生成と配信は通常どおり）
+npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('test_mode','true',datetime('now'))"
+
+# 終える（キーを消す＝既定の「通常営業」）
+npx wrangler d1 execute kiki-mimi --remote --command "DELETE FROM system_configs WHERE config_key='test_mode'"
+```
+
+- 公開へは `/api/current` が `status: "maintenance"` を返し、音声・イベントは渡さない（入店前画面は停止と同じお知らせ・店内アナウンス。`maintenance_message` を使う）。
+- 停止（`maintenance_mode`）と違い、**再生位置（`broadcast_playhead`）を消さず、配信も止めない**。`/api/current` は公開に返さない一方で裏の再生位置は通常どおり進めるので、テストを終えるとその時点で流れている回からそのまま入店できる。
+- 管理画面の「テストモードを始める」は、停止中に押すと**停止を解除してテストモードへ切り替える**（`maintenance_mode` / `maintenance_until` を消し、`maintenance_message` は残す）。
+- テスト中に停止（`maintenance_mode`）を押した場合は**停止が優先**される（配信も止まり、再生位置も消える）。停止を解除するとテストモードに戻る。D1 を直接触って両方 `'true'` にした場合も停止が優先される。
+- 生成バッチはテストモードを知らない（`generation_paused` / `generation_hold_until` だけで止まる）ので、生成・作り置きは通常どおり続く。
 
 ### 2) 特定の枠だけ休止する
 
@@ -2265,8 +2295,12 @@ python scripts/debug_track.py voice --text-file .tmp/debug/<日時>/scenario.txt
   書かせず**、行数目標（既定 200 行・`--queue-lines N`）だけで 1 回に書き切ります。
   時間分割・ショート差し込み・行の追記をせず、モデルが書いた**並び順**から尺を逆算して
   機械側で `t` を割り当てます（`queue_layout_duration()` / `assign_queue_times()`）。
-  話し手は 2 人に絞り、目標未満でも追記はせず、1 回目が目標未満・崩れありなら
-  名指しの再指示で全書き直しします（デバッグの試行は既定 3 回・`--llm-attempts N`）。
+  話し手は 2 人に絞り、整形のあとに後から行を挿入する追記はしません。目標に届かない
+  ときはまず**続きの追加ぶんだけ**を書かせて末尾に足し（`continue_queue_raw()`・
+  最大 3 回・直前の台本の末尾を渡す・中盤の別れの挨拶は禁じる）、それでも足りないか
+  崩れがあるときだけ名指しの再指示で全書き直しします（デバッグの試行は既定 3 回・
+  `--llm-attempts N`）。1 回の書き直しは目標行数を丸ごと書かせ直すため、モデルが
+  途中で締めて 100〜150 行で止まると何度でも同じ行数に戻ります（尺不足の主因）。
   基底プロンプトの「1 つの話題を 8 往復ほど」「行数の数字を名指しで合わせない」
   「収まるなら短めで終わってよい」は完全キュー型では適用しない旨を明示して上書きします
   （モデルが 8 往復ほどで会話を完結させ、十数行で終わるのを防ぐため）。

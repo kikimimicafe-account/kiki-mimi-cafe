@@ -40,6 +40,19 @@ export const MAINTENANCE_KEYS = [
  */
 export const GENERATION_KEYS = ['generation_paused', 'generation_hold_until'] as const;
 
+/**
+ * テストモード（表の公開ページだけ入店不可。生成・配信は通常どおり）で読むキー。
+ *
+ *   test_mode = 'true'  `/api/current` は `status: "maintenance"` を返して
+ *                       入店できない状態にするが、**再生位置（broadcast_playhead）は
+ *                       消さず、配信も進める**。台本の生成・作り置きも通常どおり。
+ *                       停止（`maintenance_mode`）を押している間は停止が優先される
+ *                       （＝配信も止まり、再生位置も消える）。
+ *
+ * 切り替えは運用コンソール（`/internal/admin` の `action: "test-mode"`）だけ。
+ */
+export const TEST_MODE_KEYS = ['test_mode'] as const;
+
 export interface MaintenanceState {
   active: boolean;
   message: string | null;
@@ -57,6 +70,12 @@ export interface GenerationState {
    * 生成バッチ・next-slot-config はこの値だけを見る（公開停止とは無関係）。
    */
   blocked: boolean;
+}
+
+/** テストモードの状態 */
+export interface TestModeState {
+  /** true = 公開ページだけ入店不可（生成・配信は通常どおり続ける） */
+  active: boolean;
 }
 
 /** maintenance_mode の真とみなす値（大文字小文字は無視） */
@@ -147,6 +166,20 @@ export function parseGeneration(
 /** system_configs から直接「自動生成の停止」を読む */
 export async function readGeneration(env: Env): Promise<GenerationState> {
   return parseGeneration(await readSystemConfigs(env, [...GENERATION_KEYS]));
+}
+
+/**
+ * 読み取り済みの設定からテストモードを組み立てる。
+ * 未設定・読み取り失敗は「テストモードではない」（fail-open＝通常営業）。
+ */
+export function parseTestMode(configs: Map<string, string>): TestModeState {
+  const flag = (configs.get('test_mode') ?? '').trim().toLowerCase();
+  return { active: TRUTHY.includes(flag) };
+}
+
+/** system_configs から直接テストモードを読む */
+export async function readTestMode(env: Env): Promise<TestModeState> {
+  return parseTestMode(await readSystemConfigs(env, [...TEST_MODE_KEYS]));
 }
 
 /**
