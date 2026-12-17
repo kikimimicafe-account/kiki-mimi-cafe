@@ -49,6 +49,10 @@ export const SFX_KEYS = [
   'pen_write',
   'pen_click',
   'register_open',
+  // 2026-12 追加。退店の一連の音（椅子 → 足音 → ドア開け → ドア閉め）。
+  // 生成側（scripts/generate.py の repair_exit_sequence）が枠の末尾へ自動で置く
+  // 専用キー。モデルには出力させない（プロンプトにも「置かない」と書く）。
+  'exit_sequence',
 ] as const;
 
 export type SfxKey = (typeof SFX_KEYS)[number];
@@ -93,6 +97,7 @@ export const SFX_LABEL_TEXT: Record<SfxKey, string> = {
   pen_write: 'ペンで書く音',
   pen_click: 'ペンを置く音',
   register_open: 'レジを開ける音',
+  exit_sequence: '店のドアが閉まる音',
 };
 
 /** 字幕として浮く「制作側の言葉」（背景音・環境音など） */

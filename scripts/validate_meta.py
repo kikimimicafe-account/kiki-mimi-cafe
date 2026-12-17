@@ -117,9 +117,10 @@ GENDER_NG_TERMS = {
 # ---------------------------------------------------------------
 # 退場の合図。これ以降にセリフがあると「帰る宣言のあと会話が続く」枠になる。
 # scripts/generate.py の EXIT_SFX と同じ定義（プロンプトの指示と検証を揃える）。
-EXIT_SFX = ("chair_pull", "door_open", "door_close")
+EXIT_SFX = ("chair_pull", "door_open", "door_close", "exit_sequence")
 # 実際に店を出たと分かる音（chair_pull は席で立つだけのこともある）
-DOOR_EXIT_SFX = ("door_open", "door_close")
+# `exit_sequence` は退店の一連の音（椅子・足音・ドア開け・ドア閉めを 1 本に収録）。
+DOOR_EXIT_SFX = ("door_open", "door_close", "exit_sequence")
 # 屋内の効果音。1 人（電話）の枠も**店内の席から話す**ので、こちらが正しい
 # （generate.py の INDOOR_SFX と同じ定義）。
 INDOOR_SFX = (

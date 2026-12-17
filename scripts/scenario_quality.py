@@ -807,6 +807,12 @@ SFX_CUE_TERMS: dict[str, tuple[str, ...]] = {
 }
 
 # ---------------------------------------------------------------
+# 退店の一連の音（椅子 → 足音 → ドア開け → ドア閉め）を収めた専用キー。
+# 音源の中に閉まる音が入っているので、`EXIT_DOOR_CLOSE_SFX` と同じく
+# 「締めの閉まる音」として扱う（`is_exit_door_close()`）。
+# `SFX_FIT_RULES` の「ドア」の行から参照するため、定義はここに置く。
+EXIT_SEQUENCE_SFX = "exit_sequence"
+
 # 効果音の適否（動作に合わない音は「無音」にする）
 # ---------------------------------------------------------------
 # 左の語が `se[].label`（無ければ前後のセリフ）に出たら、右のキーを期待する。
@@ -872,7 +878,10 @@ SFX_FIT_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
         ("cloth_rustle", "cloth_fall"),
     ),
     (("ベル", "チャイム", "カラン"), ("door_bell",)),
-    (("ドア", "扉", "入ってき", "出て行"), ("door_open", "door_close", "door_bell")),
+    (
+        ("ドア", "扉", "入ってき", "出て行"),
+        ("door_open", "door_close", "door_bell", EXIT_SEQUENCE_SFX),
+    ),
     (("豆を挽", "ミル"), ("coffee_grinder", "coffee_brew")),
     (("エスプレッソ", "抽出", "蒸気"), ("espresso_machine", "coffee_brew")),
     # 2026-12 追加。手元の動作（物を置く・鞄・ファスナー・混ぜる・紙）に専用の音源を
@@ -1044,6 +1053,7 @@ SFX_FIT_LABELS: dict[str, str] = {
     "pen_write": "ペンで書く音",
     "pen_click": "ペンを置く音",
     "register_open": "レジを開ける音",
+    "exit_sequence": "店のドアが閉まる音",
 }
 
 
@@ -2940,7 +2950,8 @@ def stray_door_bell_findings(
     motion = [
         at
         for at, item in effects
-        if str(item.get("sound") or "") in ("chair_pull", "footsteps")
+        if str(item.get("sound") or "")
+        in ("chair_pull", "footsteps", EXIT_SEQUENCE_SFX)
     ]
     boundaries: list[float] = []
     blocks = group_blocks(lines) if lines else []
@@ -4366,8 +4377,19 @@ def farewell_cluster_findings(
 # 終わると「ドアが閉まっていない」ように聞こえ、締めの実感も残らない。
 EXIT_DOOR_CLOSE_SFX = "door_close"
 EXIT_DOOR_BELL_SFX = "door_bell"
-EXIT_DOOR_FAMILY: tuple[str, ...] = ("door_bell", "door_open", "door_close")
+# `EXIT_SEQUENCE_SFX` は `SFX_FIT_RULES` から参照するため、上部で定義している。
+EXIT_DOOR_FAMILY: tuple[str, ...] = (
+    "door_bell",
+    "door_open",
+    "door_close",
+    EXIT_SEQUENCE_SFX,
+)
 EXIT_DOOR_TAIL_SEC = 180.0  # 締めとみなす最後の何秒に別れの挨拶があるか
+
+
+def is_exit_door_close(sound: object) -> bool:
+    """「退店のドアが閉まる音」か（`door_close` と退店シーケンスの 2 つ）。"""
+    return str(sound or "") in (EXIT_DOOR_CLOSE_SFX, EXIT_SEQUENCE_SFX)
 
 
 def exit_door_findings(
@@ -4416,7 +4438,7 @@ def exit_door_findings(
     tail_doors = [(at, sound) for at, sound in doors if at >= start]
     # 締めの手がかり（別れの挨拶、無ければ最後の台詞）の直前以降に閉まる音があるなら成立
     if any(
-        sound == EXIT_DOOR_CLOSE_SFX and at >= anchor - EXIT_FAREWELL_WINDOW_SEC
+        is_exit_door_close(sound) and at >= anchor - EXIT_FAREWELL_WINDOW_SEC
         for at, sound in tail_doors
     ):
         return []
@@ -4473,7 +4495,11 @@ def exit_departure_findings(
         for item in (se or [])
         if isinstance(item, dict) and str(item.get("sound") or "") in EXIT_DOOR_FAMILY
     )
-    closes = [at for at, sound in doors if sound == EXIT_DOOR_CLOSE_SFX]
+    if any(sound == EXIT_SEQUENCE_SFX and at >= start for at, sound in doors):
+        # 退店シーケンス（`exit_sequence`）は椅子・足音・ドアを 1 本に収録しているので、
+        # 直前の個別の椅子・足音は要求しない。
+        return []
+    closes = [at for at, sound in doors if is_exit_door_close(sound)]
     if not closes:
         return []
     door_t = max(closes)
@@ -4552,7 +4578,7 @@ def exit_tail_trailing_findings(
         and str(item.get("sound") or "") in EXIT_DOOR_FAMILY
         and to_sec(item.get("t")) >= start
     ]
-    closes = [at for at, sound in doors if sound == EXIT_DOOR_CLOSE_SFX]
+    closes = [at for at, sound in doors if is_exit_door_close(sound)]
     if not closes:
         return []
     closing = max(closes)

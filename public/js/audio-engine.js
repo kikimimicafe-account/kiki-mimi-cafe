@@ -55,7 +55,7 @@
   // 差し替えても URL が同じままだと、**最大 1 日ぶん古い音が鳴る**（2026-12 に
   // ドアベルの高音を直した版が edge のキャッシュに阻まれて届かなかった）。
   // 音源が 1 つでも変わればこの値が変わり、URL ごと変わる＝取り直される。
-  const SOUND_VERSION = '5f0a97fa';
+  const SOUND_VERSION = '1c7eb844';
 
   /** 音源 URL（内容ハッシュ付き）。未 stamp（00000000）のときは付けない */
   function soundUrl(file) {
@@ -126,6 +126,12 @@
     pen_write: 'pen-write.m4a',
     pen_click: 'pen-click.m4a',
     register_open: 'register-open.m4a',
+    // 2026-12 追加。退店の一連の音（椅子 → 足音 → ドア開け → ドア閉め、約 8 秒）。
+    // シナリオの末尾に自動で置かれる専用キー（scripts/generate.py の
+    // repair_exit_sequence）で、個別の 4 キーを 2 秒間隔で鳴らす代わりに
+    // この 1 本で境目を締める。椅子・足音は SFX_NEARBY_GAIN（0.65）を事前に
+    // 掛けてミックス済み（ドア 2 音はステレオ素材をモノラルへ落として連結）。
+    exit_sequence: 'exit-sequence.m4a',
   };
 
   // 同じ動作の「別テイク」。1 つのキーで素材を順番に鳴らし、毎回同じ音が
@@ -214,6 +220,10 @@
     pen_write: 2.6,
     pen_click: 3.4,
     register_open: 2.0,
+    // 退店シーケンス（椅子・足音を 0.65 倍で事前ミックス、ドア 2 音は等倍）。
+    // 個別キー（chair_pull 2.3 / footsteps 2.4 / door_open 2.0 / door_close 1.8）の
+    // 平均に近い値。4 音が 1 本なので、距離感の掛け率（SFX_NEARBY_KEYS）は使わない。
+    exit_sequence: 2.0,
   };
 
   // カウンター席に座って聞いている前提の距離感（2026-12）。

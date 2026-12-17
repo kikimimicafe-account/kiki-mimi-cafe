@@ -213,6 +213,9 @@ const FOREGROUND_SFX = [
   'pour_water',
   'coffee_grinder',
   'espresso_machine',
+  // 退店の一連の音（椅子 → 足音 → ドア開け → ドア閉め）。椅子・足音の 0.65 倍は
+  // 音源に事前ミックス済みで、再生時にさらに抑えると 2 重に小さくなる。
+  'exit_sequence',
 ];
 
 const nearbyGain = Number((engine.match(/const SFX_NEARBY_GAIN\s*=\s*([\d.]+)/) || [])[1]);

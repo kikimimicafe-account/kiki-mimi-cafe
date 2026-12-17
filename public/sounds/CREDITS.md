@@ -121,6 +121,7 @@ MP3 96kbps mono、入店のドア 2 音は原本コピーの MP3 256kbps stereo 
 | `coffee_grinder` | `coffee-grinder.m4a` | 豆を挽く（背景の淹れる音の前半） | `031079_Grannie's old coffee bean mill.mp3` | [Pixabay](https://pixabay.com/) |
 | `espresso_machine` | `espresso-machine.m4a` | エスプレッソの抽出（背景の淹れる音の後半） | `Espresso Machine.mp3` | [Pixabay](https://pixabay.com/) |
 | `coffee_brew` | `coffee-grinder.m4a` → `espresso-machine.m4a` | 背景でマスターがコーヒーを淹れている（合成キー。ミル→抽出を 6.2 秒あけて鳴らす） | 上記 2 素材 | [Pixabay](https://pixabay.com/) |
+| `exit_sequence` | `exit-sequence.m4a` | 退店の一連の音（椅子 → 足音 → ドア開け → ドア閉め。約 8 秒） | `chair-pull.m4a` / `footsteps.m4a` / `door-open.m4a` / `door-close.m4a` を ffmpeg で 2 秒間隔にミックス（椅子・足音は 0.65 倍、ドア 2 音は等倍、モノラル 44.1kHz AAC 64kbps） | [Pixabay](https://pixabay.com/) |
 
 ### 2026-12 追加の店内SE
 

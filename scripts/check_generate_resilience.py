@@ -1154,7 +1154,7 @@ def main() -> int:
         0,
     )
 
-    # 終盤の退店を「最後の台詞 → 椅子 → 足音 → ドア」に組み直す。
+    # 終盤の退店を「最後の台詞 → 退店シーケンス（exit_sequence）」に組み直す。
     exit_lines = [
         {"t": 0.0, "speaker_id": "a", "text": "こんにちは。"},
         {"t": 1742.8, "speaker_id": "b", "text": "ありがとうございました。"},
@@ -1169,17 +1169,40 @@ def main() -> int:
         exit_lines, exit_se, 1800.0
     )
     flow = [item for item in repaired_se if item["sound"] != "coffee_brew"]
-    check("整形は退店の合図を 3 つ組み直す", exit_added, 3)
+    check("整形は退店シーケンスを 1 本置く", exit_added, 1)
     check(
-        "整形は退店を椅子→足音→ドアの順にする",
+        "整形は退店を exit_sequence 1 本に置き換える",
         [item["sound"] for item in flow],
-        ["chair_pull", "footsteps", "door_close"],
+        ["exit_sequence"],
     )
     check(
-        "整形は退店の合図を最後の台詞より後ろへ置く",
+        "整形は退店シーケンスを最後の台詞より後ろへ置く",
         all(item["t"] > 1742.8 for item in flow),
         True,
     )
+    check(
+        "整形は退店シーケンスのあとに余白を残す",
+        all(
+            item["t"] + generate.EXIT_SEQUENCE_DURATION_SEC
+            <= 1800.0 - generate.EXIT_SEQUENCE_END_PAD_SEC + 0.01
+            for item in flow
+        ),
+        True,
+    )
+    # 冒頭の入店音（door_bell）は、冒頭にベルが無ければ置く。
+    entrance_se, entrance_added = generate.ensure_entrance_sequence(
+        exit_lines, [{"t": 1705.2, "sound": "coffee_brew"}], 1800.0
+    )
+    check("整形は冒頭に入店音を置く", entrance_added, 1)
+    check(
+        "整形は入店音を最初の台詞より前へ置く",
+        [item["sound"] for item in entrance_se if item["t"] < 1742.8],
+        ["door_bell", "coffee_brew"],
+    )
+    _, entrance_skip = generate.ensure_entrance_sequence(
+        exit_lines, [{"t": 5.0, "sound": "door_bell"}], 1800.0
+    )
+    check("整形は冒頭に既存の入店音があれば足さない", entrance_skip, 0)
 
     # 合図になっていない入店ベルを落とす（冒頭は残す）。
     bell_lines = [{"t": 0.0, "speaker_id": "a", "text": "こんにちは。"}]

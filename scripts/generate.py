@@ -97,12 +97,12 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     AMBIENCE_SFX_LABELS,
     EVERGREEN_TOPICS,
     EXIT_ANNOUNCE_TERMS,
-    EXIT_DEPARTURE_WINDOW_SEC,
     EXIT_LINGER_DROP_MAX,
     EXIT_DOOR_CLOSE_SFX,
     EXIT_DOOR_BELL_SFX,
     EXIT_DOOR_FAMILY,
     EXIT_DOOR_TAIL_SEC,
+    EXIT_SEQUENCE_SFX,
     EXIT_LINGER_WINDOW_SEC,
     FAREWELL_CLUSTER_WINDOW_SEC,
     FAREWELL_LOOP_MAX_SAME,
@@ -110,6 +110,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     FAREWELL_RESUME_MIN_LEN,
     FAREWELL_TERMS,
     LAST_LINE_MAX_RATIO,
+    is_exit_door_close,
     last_line_allowed_ratio,
     MEAL_MIN_GAP_SEC,
     NEAR_DUPLICATE_MIN_CHARS,
@@ -549,8 +550,9 @@ MAX_SCENARIO_DURATION_SEC = 3 * 60 * 60
 QUEUE_BLOCK_LINES = 40
 # 完全キュー型で尺を逆算するときの、1 行あたりの間（発話の終わりから次の頭まで）
 QUEUE_GAP_MEAN_SEC = 2.5
-# 最初の行の前と最後の行のあとに残す余白（秒）
-QUEUE_LEAD_TAIL_SEC = 12.0
+# 最初の行の前（最大 10 秒）と最後の行のあと（退店シーケンス 8 秒 + 余韻 12 秒）
+# に残す余白（秒）。`lay_out_timeline()` の lead / tail と同じ幅を自然尺に含める。
+QUEUE_LEAD_TAIL_SEC = 24.0
 # 範囲の行数が下限を割っても、6 割以上あれば作り直さない（作り直しは効かず、
 # 追記のぶんの呼び出しを食う。実測 2026-12-13: 77 行 → 作り直しで 37 行）。
 CHUNK_RETRY_RATIO = 0.6
@@ -662,10 +664,19 @@ def generation_short_count(explicit: int | None = None) -> int | None:
 # --- 台本の構成（逆算）と効果音の役割 -------------------------------------
 # 退場の合図になる効果音。これを置いたあとに新しい話題を足させない
 # （validate_meta.py も同じ定義で「退場の音のあとにセリフがある」を警告する）。
-EXIT_SFX = ("chair_pull", "door_open", "door_close")
+EXIT_SFX = ("chair_pull", "door_open", "door_close", "exit_sequence")
 # 実際に「店を出た」と分かる音。chair_pull は席で立つだけのこともあるため、
 # 途中の場面転換を検出するときはドアの開閉だけを強い手がかりにする。
-DOOR_EXIT_SFX = ("door_open", "door_close")
+# `exit_sequence` は退店の一連の音（椅子・足音・ドア開け・ドア閉めを 1 本に収録）。
+DOOR_EXIT_SFX = ("door_open", "door_close", "exit_sequence")
+# 退店シーケンス（`exit_sequence` = 椅子 → 足音 → ドア開け → ドア閉めの 1 本。
+# public/sounds/exit-sequence.m4a は 8.04 秒）。モデルには出力させず、生成側の
+# `repair_exit_sequence()` が枠の末尾へ自動で置く。
+EXIT_SEQUENCE_DURATION_SEC = 8.0
+# 枠の末尾に空ける最低の余白。シーケンス（8 秒）+ 置く前の間（0.8 秒）+ 余韻。
+EXIT_SEQUENCE_TAIL_MIN_SEC = 12.0
+# モデルへのプロンプトに並べる退場のキー（`exit_sequence` は自動なので含めない）。
+EXIT_MANUAL_SFX = ("chair_pull", "door_open", "door_close")
 # 退店の直前によく出る言葉（場面転換で店を出させないための検出用）。
 # 語の一覧は scripts/scenario_quality.py の FAREWELL_TERMS を共有する（冒頭で import）。
 # 入店の合図。客が増えた情報なので、聞き手役が一度反応する。
@@ -4057,8 +4068,11 @@ def sfx_hint(
         "加わる → door_bell か door_open（その 30 秒以内）、抜ける → chair_pull。"
         "組が丸ごと入れ替わるときは door_bell か door_open（椅子だけでは別の組だと分からない）。"
         "音の無い入れ替わりは「唐突」に聞こえる。",
-        f"- 退場の効果音（{' → '.join(EXIT_SFX)}）は枠の最後の 1 回だけ。"
-        "15 分ごとの場面転換で店を出させない。退店の音のあとに新しい話題を出さない。",
+        f"- 退場の効果音（{' → '.join(EXIT_MANUAL_SFX)}）は枠の最後の 1 回だけ。"
+        "15 分ごとの場面転換で店を出させない。退店の音のあとに新しい話題を出さない。"
+        "退店の締め（椅子 → 足音 → ドア開け → ドア閉め）は機械側が `exit_sequence` として"
+        "自動で置くので、`exit_sequence` は出力しない。入店のベル（`door_bell`）も"
+        "無ければ機械側が冒頭に置く。",
         "- 同じ効果音を短い間に連続で置かない（金属音の連打は耳につく）。",
         f"- {_fmt_sec(scene_pace_interval(profile)[1])} 秒以上空く行間には、se の総数上限を超えない範囲で"
         "間に効果音を 1 つ置く（無言が長く残る枠だけ。上限に達している枠は無言のままでよい）。",
@@ -6347,7 +6361,12 @@ def lay_out_timeline(
     # 1 時間枠では 3% = 108 秒になり締めが長すぎるので、`LAST_LINE_TAIL_MAX_SEC`
     # （54 秒 = 30 分枠の 3%）で頭打ちにする。判定側の
     # `last_line_allowed_ratio()` と同じ式を使う（規則と実装をずらさない）。
-    tail = span * (1.0 - last_line_allowed_ratio(span))
+    # 末尾には退店シーケンス（`exit_sequence`、約 8 秒）を置くので、最低
+    # `EXIT_SEQUENCE_TAIL_MIN_SEC` だけは空ける（短い枠でも必ず収める）。
+    tail = max(
+        span * (1.0 - last_line_allowed_ratio(span)),
+        min(EXIT_SEQUENCE_TAIL_MIN_SEC, span * 0.5),
+    )
     # 推定誤差（実測との差 1 割）で末尾がはみ出さないよう 8% 長めに見る
     lengths = [estimate_line_sec(line, voices) * 1.08 for line in lines]
     budget = max(0.0, span - lead - tail - sum(lengths))
@@ -8287,10 +8306,15 @@ EXIT_SEQUENCE_SOUNDS: tuple[str, ...] = (
     "footsteps",
     "door_open",
     "door_close",
+    EXIT_SEQUENCE_SFX,
 )
-EXIT_SEQUENCE_LEAD_SEC = 0.8  # 最後の台詞が終わってから椅子を引くまで
-EXIT_SEQUENCE_STEP_SEC = 2.0  # 椅子 → 足音 → ドア の間隔
+EXIT_SEQUENCE_LEAD_SEC = 0.8  # 最後の台詞が終わってからシーケンスを鳴らすまで
 EXIT_SEQUENCE_BUSY_GAP_SEC = 1.5  # 既存の効果音と重ねない間隔
+EXIT_SEQUENCE_END_PAD_SEC = 1.0  # シーケンスのあとに残す最低の余白（秒）
+# 枠の冒頭の入店音（`door_bell`）を置く位置と、既存のベルを尊重する範囲。
+ENTRANCE_SEQUENCE_LEAD_SEC = 0.5  # 枠の頭から入店音まで
+ENTRANCE_SEQUENCE_GUARD_SEC = 30.0  # 冒頭に既にベルがあるなら足さない
+ENTRANCE_SEQUENCE_BUSY_GAP_SEC = 1.0  # 既存の効果音と重ねない間隔
 
 
 def repair_exit_sequence(
@@ -8299,22 +8323,24 @@ def repair_exit_sequence(
     duration: float,
     voices: dict | None = None,
 ) -> tuple[list[dict], int]:
-    """終盤の退店を「最後の台詞 → 椅子 → 足音 → ドア」の順に組み直す。
+    """枠の末尾を「最後の台詞 → 退店シーケンス（`exit_sequence`）」に組み直す。
 
-    実測 2026-12-15 の 3 枠は、`chair_pull` が最後の台詞より前（04:30 は
-    1742.34 秒の椅子に 1742.79 秒の台詞、03:30 は椅子・足音そのものが無い）
-    だったり、`door_close` が無い（04:00）ままだった。ここでは終盤
-    （`EXIT_DOOR_TAIL_SEC`）の椅子・足音・ドアを一度外し、最後の台詞が終わった
-    直後へ `chair_pull → footsteps → door_open（元にあれば） → door_close` を
-    置き直す。
+    完全キュー型への移行（2026-12）で、回の境目は「前の回が退店シーケンスで
+    閉めて、次の回が入店音から始まる」流れになった。退店は 1 本の専用音源
+    `exit-sequence.m4a`（椅子 → 足音 → ドア開け → ドア閉めの 4 音、約 8 秒）を
+    `exit_sequence` として**最後の台詞の直後へ必ず置く**。
 
-    枠の途中のドアや、最後の台詞より後ろの `door_bell`（別の組の入れ替わり）が
-    ある枠は触らない。戻り値は (se, 足した数)。
+    以前は個別の 4 キー（chair_pull / footsteps / door_open / door_close）を
+    2 秒間隔で並べ直していたが、条件を満たさない枠（最後の台詞が終盤 180 秒より
+    前・椅子が台詞より前・door_close が無い等）はそのままだった。ここでは
+      - 最後の台詞以降にある退店の音（`EXIT_SEQUENCE_SOUNDS`）は一度外す
+      - 最後の台詞が終わった `EXIT_SEQUENCE_LEAD_SEC` 後に `exit_sequence` を 1 件置く
+    を行う。最後の台詞より後ろに `door_bell`（別の組の入店）がある枠は、次の組が
+    始まっているので触らない。戻り値は (se, 足した数)。
     """
     if not lines or duration <= 0:
         return se, 0
     span = max(1.0, to_float(duration, 0.0))
-    tail_start = span - EXIT_DOOR_TAIL_SEC
     spoken = [
         (to_float(line.get("t"), 0.0), line)
         for line in lines
@@ -8323,8 +8349,6 @@ def repair_exit_sequence(
     if not spoken:
         return se, 0
     last_t, last_line = max(spoken, key=lambda row: row[0])
-    if last_t < tail_start:
-        return se, 0
     items = [item for item in (se or []) if isinstance(item, dict)]
     if any(
         str(item.get("sound") or "") == EXIT_DOOR_BELL_SFX
@@ -8333,68 +8357,95 @@ def repair_exit_sequence(
     ):
         return se, 0
     line_end = last_t + max(0.0, estimate_line_sec(last_line, voices))
-    limit = max(1.0, span - 1.0)
-    existing_flow = [
-        (to_float(item.get("t"), 0.0), str(item.get("sound") or ""))
-        for item in items
-        if str(item.get("sound") or "") in EXIT_SEQUENCE_SOUNDS
-        and to_float(item.get("t"), 0.0) >= tail_start
-    ]
-    flow_sounds = [sound for _at, sound in existing_flow]
-    close_times = [at for at, sound in existing_flow if sound == EXIT_DOOR_CLOSE_SFX]
-    close_t = max(close_times) if close_times else None
-    if (
-        close_t is not None
-        and close_t <= limit
-        and close_t > last_t + 0.05
-        and min(at for at, _sound in existing_flow) >= last_t - 0.05
-        and "chair_pull" in flow_sounds
-        and "footsteps" in flow_sounds
-        and "door_close" in flow_sounds
-        and flow_sounds.index("chair_pull") < flow_sounds.index("footsteps")
-        and flow_sounds.index("footsteps") < flow_sounds.index("door_close")
-        and all(
-            any(
-                sound == name
-                and close_t - EXIT_DEPARTURE_WINDOW_SEC <= at < close_t - 0.05
-                for at, sound in existing_flow
-            )
-            for name in ("chair_pull", "footsteps")
-        )
-    ):
-        return se, 0
-    drop_ids: set[int] = set()
-    for index, item in enumerate(items):
+    # シーケンス（約 8 秒）が枠の外へはみ出さない位置まで。末尾には余白を残す。
+    latest = max(1.0, span - EXIT_SEQUENCE_END_PAD_SEC - EXIT_SEQUENCE_DURATION_SEC)
+    base: list[dict] = []
+    for item in items:
         at = to_float(item.get("t"), 0.0)
         sound = str(item.get("sound") or "")
-        if at >= tail_start and sound in EXIT_SEQUENCE_SOUNDS:
-            drop_ids.add(index)
-        elif at > line_end and sound not in EXIT_DOOR_FAMILY:
-            # 台詞が終わったあとの気配は、組み直す退店の音と重なるので落とす
-            drop_ids.add(index)
-    base = [item for index, item in enumerate(items) if index not in drop_ids]
-    sequence = ["chair_pull", "footsteps"]
-    if any(sound == "door_open" for _at, sound in existing_flow):
-        sequence.append("door_open")
-    sequence.append("door_close")
+        if sound == EXIT_SEQUENCE_SFX:
+            # 退店シーケンスは機械側が末尾に置く 1 本だけ（途中のものは使わない）
+            continue
+        if sound in EXIT_SEQUENCE_SOUNDS and at >= last_t - 1.0:
+            # 最後の台詞に重なる（直前 1 秒以内）退店の音は、締めのシーケンスへ
+            # 組み直すので一度外す（実測 2026-12-15 の椅子は台詞の 0.46 秒前）。
+            continue
+        if at > line_end and sound not in EXIT_DOOR_FAMILY:
+            # 台詞が終わったあとの気配は、退店シーケンスと重なるので落とす
+            continue
+        base.append(item)
     busy = [to_float(item.get("t"), 0.0) for item in base]
-    earliest_flow = min((at for at, _sound in existing_flow), default=line_end)
-    at = round(max(line_end, earliest_flow) + EXIT_SEQUENCE_LEAD_SEC, 2)
-    built: list[dict] = []
-    for sound in sequence:
-        while at <= limit and any(
-            abs(at - other) < EXIT_SEQUENCE_BUSY_GAP_SEC for other in busy
-        ):
-            at = round(at + 0.5, 2)
-        if at > limit:
-            break
-        built.append({"t": at, "sound": sound})
-        busy.append(at)
-        at = round(at + EXIT_SEQUENCE_STEP_SEC, 2)
-    if len(built) != len(sequence):
+    at = round(min(max(line_end + EXIT_SEQUENCE_LEAD_SEC, 0.0), latest), 2)
+    while at <= latest and any(
+        abs(at - other) < EXIT_SEQUENCE_BUSY_GAP_SEC for other in busy
+    ):
+        at = round(at + 0.5, 2)
+    if at > latest:
+        at = latest
+    rebuilt = sorted(
+        base
+        + [
+            {
+                "t": at,
+                "sound": EXIT_SEQUENCE_SFX,
+                "label": sfx_fit_label((EXIT_SEQUENCE_SFX,)),
+            }
+        ],
+        key=lambda item: to_float(item.get("t"), 0.0),
+    )
+    return rebuilt, 1
+
+
+def ensure_entrance_sequence(
+    lines: list[dict],
+    se: list[dict],
+    duration: float,
+) -> tuple[list[dict], int]:
+    """枠の冒頭に「入店の合図（`door_bell`）」を置く。
+
+    完全キュー型では回の境目が「前の回の退店シーケンス → 次の回の入店」になる。
+    生成側の退店シーケンス（`repair_exit_sequence()`）と対になるように、冒頭にも
+    入店音を置く。`door_bell` が冒頭 `ENTRANCE_SEQUENCE_GUARD_SEC` 以内に既に
+    ある枠は足さない（モデルが置いた入店を重ねない）。置く位置は最初の台詞の
+    3 秒前（`lay_out_timeline()` の冒頭余白の内側）。戻り値は (se, 足した数)。
+    """
+    if not lines or duration <= 0:
         return se, 0
-    rebuilt = sorted(base + built, key=lambda item: to_float(item.get("t"), 0.0))
-    return rebuilt, len(built)
+    span = max(1.0, to_float(duration, 0.0))
+    items = [item for item in (se or []) if isinstance(item, dict)]
+    if any(
+        str(item.get("sound") or "") == EXIT_DOOR_BELL_SFX
+        and to_float(item.get("t"), 0.0) <= ENTRANCE_SEQUENCE_GUARD_SEC
+        for item in items
+    ):
+        return se, 0
+    first_t = min(
+        (
+            to_float(line.get("t"), 0.0)
+            for line in lines
+            if isinstance(line, dict) and not is_pause_text(line.get("text"))
+        ),
+        default=0.0,
+    )
+    at = round(
+        max(ENTRANCE_SEQUENCE_LEAD_SEC, min(first_t - 3.0, span - 3.0)), 2
+    )
+    busy = [to_float(item.get("t"), 0.0) for item in items]
+    while at <= span - 1.0 and any(
+        abs(at - other) < ENTRANCE_SEQUENCE_BUSY_GAP_SEC for other in busy
+    ):
+        at = round(at + 0.5, 2)
+    if at > span - 1.0:
+        at = round(max(0.0, span - 1.0), 2)
+    added = list(items) + [
+        {
+            "t": at,
+            "sound": EXIT_DOOR_BELL_SFX,
+            "label": sfx_fit_label((EXIT_DOOR_BELL_SFX,)),
+        }
+    ]
+    added.sort(key=lambda item: to_float(item.get("t"), 0.0))
+    return added, 1
 
 
 def prune_stray_door_bells(
@@ -8466,8 +8517,10 @@ def reapply_line_repairs(
     lines, same_late = merge_same_speaker_turns(lines)
     same_merged += same_late
     exit_seq = 0
+    entrance = 0
     stray = 0
     if config is not None:
+        se, entrance = ensure_entrance_sequence(lines, se, duration)
         se, exit_seq = repair_exit_sequence(lines, se, duration)
         se, stray = prune_stray_door_bells(lines, se)
     removed = (
@@ -8486,7 +8539,14 @@ def reapply_line_repairs(
     )
     # 行は同じでも se だけ変わった（ドアの後ろの効果音を落とした等）ときも保存する。
     se_changed = 0 if se == se_before else 1
-    if not removed and not tail_add and not exit_seq and not stray and not se_changed:
+    if (
+        not removed
+        and not tail_add
+        and not entrance
+        and not exit_seq
+        and not stray
+        and not se_changed
+    ):
         return meta, 0
     if removed:
         print(
@@ -8499,7 +8559,7 @@ def reapply_line_repairs(
     out = dict(meta)
     out["lines"] = lines
     out["se"] = se
-    return out, removed + tail_add + exit_seq + stray + se_changed
+    return out, removed + tail_add + entrance + exit_seq + stray + se_changed
 
 
 def ensure_exit_door_close(
@@ -8542,7 +8602,13 @@ def ensure_exit_door_close(
     if at > limit:
         return se, 0
     added = [item for item in (se or []) if isinstance(item, dict)]
-    added.append({"t": at, "sound": EXIT_DOOR_CLOSE_SFX})
+    added.append(
+        {
+            "t": at,
+            "sound": EXIT_DOOR_CLOSE_SFX,
+            "label": sfx_fit_label((EXIT_DOOR_CLOSE_SFX,)),
+        }
+    )
     added.sort(key=lambda item: to_float(item.get("t"), 0.0))
     return added, 1
 
@@ -8589,7 +8655,7 @@ def trim_after_exit_door(
     if not doors:
         # 終盤にドアの音が無い枠はここでは触らない（退店そのものが別の検査の担当）。
         return lines, se, 0, 0
-    closes = [at for at, sound in doors if sound == EXIT_DOOR_CLOSE_SFX]
+    closes = [at for at, sound in doors if is_exit_door_close(sound)]
     if not closes:
         # 閉まる音が無い枠（ベルだけ）。`ensure_exit_door_close()` が先に足すはずだが、
         # ここでも行を落とさずに閉まる音だけ足す（ドアの位置＝最後の台詞のあと）。
@@ -8641,13 +8707,13 @@ def trim_after_exit_door(
         item
         for item in kept_se
         if not (
-            str(item.get("sound") or "") == EXIT_DOOR_CLOSE_SFX
+            is_exit_door_close(item.get("sound"))
             and to_float(item.get("t"), 0.0) < last_end - 0.05
         )
     ]
     added = 0
     if not any(
-        str(item.get("sound") or "") == EXIT_DOOR_CLOSE_SFX
+        is_exit_door_close(item.get("sound"))
         and to_float(item.get("t"), 0.0) >= last_end - 0.05
         for item in kept_se
     ):
@@ -8657,7 +8723,13 @@ def trim_after_exit_door(
         while at <= limit and any(abs(at - other) < 1.5 for other in busy):
             at = round(at + 2.0, 2)
         if at <= limit:
-            kept_se.append({"t": at, "sound": EXIT_DOOR_CLOSE_SFX})
+            kept_se.append(
+                {
+                    "t": at,
+                    "sound": EXIT_DOOR_CLOSE_SFX,
+                    "label": sfx_fit_label((EXIT_DOOR_CLOSE_SFX,)),
+                }
+            )
             kept_se.sort(key=lambda item: to_float(item.get("t"), 0.0))
             added = 1
     # 行は落とさず・閉まる音も足さない枠でも、**ドアのあとに残った効果音**は
@@ -9043,7 +9115,11 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
             "（環境音だけでは持たない。ショートエピソードの差し込み対象）"
         )
 
-    # 終盤の退店を「最後の台詞 → 椅子 → 足音 → ドア」に組み直す（時刻確定後）。
+    # 冒頭の入店音（`door_bell`）を置く（境目の「退店シーケンス → 入店」を対にする）。
+    se, entrance_added = ensure_entrance_sequence(lines, se, duration)
+    if entrance_added:
+        print(f"[INFO] 冒頭の入店音を置きました entrance={entrance_added}")
+    # 終盤の退店を「最後の台詞 → 退店シーケンス（exit_sequence）」に組み直す（時刻確定後）。
     se, exit_sequence_added = repair_exit_sequence(
         lines, se, duration, voice_map(config)
     )
