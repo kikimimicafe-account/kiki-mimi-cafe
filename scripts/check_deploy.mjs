@@ -257,9 +257,13 @@ if (TOKEN) {
     `status=${state.status} / ${state.body.slice(0, 40)}`
   );
   check(
-    '停止状態と 48 枠（24 時間）が返る',
-    json?.ok === true && Array.isArray(json?.slots) && json.slots.length === 48,
-    `slots=${json?.slots?.length}`
+    '状態と配信キューの候補（slots・queue）が返る（固定の 48 枠ではない）',
+    json?.ok === true &&
+      Array.isArray(json?.slots) &&
+      json.slots.length > 0 &&
+      Array.isArray(json?.queue) &&
+      json.slotMinutes === undefined,
+    `slots=${json?.slots?.length} queue=${json?.queue?.length} slotMinutes=${json?.slotMinutes}`
   );
   check(
     'GET /internal/admin も no-store',
