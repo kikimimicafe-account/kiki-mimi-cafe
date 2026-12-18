@@ -827,7 +827,8 @@
 
   /* ---------------------------------------------------------
    * 過去の台本（アーカイブ）
-   *   API は GET ?archive=<日数>（一覧）と GET ?script=<枠>（台本 1 本）。
+   *   API は GET ?archive=<日数>（台本の一覧・配信時間の新しい順）と
+   *   GET ?script=<配信時間>（台本 1 本）。
    *   ここは「受け取ったものをどう読ませるか」だけを決める純粋関数。
    * ------------------------------------------------------- */
 
@@ -841,19 +842,14 @@
     return hour ? `${hour}:${pad(minute)}:${pad(second)}` : `${pad(minute)}:${pad(second)}`;
   }
 
-  /** アーカイブ 1 行の状態（台本の有無・生成の成否・休止） */
+  /** アーカイブ 1 行の状態（配信済み・案件・生成失敗・生成中・台本あり） */
   function describeArchive(row) {
     if (!row || !row.slot) return { text: '—', tone: '' };
-    if (row.planKind === 'rest') return { text: '休止', tone: 'stop' };
     if (row.isSponsor) return { text: '案件', tone: 'ready' };
-    if (row.hasScript) {
-      return row.logStatus === 'done'
-        ? { text: '配信済み', tone: 'live' }
-        : { text: '台本あり', tone: 'ready' };
-    }
+    if (row.logStatus === 'done') return { text: '配信済み', tone: 'live' };
     if (row.logStatus === 'failed') return { text: '生成失敗', tone: 'failed' };
     if (row.logStatus === 'pending') return { text: '生成中', tone: 'pending' };
-    return { text: '記録なし', tone: 'empty' };
+    return { text: '台本あり', tone: 'ready' };
   }
 
   /** 台本 1 行の表示（属性名が無ければ speaker_id を attributes で解決し、それも無ければ ID のまま） */
@@ -868,7 +864,7 @@
 
   /**
    * 台本 1 本を読めるテキストにする（コピー・保存用）。
-   * 行と効果音を時刻順に混ぜ、頭に枠・生成元・行数・出演・場面を置く。
+   * 行と効果音を時刻順に混ぜ、頭に配信時間・生成元・行数・出演・場面を置く。
    */
   function formatScriptText(script) {
     if (!script || !script.slot) return '';
@@ -877,7 +873,7 @@
     const header = [
       `# KIKI-MIMI 台本 ${script.slot}`,
       `slot: ${script.slot}`,
-      `label: ${script.label || script.slot}`,
+      `配信時間: ${script.label || script.slot}`,
       `source: ${script.source || 'llm'}`,
       `lines: ${Number(script.lineCount) || lines.length} / se: ${Number(script.sfxCount) || se.length} / duration: ${timecode(script.durationSec)}`,
     ];
@@ -917,16 +913,16 @@
     return [...header, '---', ...body].join('\n');
   }
 
-  /** まとめて書き出すときの本文（枠ごとに 1 本ずつ） */
+  /** まとめて書き出すときの本文（1 本ずつ） */
   function formatArchiveText(list) {
     const scripts = (Array.isArray(list) ? list : []).filter((script) => script && script.slot);
     if (!scripts.length) return '';
     const parts = scripts.map((script) => formatScriptText(script));
     if (parts.length === 1) return parts[0];
-    return [`# KIKI-MIMI 台本 ${parts.length} 枠`, '', parts.join('\n\n')].join('\n');
+    return [`# KIKI-MIMI 台本 ${parts.length} 本`, '', parts.join('\n\n')].join('\n');
   }
 
-  /** 枠 ID だけの一覧（`generate.py --rebuild <枠>` に貼る用） */
+  /** 台本の ID（slot ＝配信時間）だけの一覧（`generate.py --rebuild <ID>` に貼る用） */
   function formatSlotList(rows) {
     return (Array.isArray(rows) ? rows : [])
       .map((row) => (typeof row === 'string' ? row : row && row.slot))
@@ -934,7 +930,7 @@
       .join('\n');
   }
 
-  /** 保存するファイル名（枠から作る。日本語を避けてどの環境でも開ける形に） */
+  /** 保存するファイル名（配信時間から作る。日本語を避けてどの環境でも開ける形に） */
   function scriptFileName(list) {
     const scripts = (Array.isArray(list) ? list : []).filter((script) => script && script.slot);
     const first = scripts[0];
@@ -2061,60 +2057,56 @@
    * アーカイブ（過去の台本）の描画
    * ------------------------------------------------------- */
 
-  /** 選択中の枠（台本があるものだけ） */
+  /** 選択中の台本（配信時間の ID） */
   function archiveSelected() {
     const archive = state.archive;
     if (!archive) return [];
-    return archive.slots
-      .filter((row) => row.hasScript && archive.selected.has(row.slot))
+    return archive.scripts
+      .filter((row) => archive.selected.has(row.slot))
       .map((row) => row.slot);
   }
 
-  /** 「○ 日ぶん: 24 枠（台本あり 20 枠）／選択 0 枠」の 1 行 */
+  /** 「○ 日ぶん: 台本 360 本／選択 0 本」の 1 行 */
   function updateArchiveNote() {
     const archive = state.archive;
     if (!archive) {
       ui.archiveNote.textContent = '';
       return;
     }
-    const total = archive.slots.length;
-    const withScript = archive.slots.filter((row) => row.hasScript).length;
+    const shown = archive.scripts.length;
+    const total = Number.isFinite(archive.total) && archive.total >= shown ? archive.total : shown;
     const picked = archiveSelected().length;
+    const cut = archive.truncated ? `（新しい ${shown} 本だけ表示）` : '';
     const loadedAt = archive.loadedAt ? `（${archive.loadedAt} に読み込み）` : '';
-    ui.archiveNote.textContent = `${archive.days} 日ぶん: ${total} 枠（台本あり ${withScript} 枠）／選択 ${picked} 枠${loadedAt}`;
+    ui.archiveNote.textContent = `${archive.days} 日ぶん: 台本 ${total} 本${cut}／選択 ${picked} 本${loadedAt}`;
   }
 
-  /** 一覧（枠・状態・量・場面）を描く。台本のある枠だけチェックできる */
+  /** 一覧（配信時間・状態・量・場面）を描く。行はすべて台本がある回 */
   function renderArchive() {
     const archive = state.archive;
-    const rows = archive ? archive.slots : [];
+    const rows = archive ? archive.scripts : [];
     ui.archiveRows.replaceChildren(
       ...rows.map((row) => {
         const tr = document.createElement('tr');
 
         const checkCell = document.createElement('td');
         checkCell.className = 'nowrap';
-        if (row.hasScript) {
-          const box = document.createElement('input');
-          box.type = 'checkbox';
-          box.checked = archive.selected.has(row.slot);
-          box.setAttribute('aria-label', `${row.label} を選ぶ`);
-          box.addEventListener('change', () => {
-            if (box.checked) archive.selected.add(row.slot);
-            else archive.selected.delete(row.slot);
-            updateArchiveNote();
-          });
-          checkCell.appendChild(box);
-        } else {
-          checkCell.className = 'nowrap muted';
-          checkCell.textContent = '—';
-        }
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.checked = archive.selected.has(row.slot);
+        box.setAttribute('aria-label', `${row.label} の台本を選ぶ`);
+        box.addEventListener('change', () => {
+          if (box.checked) archive.selected.add(row.slot);
+          else archive.selected.delete(row.slot);
+          updateArchiveNote();
+        });
+        checkCell.appendChild(box);
         tr.appendChild(checkCell);
 
-        const slotCell = document.createElement('td');
-        slotCell.className = 'nowrap';
-        slotCell.textContent = row.label;
-        tr.appendChild(slotCell);
+        const airCell = document.createElement('td');
+        airCell.className = 'nowrap';
+        airCell.textContent = row.label;
+        tr.appendChild(airCell);
 
         const status = describeArchive(row);
         const statusCell = document.createElement('td');
@@ -2127,9 +2119,7 @@
 
         const sizeCell = document.createElement('td');
         sizeCell.className = 'nowrap';
-        sizeCell.textContent = row.hasScript
-          ? `${row.lineCount} 行${row.durationSec ? ` / ${timecode(row.durationSec)}` : ''}`
-          : '—';
+        sizeCell.textContent = `${row.lineCount} 行${row.durationSec ? ` / ${timecode(row.durationSec)}` : ''}`;
         tr.appendChild(sizeCell);
 
         const noteCell = document.createElement('td');
@@ -2140,13 +2130,11 @@
 
         const actionCell = document.createElement('td');
         actionCell.className = 'nowrap';
-        if (row.hasScript) {
-          const button = document.createElement('button');
-          button.type = 'button';
-          button.textContent = '表示';
-          button.addEventListener('click', () => previewScripts([row.slot]));
-          actionCell.appendChild(button);
-        }
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = '表示';
+        button.addEventListener('click', () => previewScripts([row.slot]));
+        actionCell.appendChild(button);
         tr.appendChild(actionCell);
 
         return tr;
@@ -2255,9 +2243,11 @@
       const archive = data.archive || {};
       state.archive = {
         days: Number(archive.days) || Number(ui.archiveDays.value) || 3,
-        slots: Array.isArray(archive.slots) ? archive.slots : [],
+        scripts: Array.isArray(archive.scripts) ? archive.scripts : [],
+        total: Number(archive.total) || 0,
+        truncated: archive.truncated === true,
         selected: new Set(),
-        loadedAt: data.nowLabel || '',
+        loadedAt: archive.nowLabel || data.nowLabel || '',
       };
       // 日数を変えたら取り直す（古い台本を混ぜない）
       state.scripts.clear();
@@ -2266,9 +2256,9 @@
       ui.archiveOutput.hidden = true;
       renderArchive();
       setResult(
-        state.archive.slots.length
+        state.archive.scripts.length
           ? ''
-          : 'この期間に記録がありません（さかのぼる日数を広げてください）'
+          : 'この期間に台本がありません（さかのぼる日数を広げてください）'
       );
     } catch (error) {
       showError(errorText(error.code, error.status));
@@ -2277,7 +2267,7 @@
     }
   }
 
-  /** 選んだ枠の台本を取る（同じ枠は 1 回しか取らない） */
+  /** 選んだ台本を取る（同じ配信時間の台本は 1 回しか取らない） */
   async function fetchScripts(slots) {
     const scripts = [];
     for (const slot of slots) {
@@ -2295,11 +2285,11 @@
     return scripts;
   }
 
-  /** 選んだ枠（指定があればそれ）を読みやすいテキストにして画面に出す */
+  /** 選んだ台本（指定があればそれ）を読みやすいテキストにして画面に出す */
   async function previewScripts(slots) {
     const picked = Array.isArray(slots) && slots.length ? slots : archiveSelected();
     if (!picked.length) {
-      showError('枠を選んでください（台本のある枠だけ選べます）');
+      showError('台本を選んでください');
       return null;
     }
     clearError();
@@ -2310,7 +2300,7 @@
       state.exportText = text;
       ui.archiveOutput.textContent = text;
       ui.archiveOutput.hidden = !text;
-      setResult(text ? `${scripts.length} 枠を表示しました（${text.length} 文字）` : '');
+      setResult(text ? `${scripts.length} 本を表示しました（${text.length} 文字）` : '');
       return { scripts, text };
     } catch (error) {
       showError(errorText(error.code, error.status));
@@ -2320,12 +2310,12 @@
     }
   }
 
-  /** 選んだ枠を 1 つの .txt として保存する */
+  /** 選んだ台本を 1 つの .txt として保存する */
   async function downloadSelected() {
     const prepared = await previewScripts([]);
     if (!prepared || !prepared.text) return;
     const name = scriptFileName(prepared.scripts);
-    if (downloadText(name, prepared.text)) setResult(`${prepared.scripts.length} 枠を保存しました（${name}）`);
+    if (downloadText(name, prepared.text)) setResult(`${prepared.scripts.length} 本を保存しました（${name}）`);
   }
 
   /** 表示中の本文をクリップボードへ */
@@ -2335,12 +2325,12 @@
     await copyText(prepared.text);
   }
 
-  /** 台本のある枠の ID だけをコピー（`generate.py --rebuild <枠>` 用） */
+  /** 一覧の台本の ID（slot ＝配信時間）だけをコピー（`generate.py --rebuild <ID>` 用） */
   async function copySlotList() {
     const archive = state.archive;
-    const rows = archive ? archive.slots.filter((row) => row.hasScript) : [];
+    const rows = archive ? archive.scripts : [];
     if (!rows.length) {
-      showError('台本のある枠がありません（先に一覧を読み込んでください）');
+      showError('台本がありません（先に一覧を読み込んでください）');
       return;
     }
     await copyText(formatSlotList(rows));
@@ -3059,7 +3049,7 @@
 
   ui.refresh.addEventListener('click', () => load());
 
-  /* アーカイブ（過去の台本）: 日数を変えたら読み直し、選んだ枠を表示・保存する */
+  /* アーカイブ（過去の台本）: 日数を変えたら読み直し、選んだ台本を表示・保存する */
   ui.archiveDays.addEventListener('change', () => loadArchive());
   ui.archiveLoad.addEventListener('click', () => loadArchive());
   ui.archiveSelectAll.addEventListener('click', () => {
@@ -3068,7 +3058,7 @@
       showError('先に一覧を読み込んでください');
       return;
     }
-    const targets = archive.slots.filter((row) => row.hasScript);
+    const targets = archive.scripts;
     const allPicked =
       targets.length > 0 && targets.every((row) => archive.selected.has(row.slot));
     for (const row of targets) {

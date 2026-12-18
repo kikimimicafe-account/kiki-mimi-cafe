@@ -6,7 +6,7 @@
  * ブラウザから（＝SQL を手で書かずに）行うための API。
  *
  *   GET  … いまの状態（停止中か／解除予定／自動生成の停止／次の 24 枠の生成状況と予約）
- *          `?archive=<日数>` … 過去の枠の一覧（台本の有無・生成の成否・休止。本文は含めない）
+ *          `?archive=<日数>` … 過去の台本の一覧（配信時間の新しい順。本文は含めない）
  *          `?script=<枠>`    … その枠の台本 1 本（本文つき）※ 未来の枠も読める
  *          ※ アーカイブと台本は **読むだけ**（slot_scripts / broadcast_logs へは書き込まない）
  *   POST … action で 1 つだけ操作する
@@ -79,8 +79,8 @@ const FUTURE_SLOT_HORIZON_HOURS = 24;
 const ARCHIVE_DEFAULT_DAYS = 3;
 /** さかのぼれる上限（誤操作で全件を読まないため） */
 const ARCHIVE_MAX_DAYS = 30;
-/** 一覧で返す最大枠数（30 日 = 1440 枠をそのまま返さない。10 日ぶんまで） */
-const ARCHIVE_MAX_SLOTS = 480;
+/** 一覧で返す最大の本数（30 日ぶんをそのまま返さない。1 本 12 分前後なので 3 日で約 360 本） */
+const ARCHIVE_MAX_SCRIPTS = 500;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** 誤操作で数年先に予約しないための上限（internal/system-config と同じ 31 日） */
@@ -169,7 +169,7 @@ interface ScriptSlotRow {
 
 /* ---------------------------------------------------------
  * アーカイブ（過去の台本）が D1 から読む行
- *   一覧 … slot_scripts / broadcast_logs / slot_plans を突き合わせる
+ *   一覧 … slot_scripts / broadcast_logs を突き合わせる
  *   本文 … slot_scripts の 1 行（lines_json / se_json を開く）
  * ------------------------------------------------------- */
 
@@ -195,12 +195,6 @@ interface ArchiveLogRow {
   duration_sec: number | null;
 }
 
-/** 一覧で読む枠プランの行（休止かどうかだけ） */
-interface ArchivePlanRow {
-  target_slot: string;
-  kind: string;
-}
-
 /** 本文で読む台本の行（一覧の列＋本文） */
 interface ScriptDbRow extends ArchiveScriptRow {
   lines_json: string | null;
@@ -210,19 +204,24 @@ interface ScriptDbRow extends ArchiveScriptRow {
 /** 台本の状態（画面のバッジの元） */
 type LogStatus = 'pending' | 'done' | 'failed';
 
-/** 一覧の 1 行（画面はこの形だけを見る） */
-export interface AdminArchiveSlot {
+/**
+ * 一覧の 1 行（画面はこの形だけを見る）。
+ * 配信は回ごとに尺が違うため、回の時刻（`slot` ＝配信時間・分単位の JST）で並べる。
+ */
+export interface AdminArchiveScript {
+  /** 配信時間（回の開始時刻・`YYYY-MM-DDTHH:MM` / JST）。`?script=` のキーでもある */
   slot: string;
+  /** 配信時間のラベル（例: 2026年12月17日 15時37分） */
   label: string;
+  /** 配信時間（epoch ms） */
   startMs: number;
-  hasScript: boolean;
   lineCount: number;
   sfxCount: number;
   durationSec: number | null;
   source: string | null;
+  /** 配信ログの状態（done＝配信済み／pending／failed。ログが無ければ null） */
   logStatus: LogStatus | null;
   isSponsor: boolean;
-  planKind: string | null;
   cast: string[];
   sceneNote: string | null;
   createdAt: string | null;
@@ -232,13 +231,16 @@ export interface AdminArchiveSlot {
 /** GET ?archive=<日数> の応答 */
 export interface AdminArchive {
   days: number;
+  /** さかのぼる起点（この時刻より前の台本は出さない） */
   fromSlot: string;
-  toSlot: string;
   /** 一覧を読んだ時刻（画面の「〜 に読み込み」） */
   nowLabel: string;
-  /** 期間内の枠数（`slots` は上限で切ることがある） */
+  /** 期間内の台本の本数（`scripts` は上限で切ることがある） */
   total: number;
-  slots: AdminArchiveSlot[];
+  /** 一覧が上限で切られたか */
+  truncated: boolean;
+  /** 配信時間の新しい順（本文は含めない） */
+  scripts: AdminArchiveScript[];
 }
 
 /** GET ?script=<枠> の応答（台本 1 本） */
@@ -466,7 +468,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       const scriptSlot = url.searchParams.get('script');
       if (scriptSlot !== null) return await scriptResponse(env, scriptSlot);
 
-      // 過去の枠の一覧: `?archive=3`
+      // 過去の台本の一覧（配信時間の新しい順）: `?archive=3`
       const days = archiveDays(url.searchParams.get('archive'));
       if (days !== null) {
         const archive = await buildArchive(env, days);
@@ -1344,7 +1346,13 @@ function stateWarnings(state: AdminState, applied: Record<string, unknown>): str
  * ---------------------------------------------------------
  * 音声 `audio/{slot}.mp3` は容量対策で 1 日ほどで R2 から消えるが、
  * 台本は D1 `slot_scripts` に残る。コンソールはここから読み返す。
- * 一覧（?archive=）は本文を載せず、本文（?script=）は選んだ枠だけ 1 本ずつ。
+ *
+ * 配信は 30 分の枠で区切らない（slot は回ごとの配信時間・分単位）ので、
+ * 時刻の格子（空の枠）は数えず、**台本がある回だけ**を配信時間の
+ * 新しい順に並べる。休止・生成失敗だけの回は台本が無いので出さない
+ * （失敗の理由は `failures` の履歴）。
+ *
+ * 一覧（?archive=）は本文を載せず、本文（?script=）は選んだ回だけ 1 本ずつ。
  * ------------------------------------------------------- */
 
 /**
@@ -1358,18 +1366,19 @@ function archiveDays(raw: string | null): number | null {
   return Math.min(ARCHIVE_MAX_DAYS, Math.max(1, value));
 }
 
-/** 過去 days 日ぶんの枠を新しい順に返す（本文は含めない） */
+/** 過去 days 日ぶんの台本を配信時間の新しい順に返す（本文は含めない） */
 async function buildArchive(env: Env, days: number): Promise<AdminArchive> {
   const nowMs = Date.now();
   const toSlot = slotFromMs(nowMs);
   const fromSlot = slotFromMs(nowMs - days * DAY_MS);
 
-  const [scripts, logs, plans] = await Promise.all([
+  const [scripts, logs, counted] = await Promise.all([
     env.DB.prepare(
       'SELECT slot, cast_ids, attributes_json, scene_note, line_count, sfx_count, duration_sec, source, ' +
-        'created_at, updated_at FROM slot_scripts WHERE slot >= ? AND slot <= ?'
+        'created_at, updated_at FROM slot_scripts WHERE slot >= ? AND slot <= ? ' +
+        'ORDER BY slot DESC LIMIT ?'
     )
-      .bind(fromSlot, toSlot)
+      .bind(fromSlot, toSlot, ARCHIVE_MAX_SCRIPTS)
       .all<ArchiveScriptRow>(),
     env.DB.prepare(
       'SELECT slot, status, is_sponsor, duration_sec FROM broadcast_logs WHERE slot >= ? AND slot <= ?'
@@ -1377,52 +1386,46 @@ async function buildArchive(env: Env, days: number): Promise<AdminArchive> {
       .bind(fromSlot, toSlot)
       .all<ArchiveLogRow>(),
     env.DB.prepare(
-      'SELECT target_slot, kind FROM slot_plans WHERE is_active = 1 AND target_slot >= ? AND target_slot <= ?'
+      'SELECT COUNT(*) AS count FROM slot_scripts WHERE slot >= ? AND slot <= ?'
     )
       .bind(fromSlot, toSlot)
-      .all<ArchivePlanRow>(),
+      .first<{ count: number | null }>(),
   ]);
 
-  const scriptBySlot = new Map<string, ArchiveScriptRow>();
-  for (const row of scripts.results ?? []) scriptBySlot.set(row.slot, row);
   const logBySlot = new Map<string, ArchiveLogRow>();
   for (const row of logs.results ?? []) logBySlot.set(row.slot, row);
-  const planBySlot = new Map<string, ArchivePlanRow>();
-  for (const row of plans.results ?? []) planBySlot.set(row.target_slot, row);
 
-  // 台本・配信ログ・予約のどれかがある枠だけを並べる（新しい順）
-  const slots = [...new Set([...scriptBySlot.keys(), ...logBySlot.keys(), ...planBySlot.keys()])]
-    .filter((slot) => isValidSlot(slot))
-    .sort()
-    .reverse();
+  // 台本がある回だけ（配信時間の新しい順。壊れた slot は並べない）
+  const rows = (scripts.results ?? [])
+    .filter((row) => isValidSlot(row.slot))
+    .sort((a, b) => (a.slot < b.slot ? 1 : a.slot > b.slot ? -1 : 0));
+  const found = Number(counted?.count);
+  const total = Number.isFinite(found) && found >= rows.length ? found : rows.length;
 
   return {
     days,
     fromSlot,
-    toSlot,
     nowLabel: jstDateTimeLabel(nowMs),
-    total: slots.length,
-    slots: slots.slice(0, ARCHIVE_MAX_SLOTS).map((slot) => {
-      const script = scriptBySlot.get(slot) ?? null;
+    total,
+    truncated: total > rows.length,
+    scripts: rows.map((script) => {
+      const slot = script.slot;
       const log = logBySlot.get(slot) ?? null;
-      const plan = planBySlot.get(slot) ?? null;
       return {
         slot,
         label: jstSlotLabel(slot),
         startMs: slotStartMs(slot),
-        hasScript: Boolean(script),
-        lineCount: script ? Number(script.line_count) || 0 : 0,
-        sfxCount: script ? Number(script.sfx_count) || 0 : 0,
+        lineCount: Number(script.line_count) || 0,
+        sfxCount: Number(script.sfx_count) || 0,
         // 台本の長さが無ければ配信ログの長さ（mp3 の実測）で補う
-        durationSec: numberOrNull(script?.duration_sec) ?? numberOrNull(log?.duration_sec),
-        source: script && script.source ? script.source : null,
+        durationSec: numberOrNull(script.duration_sec) ?? numberOrNull(log?.duration_sec),
+        source: script.source ? script.source : null,
         logStatus: normalizeLogStatus(log?.status),
         isSponsor: Boolean(log && log.is_sponsor),
-        planKind: plan ? plan.kind : null,
-        cast: script ? castLabels(script) : [],
-        sceneNote: script ? script.scene_note ?? null : null,
-        createdAt: script ? script.created_at ?? null : null,
-        updatedAt: script ? script.updated_at ?? null : null,
+        cast: castLabels(script),
+        sceneNote: script.scene_note ?? null,
+        createdAt: script.created_at ?? null,
+        updatedAt: script.updated_at ?? null,
       };
     }),
   };

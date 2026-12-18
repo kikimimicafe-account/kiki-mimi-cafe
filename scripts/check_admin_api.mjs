@@ -14,8 +14,8 @@
  *     生成・配信は通常どおり（再生位置を消さず進める）。停止を押すと停止が優先
  *   - 再開予定の検証（過去・解除予定なしは 400）
  *   - 枠のテーマ予約／休止／取消（過去の枠・31 日より先は 400）
- *   - アーカイブ（過去の台本）: GET ?archive=<日数> の一覧と GET ?script=<枠> の本文
- *     （枠の形が違えば 400、無ければ 404。読むだけで 1 件も書き込まない）
+ *   - アーカイブ（過去の台本）: GET ?archive=<日数> の一覧（台本がある回だけ・配信時間の
+ *     新しい順）と GET ?script=<ID> の本文（形が違えば 400、無ければ 404。読むだけで書き込まない）
  *   - 書き込み先が system_configs と slot_plans だけ
  *
  * functions/internal/admin.ts は Pages Functions の型（PagesFunction）を
@@ -140,9 +140,18 @@ function query(sql, params) {
   }
   if (sql.includes('FROM slot_scripts')) {
     if (/WHERE slot = \?/.test(sql)) return store.scripts.filter((row) => row.slot === params[0]);
-    if (/slot >= \? AND slot <= \?/.test(sql)) {
+    // アーカイブの件数（admin）: COUNT(*) AS count WHERE slot >= ? AND slot <= ?
+    if (/SELECT COUNT\(\*\) AS count/.test(sql)) {
       const [from, to] = params;
-      return store.scripts.filter((row) => row.slot >= from && row.slot <= to);
+      return [{ count: store.scripts.filter((row) => row.slot >= from && row.slot <= to).length }];
+    }
+    if (/slot >= \? AND slot <= \?/.test(sql)) {
+      const [from, to, limit] = params;
+      const rows = store.scripts
+        .filter((row) => row.slot >= from && row.slot <= to)
+        .sort((a, b) => (a.slot < b.slot ? 1 : -1));
+      // アーカイブの一覧（admin）: ORDER BY slot DESC LIMIT ?
+      return /ORDER BY slot DESC LIMIT/.test(sql) ? rows.slice(0, Number(limit) || rows.length) : rows;
     }
     // admin: slot >= ? LIMIT 400
     const [from] = params;
@@ -156,11 +165,6 @@ function query(sql, params) {
     const active = [...store.plans.values()]
       .filter((row) => row.is_active === 1)
       .sort((a, b) => (a.target_slot < b.target_slot ? -1 : 1));
-    // アーカイブ（admin）: target_slot >= ? AND target_slot <= ?
-    if (/target_slot >= \? AND target_slot <= \?/.test(sql)) {
-      const [from, to] = params;
-      return active.filter((row) => row.target_slot >= from && row.target_slot <= to);
-    }
     // 予約の適用（stock-store）: target_slot <= ?
     if (/target_slot <= \?/.test(sql)) {
       const [to] = params;
@@ -1106,8 +1110,8 @@ check(
   [...tables].join(',')
 );
 
-/* --- 9. 過去の台本（アーカイブ）は読むだけ --- */
-// 1 時間前（台本あり・配信済み）/ 3 時間前（台本なし・生成失敗）/ 5 日前（3 日より古い）
+/* --- 9. 過去の台本（アーカイブ）は配信時間順の一覧・読むだけ --- */
+// 1 時間前（台本あり・配信済み）/ 3 時間前（台本あり・生成失敗）/ 2 時間前（休止のみ・台本なし）/ 5 日前（3 日より古い）
 const scriptSlot = slotOf(nowMs - 60 * 60 * 1000);
 const failSlot = slotOf(nowMs - 3 * 60 * 60 * 1000);
 const restSlot = slotOf(nowMs - 2 * 60 * 60 * 1000);
@@ -1150,6 +1154,21 @@ store.scripts.push({
 });
 store.logs.push({ slot: scriptSlot, status: 'done', is_sponsor: 0, duration_sec: 3512 });
 store.logs.push({ slot: failSlot, status: 'failed', is_sponsor: 0, duration_sec: null });
+// 台本はできたが音声で失敗した回（一覧には「生成失敗」で出る）
+store.scripts.push({
+  slot: failSlot,
+  cast_ids: JSON.stringify([]),
+  attributes_json: null,
+  scene_note: null,
+  line_count: 2,
+  sfx_count: 0,
+  duration_sec: 90,
+  source: 'llm',
+  created_at: '2026-12-10 00:30:00',
+  updated_at: '2026-12-10 00:30:00',
+  lines_json: '[]',
+  se_json: '[]',
+});
 store.plans.set(restSlot, {
   target_slot: restSlot,
   kind: 'rest',
@@ -1167,26 +1186,21 @@ const writesBefore = store.writes.length;
 const archive = await call('GET', null, 'secret-token', '?archive=3');
 check('アーカイブ一覧は 200', archive.status === 200, JSON.stringify(archive.json));
 const list = (archive.json && archive.json.archive) || {};
-const rows = list.slots || [];
+const rows = list.scripts || [];
 check('日数をそのまま返す', list.days === 3, String(list.days));
 check('一覧に読み込み時刻を付ける', typeof list.nowLabel === 'string' && list.nowLabel.length > 0, list.nowLabel);
-check(
-  '期間の端（from / to）を返す',
-  typeof list.fromSlot === 'string' && typeof list.toSlot === 'string',
-  `${list.fromSlot} - ${list.toSlot}`
-);
+check('期間の起点（fromSlot）を返す', typeof list.fromSlot === 'string', String(list.fromSlot));
 check(
   'no-store（一覧）',
   archive.headers.get('cache-control') === 'no-store, max-age=0',
   archive.headers.get('cache-control')
 );
 check(
-  '新しい順に返す',
+  '配信時間の新しい順に返す',
   rows.length > 1 && rows.every((row, index) => index === 0 || rows[index - 1].slot > row.slot),
   rows.map((row) => row.slot).join(',')
 );
 const scriptRow = rows.find((row) => row.slot === scriptSlot) || {};
-check('台本のある枠は hasScript', scriptRow.hasScript === true);
 check('行数・効果音の数を返す', scriptRow.lineCount === 4 && scriptRow.sfxCount === 1);
 check('長さは配信ログで補う', scriptRow.durationSec === 3512, String(scriptRow.durationSec));
 check(
@@ -1194,16 +1208,29 @@ check(
   (scriptRow.cast || []).join('・') === 'こはる・みなみ' && scriptRow.sceneNote === '窓際の席で雨の話',
   `${(scriptRow.cast || []).join('・')} / ${scriptRow.sceneNote}`
 );
-check('配信済みが分かる', scriptRow.logStatus === 'done');
+check('配信済みが分かる', scriptRow.logStatus === 'done' && scriptRow.isSponsor === false);
+check(
+  '配信時間のラベルを返す',
+  typeof scriptRow.label === 'string' && scriptRow.label.includes('時') && scriptRow.startMs > 0,
+  `${scriptRow.label} / ${scriptRow.startMs}`
+);
 const failRow = rows.find((row) => row.slot === failSlot) || {};
-check('生成失敗も状態で分かる', failRow.logStatus === 'failed' && failRow.hasScript === false);
-const restRow = rows.find((row) => row.slot === restSlot) || {};
-check('休止は planKind = rest', restRow.planKind === 'rest');
+check('生成失敗も状態で分かる', failRow.logStatus === 'failed' && failRow.lineCount === 2);
+check(
+  '休止・台本なしの回は一覧に出さない（枠の格子を数えない）',
+  !rows.some((row) => row.slot === restSlot) && rows.length === 2,
+  rows.map((row) => row.slot).join(',')
+);
+check(
+  '件数と打ち切りを返す',
+  list.total === rows.length && list.truncated === false,
+  `total=${list.total} / truncated=${list.truncated}`
+);
 check(
   '一覧に本文を載せない',
   !('lines' in scriptRow) && !('attributes' in scriptRow) && !('se' in scriptRow)
 );
-check('日数より古い枠は出ない', !rows.some((row) => row.slot === oldSlot));
+check('日数より古い台本は出ない', !rows.some((row) => row.slot === oldSlot));
 check(
   '日数は 30 日で頭打ち',
   (await call('GET', null, 'secret-token', '?archive=999')).json.archive.days === 30

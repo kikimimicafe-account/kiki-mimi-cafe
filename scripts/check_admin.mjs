@@ -1099,6 +1099,74 @@ check(
 );
 check('画面は 24 時間より先の予約も同じ行の形で末尾に足す', /queuePlanRow/.test(queueJsSrc));
 
+/* --- 3f. 過去の台本（アーカイブ）は配信時間順の台本一覧（枠の列・空の枠を出さない） --- */
+const archiveCases = [
+  [{ slot: '2026-12-17T15:37', logStatus: 'done' }, '配信済み/live'],
+  [{ slot: '2026-12-17T15:37', isSponsor: true, logStatus: 'done' }, '案件/ready'],
+  [{ slot: '2026-12-17T15:37', logStatus: 'failed' }, '生成失敗/failed'],
+  [{ slot: '2026-12-17T15:37', logStatus: 'pending' }, '生成中/pending'],
+  [{ slot: '2026-12-17T15:37', logStatus: null }, '台本あり/ready'],
+];
+for (const [row, expected] of archiveCases) {
+  const got = A.describeArchive(row);
+  eq(
+    `アーカイブの状態: ${row.isSponsor ? '案件' : row.logStatus ?? '配信ログなし'}`,
+    `${got.text}/${got.tone}`,
+    expected
+  );
+}
+eq(
+  'アーカイブの状態: 行が無ければ「—」',
+  `${A.describeArchive(null).text}/${A.describeArchive(null).tone}`,
+  '—/'
+);
+eq('アーカイブのクエリ（読めない日数は既定の 3 日）', A.archiveQuery('abc'), '?archive=3');
+eq('アーカイブのクエリは 30 日で頭打ち', A.archiveQuery(99), '?archive=30');
+eq('アーカイブのクエリは下限 1 日', A.archiveQuery(0), '?archive=1');
+
+const archiveText = A.formatScriptText({
+  slot: '2026-12-17T15:37',
+  label: '2026年12月17日 15時37分',
+  lines: [{ t: 0, attribute: 'こはる', text: 'こんばんは' }],
+  se: [],
+  lineCount: 1,
+  sfxCount: 0,
+  durationSec: 600,
+});
+check(
+  '台本の書き出しは配信時間を頭に付ける（slot は --rebuild 用に残す）',
+  archiveText.startsWith(
+    '# KIKI-MIMI 台本 2026-12-17T15:37\nslot: 2026-12-17T15:37\n配信時間: 2026年12月17日 15時37分'
+  ) && archiveText.includes('こはる: こんばんは'),
+  archiveText.split('\n').slice(0, 4).join(' / ')
+);
+const archiveList = A.formatArchiveText([
+  { slot: '2026-12-17T15:49', label: '2026年12月17日 15時49分', lines: [], se: [] },
+  { slot: '2026-12-17T15:37', label: '2026年12月17日 15時37分', lines: [], se: [] },
+]);
+check(
+  'まとめ書き出しは本数で数える（「枠」と書かない）',
+  archiveList.startsWith('# KIKI-MIMI 台本 2 本') && !archiveList.includes('2 枠'),
+  archiveList.split('\n')[0]
+);
+eq(
+  'ID のコピーは配信時間（slot）を 1 行ずつ',
+  A.formatSlotList([{ slot: '2026-12-17T15:49' }, { slot: '2026-12-17T15:37' }]),
+  '2026-12-17T15:49\n2026-12-17T15:37'
+);
+check(
+  'アーカイブの表は「配信時間（JST）」列で、枠の列を出さない',
+  /<th scope="col">配信時間（JST）<\/th>/.test(queueHtmlSrc) &&
+    !/<th scope="col">枠（JST）<\/th>/.test(queueHtmlSrc) &&
+    /id="archive-copy-slots">[^<]*ID[^<]*<\/button>/.test(queueHtmlSrc)
+);
+check(
+  'アーカイブは台本の一覧（scripts）を描き、枠の一覧（slots）は見ない',
+  /archive\.scripts/.test(queueJsSrc) &&
+    !/archive\.slots/.test(queueJsSrc) &&
+    /list\.scripts \|\| \[\]/.test(read('scripts/check_admin_api.mjs'))
+);
+
 // 生成失敗の理由（error_code / error_detail）を画面に出す。失敗時は R2 のログが
 // 残らないので、これが無いと管理画面では「生成失敗」としか分からない。
 // ただし生成失敗だけの枠は再生されずスキップされるのでキューには出さない（2026-12-17。
