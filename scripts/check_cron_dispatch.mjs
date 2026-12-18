@@ -223,6 +223,58 @@ check(
   { action: 'skip', reason: 'run_in_progress', slot: null }
 );
 
+/* --- 1c. 生成ジョブの連続生成（--loop-check）の判定 --- */
+// 在庫が欠けていれば同じ run で次の 1 本へ進む。6 件に達した・停止中・別の
+// 生成中・在庫が読めないときは止まる（次の連鎖／5 分見張りが拾う）。
+const loopOf = (patch) => nodeDispatch.evaluateLoopDecision(probe(patch));
+check('在庫が欠けている（dispatch）→ 生成を続ける', loopOf({}), {
+  action: 'continue',
+  reason: 'stock_missing',
+  slot: '2026-12-13T12:30',
+});
+check(
+  '在庫が満ちた（skip_full）→ 生成を止める',
+  loopOf({ body: JSON.stringify({ ok: true, action: 'skip_full', nextSlotToBuild: null }) }),
+  { action: 'stop', reason: 'stock_full', slot: null }
+);
+check(
+  '自動生成の停止中（skip_paused）→ 生成を止める',
+  loopOf({ body: JSON.stringify({ ok: true, action: 'skip_paused', nextSlotToBuild: '2026-12-13T12:30' }) }),
+  { action: 'stop', reason: 'generation_paused', slot: null }
+);
+check(
+  '別の 1 本を生成中（skip_running）→ 生成を止める',
+  loopOf({ body: JSON.stringify({ ok: true, action: 'skip_running', nextSlotToBuild: '2026-12-13T12:30' }) }),
+  { action: 'stop', reason: 'generation_in_progress', slot: null }
+);
+check(
+  '旧 5 値版の作り直し待ち（skip_blocked）→ 生成を止める',
+  loopOf({ body: JSON.stringify({ ok: true, action: 'skip_blocked', nextSlotToBuild: null }) }),
+  { action: 'stop', reason: 'retry_blocked', slot: null }
+);
+check(
+  '在庫の読み取り失敗（500）→ 生成を止める',
+  loopOf({ httpStatus: 500, body: '' }),
+  { action: 'stop', reason: 'stock_http_500', slot: null }
+);
+check(
+  '在庫に欠けはあるが枠が無い → 生成を止める',
+  loopOf({ body: JSON.stringify({ ok: true, action: 'dispatch', nextSlotToBuild: null }) }),
+  { action: 'stop', reason: 'no_slot_to_build', slot: null }
+);
+check(
+  '待ち時間中の枠を飛ばした先が欠けている → その枠で続ける',
+  loopOf({
+    body: JSON.stringify({
+      ok: true,
+      action: 'dispatch',
+      blockedSlots: ['2026-12-13T12:30'],
+      nextSlotToBuild: '2026-12-13T14:00',
+    }),
+  }),
+  { action: 'continue', reason: 'stock_missing', slot: '2026-12-13T14:00' }
+);
+
 
 /* --- 2. 実行中かどうかの判定 --- */
 const runsBody = (list) => JSON.stringify({ total_count: list.length, workflow_runs: list });
@@ -271,12 +323,12 @@ sourceCheck(
 );
 sourceCheck('応答は no-store', /NO_STORE/.test(endpoint));
 sourceCheck(
-  'action の 5 値を返す',
+  'action の 4 値を返す（skip_blocked で止めない）',
   /'skip_paused'/.test(endpoint) &&
     /'dispatch'/.test(endpoint) &&
     /'skip_full'/.test(endpoint) &&
-    /'skip_blocked'/.test(endpoint) &&
-    /'skip_running'/.test(endpoint)
+    /'skip_running'/.test(endpoint) &&
+    !/'skip_blocked'/.test(endpoint)
 );
 sourceCheck(
   '在庫の読み取り失敗は 503（「全部欠け」と誤って答えない）',
@@ -302,7 +354,7 @@ sourceCheck(
   'Worker は実行中の run を確認してから起こす',
   /evaluateRuns/.test(worker) && /runs\?per_page=5/.test(worker)
 );
-sourceCheck('cron は 15 分間隔', /crons = \["\*\/15 \* \* \* \*"\]/.test(workerToml));
+sourceCheck('cron は 5 分間隔（短いシナリオを連続生成して在庫を積む）', /crons = \["\*\/5 \* \* \* \*"\]/.test(workerToml));
 sourceCheck(
   '公開ルートを持たない（route / zone_id / account_id を書かない）',
   !/^\s*(route|routes|zone_id|account_id)\s*=/m.test(workerToml)
@@ -315,8 +367,10 @@ sourceCheck(
 
 /* --- 5. GitHub 側の cron（保険）と、軽量ディスパッチャ --- */
 const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/hourly-generate.yml'), 'utf8');
-sourceCheck('GitHub 側の :10 / :40 が残っている（保険）', /cron: '10,40 \* \* \* \*'/.test(workflow));
-sourceCheck('GitHub 側の :25 / :55 が残っている（保険）', /cron: '25,55 \* \* \* \*'/.test(workflow));
+sourceCheck(
+  'GitHub 側の保険 cron は 10 分ごと（短いシナリオの連続生成向け）',
+  /cron: '\*\/10 \* \* \* \*'/.test(workflow)
+);
 
 const dispatchWorkflow = fs.readFileSync(
   path.join(ROOT, '.github/workflows/generate-dispatch.yml'),
@@ -363,6 +417,39 @@ const generateSource = fs.readFileSync(path.join(ROOT, 'scripts/generate.py'), '
 sourceCheck(
   'quality_blocked の失敗直後も次の枠へ連鎖する（他枠は stock の待ち時間が飛ばす）',
   /failure\(\)\s*&&\s*env\.QUALITY_BLOCKED\s*==\s*'1'/.test(workflow)
+);
+// 通常実行は 1 回の run の中で在庫 12 件まで連続生成する（時間予算・最大本数で打ち切り）。
+sourceCheck(
+  '生成ジョブは在庫が満ちるまで同じ run で連続生成する（最大 12 本・残り 6 分で連鎖）',
+  /node scripts\/dispatch_generate\.mjs --loop-check/.test(workflow) &&
+    /while \[ "\$attempt" -lt "\$loop_max" \]/.test(workflow) &&
+    /GENERATE_LOOP_MAX:\s*\$\{\{\s*vars\.GENERATE_LOOP_MAX\s*\|\|\s*'12'\s*\}\}/.test(workflow) &&
+    /GENERATE_LOOP_BUDGET_SEC:\s*\$\{\{\s*vars\.GENERATE_LOOP_BUDGET_SEC\s*\|\|\s*'1800'\s*\}\}/.test(workflow) &&
+    /GENERATE_LOOP_MIN_REMAINING_SEC:\s*\$\{\{\s*vars\.GENERATE_LOOP_MIN_REMAINING_SEC\s*\|\|\s*'360'\s*\}\}/.test(workflow)
+);
+sourceCheck(
+  '連続生成は quality_blocked の枠を飛ばして続ける（他の失敗では止める）',
+  /if appended_flag QUALITY_BLOCKED; then[\s\S]{0,200}else[\s\S]{0,80}exit "\$rc"/.test(workflow)
+);
+sourceCheck(
+  '連続生成は在庫が満ちたら止まる（loop-check の 0 以外で break）',
+  /node scripts\/dispatch_generate\.mjs --loop-check[\s\S]{0,160}loop_rc=\$\?[\s\S]{0,200}if \[ "\$loop_rc" -ne 0 \][\s\S]{0,200}break/.test(
+    workflow
+  )
+);
+sourceCheck(
+  '連続生成は生成ごとに GITHUB_ENV の印（QUALITY_BLOCKED / ALERT_SENT）を戻す',
+  /restore_env\(\)[\s\S]{0,300}GITHUB_ENV/.test(workflow) && /restore_env$/m.test(workflow)
+);
+const dispatchSource = fs.readFileSync(path.join(ROOT, 'scripts/dispatch_generate.mjs'), 'utf8');
+const loopCheckBody =
+  /export async function checkLoopContinuation[\s\S]*?\n\}/.exec(dispatchSource)?.[0] ?? '';
+sourceCheck(
+  '連続生成の判定は在庫だけを見る（dispatch_generate.mjs --loop-check）',
+  /process\.argv\.includes\('--loop-check'\)/.test(dispatchSource) &&
+    /export function evaluateLoopDecision/.test(dispatchSource) &&
+    /readStock\(site, internalToken\)/.test(loopCheckBody) &&
+    !/readRuns|evaluateRuns/.test(loopCheckBody)
 );
 sourceCheck(
   'QUALITY_BLOCKED は quality_blocked かつ D1 に failed を書けたときだけ立てる',

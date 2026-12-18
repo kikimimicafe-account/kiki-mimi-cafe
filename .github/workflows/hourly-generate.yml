@@ -1,23 +1,33 @@
 name: Hourly generate
 
-# 毎時 10 分・25 分・40 分・55 分（UTC = JST も同じ）に、台本と音声を 1 枠ずつ
-# 事前生成する（＝30 分枠あたり 2 回）。既定の深さ 6 で **次の枠から 3 時間先
-# （6 枠）** を常に用意しておく。1 枠（30 分）の生成は TTS の速度調整を含めて
-# 6〜12 分かかる。1 枠先だけを作ると、生成が枠の頭をまたいだ時点でその枠が
-# 「準備中」のまま最大 30 分止まる。そこで /internal/next-slot-config が「窓
-# （いまの枠の次の枠から generation_stock_slots 枠）のうち未生成の一番早い枠」を
-# 返す。在庫が薄い間は、生成ジョブの最後（と generate-dispatch.yml の 5 分見張り/
-# workflow_run）が次の 1 本を連鎖させるので、30 分に 2 本以上積める。
-# 深さは system_configs.generation_stock_slots（既定 6・1 で従来の「次の枠」だけ）。
+# 10 分ごと（UTC = JST も同じ）を入口に、台本と音声を事前生成する。
+# 在庫は配信キュー（再生中の回＋再生できる回）が generation_stock_slots 件
+# （既定 12 件。1 本 11〜12 分の短いシナリオで約 2.5 時間ぶん）に達するまで保つ。
+#
+# 通常実行（slot / rebuild の指定なし）は、**1 回の run の中で在庫が満ちるまで
+# 連続生成する**（生成ステップのループ）。1 本 100 行・11〜12 分の短い
+# シナリオになったため、短時間に連続生成してストックを積む。時間予算
+# （GENERATE_LOOP_BUDGET_SEC・既定 30 分）と最大本数（GENERATE_LOOP_MAX・
+# 既定 12）で打ち切る。次を始める最低残り時間（GENERATE_LOOP_MIN_REMAINING_SEC）
+# は既定 6 分。在庫が満ちたら止まり、放送が進んで在庫が減ると、次の 5 分見張り
+# （generate-dispatch.yml）／連鎖ステップ／Cloudflare Cron（5 分間隔）が
+# 自動で再開する。
+#
+# 品質ゲートで落ちた枠（quality_blocked）は、stock が待ち時間・試行回数上限の
+# 枠を飛ばして次の枠を返すので、失敗直後でもそのまま連続生成を続ける
+# （同じ枠を作り直さない）。クォータ・TTS・ネットワークなど環境全体の失敗では
+# ループも連鎖も止める。
+#
+# 深さは system_configs.generation_stock_slots（既定 12）。
 #
 # 【重要】GitHub の schedule は混雑時に発火そのものが落ちる。本番の実測
 # （2026-12-08〜12-13）では予定 96 回/日に対して実行が作られたのは 36〜55 回
 # （約 50%）。遅延も 0〜14 分、2026-12-13 は 10:03〜11:49 JST の 106 分間
 # 1 本も発火せず、在庫が尽きて 12:00 枠が「準備中」のまま放送された。
-# そのため workers/cron-dispatch（Cloudflare Cron・15 分間隔）が
+# そのため workers/cron-dispatch（Cloudflare Cron・5 分間隔）が
 # /internal/stock-status を見て、在庫が欠けているときだけ workflow_dispatch で
 # このジョブを起こす。ここ（GitHub 側の cron）は保険として残す。二重に発火しても
-# 窓が満ちている回は alreadyGenerated で数分で終わる。
+# 在庫が満ちている回は alreadyGenerated で数分で終わる。
 #
 # ログには slot / status のみを出し、プロンプト・人格・案件内容は出力しない。
 #
@@ -30,13 +40,12 @@ name: Hourly generate
 
 on:
   schedule:
-    # 通常は毎時 10 分・40 分に、未生成の一番早い枠（既定で 2 枠先まで）を事前生成する。
-    # ストックがあるので、生成が枠の頭をまたいでも放送は止まらない。
-    - cron: '10,40 * * * *'
-    # 2 本目（1 回目の失敗・遅延を拾う再試行）。:10 / :40 の 15 分後に必ず回して、
-    # 在庫を落とさない。窓が満ちていれば alreadyGenerated で即終了する
-    # （concurrency で直列化）。
-    - cron: '25,55 * * * *'
+    # 保険の入口。GitHub の schedule は落ちやすいので、実際の主役は
+    # workers/cron-dispatch（Cloudflare Cron・5 分間隔）と generate-dispatch.yml
+    # （5 分見張り＋生成完了後の連鎖）。在庫が満ちていれば alreadyGenerated で
+    # 即終了する（concurrency で直列化）。短いシナリオ（11〜12 分）を
+    # 短時間に連続生成してストックを積むため 10 分ごとに回す。
+    - cron: '*/10 * * * *'
   workflow_dispatch:
     inputs:
       slot:
@@ -242,6 +251,12 @@ jobs:
           # チェックは AI を使わない（機械で直せる型だけ直す。Gemini は生成だけ）。
           # 廃止した値（suspect / full）が残っていても rules で続行し、警告を 1 回出す。
           PROOFREAD_MODE: ${{ vars.PROOFREAD_MODE }}
+          # プロンプト実験モード（既定 1＝ON）。台本の質を scripts/prompt_raw.txt だけで狙う。
+          # 検証（validate_meta.py / script_quality_blockers）と修復（normalize_meta）を止め、
+          # D1 の base_prompt・話題の種・お題・直近履歴・場面転換の型は使わない
+          # （使う設定は cast・時間帯・季節・日付・明るさ・天気だけ）。
+          # 従来の全工程へ戻すときは Variables で SCENARIO_RAW_MODE=0。
+          SCENARIO_RAW_MODE: ${{ vars.SCENARIO_RAW_MODE || '1' }}
           # 応答が返らないときの待ち時間と、生成フェーズ全体の予算（未設定なら既定 300 / 1500 秒）
           GEMINI_TIMEOUT_SEC: ${{ vars.GEMINI_TIMEOUT_SEC }}
           GEMINI_BUDGET_SEC: ${{ vars.GEMINI_BUDGET_SEC }}
@@ -250,6 +265,12 @@ jobs:
           R2_BUCKET: ${{ vars.R2_BUCKET || 'kikimimi-media' }}
           TARGET_SLOT: ${{ inputs.slot }}
           REBUILD: ${{ inputs.rebuild }}
+          # 連続生成の上限（1 回の run で作る最大本数・時間予算・次を始める最低残り秒）。
+          # 1 本が約 100 行・11〜12 分と短くなったので、最大 12 本まで短時間に積む。
+          # 残り 6 分を切ったら次の 1 本は連鎖ステップに回す。
+          GENERATE_LOOP_MAX: ${{ vars.GENERATE_LOOP_MAX || '12' }}
+          GENERATE_LOOP_BUDGET_SEC: ${{ vars.GENERATE_LOOP_BUDGET_SEC || '1800' }}
+          GENERATE_LOOP_MIN_REMAINING_SEC: ${{ vars.GENERATE_LOOP_MIN_REMAINING_SEC || '360' }}
           # 通知（未設定なら generate.py 側が no-op）
           DISCORD_WEBHOOK_ALERT: ${{ secrets.DISCORD_WEBHOOK_ALERT }}
           DISCORD_WEBHOOK_SCENARIO: ${{ secrets.DISCORD_WEBHOOK_SCENARIO }}
@@ -260,19 +281,79 @@ jobs:
               exit 1
             fi
             python scripts/generate.py --rebuild "$TARGET_SLOT"
-          elif [ -n "$TARGET_SLOT" ]; then
+            exit 0
+          fi
+          if [ -n "$TARGET_SLOT" ]; then
             python scripts/generate.py --slot "$TARGET_SLOT"
-          else
+            exit 0
+          fi
+
+          # 通常実行: 在庫が 12 件（stockDepth）に達するまで同じ run で続けて作る。
+          # 続ける／止めるは在庫だけを見る dispatch_generate.mjs --loop-check
+          # （0=続ける・それ以外=止める）。満ちた・停止中・別の生成中・在庫が
+          # 読めないときは止まる。
+          loop_max="${GENERATE_LOOP_MAX:-12}"
+          budget="${GENERATE_LOOP_BUDGET_SEC:-1800}"
+          min_remaining="${GENERATE_LOOP_MIN_REMAINING_SEC:-360}"
+          deadline=$(( $(date +%s) + budget ))
+          env_backup="$(mktemp)"
+          trap 'rm -f "$env_backup"' EXIT
+          base_lines=0
+          if [ -n "${GITHUB_ENV:-}" ] && [ -f "${GITHUB_ENV}" ]; then
+            cp "${GITHUB_ENV}" "$env_backup"
+            base_lines=$(wc -l < "${GITHUB_ENV}")
+          fi
+          # 前の 1 本が GITHUB_ENV へ書いた値（QUALITY_BLOCKED / ALERT_SENT）を
+          # 戻す。最後に終わった 1 本の値だけが後続ステップへ残る
+          restore_env() {
+            if [ -n "${GITHUB_ENV:-}" ] && [ -f "$env_backup" ]; then
+              cat "$env_backup" > "${GITHUB_ENV}"
+            fi
+          }
+          appended_flag() {
+            [ -n "${GITHUB_ENV:-}" ] && [ -f "${GITHUB_ENV}" ] || return 1
+            tail -n +"$(( base_lines + 1 ))" "${GITHUB_ENV}" | grep -qx "$1=1"
+          }
+          attempt=0
+          while [ "$attempt" -lt "$loop_max" ]; do
+            attempt=$(( attempt + 1 ))
+            restore_env
+            echo "::notice::生成 ${attempt} 本目（上限 ${loop_max} 本・残り予算 $(( deadline - $(date +%s) )) 秒）"
+            set +e
             python scripts/generate.py
+            rc=$?
+            set -e
+            if [ "$rc" -ne 0 ]; then
+              if appended_flag QUALITY_BLOCKED; then
+                # その枠だけの失敗。stock が待ち時間中の枠を飛ばすので次へ進む
+                echo "::notice::品質ゲートで落ちた枠を飛ばして続けます"
+              else
+                exit "$rc"
+              fi
+            fi
+            set +e
+            node scripts/dispatch_generate.mjs --loop-check
+            loop_rc=$?
+            set -e
+            if [ "$loop_rc" -ne 0 ]; then
+              echo "::notice::在庫が満ちた／続けられないため連続生成を止めます（loop-check=${loop_rc}）"
+              break
+            fi
+            remaining=$(( deadline - $(date +%s) ))
+            if [ "$remaining" -lt "$min_remaining" ]; then
+              echo "::notice::時間予算のため連続生成を止めます（残り ${remaining} 秒・次の 1 本は連鎖で起こします）"
+              break
+            fi
+          done
+          if [ "$attempt" -ge "$loop_max" ]; then
+            echo "::notice::連続生成の上限（${loop_max} 本）に達しました（次の 1 本は連鎖で起こします）"
           fi
 
       # 生成が終わった直後に在庫を見て、まだ欠けていれば**次の1本**を起こす。
-      # GitHub の schedule / workflow_run は混雑時に落ちる・遅れるため、生成の
-      # 連鎖をここでも作る（30分に2本以上を積む）。自分自身の run は
-      # IGNORE_RUN_ID で実行中判定から外す。在庫が満ちていれば数秒で終わる。
-      # quality_blocked（その枠だけが品質ゲートで落ちた失敗）は、同じ枠を stock の
-      # 待ち時間が飛ばすので、失敗直後でも次の未生成枠へ連鎖させる（止めると
-      # 次の枠が schedule 頼みになり詰まる）。他の失敗では連鎖させない。
+      # 通常実行は生成ステップのループで在庫 12 件まで続けるので、ここに来るのは
+      # 時間予算・最大本数で打ち切ったときだけ（在庫が満ちていれば数秒で終わる）。
+      # 明示 slot の run が失敗したときは、quality_blocked でも次へ連鎖させる
+      # （stock が待ち時間中の枠を飛ばすので、次の未生成枠が作られる）。
       - name: 在庫が欠けていれば次の生成を起こす
         if: (success() || (failure() && env.QUALITY_BLOCKED == '1')) && env.SKIP_GENERATE != '1' && (inputs.slot || '') == '' && (inputs.rebuild || '') != '1'
         env:

@@ -8,7 +8,7 @@ Cloudflare（Pages / D1 / R2）＋ GitHub Actions ＋ Gemini API ＋ VOICEVOX �
 
 ## 仕組み
 
-1. GitHub Actions が 30 分枠あたり 2 回以上（毎時 `:10` / `:25` / `:40` / `:55` ＋在庫が薄いときの連鎖発火）に会話脚本を生成（Gemini。**配信キューは最大 6 件＝再生中＋再生できる回で 6 件**に収め、生成が枠の頭をまたいでも放送が止まらないようにする。1 本の音声作成中は次のシナリオの台本を作らない）
+1. Cloudflare Cron（5 分ごと）と GitHub Actions（10 分ごとの保険＋5 分見張り＋在庫が薄いときの連鎖発火）が会話脚本を生成（Gemini。**配信キューは最大 12 件＝再生中＋再生できる回で 12 件**に収め、1 本約 12 分のブロックが続いても放送が止まらないようにする。1 本の音声作成中は次のシナリオの台本を作らない）
 2. VOICEVOX（Docker / CPU）で音声合成し、MP3 を R2 へ、台本（セリフ・SE・sceneNote）を D1 `slot_scripts` と R2 `meta/` `logs/` へ保存
 3. Cloudflare Pages Functions が「現在の枠」を配信（音声・字幕・PR 表記）
 4. ブラウザは「席に着く」を押すと入店演出（ドア・ベル・環境音）のあと、枠内の途中から疑似ライブ再生
@@ -348,7 +348,7 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
 | 同じ語の繰り返し | 15 分の窓で同じ内容語（漢字・カタカナ）が 8 行以上、または枠全体で 20 行以上かつ内容語を含む行の 6% 以上（同じ話題を引き延ばしている） |
 | 枠の終わりを「……」で埋めている | 最後の 90 秒に「……」だけの行がある／末尾が「……。」（残り時間を記号で埋めない） |
 | 退店した組が会話を再開 | ドア音の前後に別れの挨拶があり、`present` の顔ぶれが変わらないまま会話が続く（同じ枠で再入店させない） |
-| 人が入れ替わるのに音が無い | `present` が増減する行の前後 30 秒に動作の音（入店は `door_bell`/`door_open`、退席は `chair_pull`）が無い。**組が丸ごと入れ替わるときは入店の音だけ**を認める（椅子だけでは別の組だと分からない）。`present` が無い台本（テキストから戻した台本）は「同時に喋っている上位 2 人」の変化で組を推定する（`group_blocks()`）ので、デバッグの台本でも拾える。生成ログは件数と `t` だけ。**音の無い入れ替わりは作り直しの対象**（1 枠 1 回） |
+| 人が入れ替わるのに音が無い | `present` が増減する行の前後 30 秒に動作の音（入店は `door_open`、退席は `chair_pull`）が無い。**組が丸ごと入れ替わるときは入店の音だけ**を認める（椅子だけでは別の組だと分からない）。`present` が無い台本（テキストから戻した台本）は「同時に喋っている上位 2 人」の変化で組を推定する（`group_blocks()`）ので、デバッグの台本でも拾える。生成ログは件数と `t` だけ。**音の無い入れ替わりは作り直しの対象**（1 枠 1 回） |
 | 同じ話題を別の組でやり直している | 組ごとに 3 行以上出た話題の型（片付け・道具の手入れ・靴・看板・スマホ・読書など `MOTIF_BUCKETS`）が 2 組以上ある。1 つの組の中の繰り返しは「同じ語の繰り返し」の担当で、こちらは**組をまたぐ再登場**だけを見る（実測 2026-12-12 のデバッグ 2 本で 6 件・本番 5 枠で 0 件）。生成ログは `[WARN] motif=... blocks=...`、`validate_meta.py` も同じ文面で警告する。**作り直しの対象**（1 枠 1 回） |
 | 「……」が多い | 記号だけの行が 1 時間 10 行超、または 2 行以上連続（「……」だけの行は**音声合成せず無音**を置く） |
 | 同じ一文の繰り返し | 記号を除いて同じ台詞が 3 回以上（別れの挨拶ループ。生成ログは回数と `t` だけ・日次レポートは 12 文字までの抜粋付き） |
@@ -359,7 +359,7 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
 | 1 人だけの独白 | 同じ人が 9 行以上（かつ 90 秒以上）続けて話す＝会話ではなく独白（相方が `present` に居るのに一言もしゃべらない）。実測 2026-12-06T17:00 は終盤 5 分・84 行を 1 人で喋り、別れの挨拶を並べて尺を埋めていた。生成側も `[WARN] monologue=84行/297秒` を出す |
 | 無言が長すぎる | 隣り合う行の間隔が 2 分超（20〜120 秒は生成側が店内の気配の効果音で埋め、2 分以上は 1 枠 3 本までショートエピソードを差し込む。それでも残った箇所を警告） |
 | ドアの開閉が同時 | `door_open` と `door_close` が 1.5 秒以内に鳴る（開いてすぐ閉じた＝人来た情報として矛盾する） |
-| 隙間埋めに状態を変える音 | `role: "ambience"` の効果音に `door_open` / `door_bell` / `chair_pull` / `footsteps` が入っている（入退店の情報になるので環境音だけにする） |
+| 隙間埋めに状態を変える音 | `role: "ambience"` の効果音に `door_open` / `door_close` / `chair_pull` / `footsteps` が入っている（入退店の情報になるので環境音だけにする） |
 | 1人（電話）に足音 | `--phone` のとき `footsteps` が入っている（席に座ったままの通話なので、歩きながら話している音になる） |
 | 1人（電話）に店内SEが無い | `--phone` のとき `cup_put` / `page_turn` / `phone_tap` などの店内の動作音が 1 つも無い（外に居るように聞こえる） |
 | 1人（電話）の通話手がかり不足 | `--phone` のとき冒頭 10 行に「もしもし」「電話」などが無い（独り言に聞こえる） |
@@ -389,10 +389,54 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
 
 ## シナリオの構成ルール（プロンプト側）
 
-`scripts/generate.py` は D1 の `base_prompt` に加えて、毎回次のブロックを足します
-（D1 を触らずにリポジトリで版管理する＝差分が見える）。
+### プロンプト実験モード（`SCENARIO_RAW_MODE`・既定 ON）
+
+2026-12-18 から、台本の品質を **プロンプトだけ**（`scripts/prompt_raw.txt`）で狙う
+モードが既定で有効です。`SCENARIO_RAW_MODE=0`（GitHub の Variables でも可）で
+従来の全工程へ即戻せます。
+
+| 項目 | 実験モード（既定 ON） | `SCENARIO_RAW_MODE=0`（従来） |
+| --- | --- | --- |
+| プロンプト | `scripts/prompt_raw.txt` のみ（`{cast_blocks}` `{cast_guide}` `{slot_time}` `{time_of_day_hint}` `{season_label}` `{month}` `{calendar_context}` `{daylight_hint}` `{weather_hint}` `{theme_block}` `{length_guide}` `{topic_count}` を差し込む） | D1 `base_prompt` ＋ コード側ヒント（`timeline_hint` / `season_hint` / `plan_hint` / `sfx_hint` / `rotation_hint` / 場面転換の型 など） |
+| 使う設定 | cast（人数）・時間帯・季節・日付・明るさ・天気・お題（枠プラン）・尺／行数の目安 | 上記＋話題の種・直近履歴・避ける語・NG ワード・場面転換の型 |
+| 生成 | 1 回の呼び出しで 1 ブロック（既定 100 行・約 11 分）を最後まで（分割・追記・行数作り直しなし）。尺はブロックを繋いで足す | 分割生成・追記（`continue_queue_raw`）・行数不足の作り直し |
+| 整形 | `normalize_meta_raw()` の最小整形だけ＋ブロック結合前の最小トリム（行頭の「……」・記号だけの行・末尾の締め）＋境界の入店ベル／退店シーケンス（修復・整形・校正なし） | `normalize_meta()` の修復 25 段（退店・別れラリー・効果音・校正・環境音など） |
+| 検査 | `validate_meta.py` と `script_quality_blockers()` を回さない | 両方を実行（`quality_blocked` / `validate_failed` で枠を落とす） |
+| 尺 | 完全キュー型は `queue_layout_duration()` で台本から逆算、固定尺は枠のまま | 同じ（完全キュー型）／`pacing_target()` の行数目標 |
+
+- デバッグの指定は実験モードでも結果に反映されます：`--minutes`（尺 → 行数の目安）、
+  `--members`（cast 全員が発言）、`--theme`（お題）、`--queue` / `--queue-lines`（行数目標。
+  既定 100。尺は行数から逆算）、`--prompt` / `--prompt-file`（本文とプレースホルダ、
+  `--prompt-timeline` の補足）。`--prompt-timeline` はデバッグ画面の既定 ON で、
+  完全キュー型のときは代わりに `queue_mode_hint()`（行数目標）を足します。
+- 完全キュー型の行目標は既定 **100 行**（デバッグ `--queue-lines`・本番 `minLines`。昼夜とも 100）。
+  1 回の応答では**最低 70 行**（目標の 7 割）を書かせ、70 行未満のときは `continue_queue_raw()` で
+  続きの追加ぶんだけを最大 2 回追記してから整形します（`RAW_QUEUE_FLOOR_RATIO` /
+  `RAW_QUEUE_CONTINUE_MAX_ROUNDS`）。100 行に届かなくても次のブロックへ繋いで尺を足せます。
+  `prompt_raw.txt` は「1 ブロック（途中経過）で前後のブロックへ続く」「1 つの話題は 15〜30 行
+  （少なくとも 8〜10 往復）かけ、直前の具体物から連想して移り『そういえば』で無関係な話題へ
+  飛ばさない（100 行なら 3〜4 話題）」「退店する場面でも最後の挨拶は書かない」「最後の 10 行も
+  本編と同じ温度の具体的な雑談（総括・価値づけ・祈り・約束を書かない）」「『……』だけの行・
+  行頭の『……』を使わない」「効果音は台詞の出来事に対応させ間隔を不規則に」「同じ話者が
+  2〜3 行続くのは可・相槌だけの行は 5〜10% まで」を指示します。
+- ブロック結合前の最小トリム（`trim_raw_line_text()` / `trim_raw_tail_lines()`）は、行頭の「……」を外し、
+  「……」だけの行と末尾に残った締めの挨拶・祈り・短い相槌を最大 8 行まで落とします（本文の修復はしません）。
+  台本の境界（回の始まりと終わり）には機械側で `door_bell` と `exit_sequence`（椅子 → 足音 →
+  ドア開け → ドア閉め）を置きます（`raw_block_boundaries()`。ブロック内部の継ぎ目には置きません）。
+- モデルに `t`（秒数）と `durationSec` は書かせません（書かれていても捨てる）。
+  時刻は `assign_queue_times()` → `lay_out_timeline()` → TTS 後の `retime_timeline()` が割り当てます。
+- 保存 API（`/internal/save-script`）が未定義の `sound` を 400 で拒否するため、音源の無い
+  効果音キーだけは落とします（品質の検査ではありません）。
+- プロンプトの文言だけを変えたいときは `scripts/prompt_raw.txt` を編集します
+  （`seed/update_base_prompt.sql` は実験モードでは使いません）。
+- 実験モードでも `warn_scenario_quality()`（WARN のログのみ）と「ほぼ無音」の WARN は出ます
+  （配信は止めません）。
 
 ### `base_prompt` の新旧（プレースホルダ）と版ずれ
+
+以下は **`SCENARIO_RAW_MODE=0`（従来動作）** のときの説明です。
+`scripts/generate.py` は D1 の `base_prompt` に加えて、毎回次のブロックを足します
+（D1 を触らずにリポジトリで版管理する＝差分が見える）。
 
 D1 の `base_prompt` は 2 世代あり、コード側の扱いが変わります。
 
@@ -547,20 +591,22 @@ D1 の `base_prompt` は 2 世代あり、コード側の扱いが変わりま�
   話題が寄ると `[WARN] season_terms=.../h` を出す。
 - **【効果音の置き方】** 動作に紐づける／鳴った直後に反応する／退場の音のあとに新話題を出さない。
   **人が増減する行（`present` を変える最初の行）の前後 30 秒には動作の音を置く**
-  （加わる → `door_bell` / `door_open`、抜ける → `chair_pull`。組が丸ごと入れ替わるときは
-  入店の音。音が無いと「唐突に人が入れ替わった」ように聞こえる。生成ログは
+  （加わる → `door_open`、抜ける → `chair_pull`。組が丸ごと入れ替わるときは
+  入店の音。`door_bell` は場面転換（ブロック境界）専用なので通常会話の合図には使わない。
+  音が無いと「唐突に人が入れ替わった」ように聞こえる。生成ログは
   `[WARN] group_swap=...`、`validate_meta.py` も同じ判定を警告する。**音の無い
   入れ替わりは `script_quality_blockers()` が拾って 1 枠 1 回だけ作り直す**。
-  加えて 2026-12-13 からは `ensure_group_swap_cues()` が**組の全員入れ替え**
-  （前の組と共通のメンバーが居ない）へ `door_bell` を機械的に足す（新しい組の
+  加えて `ensure_group_swap_cues()` が**組の全員入れ替え**
+  （前の組と共通のメンバーが居ない）へ `door_open` を機械的に足す（新しい組の
   最初の行の 1.5 秒前。既存の音と重なるときは 1.5 秒ずつ前へずらし、枠の頭・
   尺の外には置かない。1 人が加わるだけの増減は椅子で足りるので対象外）。
   追記やショートの差し込みのあとにも同じ検査をかけ直す。
   台本をテキストで保存した経路は `present` が落ちるため、`group_blocks()` が
   「同時に喋っている上位 2 人」の変化で組を推定する＝2026-12-12 のデバッグ
   （021806 の 236.8 秒・022101 の 438.3 秒）のような「席を譲る・入店」も見える）。
-  セリフで音を話題にしたら、その台詞の**直前か同時**に鳴らす（「ベルが鳴ったね」の数秒後に
-  ベルを鳴らさない。生成後に `align_sfx_cues()` が同じ音を 0.6 秒前へ寄せる）。
+  セリフで音を話題にしたら、その台詞の**直前か同時**に鳴らす（「カップを置いたね」の数秒後に
+  カップの音を鳴らさない。生成後に `align_sfx_cues()` が同じ音を 0.6 秒前へ寄せる。
+  場面転換専用の `door_bell` / `exit_sequence` はモデルが出力せず、機械側が境界に置く）。
   店内 BGM・有線は**話題にしない**（実際には流していない）。
   スマホの操作音に `typing`（キーボード音）を使わず `phone_tap` にする。
   布は `cloth_rustle`（座り直す・上着を直す）と `cloth_fall`（上着を脱いで膝に置く）。
@@ -618,8 +664,9 @@ D1 の `base_prompt` は 2 世代あり、コード側の扱いが変わりま�
   あとに 1750.9 / 1768.9 / 1786.9 の気配）。逆転そのものは `trim_after_exit_door()` が
   `lay_out_timeline()` のあとに落とします。
 - **状態を変えない音だけを使う**: 食器・ページ・お湯・衣擦れはいつ鳴っても矛盾しません。
-  一方 `door_open` / `door_bell` / `chair_pull` / `footsteps` は「誰か来た／出た」という
-  情報になるため、隙間埋めには使いません（入退店と対応させる）。`--phone`（屋外）の枠では
+  一方 `door_open` / `chair_pull` / `footsteps` は「誰か来た／出た」という
+  情報になるため、隙間埋めには使いません（入退店と対応させる）。`door_bell` / `exit_sequence`
+  は場面転換（ブロック境界）専用です。`--phone`（屋外）の枠では
   店内の気配を置きません。
 - **ドアの開閉は同時に鳴らさない**: 実測 2026-12-07 の 13:00（12:27）と 18:00（01:55）は
   `door_open` と `door_close` が同じ秒に鳴り、誰も反応していませんでした
@@ -627,8 +674,8 @@ D1 の `base_prompt` は 2 世代あり、コード側の扱いが変わりま�
 - **2 分以上の隙間は環境音では持たない**: `fill_short_episodes()` が空いている秒を測り、
   **既存 cast の 2 人**で「入店→会話→退店」の 1 話を書き足します（`1 枠 3 本まで`）。
   話者は前後 45 秒に喋っている人物を避け、行の位置は窓へ均等に置き直し（モデルの `t` は
-  使わない）、入店は `door_bell` 1 音・退店は `chair_pull` → `footsteps` → `door_bell`
-  （`door_open` / `door_close` は「全員退店」の合図として枠の最後に残す）。
+  使わない）、入店は `door_open`・退店は `chair_pull` → `footsteps` → `door_close`
+  （`door_bell` / `exit_sequence` は配信ブロックの境界専用なので小話の中では使わない）。
   Gemini を 1 話につき最大 1 回呼び、失敗したら環境音だけで埋めて枠は止めません。
   `--no-short-fill` で差し込みを止められます。ログは
   `[INFO] ショートエピソードを差し込みました scenes=… lines=+…`。
@@ -1171,7 +1218,7 @@ python scripts/generate.py --no-complete --no-notify # とにかく溜める（�
 | 追記した行だけ別の話題・別の人物になる | 追記は**区間の前後の台詞**を渡して同じ話題の続きにさせ、前後に居ない話者の行は捨てる（入店の音の無い組の交代を防ぐ）。実測 2026-12-13 の 30 分デバッグは、21 分続いた「静寂」の区間へ「ケーキ・満腹」の話と `plain_woman`/`office_man` の組が入り、`group_swap=1`（t=1269）と話題の交互が出た | `top_up_prompt()`（`前は …「…」`） / `merge_top_up()`（`TOP_UP_SPEAKER_WINDOW_SEC`） |
 | 「そういえば」で唐突に話題が変わる | 範囲の指示で「そういえば」「話は変わるけど」始まりの話題転換を禁じる（本題を 1 つに絞る約束）。実測 2026-12-13 の 30 分デバッグ（smoke-31）は `switch_pause=4` / `topic_switch=… per_hour=10.0` が**全部この形**だった | `episode_hint()`（本編） |
 | 本編なのに範囲の途中で組が入れ替わる（入店の音なし） | 範囲の指示で**組を名指し**し、次の本編へ直前の本編の組を渡す（ショートには「前の本編の組は使わない」）。ショートを挟んだあとの本編へも**直前の本編の最後**を渡して話題をやり直させない。実測 2026-12-13 の 30 分デバッグ（smoke-31）は本編 2 本目が別の組を選び直し、`group_swap=1`（t=1172.5・前後 24.7 秒に合図の音なし）と話題の再入（返信 → 季節メニュー）が出た | `chunk_speakers()` / `episode_hint()`（`main_cast`） / `generate_raw_meta()`（ログは `組=…`） |
-| 組が丸ごと入れ替わるのに合図の音が無い | 指示で名指ししてもモデルは入店の音を落とす（実測 2026-12-13 の smoke-32 は `group_swap=2`（t=456.9 / 1095.4・前後 22.9 / 44.1 秒に音なし）が残り、うち 1 つはショートの範囲）。**全員入れ替え**（共通のメンバーが居ない）に `door_bell` を機械的に足す（新しい組の最初の行の 1.5 秒前）。既に音がある箇所は足さない・2 回かけても増えない・1 人が加わるだけの増減は対象外 | `ensure_group_swap_cues()`（`group_cue=…`） / `normalize_meta()` / 追記・ショートのあとの再検査 |
+| 組が丸ごと入れ替わるのに合図の音が無い | 指示で名指ししてもモデルは入店の音を落とす（実測 2026-12-13 の smoke-32 は `group_swap=2`（t=456.9 / 1095.4・前後 22.9 / 44.1 秒に音なし）が残り、うち 1 つはショートの範囲）。**全員入れ替え**（共通のメンバーが居ない）に `door_open` を機械的に足す（新しい組の最初の行の 1.5 秒前）。既に音がある箇所は足さない・2 回かけても増えない・1 人が加わるだけの増減は対象外（`door_bell` は場面転換専用） | `ensure_group_swap_cues()`（`group_cue=…`） / `normalize_meta()` / 追記・ショートのあとの再検査 |
 | 「……」だけの行を合成している | 記号だけの行は**TTS にかけず無音**（1.3〜3.2 秒）にする。読む中身が無いまま尺だけ食うのを防ぐ | `synth_all()`（`tts paused=…`） / `pause_silence_sec()` |
 | 字幕に「* コーヒーを淹れる背景音 *」 | `se[].label` の「背景音」「環境音」をキーの既定文（「コーヒーを淹れる音」）へ。**配信時にも直す**ので、直した前の枠も表示が揃う | `normalize_meta()`（`sfx_label=…`） / `functions/_lib/sfx.ts` の `sfxCaption()` |
 
@@ -1251,7 +1298,7 @@ npm run check:mute           # ミュート／解除（音量だけ 0・再生�
 npm run check:notice         # 準備中・停止中の告知（次に開く時刻・カウントダウン）
 npm run check:autoseat       # 「再開したら自動で入店する」（トグル・自動再生の制限で席を立たせる）
 npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote の重複
-npm run check:stock          # 先読み（ストック）枠の選び方（既定 6 枠＝再生中の枠＋5 枠先・休止枠は飛ばす・枠の明示時は動かさない）
+npm run check:stock          # 先読み（ストック）枠の選び方（既定 12 枠＝再生中の枠＋11 枠先・休止枠は飛ばす・枠の明示時は動かさない）
 npm run check:playhead       # 再生位置（完全キュー型。尺の積み上げ・遅れて届いた回は届いた時刻から・待機）
 npm run check:usage          # Gemini の日次使用量（加算・90% で別モデルへ・認証と入力検証）＝CI でも実行
 npm run check:security       # 本番 /admin が 404・no-store・レート制限（ハンドラごと）
@@ -1390,16 +1437,16 @@ npm run dev     # http://localhost:8788
 | `GENERATION_SHORTS` | `0`（ショート無し） | ショートエピソードの本数（1 本＝Gemini 1 回）。`auto` で従来の自動（60 分で 2 本）。`--short-episodes` が優先 |
 | `PROOFREAD_MODE` | `rules` | 日本語チェックの強さ。`rules`＝機械で直せる型だけを決定的に直す（**AI は使わない**）／`off`＝何もしない（機械修正もしない）。`--proofread-mode` でも指定可。AI 校正（`suspect` / `full`）と `PROOFREAD_API_*` は 2026-12 に廃止（値を残していても `rules` で続行し、警告を 1 回出す） |
 | `GEMINI_TIMEOUT_SEC` | `300` | 1 リクエストの待ち時間（秒・下限 30）。応答が返らないときは同じモデルで粘らず、すぐ代替モデルへ回す |
-| `GEMINI_BUDGET_SEC` | `1500` | 生成フェーズ全体の予算（秒・0 以下で無制限）。超えたら `gemini_timeout` で failed にし、:25 の再試行に回す（TTS 35 分と合わせて 75 分のジョブに収める） |
+| `GEMINI_BUDGET_SEC` | `1500` | 生成フェーズ全体の予算（秒・0 以下で無制限）。超えたら `gemini_timeout` で failed にし、次の実行に回す（TTS 35 分と合わせて 75 分のジョブに収める） |
 | `R2_BUCKET` | `kikimimi-media` | アップロード先バケット名 |
 
 - ローカルで台本を溜めるときは `LLM_BACKEND=ollama` で宛先を手元の Ollama へ回せます（Actions では設定しません。→「[ローカルの Ollama で作り溜めする](#ローカルの-ollama-で作り溜めするllm_backendollama)」）。
-- 生成バッチは `.github/workflows/hourly-generate.yml`（毎時 10 分・25 分・40 分・55 分 UTC＝30 分枠あたり 2 回 / `workflow_dispatch` で任意枠も可）と、その発火を補う `.github/workflows/generate-dispatch.yml`（5 分ごと＋生成完了後の `workflow_run`。在庫が欠けているときだけ `hourly-generate.yml` を起こす）で動きます。`ffmpeg` はジョブ内で自動インストールし、`--self-check` が VOICEVOX 起動前に ffmpeg・認証・UA・Gemini をまとめて検証します。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` / `--force-retry` あり）。
-- Gemini の応答が返らない（読み取りタイムアウト・接続断）ときは、待ち続けずに `gemini_timeout` / `gemini_network` として代替モデルへ回し、それでも駄目なら **`complete-slot(failed)` と Discord 通知を必ず出して** 次の実行（:25）に渡します（2026-12-08 の `#67` は生の `TimeoutError` が `main()` をすり抜け、15 分 49 秒待ったうえで failed 記録も通知も残しませんでした）。待ち時間は `GEMINI_TIMEOUT_SEC`、生成フェーズ全体は `GEMINI_BUDGET_SEC` で調整できます。
+- 生成バッチは `.github/workflows/hourly-generate.yml`（10 分ごと UTC の入口 / `workflow_dispatch` で任意枠も可）と、その発火を補う `.github/workflows/generate-dispatch.yml`（5 分ごと＋生成完了後の `workflow_run`。在庫が欠けているときだけ `hourly-generate.yml` を起こす）で動きます。Cloudflare Cron（`workers/cron-dispatch`、5 分ごと）が主な発火元です。通常実行は **1 回の run の中で在庫が 12 件（`stockDepth`）に達するまで連続生成**し（時間予算 30 分・最大 12 本で打ち切り、次を始める残り時間が 6 分を切ったら止める）、12 件で停止、在庫が減ると自動で再開します。`ffmpeg` はジョブ内で自動インストールし、`--self-check` が VOICEVOX 起動前に ffmpeg・認証・UA・Gemini をまとめて検証します。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` / `--force-retry` あり）。
+- Gemini の応答が返らない（読み取りタイムアウト・接続断）ときは、待ち続けずに `gemini_timeout` / `gemini_network` として代替モデルへ回し、それでも駄目なら **`complete-slot(failed)` と Discord 通知を必ず出して** 次の実行に渡します（2026-12-08 の `#67` は生の `TimeoutError` が `main()` をすり抜け、15 分 49 秒待ったうえで failed 記録も通知も残しませんでした）。待ち時間は `GEMINI_TIMEOUT_SEC`、生成フェーズ全体は `GEMINI_BUDGET_SEC` で調整できます。
 - 台本のレビュー用に `.github/workflows/daily-scenario.yml`（毎日 00:10 JST / `workflow_dispatch` で任意期間）があります。下記「シナリオの日次レポート」を参照してください。
 - 実行ログには `slot` と `status` のみを出し、プロンプト・人格・案件内容は出力しません。Discord 通知も同じ方針（枠・状態・件数・`sceneNote` まで）。
 - `wrangler.toml` は `.env` から生成します（`npm run config:sync`）。R2 のバケット名を変えるときは `wrangler.toml.example` を編集してください（`database_name` / `database_id` は生成時に `.env` で上書きされます）。
-- **先読み（ストック）**: 1 枠（30 分）の生成は TTS の速度調整を含めて 6〜12 分です。それでも「次の枠」だけを作ると、生成が枠の頭をまたいだ時点でその枠が**準備中のまま 30 分止まります**（60 分枠だった頃の本番の `broadcast_logs` 実測では 76 枠中 10 枠＝13% が放送開始後に完成、最大 38 分遅れ）。そこで `/internal/next-slot-config` は、枠を指定されていないとき**窓（再生中の枠から `system_configs.generation_stock_slots` 枠。再生中の枠を含みます）のうち、まだ用意できていない一番早い枠**を選びます（窓の先頭は必ず「再生中の枠」で、1 枠ずらしません）。再生中の枠 1 件を含むため、**配信キューは最大 6 件（再生中＋再生できる回で 6 件）**に収まります（既定 6 枠＝再生中の枠＋5 枠先＝2.5 時間先まで）。生成の入口は毎時 `:10` / `:25` / `:40` / `:55` の 4 回（＝**30 分枠あたり 2 回**）に加え、`generate-dispatch.yml` が在庫の欠けを見て 1 本ずつ起こします。在庫が薄い間は生成完了後の `workflow_run` 連鎖で 30 分に 2 本以上を積みます。満ちたあとは枠が進んで 1 枠欠けるたびに 1 本だけ作る（消費量と同じ）ため、`slot_plans.kind='rest'` と `done` の枠は飛ばします。枠を明示した要求（`--slot`・管理画面）とデバッグ（`dryRun`）は先読みしません。深さは D1 の 1 行で変えられます（1 で「再生中の枠」だけ、6 で再生中＋5 枠先）。**完全キュー型では、再生位置（`broadcast_playhead`）が壁時計の枠より先へ進んでいるときは、窓の起点を「壁時計の枠」と「再生位置の枠」の遅い方**にします（短い回が続いても在庫が尽きないように。`/internal/next-slot-config`・`/internal/stock-status`）。
+- **先読み（ストック）**: 1 ブロック（約 12 分・100 行）の生成は TTS の速度調整を含めて 6〜12 分です。それでも「次の枠」だけを作ると、生成がブロックの切れ目をまたいだ時点でその枠が**準備中のまま止まります**。そこで `/internal/next-slot-config` は、枠を指定されていないとき**窓（再生中の枠から `system_configs.generation_stock_slots` 枠。再生中の枠を含みます）のうち、まだ用意できていない一番早い枠**を選びます（窓の先頭は必ず「再生中の枠」で、1 枠ずらしません）。再生中の枠 1 件を含むため、**配信キューは最大 12 件（再生中＋再生できる回で 12 件）**に収まります（既定 12 枠＝再生中の枠＋11 枠先＝約 2.2〜2.4 時間先まで）。生成の入口は 10 分ごと（`hourly-generate.yml`）に加え、`generate-dispatch.yml` の 5 分見張りと Cloudflare Cron（5 分ごと）が在庫の欠けを見て起こします。**通常実行は 1 回の run の中で在庫が 12 件に達するまで連続生成**します（1 枠 6〜12 分。時間予算 `GENERATE_LOOP_BUDGET_SEC` 既定 30 分・最大 `GENERATE_LOOP_MAX` 既定 12 本・次を始める残り時間 `GENERATE_LOOP_MIN_REMAINING_SEC` 既定 360 秒で打ち切り、続きは連鎖／5 分見張りが起こします）。12 件に達したら止まり、放送が進んで在庫が減ると次の 5 分見張り／連鎖／Cloudflare Cron が自動で再開します。満ちたあとは枠が進んで 1 枠欠けるたびに 1 本だけ作る（消費量と同じ）ため、`slot_plans.kind='rest'` と `done` の枠は飛ばします。枠を明示した要求（`--slot`・管理画面）とデバッグ（`dryRun`）は先読みしません。深さは D1 の 1 行で変えられます（1 で「再生中の枠」だけ、12 で再生中＋11 枠先）。**完全キュー型では、再生位置（`broadcast_playhead`）が壁時計の枠より先へ進んでいるときは、窓の起点を「壁時計の枠」と「再生位置の枠」の遅い方**にします（短い回が続いても在庫が尽きないように。`/internal/next-slot-config`・`/internal/stock-status`）。
 
   ```bash
   npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('generation_stock_slots','3',datetime('now'))"
@@ -1410,15 +1457,15 @@ npm run dev     # http://localhost:8788
 
 - **Actions の cron が落ちるとき（5 分ごとの見張り＋Cloudflare Cron）**: GitHub の `schedule` は**混雑時に発火そのものが落ちます**。本番の実測（2026-12-08〜12-14、`gh run list` の `event=schedule`）では、予定 96 回/日に対して実行が作られたのは **36〜55 回（約 50%）**、遅延も 0〜60 分とばらつき、**2026-12-14 は 30 分枠あたり 1 回（＝在庫が増えない）**状態でした。30 分枠は 1 時間に 2 枠消費するので、発火率が 50% を切ると在庫は必ず尽きます。
 
-  そこで GitHub 内で完結する軽量ディスパッチャ `.github/workflows/generate-dispatch.yml` を置いています。**5 分ごと**と **`Hourly generate` の完了時**に `/internal/stock-status`（読み取り専用）を見て、**在庫が欠けているときだけ** `hourly-generate.yml` を `workflow_dispatch` で 1 本起こします。VOICEVOX は起動しないので、在庫が満ちている回は数秒で終わります。生成が実行中（queued / in_progress）のとき、在庫が満ちているとき、生成停止中は何もしません。**生成ジョブ自身の最後**でも同じ判定を行い、まだ欠けていれば次の 1 本を起こします（自分自身の run は `IGNORE_RUN_ID` で除外）。これにより、GitHub の schedule / workflow_run が落ちても、在庫が薄い間は**30 分に 2 本以上**積まれます。
+  そこで GitHub 内で完結する軽量ディスパッチャ `.github/workflows/generate-dispatch.yml` を置いています。**5 分ごと**と **`Hourly generate` の完了時**に `/internal/stock-status`（読み取り専用）を見て、**在庫が欠けているときだけ** `hourly-generate.yml` を `workflow_dispatch` で 1 本起こします。VOICEVOX は起動しないので、在庫が満ちている回は数秒で終わります。生成が実行中（queued / in_progress）のとき、在庫が満ちているとき、生成停止中は何もしません。**生成ジョブ自身の最後**でも同じ判定を行い、まだ欠けていれば次の 1 本を起こします（自分自身の run は `IGNORE_RUN_ID` で除外）。生成ジョブの通常実行は、在庫が 12 件に達するまで同じ run の中で連続生成するので、5 分見張りは「12 件から減ったら起こす」役目になります。
 
-  さらに Cloudflare Cron 版 `workers/cron-dispatch`（15 分間隔）も同じ判定を持っています。GitHub 側の見張りで足りますが、Cloudflare を併用すると発火元が 2 つになります（二重発火は `alreadyGenerated` と `concurrency` で吸収）。
+  さらに Cloudflare Cron 版 `workers/cron-dispatch`（5 分間隔）も同じ判定を持っています。1 本が約 12 分なので 5 分ごとに在庫を見て、欠けていれば連鎖的に積みます（二重発火は `alreadyGenerated` と `concurrency` で吸収）。
 
   | 判定 | 動き |
   | --- | --- |
   | 在庫が欠けている（`action=dispatch`） | 実行中（queued / in_progress）の run が無ければ起こす |
   | 在庫が満ちている（`action=skip_full`） | 何もしない（ランナーも Gemini も消費しない） |
-  | 欠けはあるが作り直し待ち（`action=skip_blocked`） | 何もしない（直近の `quality_blocked` から 60 分。同じ枠を作り直さない） |
+  | 欠けはあるが自動リトライ待ちの枠（`blockedSlots`） | その枠は飛ばして先の枠を作る（`action` は `dispatch`。待ち時間中でも止めない）。`action=skip_blocked` は旧 5 値版のサーバーのみ |
   | 別の 1 本を生成中（`action=skip_running`） | 何もしない（1 本の音声作成中は次のシナリオを作らない） |
   | 自動生成の停止中（`action=skip_paused`） | 何もしない |
   | 在庫の読み取りに失敗 | 何もしない（誤爆より沈黙。5 分ごとの見張りが次回拾う） |
@@ -1446,17 +1493,17 @@ npm run dev     # http://localhost:8788
   # 3) Pages の INTERNAL_TOKEN と同じ値
   npx wrangler secret put INTERNAL_TOKEN --config workers/cron-dispatch/wrangler.toml
 
-  npm run cron:tail                         # {"event":"cron_dispatch",...} が 15 分ごとに出る
+  npm run cron:tail                         # {"event":"cron_dispatch",...} が 5 分ごとに出る
   ```
 
-  - `cron:tail` の `reason` が `stock_full` なら正常（在庫が満ちている）、`dispatch` は在庫を埋めた回、`run_in_progress` は GitHub 側がまだ動いている回です。`retry_blocked` は「欠けはあるが、直近に `quality_blocked` で落ちた枠の待ち時間中（60 分）」で、**同じ枠を作り直さずに待つ**回です。`generation_in_progress` は「別の 1 本（台本＋音声）を生成中」で、**音声作成中は次のシナリオを作らない**回です。
+  - `cron:tail` の `reason` が `stock_full` なら正常（在庫が満ちている）、`dispatch` は在庫を埋めた回、`run_in_progress` は GitHub 側がまだ動いている回です。`retry_blocked` は旧 5 値版のサーバーだけが返す（現行は待ち時間中の枠を飛ばして先の枠を作るので `dispatch`）。`generation_in_progress` は「別の 1 本（台本＋音声）を生成中」で、**音声作成中は次のシナリオを作らない**回です。
   - Worker は**公開ルートを持ちません**（`wrangler.toml` に `route` / `zone_id` を書かない）。入口は cron だけです。
   - ログに出すのは枠・理由・HTTP ステータスだけ。トークンと応答本文は出しません。
-  - GitHub 側の cron（`:10` / `:25` / `:40` / `:55`）は**保険として残します**。二重に発火しても、窓が満ちている回は `alreadyGenerated` で数分で終わります。
-  - 在庫の深さは D1 の `generation_stock_slots`（本番は 2026-12-14 から `6`＝3 時間）。`generate-dispatch.yml` と `:10/:25/:40/:55` の cron で、薄い間は 30 分に 2 本以上積み、満ちたら消費量（2 枠/時）に戻ります。
+  - GitHub 側の cron（10 分ごと）は**保険として残します**。二重に発火しても、窓が満ちている回は `alreadyGenerated` で数分で終わります。
+  - 在庫の深さは D1 の `generation_stock_slots`（本番は 2026-12-18 から `12`＝1 本約 12 分で約 2.2〜2.4 時間）。通常実行は 1 回の run で在庫が 12 件に達するまで連続生成し（時間予算 30 分・最大 12 本・残り 6 分未満で打ち切り）、12 件で止まります。減ったら `generate-dispatch.yml`（5 分見張り）・生成後の連鎖・10 分 cron・Cloudflare Cron（5 分）が自動で再開します。
   - **手動で起こすときの注意**: GitHub は同じ `concurrency` グループで「待機中（pending）」を 1 本しか持てず、2 本目を積むと**古い待機が cancelled** になります（2026-12-13 に実際に踏みました）。復旧でまとめて起こすときは、`gh run list --workflow=hourly-generate.yml` で `in_progress` / `pending` が消えたのを確認してから 1 本ずつ足してください。
   - **自動生成が止まったときの切り分け**: `hourly-generate` の run 履歴（Actions か GitHub API）で `event=schedule` の本数を見ると GitHub 側の取りこぼしが分かります（2026-12-14 は 16:51 JST 以降 schedule が 1 本も作られず、`generate-dispatch.yml` の 5 分見張りも 3 回/7 時間、`workflow_run` の連鎖も止まりました。GitHub の status は「Operational」のままでした）。
-    `workflow_dispatch` の run も止まったら Cloudflare Worker 側です。`npm run cron:tail` の `httpStatus` が 401/403 なら `GITHUB_DISPATCH_TOKEN`（PAT）の期限切れ・権限不足、ログが 15 分ごとに出ないなら cron トリガーの外れを疑って `npm run cron:deploy` をやり直します。
+    `workflow_dispatch` の run も止まったら Cloudflare Worker 側です。`npm run cron:tail` の `httpStatus` が 401/403 なら `GITHUB_DISPATCH_TOKEN`（PAT）の期限切れ・権限不足、ログが 5 分ごとに出ないなら cron トリガーの外れを疑って `npm run cron:deploy` をやり直します。
     切り分けがつくまでの埋め直しは `admin.bat` の「作成」で 1 枠ずつ行います（`npm run stock:status` で欠けている枠を確認）。
     **run は動いているのに失敗している**ときは、D1 の `broadcast_logs.error_code` を見ると理由が 1 語で分かります
     （`quality_blocked` = 台本の品質ゲートで意図的に失敗、`gemini_*` = クォータ・モデル、`tts_*` = 音声）。
@@ -1464,10 +1511,10 @@ npm run dev     # http://localhost:8788
     `error_detail` には**どの検査で落ちたか**（`quality_blocked` の理由）が 1 行で入ります。同じ内容は Discord の「生成停止」通知の `・詳細:` にも出ます
     （失敗した枠は R2 のログを上げないので、`r2_log_key` は null のままです）。
     **同じ枠がすぐに作り直されない**のは意図した動きです（`_lib/stock.ts` の `QUALITY_RETRY_COOLDOWN_MIN` など）。
-    `quality_blocked` で落ちた枠は「欠け」に数えたまま、**失敗時点の放送開始までの残り時間に応じた待ち時間（残り時間の 1/3・15〜60 分。遠い枠は 60 分のまま）**が経つまで飛ばし、次の枠を埋めます。
+    `quality_blocked` で落ちた枠は、**失敗時点の放送開始までの残り時間に応じた待ち時間（残り時間の 1/3・15〜60 分。遠い枠は 60 分のまま）**が経つまで**その枠を飛ばして先の枠**を作ります（失敗のたびに生成が止まらないようにするため）。
     放送直前の枠（例: 残り 60 分なら 20 分、残り 45 分なら 15 分）は短い間隔で拾い直します。また、**試行回数が 3 回（初回を含む）に達した枠は自動では作り直しません**（`QUALITY_RETRY_MAX_ATTEMPTS`）。
-    これらは `/internal/stock-status` の `action=skip_blocked`・`blockedSlots` に出ます。
-    生成ステップが `quality_blocked` で失敗した直後も、`QUALITY_BLOCKED=1` をワークフローへ渡して次の未生成枠へ連鎖します（同じ枠は待ち時間・回数上限で飛ばすので、失敗のたびに連鎖が止まって次の枠が詰まるのを防ぎます）。`quality_blocked` 以外の失敗では連鎖しません。
+    飛ばした枠は `/internal/stock-status` の `blockedSlots` に出ます（`action` は `dispatch` のまま。旧 5 値版のサーバーだけが `action=skip_blocked` を返します）。
+    生成ステップが `quality_blocked` で失敗した直後も、`QUALITY_BLOCKED=1` を見て連続生成のループをそのまま続けます（1 枠の失敗ではループも連鎖も止めません）。`quality_blocked` 以外の失敗ではループ・連鎖とも止めます。
     手で今すぐ作り直したいときは `admin.bat` の「作成」（枠を明示するので待ち時間・回数上限は効きません）。
     `error_detail` 列は 2026-12-14 に足したので、古い DB では
     `npx wrangler d1 execute kiki-mimi --remote --command "ALTER TABLE broadcast_logs ADD COLUMN error_detail TEXT"` が 1 回だけ必要です。
@@ -1600,7 +1647,7 @@ python scripts/scenario_report.py --export-dict
 **生成（AI）の使いすぎ調査:** `scripts/ai_usage_report.mjs`（`npm run report:ai-usage`）が
 D1 から `broadcast_logs.attempts`（その枠を生成のために確保した回数）・所要時間・
 `slot_scripts.line_count`・`error_code` を集計し、**読み取りだけで** 1 枚に出します
-（`attempts` は 1 が正常、2 以上は「1 回目（`:10` / `:40`）の失敗 → 2 回目（`:25` / `:55`）の再試行」か手動の作り直し）。
+（`attempts` は 1 が正常、2 以上は最初の失敗後の再試行・連鎖発火・手動の作り直しを含む）。
 
 ```bash
 npm run report:ai-usage                 # 直近 48 枠（24 時間・本番 D1）
@@ -1722,9 +1769,11 @@ npx wrangler d1 execute kiki-mimi --remote --command \
   "SELECT slot, status, attempts FROM broadcast_logs WHERE slot = '2026-12-08T16:00'"
 ```
 
-- **対策（実装済み）:** `.github/workflows/hourly-generate.yml` の発火口を
-  `:10` / `:25` に加えて **`:40` / `:55`** へ増やした。生成済みの枠なら
-  `alreadyGenerated` で数分で終わるため、増やしてもコストはほぼ変わらない。
+- **対策（実装済み）:** Cloudflare Cron（`workers/cron-dispatch`、5 分ごと）を主な
+  発火元にし、`.github/workflows/hourly-generate.yml`（10 分ごとの保険）と
+  `.github/workflows/generate-dispatch.yml`（5 分ごと＋生成完了後に在庫を見て、
+  欠けているときだけ `hourly-generate.yml` を起こす）を併用する。生成済みの枠なら
+  `alreadyGenerated` で数秒〜数分で終わるため、回数を増やしてもコストはほぼ変わらない。
 - **抜けた枠をあとから埋める:** すでに終わった枠は
   `python scripts/generate.py --slot 2026-12-08T16:00`（または Actions →
   Hourly generate → Run workflow で `slot` 指定）。ただし TTS に 30 分前後かかる
@@ -1914,7 +1963,7 @@ mp3 の実体（サイズ・sha256・実測長）と行ごとの TTS 文字を�
   理由が空なら `error_code`、それも無ければ「理由は不明（旧版の失敗）」。`error_detail` は `complete-slot` が
   失敗時だけ書き、成功時は null です（`broadcast_logs.error_detail`。列が無い古い DB でも画面は 500 にならず、
   `admin.ts` の `readLogRows()` が従来の列だけで読み直します）。
-- **「作成」＝落ちた枠の埋め直し**: 自動生成が遅れた・落ちた枠や、`消去` した枠を、毎時 10/40 分を待たずに作り直す。
+- **「作成」＝落ちた枠の埋め直し**: 自動生成が遅れた・落ちた枠や、`消去` した枠を、次の 5 分の見張り（Cloudflare Cron / `generate-dispatch.yml`）を待たずに作り直す。
   `admin.bat` の中継が GitHub Actions の `hourly-generate.yml` を `slot` 付きで `workflow_dispatch` する
   （`scripts/admin_local.mjs` の `POST /local/generate`）。必要なのは `.env` / `.dev.vars` の
   **`GITHUB_DISPATCH_TOKEN`**（Fine-grained PAT / 対象 `kikimimicafe-account/kiki-mimi-cafe` / **Actions: Read and write**）だけで、
@@ -1929,7 +1978,7 @@ mp3 の実体（サイズ・sha256・実測長）と行ごとの TTS 文字を�
 - **停止（公開ページの停止）**: 停止（再開予定は JST で入力。**未定**も選べる）／解除／再開予定だけ更新。押せるのは状態に合うボタンだけ（稼働中は「中断する」、停止中は「再開予定だけ更新」と「解除する」）。カードの上に稼働中／停止中（再開予定）を出し、未接続では 3 つとも押せない。メッセージは空なら既定文。
   **止めている間も生成は続く**ので、解除すれば用意済みの枠からすぐ開く（`maintenance_mode` は `/api/current` の `status` と告知だけを変える）。
 - **シナリオの自動生成の停止**: 同じカードの「自動生成を止める／再開する」で、**公開は止めずに台本の生成だけ**を止める
-  （`system_configs.generation_paused`。Gemini のポリシー違反・障害・クォータで使えないとき）。毎時 10 分・40 分のバッチは
+  （`system_configs.generation_paused`。Gemini のポリシー違反・障害・クォータで使えないとき）。10 分ごとのバッチ・5 分見張り・Cloudflare Cron は
   VOICEVOX を起動する前にスキップし、`next-slot-config` も `status: "generation_paused"` を早期返却する。
   止めている間に始まる枠は音声が無くなるので、その間だけ公開を止めたければ「中断する」も使う（**併用は必須ではない**）。
   手動の停止は期限なし（解除は手動）。クォータ枯渇の自動停止は `generation_hold_until` までで、過ぎれば自動で戻る。
@@ -2004,7 +2053,7 @@ npx wrangler d1 execute kiki-mimi --remote --command "UPDATE system_configs SET 
 Gemini がポリシー違反・障害などで使えないときに、**配信は止めずに生成だけ**を止める（管理画面の「自動生成を止める」と同じ）。
 
 ```bash
-# 止める（毎時 10 分・40 分のバッチは VOICEVOX を起動する前にスキップする）
+# 止める（10 分ごとのバッチ・5 分見張り・Cloudflare Cron は VOICEVOX を起動する前にスキップする）
 npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO system_configs (config_key, config_value, updated_at) VALUES ('generation_paused','true',datetime('now'))"
 
 # 再開（キーを消す＝既定の「生成する」）
@@ -2120,7 +2169,7 @@ npx wrangler d1 execute kiki-mimi --remote --command "INSERT OR REPLACE INTO slo
 
 - お題だけ渡して、キャストに自由に喋らせる（既存のプロンプト・NGワード検証に乗る）。
 - 一字一句固定したい告知だけ `kind='script'` ＋ `script_text`。
-- **登録は対象枠の 1 時間前まで**（生成は 2 枠先＝1 時間先まで作り置きするため、20:30 枠なら 19:40 の生成に間に合わせる）。done 済みの枠は再生成されない。
+- **登録は対象枠の 2.4 時間前まで**（生成は在庫の窓＝12 枠・約 2.2〜2.4 時間先まで作り置きするため、20:30 枠なら 18:10 ごろの生成に間に合わせる）。done 済みの枠は再生成されない。
 - 取り消しは `UPDATE slot_plans SET is_active=0, updated_at=datetime('now') WHERE target_slot='...'`。
 
 ### 4) 1人枠（電話）を出す・出さない
@@ -2295,22 +2344,23 @@ python scripts/debug_track.py voice --text-file .tmp/debug/<日時>/scenario.txt
 - 声の尺は本番と同じ `max(durationSec, 最後の音の終わり)`。短く切らないので、
   本番で鳴る余韻（無音）もそのまま入ります。
 - 完全キュー型（`--queue` / コンソールの「完全キュー型」）は、**秒数・タイムコードを
-  書かせず**、行数目標（既定 200 行・`--queue-lines N`）だけで 1 回に書き切ります。
-  時間分割・ショート差し込み・行の追記をせず、モデルが書いた**並び順**から尺を逆算して
-  機械側で `t` を割り当てます（`queue_layout_duration()` / `assign_queue_times()`）。
-  話し手は 2 人に絞り、整形のあとに後から行を挿入する追記はしません。目標に届かない
-  ときはまず**続きの追加ぶんだけ**を書かせて末尾に足し（`continue_queue_raw()`・
-  最大 3 回・直前の台本の末尾を渡す・中盤の別れの挨拶は禁じる）、それでも足りないか
-  崩れがあるときだけ名指しの再指示で全書き直しします（デバッグの試行は既定 3 回・
-  `--llm-attempts N`）。1 回の書き直しは目標行数を丸ごと書かせ直すため、モデルが
-  途中で締めて 100〜150 行で止まると何度でも同じ行数に戻ります（尺不足の主因）。
-  基底プロンプトの「1 つの話題を 8 往復ほど」「行数の数字を名指しで合わせない」
-  「収まるなら短めで終わってよい」は完全キュー型では適用しない旨を明示して上書きします
-  （モデルが 8 往復ほどで会話を完結させ、十数行で終わるのを防ぐため）。
-  デバッグでは既定 OFF。本番は `/internal/next-slot-config` が `durationMode: "scenario"`
-  を返すので、**同じ完全キュー型の経路**を下限行数（`minLines`。昼 200 / 深夜 160）・
-  尺の上限（`maxDurationSec`。3 時間）で回します（内容は従来どおり `slot` / `timeOfDay` /
-  `season` で枠の時刻に合わせ、尺だけシナリオ次第にする）。
+  書かせず**、1 ブロックの行数目標（既定 100 行・`--queue-lines N`）だけで書きます。
+  1 回の応答では**最低 70 行**（目標の 7 割）を書かせ、70 行未満のときは
+  `continue_queue_raw()` で**続きの追加ぶんだけ**を最大 2 回追記してから整形します
+  （`RAW_QUEUE_CONTINUE_MAX_ROUNDS`。直前の台本の末尾を渡す・中盤の別れの挨拶は禁じる）。
+  時間分割・ショート差し込み・整形のあとに後から行を挿入する追記はしません。
+  モデルが書いた**並び順**から尺を逆算して機械側で `t` を割り当てます
+  （`queue_layout_duration()` / `assign_queue_times()`）。話し手は 2 人に絞ります。
+  `SCENARIO_RAW_MODE=0`（従来）では目標に届かないときの追記が最大 3 回・
+  それでも崩れがあるときだけ名指しの再指示で全書き直しします（デバッグの試行は
+  既定 3 回・`--llm-attempts N`）。基底プロンプトの「1 つの話題を 8 往復ほど」
+  「行数の数字を名指しで合わせない」「収まるなら短めで終わってよい」は完全キュー型では
+  適用しない旨を明示して上書きします（モデルが 8 往復ほどで会話を完結させ、十数行で
+  終わるのを防ぐため）。デバッグでは既定 OFF。本番は `/internal/next-slot-config` が
+  `durationMode: "scenario"` を返すので、**同じ完全キュー型の経路**を下限行数
+  （`minLines`。昼夜とも 1 ブロック 100 行）・尺の上限（`maxDurationSec`。3 時間）で
+  回します（内容は従来どおり `slot` / `timeOfDay` / `season` で枠の時刻に合わせ、
+  尺だけシナリオ次第にする）。配信の尺はブロックを繋いで足します。
 
 - プロンプトの行数指示は尺から逆算され、30 分は `density_target(1800)` = **310〜340 行**
   （下限の 310 行が「5.81 秒に 1 行」。60 分なら 620〜680 行＝同じ 5.81 秒に 1 行）。

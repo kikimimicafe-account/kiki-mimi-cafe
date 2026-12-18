@@ -74,15 +74,15 @@ const check = (label, actual, expected) => {
 };
 
 /* --- 1. 既定の深さ（行数。時刻の窓ではない） --- */
-check('既定の深さは 6 行（再生中 1＋先読み 5）', STOCK_DEPTH_DEFAULT, 6);
-check('上限は 6 行', STOCK_DEPTH_MAX, 6);
+check('既定の深さは 12 行（再生中 1＋先読み 11・短いシナリオで約 2.5 時間）', STOCK_DEPTH_DEFAULT, 12);
+check('上限は 12 行', STOCK_DEPTH_MAX, 12);
 
 /* --- 2. 深さの読み方（D1 の 1 行で変える値） --- */
-check('未設定は既定', parseStockDepth(undefined), 6);
-check('空文字は既定', parseStockDepth('  '), 6);
-check('数値でない値は既定', parseStockDepth('two'), 6);
+check('未設定は既定', parseStockDepth(undefined), 12);
+check('空文字は既定', parseStockDepth('  '), 12);
+check('数値でない値は既定', parseStockDepth('two'), 12);
 check('0 は 1 に丸める', parseStockDepth('0'), 1);
-check('上限超えは 6 に丸める', parseStockDepth('24'), 6);
+check('上限超えは 12 に丸める', parseStockDepth('24'), 12);
 check('通常の値はそのまま', parseStockDepth(' 3 '), 3);
 check('数値型も受ける', parseStockDepth(4), 4);
 
@@ -191,14 +191,34 @@ check(
   { action: 'dispatch', nextSlot: '2026-12-10T18:45', blockedSlot: null }
 );
 check(
-  'テールの失敗が待ち時間中なら作らない（blocked）',
+  'テールの失敗が待ち時間中なら枠を飛ばして先を作る（予想時刻が先）',
   decideQueueAction({
     depth: 6,
-    readyCount: 3,
+    readyCount: 5,
     tailRow: { slot: '2026-12-10T18:45', status: 'failed', retryBlocked: true },
     predictedSlot: predicted,
   }),
-  { action: 'blocked', nextSlot: '2026-12-10T18:45', blockedSlot: '2026-12-10T18:45' }
+  { action: 'dispatch', nextSlot: predicted, blockedSlot: '2026-12-10T18:45' }
+);
+check(
+  'テールの失敗が待ち時間中で予想時刻がその枠以前なら 1 分後を作る',
+  decideQueueAction({
+    depth: 6,
+    readyCount: 5,
+    tailRow: { slot: '2026-12-10T19:30', status: 'failed', retryBlocked: true },
+    predictedSlot: predicted,
+  }),
+  { action: 'dispatch', nextSlot: '2026-12-10T19:31', blockedSlot: '2026-12-10T19:30' }
+);
+check(
+  '在庫が 1 件でも足りなければ待ち時間中でも作る（止めない）',
+  decideQueueAction({
+    depth: 6,
+    readyCount: 0,
+    tailRow: { slot: '2026-12-10T18:45', status: 'failed', retryBlocked: true },
+    predictedSlot: predicted,
+  }),
+  { action: 'dispatch', nextSlot: predicted, blockedSlot: '2026-12-10T18:45' }
 );
 check(
   '満ちていればテールがあっても作らない（full が優先）',
@@ -408,7 +428,13 @@ sourceCheck(
   'キューが満ちていれば alreadyGenerated で返す',
   /status: 'full'/.test(nextTs) && /alreadyGenerated: true/.test(nextTs)
 );
-sourceCheck('待ち時間中の回は retryBlocked で何も作らない', /retryBlocked: true/.test(nextTs));
+sourceCheck(
+  '待ち時間中の枠は飛ばして先を作る（retryBlocked で止めない）',
+  !/retryBlocked: true/.test(nextTs) &&
+    /tailRow\.skipped/.test(nextTs) &&
+    /decideQueueAction/.test(storeTs) &&
+    /skipped: true, rebase: false/.test(storeTs)
+);
 sourceCheck(
   '移し替えたテール行を D1 へ書き戻す（rebaseTailRow）',
   /rebaseTailRow\(env, snapshot\.tailRow\.fromSlot, snapshot\.tailRow\.slot\)/.test(nextTs)
@@ -428,12 +454,12 @@ sourceCheck(
   /loadQueueSnapshot\(env/.test(statusTs) && !/stockSummaryForRequest|stockScanWindow/.test(statusTs)
 );
 sourceCheck(
-  '在庫エンドポイントは action の 5 値を返す',
+  '在庫エンドポイントは action の 4 値を返す（skip_blocked で止めない）',
   /'skip_paused'/.test(statusTs) &&
     /'dispatch'/.test(statusTs) &&
     /'skip_full'/.test(statusTs) &&
-    /'skip_blocked'/.test(statusTs) &&
-    /'skip_running'/.test(statusTs)
+    /'skip_running'/.test(statusTs) &&
+    !/'skip_blocked'/.test(statusTs)
 );
 sourceCheck(
   '在庫の読み取り失敗は 503（「全部欠け」と誤って答えない）',

@@ -10,15 +10,17 @@
  * 監視から**必要なときだけ**生成を起こすための判定材料を返す。
  *
  * 配信は 30 分の枠で区切らない（完全キュー型）。キューの行数
- * ＝「再生中の回＋再生できる回」を `stockDepth` 件（既定 6 行）まで保つ。
+ * ＝「再生中の回＋再生できる回」を `stockDepth` 件（既定 12 行）まで保つ。
  * 次の 1 本の slot は、キューに実尺を積み上げた**予想配信開始時刻**
  * （`_lib/queue.ts`）。予約（テーマ／台本／休止／案件）は予約時刻を
  * 過ぎた最初に作る回に適用する。
  *
- * 返す `action` は 5 種類:
- *   - dispatch     … キューに行きがある。次の 1 本を作るべき（nextSlotToBuild）
+ * 返す `action` は 4 種類:
+ *   - dispatch     … キューに行きがある。次の 1 本を作るべき（nextSlotToBuild）。
+ *                    自動リトライ待ちの枠は飛ばして先の枠を作るので、
+ *                    待ち時間中でも `skip_blocked` で止めない（昔の 5 値版の
+ *                    クライアントは `skip_blocked` を互換のため解釈してよい）
  *   - skip_full    … キューの行数が stockDepth に達している
- *   - skip_blocked … テールの失敗が自動リトライ待ち（待ち時間中・試行回数上限）
  *   - skip_running … 別の 1 本（台本＋音声）を生成中（1 本の音声作成中は次の
  *                    シナリオの台本を作らない。`_lib/generation-claim.ts`）
  *   - skip_paused  … 自動生成の停止中（generation_paused / hold の期限内）
@@ -65,9 +67,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
         ? 'skip_running'
         : snapshot.action === 'dispatch'
           ? 'dispatch'
-          : snapshot.action === 'blocked'
-            ? 'skip_blocked'
-            : 'skip_full';
+          : 'skip_full';
     const nextSlotToBuild = action === 'dispatch' ? snapshot.nextSlot : null;
 
     return jsonResponse(

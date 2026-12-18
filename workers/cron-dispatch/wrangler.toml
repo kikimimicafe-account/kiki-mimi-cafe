@@ -2,9 +2,10 @@
 # cloudflare cron → GitHub Actions（生成）の発火
 # ------------------------------------------------------------
 # GitHub の schedule は混雑時に発火そのものが落ちる（本番実測で
-# 予定の約半分・遅延 0〜14 分・最長 106 分の空白）。ここでは
-# 15 分ごとに在庫（/internal/stock-status）を見て、欠けている
-# ときだけ workflow_dispatch を叩く。
+# 予定の約半分・遅延 0〜14 分・最長 106 分の空白）。1 ブロックが
+# 11〜12 分の短いシナリオになったため、ここでは 5 分ごとに在庫
+# （/internal/stock-status）を見て、欠けているときだけ
+# workflow_dispatch を叩き、短時間に連続生成して在庫を積む。
 #
 #   npm run cron:deploy        # 反映（初回は secret を先に入れる）
 #   npm run cron:tail          # ログ（cron_dispatch の JSON）
@@ -21,7 +22,7 @@ compatibility_date = "2025-12-01"
 # 公開ルートは持たない（route / zone_id を書かない）。
 # cron だけが入口なので、外から HTTP で叩ける面を作らない。
 [triggers]
-crons = ["*/15 * * * *"]
+crons = ["*/5 * * * *"]
 
 [vars]
 SITE_BASE_URL = "https://kikimimi.lifewarelab.com"

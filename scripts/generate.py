@@ -103,6 +103,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     EXIT_DOOR_FAMILY,
     EXIT_DOOR_TAIL_SEC,
     EXIT_SEQUENCE_SFX,
+    TRANSITION_SFX,
     EXIT_LINGER_WINDOW_SEC,
     FAREWELL_CLUSTER_WINDOW_SEC,
     FAREWELL_GREETING_MAX_SAME,
@@ -128,6 +129,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     SEASON_TERMS_PER_HOUR_MAX,
     SFX_CUE_TERMS,
     SHORT_EPISODE_GAP_SEC,
+    SHORT_SCENE_ROLE,
     SWITCH_PAUSE_MIN_GAP_SEC,
     TIME_OF_DAY_TOPICS,
     apply_readings,
@@ -156,6 +158,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     group_swap_findings,
     is_ambience_se,
     is_pause_text,
+    is_short_scene_se,
     last_line_ratio_findings,
     long_gap_findings,
     long_sentence_findings,
@@ -217,7 +220,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
 # 廃止キーの読み替え表（audio-engine.js の SFX_ALIASES）を検証側と同じ関数で読む。
 # validate_meta.py は scenario_quality だけを読み込む純粋なモジュール（main は
 # `__main__` のときだけ）なので、ここで読み込んでも循環はしない。
-from validate_meta import load_sfx_aliases  # noqa: E402
+from validate_meta import load_sfx_aliases, load_sound_keys  # noqa: E402
 
 # v4 プロンプトの差し込み口（{calendar_context} / {daylight_hint} / {weather_hint} /
 # {topic_card} / {avoid_terms}）。日付・明るさ・天気の誤認と話題の使い回しを、
@@ -549,13 +552,16 @@ TOP_UP_RUN_MAX_LINES = 1
 # 同じ経路を使う。違いは下限行数の出どころ（サーバの `minLines`）と尺の上限
 # （`maxDurationSec`。既定 MAX_SCENARIO_DURATION_SEC＝3 時間）だけ。本番の
 # 尺は 30 分に固定せず、生成された台本の量と TTS の実測で決まる。
+# 1 回の生成は約 100 行（11〜12 分）の「短いブロック」として書き、配信の尺は
+# ブロックを繋いで足していく（尺加算。`broadcast_playhead` が各回の実尺を積む）。
 # デバッグ（dryRun）と古いサーバは `durationMode: "fixed"` のまま従来どおり。
-QUEUE_DEFAULT_LINES = 200  # 完全キュー型の行目標（デバッグ・minLines 未指定の既定。緩め）
+QUEUE_DEFAULT_LINES = 100  # 1 ブロックの行目標（デバッグ・minLines 未指定の既定）
 # 本番の完全キュー型で尺を止める安全上限（秒）。サーバの `maxDurationSec` が無いとき。
 # `functions/_lib/playhead.ts` の MAX_SCENARIO_DURATION_SEC と同じ値に保つ。
 MAX_SCENARIO_DURATION_SEC = 3 * 60 * 60
 # 完全キュー型のプロンプトで「小話 1 ブロック」の目安にする行数。
-# 200 行なら 40 行 × 5 ブロック。モデルが数往復で締めるのを防ぐ足場にする。
+# 100 行なら 34 行 × 3 ブロック（200 行なら 40 行 × 5 ブロック）。
+# モデルが数往復で締めるのを防ぐ足場にする。
 QUEUE_BLOCK_LINES = 40
 # 完全キュー型で尺を逆算するときの、1 行あたりの間（発話の終わりから次の頭まで）
 QUEUE_GAP_MEAN_SEC = 2.5
@@ -594,6 +600,31 @@ QUEUE_RELAXED_GATES_ENV = "QUEUE_RELAXED_GATES"
 def queue_gates_relaxed() -> bool:
     """完全キュー型の暫定緩和が有効か（`QUEUE_RELAXED_GATES=0` で旧検査へ戻す）。"""
     return env(QUEUE_RELAXED_GATES_ENV, "1").lower() not in {"0", "false", "off", "no"}
+
+
+# --- プロンプト実験モード（2026-12-18）---------------------------------------
+# 「チェック・修復・設定の反映」を止めて、プロンプトだけ（scripts/prompt_raw.txt）で
+# 台本の質を狙うモード。**既定は ON**、`SCENARIO_RAW_MODE=0` で従来動作へ即戻せる。
+#   - プロンプト: prompt_raw.txt のみ。D1 の base_prompt / 話題の種 / 場面転換の型 /
+#     台本テキスト / 直近履歴 / 避ける語 は使わない。使う設定は cast（人数）・
+#     時間帯・季節・日付・明るさ・天気・お題（枠プラン・デバッグの --theme）・
+#     尺／行数の目安（--minutes / --queue-lines / minLines）。
+#   - 生成: 1 回の呼び出しで 1 ブロック（約 100 行）を書かせる（分割・追記・
+#     行数作り直し・再試行指示なし）。尺はブロックを繋いで足す。
+#   - 整形: `normalize_meta_raw()` の最小整形だけ（修復・整形・校正は回さない）。
+#     例外はブロック結合の前処理としての最小トリム（行頭の「……」・記号だけの行・
+#     末尾の締めの一言）と、台本の境界に置く入店ベル・退店シーケンスだけ。
+#   - 検査: `validate_meta.py` と `script_quality_blockers()` を回さない
+#     （`quality_blocked` / `validate_failed` で止まらない）。
+# 配信に必要な機械処理（尺の逆算 `queue_layout_duration()`・時刻割当
+# `assign_queue_times()` / `lay_out_timeline()`・TTS の `retime_timeline()`）は残す。
+RAW_MODE_ENV = "SCENARIO_RAW_MODE"
+RAW_PROMPT_FILE = Path(__file__).resolve().parent / "prompt_raw.txt"
+
+
+def scenario_raw_mode() -> bool:
+    """プロンプト実験モードが有効か（既定 ON・`SCENARIO_RAW_MODE=0` で従来動作）。"""
+    return env(RAW_MODE_ENV, "1").lower() not in {"0", "false", "off", "no"}
 
 
 # 作り直し（`script_quality_blockers()`）に回す「薄い・独白・繰り返し」の線引き。
@@ -708,7 +739,8 @@ EXIT_MANUAL_SFX = ("chair_pull", "door_open", "door_close")
 # 退店の直前によく出る言葉（場面転換で店を出させないための検出用）。
 # 語の一覧は scripts/scenario_quality.py の FAREWELL_TERMS を共有する（冒頭で import）。
 # 入店の合図。客が増えた情報なので、聞き手役が一度反応する。
-ENTRANCE_SFX = ("door_open", "door_bell")
+# `door_bell` はシナリオ転換（ブロック境界）専用なので通常の入店には使わない。
+ENTRANCE_SFX = ("door_open",)
 # 屋内の効果音。1 人（電話）の枠も**店内の席から話す**ので、これらを使ってよい
 # （2026-12-09 のレビューで「店外のシナリオは原則禁止」が確定。以前は電話枠＝屋外
 # として屋内の音を禁じていたが、それだと自宅・廊下・歩道の舞台を誘発していた）。
@@ -774,13 +806,13 @@ SHORT_FILL_TAIL_SEC = 5.0  # 末尾に退店の効果音ぶんを空ける
 # 小話の中で、モデルが返した se を残す条件（鳴った直後に誰かのセリフがある）。
 # `validate_meta.py` の SE_REACTION_SEC（8 秒）と同じ見方で、孤立した音を残さない。
 SHORT_FILL_SE_REACTION_SEC = 8.0
-# 退店の音。ドアの開閉（door_open / door_close）は「全員退店」の合図として
-# 予約したいので、出入りはベルの 1 音で表す（validate_meta の途中退店の判定とも喧嘩しない）。
-SHORT_FILL_TAIL_SFX = (("chair_pull", 3.6), ("footsteps", 2.4), ("door_bell", 1.0))
+# 退店の音。小話の出入りは通常の入店・退店として door_open / door_close で表す
+# （door_bell / exit_sequence は配信ブロックの境界専用で、小話の中では使わない）。
+SHORT_FILL_TAIL_SFX = (("chair_pull", 3.6), ("footsteps", 2.4), ("door_close", 1.0))
 SHORT_FILL_SFX_LABELS = {
-    "door_bell": "入口のベル",
     "chair_pull": "椅子を引く音",
     "footsteps": "足音",
+    "door_close": "ドアが閉まる音",
 }
 # 客の動作として置く効果音（場面に合えば 1 枠で 1 回は使いたい音）。
 # 実測では cup_put / chair_pull / cup_clink に偏り、typing / ice_glass /
@@ -2223,7 +2255,7 @@ def timeline_hint(
         "- se は枠全体に散らし、同じ効果音を続けて置かない（金属音の連打は耳につく）。",
         "- 枠の終わりを記号や情景の呟きで終えない。退店するなら「最後の一言 → "
         "`chair_pull` → `footsteps` → `door_open` → `door_close`」の順で閉めて終える"
-        "（`door_bell` は入店の音。閉まる音で締める）。",
+        "（`door_open` は入店の音。閉まる音で締める。`door_bell` は場面転換専用）。",
     ]
     if start > 0 or end < duration:
         lines.insert(
@@ -2360,9 +2392,9 @@ def episode_hint(
             "1 つだけ書く（本編の続きにしない）。",
             "- 話すのは**別の席の別の組**。前の範囲の最後に出ていた人物は避け、cast から 2 人を選ぶ。"
             "最初の行の `lines[].present` にその 2 人だけを入れる（本編の組を在席にしない）。",
-            "- 入店の合図を範囲の最初の 10 秒（`door_bell` / `chair_pull` / `footsteps`）、"
-            "退席の合図を最後の 10 秒（`chair_pull` / `footsteps`）に置く。`door_open` / "
-            "`door_close` は使わない（枠の途中で店を出入りさせない）。",
+            "- 入店・退席の効果音（`door_open` / `door_close` / `chair_pull` / `footsteps`）は"
+            "機械側で窓の前後に置く。モデルは出力しない。`door_bell` / `exit_sequence` も"
+            "場面転換専用なので出力しない。",
             "- 始まりは店内の空気や今の話題の余韻から自然に入り、終わりは短く余韻を残して本編へ戻す。",
             "- 2 人（選んだ組）の掛け合いにする（1 行ごとに話者を交代し、"
             "同じ人が 2 行以上続けて話さない）。"
@@ -2436,7 +2468,7 @@ def episode_hint(
             # 3 人目（実測 2026-12-13 の 13:30 は 18:06 に 3 人目が参加）を作る。
             "- base_prompt の「3 人：2 人で始めて途中で 3 人目が合流してもよい」も、"
             "**この分割生成では使わない**。3 人で話す枠は範囲の頭から 3 人を席に置き、"
-            "`lines[].present` と入店の合図（door_bell / chair_pull / footsteps）を"
+            "`lines[].present` と入店の合図（door_open / chair_pull / footsteps）を"
             "範囲の最初の 10 秒にまとめる（範囲の途中で席を増やさない）。",
             close_line,
             "- 範囲の頭から終わりまで会話を途切れさせない（最後の行まで普通の会話を続ける）。",
@@ -4096,13 +4128,14 @@ def sfx_hint(
         "（背景の淹れる音だけは例外。下記）",
         "- セリフで音を話題にするなら、その台詞の直前か同時に鳴らす。"
         "「ベルが鳴ったね」と言った数秒後にベルを鳴らさない。",
-        "- 入店の効果音（door_open / door_bell）は「客が増えた」という情報。"
-        "会話の腰を折る一言を一度入れる。人数が増えるときだけ使う。",
+        "- 入店の効果音（door_open）は「客が増えた」という情報。"
+        "会話の腰を折る一言を一度入れる。人数が増えるときだけ使う。"
+        "door_bell はシナリオ転換（ブロック境界）専用なので、通常の入店には使わない。",
         "- 人数が変わる行（`present` を変える最初の行）の前後には、必ず動作の音を置く。"
-        "加わる → door_bell か door_open（その 30 秒以内）、抜ける → chair_pull。"
-        "組が丸ごと入れ替わるときは door_bell か door_open（椅子だけでは別の組だと分からない）。"
+        "加わる → door_open（その 30 秒以内）、抜ける → chair_pull。"
+        "組が丸ごと入れ替わるときは door_open（椅子だけでは別の組だと分からない）。"
         "音の無い入れ替わりは「唐突」に聞こえる。",
-        "- 枠末の場面転換の合図（`exit_sequence` = 椅子 → 足音 → ドア開け → ドア閉め、"
+        "- シナリオ転換（ブロック境界）の合図（`exit_sequence` = 椅子 → 足音 → ドア開け → ドア閉め、"
         "枠頭の `door_bell`）は機械側が自動で置く。最後の 30 行に `door_open` / "
         "`door_close` / `door_bell` / `exit_sequence` を書かない"
         "（入店・入れ替えの合図は上の `present` のルールに従う）。"
@@ -4348,7 +4381,7 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
         print(
             f"[WARN] group_swap={len(swaps)}（t={to_float(first.get('t'), 0.0):.0f} で "
             f"{kind} +{int(first['added'])}/-{int(first['removed'])} 人、動作の音なし）"
-            "。`present` を変える行の前後に入店（door_bell/door_open）か椅子（chair_pull）の音を置く"
+            "。`present` を変える行の前後に入店（door_open）か椅子（chair_pull）の音を置く"
         )
 
     # 話者が `lines[].present` に入っていない（聞き手には居ない人が喋っている）
@@ -4955,7 +4988,7 @@ def ending_type_text(config: dict) -> str:
         f"系統 {spec['family']}｜{spec['label']}",
         f"- 進め方: {spec['how']}",
         f"- 使える効果音の例: {spec['sfx']}（既存のキーなら他でもよい。"
-        "`exit_sequence` と枠末の `door_open` / `door_close` / `door_bell` は機械側が置くので出力しない）",
+        "`door_bell` / `exit_sequence`（シナリオ転換専用）と枠末の `door_open` / `door_close` は機械側が置くので出力しない）",
     ]
     if is_phone_slot(config):
         lines.append(
@@ -5317,6 +5350,176 @@ def align_span_numbers(prompt: str, span_sec: float, profile: str = "normal") ->
 def unresolved_placeholders(prompt: str) -> list[str]:
     """置換されずに残ったプレースホルダ（送る前に気づくための検出）。"""
     return sorted(set(re.findall(r"\{[a-z_]+\}", prompt or "")))
+
+
+def raw_prompt_template() -> str:
+    """実験モードのプロンプト本文（`scripts/prompt_raw.txt`）を読む。"""
+    try:
+        text = RAW_PROMPT_FILE.read_text(encoding="utf-8").strip()
+    except OSError as err:
+        raise GenerateError(
+            "prompt_missing", f"raw プロンプトを読めません: {RAW_PROMPT_FILE}（{err}）"
+        ) from None
+    if not text:
+        raise GenerateError("prompt_missing", f"raw プロンプトが空です: {RAW_PROMPT_FILE}")
+    return text
+
+
+def raw_length_target(
+    config: dict, span_sec: float = 0.0, queue_lines: int = 0
+) -> tuple[int, int] | None:
+    """実験モードのプロンプトへ渡す行数の目安（下限・上限）。
+
+    デバッグの指定（`--minutes` の尺 / `--queue-lines` の行目標）と、本番の
+    完全キュー型（`durationMode: "scenario"` の `minLines`）をそのまま使う。
+    行数の指定が無いときだけ尺から逆算する（`pacing_target()`）。
+    """
+    lines = max(0, int(queue_lines or 0))
+    if not lines and scenario_duration_mode(config):
+        lines = scenario_min_lines(config)
+    if lines:
+        return lines, lines + max(10, int(round(lines * 0.2)))
+    if span_sec and span_sec > 0:
+        return pacing_target(span_sec, scene_profile_for(config))
+    return None
+
+
+RAW_QUEUE_FLOOR_RATIO = 0.7  # 1 ブロックの最低行数（行目標に対する割合）
+RAW_QUEUE_CONTINUE_MAX_ROUNDS = 2  # 70 行未満のときに続きを追記する最大回数
+
+
+def raw_queue_floor(queue_lines: int) -> int:
+    """実験モードの完全キュー型で、1 ブロックに最低限書かせたい行数（目標の 7 割）。
+
+    目標 100 行なら 70 行。1 回で 100 行に届かなくても、39 行のような
+    短すぎるブロックで終わらせないための下限（プロンプトと追記の両方で使う）。
+    """
+    lines = max(0, int(queue_lines or 0))
+    if not lines:
+        return 0
+    return max(20, int(round(lines * RAW_QUEUE_FLOOR_RATIO)))
+
+
+def raw_span_guide(
+    config: dict, span_sec: float = 0.0, queue_lines: int = 0
+) -> tuple[str, str]:
+    """実験モードの【長さと分量】の文言と、話題の数の目安を作る。
+
+    `prompt_raw.txt` に長さの指定が無いと、モデルは 12〜16 行（尺 2 分ほど）で
+    自然に終えてしまい、デバッグの尺（`--minutes`）や完全キュー型の行目標
+    （`--queue-lines` / `minLines`）が結果に反映されない（実測 2026-12-18）。
+    完全キュー型は 1 回の応答で最低 `raw_queue_floor()` 行（目標の 7 割）を書かせ、
+    届かないぶんは `resolve_meta_raw()` が `continue_queue_raw()` で追記する。
+    「無理に出そうとせず 70 行前後で終わってよい」と書くとモデルが 39 行で
+    終わった（実測 2026-12-17 のデバッグ）ため、**最低行数は数字で明示**し、
+    水増し・要約・話題の細切れ切り替えを禁じる。
+    """
+    target = raw_length_target(config, span_sec, queue_lines)
+    if not target:
+        return (
+            "- 長さの指定はありません。話題が尽きたら、無理に伸ばさず自然に終えます。",
+            "3〜4",
+        )
+    low, high = target
+    lines_target = max(0, int(queue_lines or 0)) or (
+        scenario_min_lines(config) if scenario_duration_mode(config) else 0
+    )
+    if lines_target:
+        soft_low = raw_queue_floor(low)
+        length_guide = "\n".join(
+            [
+                "- この台本は長い配信の 1 ブロックです（尺は次のブロックへ繋いで足します）。",
+                f"- 行数の目安は約 {low} 行（{high} 行前後まで。上限はありません）。"
+                f"1 回の応答で最低 {soft_low} 行は書いてから返します。",
+                f"- {soft_low} 行を下回りそうなときは、会話をまとめず、直前の話題から"
+                "連想する具体的な小話を続けて書きます"
+                "（水増し・要約・同じ話の繰り返しで行数を埋めません）。",
+                f"- {low} 行に合わせて話題を細切れに切り替えません。"
+                "会話の流れを優先しつつ、"
+                f"具体的な会話が続く限り {high} 行を超えてもかまいません。",
+            ]
+        )
+    else:
+        span_label = (
+            f"約 {span_sec / 60:.0f} 分" if span_sec >= 60 else f"約 {span_sec:.0f} 秒"
+        )
+        length_guide = "\n".join(
+            [
+                f"- この台本は{span_label}です。行数は {low}〜{high} 行を目安にします。",
+                f"- {low} 行に届くまで書き終えません。"
+                "途中でまとめ・要約・省略をせず、最後まで会話を続けます。",
+            ]
+        )
+    # 1 つの話題を長く掘り下げる（100 行なら 3〜4 個 × 25〜30 行）。
+    # 以前は 100 行で 5〜12 個・各 10〜20 行にしており、モデルが 1 話題を
+    # 6 行ほどで切り上げて「そういえば」で次々飛ばし、39 行で終わった
+    # （実測 2026-12-17 のデバッグ）。話題数は行数から逆算して絞る。
+    topics_low = max(2, low // 30)
+    topics_high = max(topics_low + 1, -(-high // 30))
+    return length_guide, f"{topics_low}〜{topics_high}"
+
+
+def build_raw_prompt(config: dict, span_sec: float = 0.0, queue_lines: int = 0) -> str:
+    """実験モードのプロンプトを組む（cast・人数・時間帯・季節・日付・明るさ・天気・
+    お題（枠プラン）・尺／行数の目安を使う）。
+
+    D1 の base_prompt・話題の種・直近履歴・避ける語・場面転換の型は使わない
+    （`SCENARIO_RAW_MODE=0` のときだけ従来の `build_prompt()` が動く）。
+
+    `span_sec` は枠の尺（デバッグの `--minutes`）、`queue_lines` は完全キュー型の
+    行目標（デバッグの `--queue-lines` / 本番の `minLines`）。どちらも
+    【長さと分量】と【話題の数】へ数字で入る（指定を結果に反映するため）。
+    """
+    season = config.get("season") if isinstance(config.get("season"), dict) else {}
+    of_day = str(config.get("timeOfDay") or "").strip().lower()
+    prompt_config = config.get("config") or {}
+    theme = str(prompt_config.get("theme") or "").strip()
+    brief = str(prompt_config.get("brief") or "").strip()
+    theme_block = ""
+    if theme:
+        theme_block = f"\n【この枠のお題】\n- お題: 「{theme}」"
+        if brief:
+            theme_block += f"\n- 補足: {brief}"
+        theme_block += (
+            "\n- お題には自然に触れます。説明・講義口調にはせず、"
+            "お題から外れた日常の雑談を挟んでもかまいません。"
+        )
+    cast = [
+        member
+        for member in (config.get("cast") or [])
+        if isinstance(member, dict) and member.get("id")
+    ]
+    if len(cast) <= 1:
+        cast_guide = "この枠は 1 人です。`cast` にはこの speaker_id だけを入れます。"
+    else:
+        cast_guide = (
+            f"この枠は {len(cast)} 人です。上の {len(cast)} 人"
+            f"（{' / '.join(str(member['id']) for member in cast)}）全員が登場し、"
+            f"それぞれ発言します。`cast` には {len(cast)} 人全員の speaker_id を入れ、"
+            "lines にも全員の台詞を入れます。"
+        )
+    length_guide, topic_count = raw_span_guide(config, span_sec, queue_lines)
+    table = {
+        "{cast_blocks}": "\n".join(cast_prompt_lines(config)) or "（候補キャストの指定なし）",
+        "{cast_guide}": cast_guide,
+        "{slot_time}": str(config.get("slot") or ""),
+        "{time_of_day_hint}": TIME_OF_DAY_AIR.get(of_day, TIME_OF_DAY_AIR_FALLBACK),
+        "{season_label}": str(season.get("label") or ""),
+        "{month}": str(season.get("month") or ""),
+        "{calendar_context}": calendar_context_text(config),
+        "{daylight_hint}": daylight_text(config, span_sec),
+        "{weather_hint}": weather_text(config, span_sec),
+        "{theme_block}": theme_block,
+        "{length_guide}": length_guide,
+        "{topic_count}": topic_count,
+    }
+    out = raw_prompt_template()
+    for key, value in table.items():
+        out = out.replace(key, value)
+    left = unresolved_placeholders(out)
+    if left:
+        print(f"[WARN] raw プロンプトに未置換のプレースホルダがあります: {', '.join(left)}")
+    return out
 
 
 def build_prompt(
@@ -6215,6 +6418,49 @@ def extract_gemini_text(data: dict) -> str:
     return ""
 
 
+def close_json_brackets(text: str) -> str:
+    """閉じ括弧の抜けだけを補う（文字列の中は触らない）。
+
+    実測 2026-12-17 の raw 追記で、最後の行オブジェクトの `}` を落として
+    `"text": "…"\\n  ],` となった応答が 3 回続き、追記が丸ごと失敗した。
+    括弧の対応が崩れた箇所に閉じ括弧を挿し、`json.loads()` が通ったときだけ使う。
+    """
+    out: list[str] = []
+    stack: list[str] = []
+    pairs = {"{": "}", "[": "]"}
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            continue
+        if ch in pairs:
+            stack.append(pairs[ch])
+            out.append(ch)
+            continue
+        if ch not in "}]":
+            out.append(ch)
+            continue
+        while stack and stack[-1] != ch:
+            out.append(stack.pop())
+        if stack:
+            stack.pop()
+            out.append(ch)
+    while stack:
+        out.append(stack.pop())
+    return "".join(out)
+
+
 def parse_json_object(text: str) -> dict:
     cleaned = text.strip()
     if cleaned.startswith("```"):
@@ -6227,7 +6473,13 @@ def parse_json_object(text: str) -> dict:
     try:
         parsed = json.loads(cleaned)
     except json.JSONDecodeError as err:
-        raise GenerateError("gemini_invalid_json", str(err)) from None
+        repaired = close_json_brackets(cleaned)
+        if repaired == cleaned:
+            raise GenerateError("gemini_invalid_json", str(err)) from None
+        try:
+            parsed = json.loads(repaired)
+        except json.JSONDecodeError:
+            raise GenerateError("gemini_invalid_json", str(err)) from None
     if not isinstance(parsed, dict):
         raise GenerateError("gemini_invalid_json", "JSON オブジェクトではありません")
     return parsed
@@ -7038,25 +7290,39 @@ def spread_short_lines(
 
 
 def short_scene_se(start: float, end: float) -> list[dict]:
-    """小話の入店・退店の効果音（ベル・椅子・足音だけ）を作る。
+    """小話の入店・退店の効果音（ドアの開閉・椅子・足音）を作る。
 
-    ドアの開閉（door_open / door_close）は使わない。あの 2 音は「全員が店を
-    出た」合図として枠の最後に予約されていて、途中で鳴らすと
-    `validate_meta.py` の「枠の途中でドアの開閉」と `repair_exit_flow()` の
-    対象になる。カフェの入口のベル 1 音で「人が出入りした」は十分伝わる。
+    `door_bell` / `exit_sequence` は配信ブロックの境界専用なので小話の中では
+    使わず、通常の入店・退店として `door_open` / `door_close` を使う。
     退店の 3 音は窓の終わりから数えて置く（直後の台詞が「反応」として続く）。
+    `role: short_scene` を付けて、枠の途中のドア開閉の警告・退店の整形から除く。
     """
     span = max(1.0, float(end) - float(start))
     tail = min(SHORT_FILL_TAIL_SEC, span * 0.15)
     effects = [
-        {"t": round(start + 1.0, 2), "sound": "door_bell", "label": "入口のベル（入店）"},
-        {"t": round(start + 2.6, 2), "sound": "chair_pull", "label": "椅子を引く音"},
+        {
+            "t": round(start + 1.0, 2),
+            "sound": "door_open",
+            "label": "ドアが開く音（入店）",
+            "role": SHORT_SCENE_ROLE,
+        },
+        {
+            "t": round(start + 2.6, 2),
+            "sound": "chair_pull",
+            "label": "椅子を引く音",
+            "role": SHORT_SCENE_ROLE,
+        },
     ]
     for index, (sound, back) in enumerate(SHORT_FILL_TAIL_SFX):
         at = round(end - min(back, max(0.4, tail - 0.4 - index * 0.2)), 2)
         label = SHORT_FILL_SFX_LABELS.get(sound, "")
         effects.append(
-            {"t": at, "sound": sound, "label": f"{label}（退店）" if label else ""}
+            {
+                "t": at,
+                "sound": sound,
+                "label": f"{label}（退店）" if label else "",
+                "role": SHORT_SCENE_ROLE,
+            }
         )
     effects.sort(key=lambda item: item["t"])
     return effects
@@ -7106,6 +7372,7 @@ def parse_short_scene(
         "door_open",
         "door_close",
         "door_bell",
+        "exit_sequence",
         "chair_pull",
         "footsteps",
     }
@@ -7162,6 +7429,7 @@ def build_short_episode_prompt(
         "door_open",
         "door_close",
         "door_bell",
+        "exit_sequence",
         "chair_pull",
         "footsteps",
         *AMBIENCE_SFX,
@@ -7557,6 +7825,11 @@ def repair_sfx_fit(
         sound = str(item.get("sound") or "")
         label = str(item.get("label") or "")
         t = to_float(item.get("t"), 0.0)
+        # 場面転換専用の音（door_bell / exit_sequence）は通常の効果音として
+        # 差し替え・削除しない（境界に機械側が置く）。
+        if sound in TRANSITION_SFX:
+            kept.append(item)
+            continue
         near = " ".join(text for line_t, text in line_rows if abs(line_t - t) <= 8.0)
         finding = sfx_fit_finding(sound, label, near)
         if finding is None:
@@ -7598,7 +7871,13 @@ def repair_exit_flow(
 
     # ドアの開閉を 6 秒以内で 1 つの出入りとみなす
     doors = sorted(
-        [item for item in se if sound(item) in DOOR_EXIT_SFX and mid_start <= at(item) < mid_end],
+        [
+            item
+            for item in se
+            if sound(item) in DOOR_EXIT_SFX
+            and not is_short_scene_se(item)
+            and mid_start <= at(item) < mid_end
+        ],
         key=at,
     )
     clusters: list[list[dict]] = []
@@ -7649,7 +7928,10 @@ def repair_exit_flow(
             any(term in text for term in FAREWELL_TERMS) for _t, text in near_lines
         )
         chair_near = any(
-            sound(item) == "chair_pull" and start <= at(item) <= end for item in se
+            sound(item) == "chair_pull"
+            and not is_short_scene_se(item)
+            and start <= at(item) <= end
+            for item in se
         )
         resumed = same_group_after(at(cluster[0]), at(cluster[-1]))
         if not (farewell or chair_near or resumed):
@@ -7674,6 +7956,9 @@ def repair_exit_flow(
     kept_se: list[dict] = []
     for item in se:
         t = at(item)
+        if is_short_scene_se(item):
+            kept_se.append(item)
+            continue
         in_cluster = any(start <= t <= end for start, end in drop_ranges)
         cluster_near = any(start - 6.0 <= t <= end + 10.0 for start, end in drop_ranges)
         if in_cluster:
@@ -8576,6 +8861,28 @@ EXIT_ACTION_SE_TAIL_SEC = 2.5  # 残した動作音のあとに取る間（秒�
 ENTRANCE_SEQUENCE_LEAD_SEC = 0.5  # 枠の頭から入店音まで
 ENTRANCE_SEQUENCE_GUARD_SEC = 30.0  # 冒頭に既にベルがあるなら足さない
 ENTRANCE_SEQUENCE_BUSY_GAP_SEC = 1.0  # 既存の効果音と重ねない間隔
+# シナリオ転換専用の効果音の字幕ラベル（通常の店内効果音と区別する）。
+TRANSITION_SFX_LABELS: dict[str, str] = {
+    "door_bell": "場面転換のベル",
+    "exit_sequence": "店のドアが閉まる音",
+}
+
+
+def strip_transition_sfx(se: list[dict]) -> tuple[list[dict], int]:
+    """モデルが出力したシナリオ転換専用の効果音（door_bell / exit_sequence）を落とす。
+
+    この 2 つはブロックの境界に機械側が置く専用キーで、通常の店内効果音では
+    ない。raw プロンプトでも書かせないが、モデルが混ぜても境界処理で必ず外し、
+    境界に置く 1 組（冒頭の door_bell・末尾の exit_sequence）だけにする。
+    戻り値は (残した se, 落とした数)。
+    """
+    items = [item for item in (se or []) if isinstance(item, dict)]
+    kept = [
+        item
+        for item in items
+        if str(item.get("sound") or "") not in TRANSITION_SFX
+    ]
+    return kept, len(items) - len(kept)
 
 
 def repair_exit_sequence(
@@ -8743,7 +9050,7 @@ def ensure_entrance_sequence(
         {
             "t": at,
             "sound": EXIT_DOOR_BELL_SFX,
-            "label": sfx_fit_label((EXIT_DOOR_BELL_SFX,)),
+            "label": TRANSITION_SFX_LABELS[EXIT_DOOR_BELL_SFX],
         }
     ]
     added.sort(key=lambda item: to_float(item.get("t"), 0.0))
@@ -8952,6 +9259,7 @@ def trim_after_exit_door(
         (to_float(item.get("t"), 0.0), str(item.get("sound") or ""))
         for item in effects
         if str(item.get("sound") or "") in EXIT_DOOR_FAMILY
+        and not is_short_scene_se(item)
         and to_float(item.get("t"), 0.0) >= tail_start
     ]
     if not doors:
@@ -9010,6 +9318,7 @@ def trim_after_exit_door(
         for item in kept_se
         if not (
             is_exit_door_close(item.get("sound"))
+            and not is_short_scene_se(item)
             and to_float(item.get("t"), 0.0) < last_end - 0.05
         )
     ]
@@ -9050,13 +9359,13 @@ def align_sfx_cues(
 
     実測では「ベルの話 → 数秒後にベル」の順になり、会話と音が食い違っていた。
     セリフに効果音の語があれば、同じ音をその行の 0.6 秒前へ寄せる。無ければ
-    door_bell / phone_tap など安全な音だけ新しく置く（BGM は音源が無いので足さない）。
+    phone_tap など安全な音だけ新しく置く（BGM は音源が無いので足さない。
+    door_bell は場面転換専用なので、通常会話の隙間埋めには足さない）。
     """
     if not lines or duration <= 0:
         return se, 0
-    addable = {"door_bell", "phone_vibrate", "phone_tap", "typing", "cup_put", "page_turn"}
+    addable = {"phone_vibrate", "phone_tap", "typing", "cup_put", "page_turn"}
     labels = {
-        "door_bell": "ドアベルの音",
         "phone_vibrate": "スマートフォンの振動音",
         "phone_tap": "スマートフォンを操作する音",
         "typing": "キーボードを叩く音",
@@ -9073,6 +9382,9 @@ def align_sfx_cues(
         line_t = to_float(line.get("t"), 0.0)
         text = str(line.get("text") or "")
         for name, terms in SFX_CUE_TERMS.items():
+            # 場面転換専用の音は通常会話の位置合わせで動かさない
+            if name in TRANSITION_SFX:
+                continue
             if not any(term in text for term in terms):
                 continue
             # 「話題にしてから少し遅れて鳴る」を拾えるよう、後ろは 20 秒まで見る
@@ -9542,6 +9854,235 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
     }
 
 
+# 実験モードのブロック結合前の最小トリム。プロンプト（`prompt_raw.txt`）で禁止して
+# いるが、モデルは行頭に「……」を付け、末尾を「……。」「では、また」で締める癖が
+# 残る（デバッグ 3 本の実測: 行頭の「……」が 3/1/4 行、末尾が「……そうですね。」
+# 「…」）。修復ではなく、ブロックを繋ぐ前の機械的な掃除として最小限だけ落とす。
+RAW_LEAD_ELLIPSIS_RE = re.compile(r"^[\s　「『（(【*]*[…‥]+\s*")
+RAW_TAIL_CLOSING_RE = re.compile(
+    r"(おやすみ|お気をつけて|お元気で|ごきげんよう|良い一日|いい一日|穏やかな一日|"
+    r"良い夜を|また来|またね|また会|また同じ|また今度|また明日|またどこかで|"
+    r"では、?また|じゃあ、?また|お先に|さようなら|さよなら)"
+)
+RAW_TAIL_ACK_RE = re.compile(
+    r"^(そうですね|そうだね|そうですか|そうなんです|なるほど|確かに|たしかに|"
+    r"はい|ええ|うん|そうそう|ですよね|そうでしたね)[。、！!]*$"
+)
+RAW_TAIL_TRIM_MAX = 8
+
+
+def trim_raw_line_text(text: object) -> str:
+    """実験モードの 1 行から、行頭の「……」と余分な空白を落とす（空なら空文字）。"""
+    body = re.sub(r"\s+", " ", str(text or "")).strip()
+    body = RAW_LEAD_ELLIPSIS_RE.sub("", body).strip()
+    if not body or is_pause_text(body):
+        return ""
+    return body
+
+
+def trim_raw_tail_lines(lines: list[dict]) -> tuple[list[dict], int]:
+    """実験モードの台本の末尾から、締めの一言・記号だけの行を最小限だけ落とす。
+
+    落とすのは末尾から連続する行だけで、`RAW_TAIL_TRIM_MAX` 行を上限にする。
+    途中の具体的な会話には触らない（ブロックの続きへそのまま繋げるため）。
+    戻り値は (lines, 落とした行数)。
+    """
+    kept = list(lines or [])
+    removed = 0
+    while kept and removed < RAW_TAIL_TRIM_MAX:
+        text = str(kept[-1].get("text") or "").strip()
+        if not text or is_pause_text(text):
+            kept.pop()
+            removed += 1
+            continue
+        if RAW_TAIL_ACK_RE.match(normalize_line(text)):
+            kept.pop()
+            removed += 1
+            continue
+        if farewell_tail_term(text) or RAW_TAIL_CLOSING_RE.search(text):
+            kept.pop()
+            removed += 1
+            continue
+        break
+    return kept, removed
+
+
+def normalize_meta_raw(raw: dict, config: dict, duration_sec: float | None = None) -> dict:
+    """実験モード（`SCENARIO_RAW_MODE`）の最小整形。修復・整形・校正はしない。
+
+    残すのは配信に必要な契約の形だけ:
+      - cast は config の候補から（候補に無い speaker_id の行は落とす）
+      - lines は並び順（`t` 昇順。同時刻は元の順）
+      - se は sound が文字列のものだけ（許可キー判定・ラベル整形・個数制限はしない）
+      - sceneNote は 80 文字で切るだけ（語の置換・人数合わせはしない）
+
+    ブロック結合の前処理としてだけ、最小のトリムを行う:
+      - 「……」だけの行を落とす・行頭の「……」を外す
+      - 末尾に残った締めの挨拶・祈り・短い相槌を `RAW_TAIL_TRIM_MAX` 行まで落とす
+      （本文の修復・別れラリーの削除・効果音の校正などはしない）
+
+    `normalize_meta()` が行う修復（別れラリー・退店・効果音・校正・環境音の追加など）は
+    一切通さない。プロンプトだけで品質を作るためのモード。
+    """
+    cast = [m for m in (config.get("cast") or []) if isinstance(m, dict) and m.get("id")]
+    allowed = [str(member["id"]) for member in cast]
+    fallback_labels = {
+        str(member["id"]): str(member.get("name") or member["id"]) for member in cast
+    }
+    duration = duration_sec if duration_sec and duration_sec > 0 else to_float(
+        config.get("durationSec"), DEFAULT_SCENARIO_SPAN_SEC
+    )
+
+    raw_cast = raw.get("cast")
+    cast_ids = (
+        [item for item in raw_cast if isinstance(item, str)] if isinstance(raw_cast, list) else []
+    )
+    cast_ids = [cast_id for cast_id in dict.fromkeys(cast_ids) if cast_id in allowed]
+    if not cast_ids:
+        cast_ids = allowed
+
+    attributes_raw = raw.get("attributes")
+    attributes: dict[str, str] = {}
+    if isinstance(attributes_raw, dict):
+        for speaker_id in cast_ids:
+            value = attributes_raw.get(speaker_id)
+            if isinstance(value, str) and value.strip():
+                attributes[speaker_id] = value.strip()[:40]
+    for speaker_id in cast_ids:
+        attributes.setdefault(speaker_id, fallback_labels.get(speaker_id, speaker_id))
+
+    lines: list[dict] = []
+    trimmed = 0
+    lines_raw = raw.get("lines")
+    if isinstance(lines_raw, list):
+        for item in lines_raw:
+            if not isinstance(item, dict):
+                continue
+            speaker_id = item.get("speaker_id")
+            text = item.get("text")
+            if speaker_id not in cast_ids or not isinstance(text, str):
+                continue
+            text_clean = trim_raw_line_text(text)
+            if not text_clean:
+                trimmed += 1
+                continue
+            entry = {
+                "t": round(max(0.0, min(to_float(item.get("t"), 0.0), duration)), 2),
+                "speaker_id": speaker_id,
+                "text": text_clean[:MAX_TEXT_LEN],
+            }
+            present = item.get("present")
+            if isinstance(present, list):
+                present_ids = [
+                    str(value)
+                    for value in present
+                    if isinstance(value, str) and value in cast_ids
+                ][:MAX_PRESENT]
+                if present_ids:
+                    entry["present"] = present_ids
+            cue = item.get("cue")
+            if isinstance(cue, str):
+                cue_text = re.sub(r"\s+", " ", cue).strip()[:MAX_CUE_LEN]
+                if cue_text:
+                    entry["cue"] = cue_text
+            lines.append(entry)
+    lines.sort(key=lambda line: line["t"])
+    lines, tail_trimmed = trim_raw_tail_lines(lines)
+    if trimmed or tail_trimmed:
+        print(f"[INFO] raw 最小トリム: ellipsis={trimmed} tail={tail_trimmed}")
+
+    se: list[dict] = []
+    # 保存 API（/internal/save-script）は未定義の sound を 400 で拒否するため、
+    # 音源の無いキーだけは落とす（品質の検査ではなく保存契約の都合）。
+    sound_keys = load_sound_keys()
+    se_raw = raw.get("se")
+    if isinstance(se_raw, list):
+        for item in se_raw:
+            if not isinstance(item, dict):
+                continue
+            sound = item.get("sound")
+            if not isinstance(sound, str) or not sound.strip():
+                continue
+            sound_name = sound.strip()[:40]
+            if sound_keys and sound_name not in sound_keys:
+                alias = sfx_alias_map().get(sound_name)
+                if alias and alias in sound_keys:
+                    sound_name = alias
+                else:
+                    continue
+            entry = {
+                "t": round(max(0.0, min(to_float(item.get("t"), 0.0), duration)), 2),
+                "sound": sound_name,
+            }
+            label = item.get("label")
+            if isinstance(label, str) and label.strip():
+                entry["label"] = label.strip()[:60]
+            se.append(entry)
+    se.sort(key=lambda item: item["t"])
+
+    scene_note = raw.get("sceneNote")
+    scene_note = re.sub(r"\s+", " ", scene_note).strip() if isinstance(scene_note, str) else ""
+    if len(scene_note) > SCENE_NOTE_MAX_CHARS:
+        clipped = scene_note[:SCENE_NOTE_MAX_CHARS]
+        stop = clipped.rfind("。")
+        scene_note = clipped[: stop + 1] if stop >= 20 else clipped
+
+    return {
+        "sceneNote": scene_note,
+        "durationSec": round(duration, 2),
+        "cast": cast_ids,
+        "attributes": attributes,
+        "lines": lines,
+        "se": se,
+    }
+
+
+def raw_lay_out(
+    meta: dict,
+    duration: float,
+    voices: dict[str, dict] | None = None,
+    phone: bool = False,
+) -> dict:
+    """実験モードの機械的な時刻割り当て（`lay_out_timeline()` だけを通す）。
+
+    発話の推定長から行間を配り直し、効果音を行の並びへ追従させる。内容の修復や
+    検査はしない（無音の山を作らないためだけのレイアウト）。
+    """
+    lines = list(meta.get("lines") or [])
+    se = list(meta.get("se") or [])
+    if not lines or duration <= 0:
+        return meta
+    laid_lines, laid_se, _worst = lay_out_timeline(lines, se, duration, voices, phone)
+    return {**meta, "lines": laid_lines, "se": laid_se}
+
+
+def raw_block_boundaries(meta: dict, duration: float) -> dict:
+    """実験モードのブロック境界（回の始まりと終わり）に機械側で効果音を置く。
+
+    `door_bell` と `exit_sequence` は**シナリオ転換専用**の効果音で、通常の
+    店内効果音とは別扱い。`prompt_raw.txt` では書かせないので、台本の境界が
+    耳で分かるように、冒頭に `door_bell`（場面転換のベル）、末尾に
+    `exit_sequence`（椅子 → 足音 → ドア開け → ドア閉め）を機械側で置く。
+    モデルが会話の途中に書いた `door_bell` / `exit_sequence` はここで落とし、
+    境界の 1 組だけを残す。ブロック内部の継ぎ目には置かない（同じ回の中で
+    人が入れ替わるように聞こえさせない）。
+    退店の場面でも台詞の別れの挨拶は書かせない（末尾は音だけで終える）。
+    """
+    lines = [item for item in (meta.get("lines") or []) if isinstance(item, dict)]
+    se = [item for item in (meta.get("se") or []) if isinstance(item, dict)]
+    if not lines or duration <= 0:
+        return meta
+    se, dropped = strip_transition_sfx(se)
+    if dropped:
+        print(
+            f"[INFO] raw 境界: モデルが書いた場面転換音を除去 dropped={dropped}"
+        )
+    se, _entrance = ensure_entrance_sequence(lines, se, duration)
+    se, _exit = repair_exit_sequence(lines, se, duration)
+    se.sort(key=lambda item: to_float(item.get("t"), 0.0))
+    return {**meta, "se": se}
+
+
 # =========================================================
 # 契約チェック（scripts/validate_meta.py を唯一の判定とする）
 # =========================================================
@@ -9895,12 +10436,12 @@ def quality_retry_hint(blockers: list[str]) -> str:
         "- 一度「帰ろう」「お会計」と言ったら、そのまま退店まで運ぶ。"
         "退店のあとに同じ組の会話を再開しない（別の客は可）。\n"
         "- 退店は door_open → footsteps → door_close の順で閉めて終える"
-        "（door_bell は入店の音。締めをベルだけで終えない）。\n"
+        "（締めをベルだけで終えない。door_bell はシナリオ転換専用）。\n"
         "- 閉めたドア（door_close）のあとには台詞も効果音も置かない。"
         "最後の台詞は chair_pull より前に置く。\n"
         "- 最後の台詞は尺の 97% 以内に置き、残りは効果音と無音で余韻にする。\n"
         "- 顔ぶれが変わるとき（入店・席を譲る・合流）は、必ず合図の音を置く"
-        "（入店は door_bell → footsteps → chair_pull、席の移動は chair_pull → footsteps）。"
+        "（入店は door_open → footsteps → chair_pull、席の移動は chair_pull → footsteps）。"
         "音の無いまま次の組の会話を始めない。\n"
         "- 組が変わったら話題も変える。同じモチーフ（片付け・道具の手入れ・靴・看板・"
         "スマホ・読書・冬の寒さなど）を別の組でもう一度やらない。\n"
@@ -10611,7 +11152,7 @@ def scenario_duration_mode(config: dict) -> bool:
 
 
 def scenario_min_lines(config: dict) -> int:
-    """完全キュー型の下限行数（サーバの `minLines`。無ければ既定 200）。"""
+    """完全キュー型の下限行数（サーバの `minLines`。無ければ既定 100）。"""
     return max(20, int(round(to_float(config.get("minLines"), QUEUE_DEFAULT_LINES))))
 
 
@@ -10629,7 +11170,7 @@ def queue_block_plan(min_lines: int) -> tuple[int, int]:
     return blocks, per_block
 
 
-def queue_mode_hint(min_lines: int) -> str:
+def queue_mode_hint(min_lines: int, cast_size: int = 2) -> str:
     """完全キュー型（時間指定なし・1 回で書き切る）の指示。
 
     秒数・タイムコード・1 分あたりの行数を一切使わず、行数目標（緩め）と
@@ -10643,10 +11184,22 @@ def queue_mode_hint(min_lines: int) -> str:
     「季節の話題は15分に1回まで」（2026-12-17 追加）も打ち消す
     （実測: 3.1-flash-lite は基底の終了ルールに従い 38 行で終わった）。
     目標行数を小話ブロックに割り、各ブロックを 1 つの関連する小話として書かせる。
+    `cast_size` は人数（既定 2）。1 人枠では独り言の指示に切り替える。
     """
     min_lines = max(20, int(min_lines))
+    speakers = max(1, int(cast_size or 2))
     target = min_lines + max(10, int(round(min_lines * 0.2)))
     blocks, per_block = queue_block_plan(min_lines)
+    if speakers == 1:
+        turn_line = (
+            "- 話し手は **1 人だけ**。独り言と店内の物音だけで書き、"
+            "居ない相手への呼びかけ・電話の相手の台詞は書かない。"
+        )
+    else:
+        turn_line = (
+            f"- 話し手は **{speakers} 人だけ**を使い、基本は交互に話す"
+            "（同じ話者が 2〜3 行続くのはかまわない。4 行以上続けない）。"
+        )
     return "\n".join(
         [
             "",
@@ -10658,7 +11211,7 @@ def queue_mode_hint(min_lines: int) -> str:
             "- `lines[].t` と `se[].t` は**書かなくてよい**（書いても使わない。"
             "並び順のまま機械側が時刻を割り当てる）。lines と se は会話の順に並べる。",
             f"- 行数は **{min_lines} 行以上**（{target} 行前後を目安にする。上限は無い）。"
-            f"話し手は 2 人なので **約 {max(1, min_lines // 2)} 往復**。"
+            f"話し手は {speakers} 人なので **約 {max(1, min_lines // max(1, speakers))} 往復**。"
             f"**{min_lines} 行に届くまで書き終えない**。"
             "出力は長くなってよい（上限は 65,536 トークン）。途中で要約・省略しない。",
             "- **上の基底プロンプトの次の指示は、この依頼では適用しない**:"
@@ -10672,24 +11225,24 @@ def queue_mode_hint(min_lines: int) -> str:
             "時間の下限・上限（○分以上続ける・1 グループ○分）は使わない。",
             f"- 書き方: {min_lines} 行を **{blocks} ブロック（1 ブロック約 {per_block} 行）**に分ける。"
             "ブロックは台本の構造ではなく**行数の目安**で、各ブロックは独立した会話ではない。"
-            "同じ店・同じ席・同じ 2 人のまま、軸の話題から連想でつながる"
+            f"同じ店・同じ席・同じ {speakers} 人のまま、軸の話題から連想でつながる"
             "小話を 1 つずつ進める（時間の跳び・場面転換・入退店・席の移動は入れない）。"
             "小話は前の話に出た物・言葉・感覚から連想して入り、無関係な話題へ飛ばさない。"
             "**ブロックの切れ目でも挨拶・お礼・まとめ・「それでは」「ではまた」で仕切らず、"
             "前の小話の最後の具体物に触れて次の小話へ続ける**（切れ目で会話を終わらせない）。"
-            "終わりは基底プロンプトの【終わり方（場面転換）】の指定に従い、最後の台詞のあとに"
-            "動作の効果音を 1〜2 個置いて間で締める（別れの挨拶は書かない）。",
+            "終わりは会話の途中のまま。最後の台詞のあとに動作の効果音を 1〜2 個置いて間で終える"
+            "（別れの挨拶・締めの総括・祈りは書かない。このブロックは次のブロックへそのまま続く）。",
             f"- **{min_lines} 行に届く前に会話を終わらせない・締めない・別れの挨拶を書かない。**"
             "書き終える前に `lines` 配列の個数を数え、"
             f"{min_lines} 個未満なら最後の小話を続けてから返す。",
             "- 「ありがとうございます」「そうですね」「なるほど」「失礼します」だけの"
             "短い相槌を単独行にしない（必ず具体的な内容や相手への質問を続ける）。"
             "短いお礼・別れの相槌のラリーで行数を増やさない。"
-            "**「……」だけの行で行数を増やさない（機械側で削除される）**。",
+            "**「……」だけの行・行頭の「……」は使わない（機械側で削除される）**。",
             "- **1 つの場面・1 組のまま**、最初から最後まで書く。場面転換・時間の跳び・"
             "入退店の繰り返し・途中参加・席の移動を入れない。",
-            "- 話し手は **2 人だけ**を使い、ほぼ 1 行ごとに交代する"
-            "（同じ話者を 2 行続けない）。",
+            "- この台本は長い配信の 1 ブロック（途中経過）。尺は次のブロックへ繋いで足す。",
+            turn_line,
             "- 軸の話題（例: 窓際の席と朝の時間）は最後まで保つ。各ブロックの小話は"
             "軸の話題を深めるもので、**同じ話題を最初からやり直さない**。"
             "脱線しても相手の一言・店内の物から元の話へ戻る。",
@@ -10698,21 +11251,26 @@ def queue_mode_hint(min_lines: int) -> str:
             "- **中盤で会話を締めない**。別れ・退店の言葉（「失礼します」「お疲れ様」"
             "「お会計」「帰りましょう」「また明日」「お気をつけて」など）は"
             "中盤に 1 行も書かず、最後の 30 行にも書かない"
-            "（終わりは【終わり方（場面転換）】の動作音と間で締める）。"
+            "（退店する場面でも最後の挨拶は書かない。終わりは動作音と間で終える）。"
             "「また近いうちに」「そろそろ準備をしよう」で仕切らない。"
             "中盤で一度解散してから「そういえば、さっきの…」と**同じ話題を最初から"
             "やり直さない**（続きは同じ場のまま、直前の行への返事として書く）。",
             "- 1 行は 1〜2 文・"
             f"{LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字。1 文目で直前の行に必ず応答する。"
             "直前に自分が言った台詞と同じ内容・ほぼ同じ言い回しを繰り返さない。",
-            "- 締めは**最後の 1〜2 行の動作と間だけ**。その前の 5 行は具体の会話を続け、"
-            "早めに締めの空気にしない。別れの挨拶（「良い一日を」「お気をつけて」"
+            "- 最後の 10 行も本編と同じ温度の具体的な雑談にし、早めに締めの空気にしない。"
+            "感想の総括（いい時間／贅沢／余裕／心地よい）・時間の価値づけ・"
+            "明日や次回への祈りや約束（「穏やかな一日に」「また来よう」）は書かない。"
+            "別れの挨拶（「良い一日を」「お気をつけて」"
             "「失礼します」「ありがとうございました」「またね」など）は書かない。"
-            "終わりは【終わり方（場面転換）】の型に合わせ、動作の効果音（1〜2 個）と"
-            "無言の余韻で締める。中盤でも別れ・退店の言葉を出さない。",
+            "退店する場面でも同じ。最後の台詞は話の途中の一言か質問にする"
+            "（「……そうですね」「では、また」で終えない）。",
+            "- 効果音は台詞で起きた出来事（置く・落とす・めくる・鳴る）に対応させ、"
+            "置く間隔は不規則にする（等間隔に並べない）。同じ sound には同じ意味の label を付け、"
+            "直前に台詞に無い動作の音を結果だけ置かない。",
             "- 出力は JSON のまま、lines と se を最後まで省略せずに返す（途中で切らない）。",
             f"- 【最重要】`lines` 配列は **{min_lines} 個以上**。"
-            f"{blocks} 個の小話を 1 つも省略せず最後の小話の締めまで書き、"
+            f"{blocks} 個の小話を 1 つも省略せず最後の小話まで書き、"
             f"{min_lines} 行未満のまま JSON を閉じるのは失敗（契約違反）。",
         ]
     )
@@ -10808,11 +11366,12 @@ def queue_continue_prompt(lines: list[dict], min_lines: int) -> str:
         "- 1 行目は下の「直前の台本の末尾」の最後の行に、具体的な内容で応答して会話を続ける"
         "（挨拶・お礼・まとめ・「それでは」「ではまた」で始めない・締めない）。",
         "- 中盤なので別れ・退店の言葉（「失礼します」「お疲れ様」「お会計」「帰りましょう」"
-        "「また明日」「お気をつけて」など）を書かない。最後の 30 行にも書かず、"
-        "終わりは【終わり方（場面転換）】の指定どおり動作の効果音と間で締める。",
+        "「また明日」「お気をつけて」など）を書かない。最後の 30 行にも書かない。"
+        "終わりは締めの挨拶を書かず、会話の途中のまま動作の効果音と間で終える。",
         "- 同じ店・同じ席・同じ 2 人のまま、直前の小話から連想でつながる小話を続ける。"
         "途中の場面転換・時間の跳び・入退店・席の移動・途中参加・別の組は入れない。",
-        "- 話し手は 2 人だけ、ほぼ 1 行ごとに交代する（同じ話者を 2 行続けない）。",
+        "- 話し手は 2 人だけ、基本は交互。同じ話者が 2〜3 行続くのはかまわない"
+        "（4 行以上続けない）。",
         "- 同じ話題を最初からやり直さない。役割（相談する側・聞き役）を入れ替えない。",
         f"- 1 行は 1〜2 文・{LINE_CHARS_MIN}〜{LINE_CHARS_MAX} 文字。1 文目で直前の行に応答する。",
         "- 「ありがとうございます」「そうですね」「なるほど」「失礼します」だけの短い相槌を"
@@ -10979,6 +11538,159 @@ def assign_queue_times(raw: dict, duration: float) -> dict:
     return out
 
 
+def resolve_meta_raw(
+    args: argparse.Namespace,
+    config: dict,
+    work: Path,
+    extra_hint: str = "",
+    api_key: str | None = None,
+) -> tuple[dict, str, tuple[float, float] | None]:
+    """実験モード（`SCENARIO_RAW_MODE`）の台本生成。
+
+    `resolve_meta()` から委譲される。プロンプトは `scripts/prompt_raw.txt`
+    （`--prompt` / `--prompt-file` があればそちら）を使い、分割・追記・
+    行数作り直し・品質ゲート（`script_quality_blockers()`）・`validate_meta.py`
+    は回さない。1 回の呼び出しで最後まで書かせ、尺は台本から逆算（完全キュー型）
+    または枠の尺のまま（固定尺）にする。
+
+    デバッグの指定はプロンプトへ渡す: `--minutes` の尺（行数の目安）、
+    `--members` の人数（cast 全員が発言）、`--theme` のお題、
+    `--queue-lines` の行目標、直置きプロンプトと `--prompt-timeline` の補足。
+    """
+    meta_path = work / "meta.json"
+    profile = scene_profile_for(config)
+    voices = voice_map(config)
+    cast_members = [
+        member for member in (config.get("cast") or []) if isinstance(member, dict) and member.get("id")
+    ]
+    phone_slot = len(cast_members) == 1
+    slot_duration = to_float(args.max_seconds, 0.0) or to_float(
+        config.get("durationSec"), DEFAULT_SCENARIO_SPAN_SEC
+    )
+    scenario_mode = scenario_duration_mode(config)
+    # 完全キュー型の行目標: デバッグの `--queue-lines`、本番は `minLines`。
+    # プロンプトの【長さと分量】へ渡し、尺は行数から逆算する。
+    queue_lines = queue_mode_lines(args) or (scenario_min_lines(config) if scenario_mode else 0)
+
+    if args.from_meta:
+        meta = normalize_meta_raw(load_meta_file(Path(args.from_meta)), config, args.max_seconds)
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        print("[INFO] raw モード: --from-meta（整形のみ・検証なし）")
+        return meta, "manual", None
+
+    base_override = prompt_override_text(args)
+    if base_override:
+        # 直置きでもデバッグの指定（行数・タイムコード補足の有無・完全キュー型の
+        # 行目標）を反映する。補足は `--prompt-timeline`（デバッグ画面の既定 ON）の
+        # ときだけ足し、完全キュー型では秒数の補足を出さず行目標だけを足す。
+        prompt = build_prompt(
+            config,
+            include_timeline=bool(getattr(args, "prompt_timeline", False)) and not queue_lines,
+            duration=slot_duration,
+            base=base_override,
+        )
+        if queue_lines:
+            cast_size = len(
+                [m for m in (config.get("cast") or []) if isinstance(m, dict) and m.get("id")]
+            ) or 2
+            prompt += queue_mode_hint(queue_lines, cast_size)
+        print(f"[INFO] raw モード: 直置きプロンプト（{len(prompt)} 文字・1 回生成・検証なし）")
+    else:
+        prompt = build_raw_prompt(config, slot_duration, queue_lines)
+        print(
+            f"[INFO] raw モード: {RAW_PROMPT_FILE.name}（{len(prompt)} 文字"
+            "・D1 の base_prompt は使わない・1 回生成・検証なし）"
+        )
+
+    api_key = llm_api_key(api_key)
+    if llm_backend_is_ollama():
+        model = resolve_ollama_model(args, api_key)
+    else:
+        model = resolve_gemini_model(args, api_key, str(config.get("slot") or args.slot or ""))
+
+    attempts = max(1, args.llm_attempts)
+    last_error: GenerateError | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            raw = generate_raw_meta(
+                prompt,
+                model,
+                api_key,
+                slot_duration,
+                extra_hint,
+                [(0.0, round(slot_duration, 2), "major", 1, 1)],
+                cast_size=len(config.get("cast") or []),
+                profile=profile,
+            )
+        except GenerateError as err:
+            # API エラー・JSON 不正は同じプロンプトでやり直す（プロンプトは変えない）。
+            last_error = err
+            if err.code in LLM_ABORT_CODES or attempt >= attempts:
+                raise
+            print(f"[WARN] raw 生成に失敗（{err.code}）。{attempt}/{attempts} 回目をやり直します")
+            time.sleep(3 * attempt)
+            continue
+
+        raw_lines = [item for item in (raw.get("lines") or []) if isinstance(item, dict)]
+        # 秒数はモデルに書かせない（書かれていても捨てて、並び順だけを使う）。
+        raw = {
+            **raw,
+            "lines": [{k: v for k, v in item.items() if k != "t"} for item in raw_lines],
+            "se": [
+                {k: v for k, v in item.items() if k != "t"}
+                for item in (raw.get("se") or [])
+                if isinstance(item, dict)
+            ],
+        }
+        # 完全キュー型: 1 ブロックが短すぎる（目標の 7 割未満）ときは、丸ごと
+        # 書き直さず続きの追加ぶんだけを追記で頼む。実測 2026-12-17 のデバッグで
+        # 100 行目標に対して 39 行（331 秒）で終わり、下限 70 行を下回った。
+        if queue_lines:
+            line_count = len([item for item in (raw.get("lines") or []) if isinstance(item, dict)])
+            floor = raw_queue_floor(queue_lines)
+            if line_count < floor:
+                print(
+                    f"[INFO] raw 完全キュー型: lines={line_count}/{queue_lines}"
+                    f"（下限 {floor} 行未満）。続きを追記で伸ばします"
+                )
+                raw, model = continue_queue_raw(
+                    raw,
+                    prompt,
+                    model,
+                    api_key,
+                    queue_lines,
+                    max_rounds=RAW_QUEUE_CONTINUE_MAX_ROUNDS,
+                )
+                raw_lines = [
+                    item for item in (raw.get("lines") or []) if isinstance(item, dict)
+                ]
+        if scenario_mode or queue_lines:
+            # 完全キュー型（デバッグの --queue も含む）は時間の指定が無いので、
+            # 枠の尺（--minutes）ではなく安全上限（maxDurationSec）を行数から逆算した
+            # 尺の上限にする（実測: 15 分の上限のままだと 200 行が 4.5 秒/行に潰れる）。
+            cap = scenario_max_duration(config)
+            if args.max_seconds:
+                cap = min(cap, float(args.max_seconds))
+            duration = queue_layout_duration(raw_lines, voices, max_duration=cap)
+            mode_label = "尺は台本から逆算"
+        else:
+            duration = slot_duration
+            mode_label = "尺は枠のまま"
+        raw = assign_queue_times(raw, duration)
+        meta = normalize_meta_raw(raw, config, duration)
+        meta = raw_lay_out(meta, duration, voices=voices, phone=phone_slot)
+        meta = raw_block_boundaries(meta, duration)
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(
+            f"[INFO] raw 台本 lines={len(meta.get('lines') or [])}"
+            f" se={len(meta.get('se') or [])} duration={duration:.0f}s"
+            f"（{mode_label}・検証なし）"
+        )
+        return meta, "llm", None
+
+    raise last_error or GenerateError("gemini_failed")
+
+
 def resolve_meta(
     args: argparse.Namespace,
     config: dict,
@@ -10992,7 +11704,12 @@ def resolve_meta(
     `api_key` を渡すと `GEMINI_API_KEY` の代わりにそれを使う（デバッグの台本生成が
     `.env` の開発用キーで走らせるため）。戻り値の 3 つ目は「お題を持つ範囲」
     `(start, end)`（お題の無い枠・`--from-meta` は None）。
+
+    実験モード（`SCENARIO_RAW_MODE`・既定 ON）では `resolve_meta_raw()` へ委譲する
+    （検証・修復・追記なし。`SCENARIO_RAW_MODE=0` で従来の全工程へ戻る）。
     """
+    if scenario_raw_mode():
+        return resolve_meta_raw(args, config, work, extra_hint=extra_hint, api_key=api_key)
     meta_path = work / "meta.json"
     prompt_config = config.get("config") or {}
     ng_words = prompt_config.get("ngWords")
@@ -11098,7 +11815,10 @@ def resolve_meta(
         base=base_override or None,
     )
     if queue_lines:
-        prompt += queue_mode_hint(queue_lines)
+        cast_size = len(
+            [m for m in (config.get("cast") or []) if isinstance(m, dict) and m.get("id")]
+        ) or 2
+        prompt += queue_mode_hint(queue_lines, cast_size)
     # 場面転換の型（`{ending_type}`）をログに残す（どの型で作ったかを追えるように）。
     # テンプレートが `{ending_type}` を持たない（旧プロンプト）ときは出さない。
     if "{ending_type}" in str(prompt_config.get("basePrompt") or ""):
@@ -11780,11 +12500,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[INFO] slot={slot} status=skip generation_in_progress")
             return 0
 
-        # quality_blocked の自動リトライ待ち（15〜60 分）・試行回数上限の枠しか
-        # 空きが無いとき。
-        # 同じ枠を作り直しても同じ検査で落ちるので、この回は何も作らない
-        # （next-slot-config が retryBlocked: true を返す。管理画面の「作成」は
-        # 枠を明示するので、この待ち時間は効かない）。
+        # 旧 5 値版のサーバーだけが返す（現行の next-slot-config は待ち時間中の枠を
+        # 飛ばして先の枠を返すので retryBlocked: true を返さない）。
+        # 念のため互換として残す（同じ枠を作り直しても同じ検査で落ちるため）。
+        # 管理画面の「作成」は枠を明示するので、この待ち時間は効かない。
         if config.get("retryBlocked"):
             print(f"[INFO] slot={slot} status=skip retry_blocked")
             return 0
@@ -11944,6 +12663,7 @@ def main(argv: list[str] | None = None) -> int:
             if not (
                 args.retake_on_audio
                 and not args.from_meta
+                and not scenario_raw_mode()
                 and retakes < 1
                 and audit["coverage"] < coverage_min(profile)
             ):
@@ -12051,12 +12771,14 @@ def main(argv: list[str] | None = None) -> int:
         # 次の枠の話題が偏らないよう、この枠で使った本題を履歴へ書き戻す
         # （次回 `/internal/next-slot-config` の `topicHistory` として渡り、
         #   `pick_for_slot()` が同じ種を 24 グループのあいだ避ける）。
-        remember_topic_picks(
-            api,
-            config,
-            to_float(args.max_seconds, 0.0)
-            or to_float(config.get("durationSec"), DEFAULT_SCENARIO_SPAN_SEC),
-        )
+        # 実験モードは話題の種を使わないので書き戻さない。
+        if not scenario_raw_mode():
+            remember_topic_picks(
+                api,
+                config,
+                to_float(args.max_seconds, 0.0)
+                or to_float(config.get("durationSec"), DEFAULT_SCENARIO_SPAN_SEC),
+            )
 
         if not args.keep_work:
             shutil.rmtree(work, ignore_errors=True)

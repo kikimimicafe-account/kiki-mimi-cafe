@@ -134,13 +134,16 @@ export interface QueueTailRow {
   retryBlocked: boolean;
 }
 
-export type QueueAction = 'dispatch' | 'full' | 'blocked';
+export type QueueAction = 'dispatch' | 'full';
 
 export interface QueueDecision {
   action: QueueAction;
   /** 次に作る回の slot。`full` のときは null */
   nextSlot: string | null;
-  /** `blocked` のとき、作り直しを止めている回の slot */
+  /**
+   * 自動リトライ待ち（待ち時間中・試行回数上限）で飛ばした回の slot。
+   * 飛ばしていなければ null（`blockedSlots` として外へ知らせる）
+   */
   blockedSlot: string | null;
 }
 
@@ -149,10 +152,16 @@ export interface QueueDecision {
  *
  *   - `full`     … 再生中＋再生できる回が `depth` 件（配信キューの上限）に
  *                  達している。新しい回は作らない
- *   - `blocked`  … テールの失敗が自動リトライ待ち（待ち時間中・回数上限）。
- *                  同じ回を作り直さない
- *   - `dispatch` … 次に作る回がある（テールの未確定行があればその retry、
- *                  無ければ予想配信開始時刻の slot）
+ *   - `dispatch` … 次に作る回がある
+ *                  - テールの未確定行（pending / failed）があればその回の retry
+ *                  - ただしテールの失敗が自動リトライ待ち（待ち時間中・回数上限）
+ *                    ならその枠は作らず**飛ばして**、その先の枠を作る
+ *                    （同じ枠を作り直しても同じ検査で落ちるため。飛ばした枠は
+ *                    `blockedSlot` に残す）
+ *                  - テールが無ければ予想配信開始時刻の slot
+ *
+ * 在庫が `depth` 未満なら必ず `dispatch` を返す（作る枠が無いからといって
+ * 生成を止めない。6 件に達したときだけ止める）。
  */
 export function decideQueueAction(input: {
   depth: number;
@@ -167,7 +176,13 @@ export function decideQueueAction(input: {
   }
   if (input.tailRow) {
     if (input.tailRow.retryBlocked) {
-      return { action: 'blocked', nextSlot: input.tailRow.slot, blockedSlot: input.tailRow.slot };
+      // 作り直しを止めている枠は飛ばす。予想配信開始時刻がその枠より先なら
+      // 予想時刻、そうでなければその枠の 1 分後（同じ枠へ重ねない）。
+      const nextSlot =
+        input.predictedSlot > input.tailRow.slot
+          ? input.predictedSlot
+          : shiftSlotMinutes(input.tailRow.slot, 1);
+      return { action: 'dispatch', nextSlot, blockedSlot: input.tailRow.slot };
     }
     return { action: 'dispatch', nextSlot: input.tailRow.slot, blockedSlot: null };
   }

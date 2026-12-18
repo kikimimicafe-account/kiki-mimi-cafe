@@ -460,8 +460,12 @@ def main() -> int:
     check("ショートの指示（締めさせない）", "締めの挨拶で終わらせない" in short_hint, True)
     check("ショートの指示（別の席の組）", "別の席の別の組" in short_hint, True)
     check("ショートの指示（present をその組だけに）", "`lines[].present`" in short_hint, True)
-    check("ショートの指示（入退店の合図）", "入店の合図" in short_hint, True)
-    check("ショートの指示（ドアの開閉を使わない）", "door_open" in short_hint and "door_close" in short_hint, True)
+    check("ショートの指示（入退店の合図は機械側）", "機械側で窓の前後に置く" in short_hint, True)
+    check(
+        "ショートの指示（場面転換専用の音を出力しない）",
+        "door_bell" in short_hint and "exit_sequence" in short_hint and "モデルは出力しない" in short_hint,
+        True,
+    )
     major_hint = episode_hint(
         "major", 2, 4, 750.0, 1500.0, "「じゃあ、それで」", segments_total=6, position=2
     )
@@ -1087,13 +1091,13 @@ def main() -> int:
     )
     check("足した音はベルの位置を避ける", bell_se[-1]["t"] > 1763.0 + 1.5, True)
 
-    # 20. 「ベルが鳴った」の直後に鳴っていたベルを、台詞の直前へ寄せる
+    # 20. 「カップを置いた」の直後に鳴っていた音を、台詞の直前へ寄せる
     cue_se, cue_count = align_sfx_cues(
-        [{"t": 50.0, "text": "あ、ベルが鳴ったね。"}],
-        [{"t": 55.0, "sound": "door_bell", "label": "ドアベルの音"}],
+        [{"t": 50.0, "text": "あ、カップを置いたね。"}],
+        [{"t": 55.0, "sound": "cup_put", "label": "カップを置く音"}],
         600.0,
     )
-    check("ベルの位置を台詞の直前へ", round(cue_se[0]["t"], 1), 49.4)
+    check("効果音の位置を台詞の直前へ", round(cue_se[0]["t"], 1), 49.4)
     check("位置を直した件数", cue_count, 1)
 
     # 21. present の継承（人数が変わった行だけ指定しても全行へ配る）
@@ -1325,17 +1329,22 @@ def main() -> int:
         True,
     )
 
-    # 入店・退店の効果音（ドアの開閉は使わない＝「全員退店」の合図と衝突させる）
+    # 入店・退店の効果音（場面転換専用の door_bell / exit_sequence は使わない）
     scene_se = short_scene_se(400.0, 560.0)
     check(
         "入退店の音",
         [item["sound"] for item in scene_se],
-        ["door_bell", "chair_pull", "chair_pull", "footsteps", "door_bell"],
+        ["door_open", "chair_pull", "chair_pull", "footsteps", "door_close"],
     )
     check(
-        "ドアの開閉は使わない",
-        any(item["sound"] in ("door_open", "door_close") for item in scene_se),
+        "小話に場面転換専用の音は使わない",
+        any(item["sound"] in ("door_bell", "exit_sequence") for item in scene_se),
         False,
+    )
+    check(
+        "小話の音に short_scene の目印が付く",
+        all(item.get("role") == "short_scene" for item in scene_se),
+        True,
     )
     check(
         "入退店の音は窓の中",
@@ -1516,9 +1525,18 @@ def main() -> int:
         [
             item["sound"]
             for item in filled_meta["se"]
-            if item.get("sound") == "door_bell"
+            if item.get("sound") in ("door_open", "door_close")
         ],
-        ["door_bell", "door_bell"],
+        ["door_open", "door_close"],
+    )
+    check(
+        "差し込んだ入退店の音に short_scene の目印が残る",
+        all(
+            item.get("role") == "short_scene"
+            for item in filled_meta["se"]
+            if item.get("sound") in ("door_open", "door_close", "chair_pull", "footsteps")
+        ),
+        True,
     )
     check(
         "差し込み後に 2 分以上の隙間は残らない",

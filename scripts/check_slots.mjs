@@ -91,10 +91,9 @@ check('存在しない日は slot でない', isValidSlot('2026-02-30T10:00'), f
 check('slot の表記（:30）', jstSlotLabel('2026-12-11T15:30'), '2026年12月11日 15時30分');
 check('slot の表記（:07）', jstSlotLabel('2026-12-11T15:07'), '2026年12月11日 15時07分');
 
-/* --- 5. 生成の cron（30 分枠あたり 2 回・2 本目は在庫づくりと再試行） --- */
+/* --- 5. 生成の cron（短いシナリオを短時間に連続生成して在庫を積む） --- */
 const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/hourly-generate.yml'), 'utf8');
-check('生成は :10 / :40', /-\s*cron:\s*'10,40 \* \* \* \*'/.test(workflow), true);
-check('2 本目（在庫づくり・再試行）は :25 / :55', /-\s*cron:\s*'25,55 \* \* \* \*'/.test(workflow), true);
+check('生成の保険 cron は 10 分ごと', /-\s*cron:\s*'\*\/10 \* \* \* \*'/.test(workflow), true);
 
 /* --- 6. 管理画面（キュー・デバッグ） --- */
 const adminJs = fs.readFileSync(path.join(ROOT, 'tools/admin/admin.js'), 'utf8');

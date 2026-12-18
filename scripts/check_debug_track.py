@@ -145,7 +145,7 @@ def main() -> int:
         debug_track.parse_args(["scenario", "--prompt-timeline"]).prompt_timeline,
         True,
     )
-    # 完全キュー型（時間指定なし・1 回で書き切る）は既定 OFF（本番と同じ）。
+    # 完全キュー型（時間指定なし・1 ブロックを書く）は既定 OFF（本番と同じ）。
     check(
         "完全キュー型は既定 OFF（本番と同じ）",
         (debug_track.parse_args(["scenario"]).queue, debug_track.parse_args(["scenario"]).queue_lines),
@@ -168,9 +168,14 @@ def main() -> int:
         (True, False, False),
     )
     check(
-        "下限行数はサーバの minLines（無ければ既定 200）",
+        "下限行数はサーバの minLines（無ければ既定 100）",
         (gen.scenario_min_lines({"minLines": 160}), gen.scenario_min_lines({})),
         (160, gen.QUEUE_DEFAULT_LINES),
+    )
+    check(
+        "完全キュー型の既定行目標は 100（1 ブロック）",
+        (gen.QUEUE_DEFAULT_LINES, debug_track.parse_args(["scenario"]).queue_lines),
+        (100, 100),
     )
     check(
         "尺の上限はサーバの maxDurationSec（無ければ 3 時間）",
@@ -220,6 +225,22 @@ def main() -> int:
         True,
     )
     check("完全キュー型は 200 行を 40 行 × 5 ブロックに割る", gen.queue_block_plan(200), (5, 40))
+    check("100 行は 34 行 × 3 ブロックに割る", gen.queue_block_plan(100), (3, 34))
+    check(
+        "完全キュー型の指示はブロック連結と退店時の挨拶禁止を明示する",
+        ("1 ブロック（途中経過）" in gen.queue_mode_hint(100))
+        and ("尺は次のブロックへ繋いで足す" in gen.queue_mode_hint(100))
+        and ("退店する場面でも最後の挨拶は書かない" in gen.queue_mode_hint(100))
+        and ("最後の 10 行" in gen.queue_mode_hint(100))
+        and ("行頭の「……」" in gen.queue_mode_hint(100)),
+        True,
+    )
+    check(
+        "完全キュー型の指示は人数に合わせる（1 人枠）",
+        ("話し手は **1 人だけ**" in gen.queue_mode_hint(100, 1))
+        and ("話し手は **2 人だけ**" in gen.queue_mode_hint(100, 2)),
+        True,
+    )
     check(
         "完全キュー型の指示はブロックと往復数を明示する",
         "5 ブロック（1 ブロック約 40 行）" in queue_hint
@@ -289,7 +310,7 @@ def main() -> int:
     )
     check(
         "完全キュー型の追記は中盤の別れの挨拶を禁じる",
-        "終わりは【終わり方（場面転換）】の指定どおり動作の効果音と間で締める" in cont_prompt
+        "終わりは締めの挨拶を書かず、会話の途中のまま動作の効果音と間で終える" in cont_prompt
         and "お気をつけて" in cont_prompt
         and "「……」だけの行で行数を増やさない" in cont_prompt,
         True,

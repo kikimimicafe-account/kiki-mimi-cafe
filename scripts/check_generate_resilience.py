@@ -2834,9 +2834,9 @@ def main() -> int:
         0.0,
     )
     check(
-        "組の入れ替わりに入店のベルが入る",
+        "組の入れ替わりに入店の音（door_open）が入る",
         any(
-            str(item.get("sound") or "") == "door_bell"
+            str(item.get("sound") or "") == "door_open"
             and group_change_t - 15.0 <= float(item.get("t") or 0.0) <= group_change_t + 1.0
             for item in swap_se
         ),
@@ -3045,7 +3045,8 @@ def main() -> int:
         # 終わり方（v17・2026-12-17）: 「全員退店＋別れの挨拶」を既定にしていた
         # 旧規則（v7 の door_close で締める・各人物 1 回ずつまで）をやめ、枠ごとに
         # 指定する `{ending_type}` と動作の効果音で店内のまま締める。
-        # ドアの開閉・ドアベルは機械側（`exit_sequence` / 枠末の `door_bell`）が置く。
+        # 入店は `door_open`、枠末は `exit_sequence` を機械側が置く。
+        # `door_bell` / `exit_sequence` は場面転換専用でモデルは出力しない。
         check("v17 ending_type expanded", "{ending_type}" not in v4_prompt, True)
         check("v17 ending section", "【終わり方（場面転換）】\n" in v4_prompt, True)
         check(
@@ -3057,8 +3058,18 @@ def main() -> int:
         check("v17 no farewell in last 30", "最後の30行に別れの挨拶・退店の言葉" in v4_prompt, True)
         check("v17 farewell example dayo", "お気をつけて" in v4_prompt, True)
         check(
-            "v17 door cue machine owned",
-            "機械側が枠の冒頭（`door_bell`）と枠末（`exit_sequence`" in v4_prompt,
+            "v18 door cue machine owned (door_open entrance / exit_sequence tail)",
+            "機械側が枠の冒頭（`door_open`）と枠末（`exit_sequence`" in v4_prompt,
+            True,
+        )
+        check(
+            "v18 door_bell is transition-only and not emitted by model",
+            "`door_bell` / `exit_sequence` は場面転換専用なのでモデルは出力しない" in v4_prompt,
+            True,
+        )
+        check(
+            "v18 entrance uses door_open not door_bell",
+            "`door_open` → `footsteps` → `chair_pull`" in v4_prompt,
             True,
         )
         check("v17 gouchisousama not farewell", "「ごちそうさま」は別れの挨拶ではない" in v4_prompt, True)
@@ -4017,11 +4028,11 @@ def main() -> int:
         ["t=300 で全員入れ替えがあるのに合図の音が無い"],
     )
     check(
-        "quality blockers accept a handover with a door bell",
+        "quality blockers accept a handover with a door_open (door_bell is transition-only)",
         [
             item
             for item in generate.script_quality_blockers(
-                {"lines": handover_lines, "se": [{"t": 298.0, "sound": "door_bell"}]},
+                {"lines": handover_lines, "se": [{"t": 298.0, "sound": "door_open"}]},
                 1800.0,
             )
             if "合図の音が無い" in item
@@ -4434,6 +4445,502 @@ def main() -> int:
         "居ない相手への呼びかけ" in generate.quality_retry_hint(["x"]),
         True,
     )
+
+    # --- プロンプト実験モード（SCENARIO_RAW_MODE・既定 ON）-------------------------
+    # チェック・修復・設定の反映を止め、scripts/prompt_raw.txt だけで台本を作る。
+    # 既定 ON、`SCENARIO_RAW_MODE=0` で従来の全工程へ戻せる。
+    saved_raw = os.environ.get(generate.RAW_MODE_ENV)
+    try:
+        os.environ.pop(generate.RAW_MODE_ENV, None)
+        check("raw mode is on by default", generate.scenario_raw_mode(), True)
+        os.environ[generate.RAW_MODE_ENV] = "0"
+        check(
+            "SCENARIO_RAW_MODE=0 restores the legacy pipeline",
+            generate.scenario_raw_mode(),
+            False,
+        )
+    finally:
+        if saved_raw is None:
+            os.environ.pop(generate.RAW_MODE_ENV, None)
+        else:
+            os.environ[generate.RAW_MODE_ENV] = saved_raw
+
+    raw_config = {
+        "slot": "2026-12-18T06:30",
+        "timeOfDay": "morning",
+        "season": {"label": "冬", "month": "12月"},
+        "cast": [
+            {
+                "id": "a",
+                "gender": "女性",
+                "ageGroup": "20代",
+                "name": "佐藤",
+                "persona": "落ち着き",
+            },
+            {
+                "id": "b",
+                "gender": "男性",
+                "ageGroup": "30代",
+                "name": "鈴木",
+                "persona": "冗談好き",
+            },
+        ],
+        "config": {
+            "basePrompt": "D1_BASE_PROMPT_MARKER",
+            "theme": "お題マーカー",
+            "topicSeeds": "種マーカー",
+        },
+        "durationSec": 1500,
+        "durationMode": "scenario",
+        "minLines": 200,
+        "maxDurationSec": 10800,
+    }
+    raw_prompt = generate.build_raw_prompt(raw_config, 1500.0)
+    check(
+        "raw prompt fills cast blocks",
+        "speaker_id: a" in raw_prompt and "speaker_id: b" in raw_prompt,
+        True,
+    )
+    check(
+        "raw prompt ignores D1 base_prompt / topic seeds",
+        ("D1_BASE_PROMPT_MARKER" in raw_prompt) or ("種マーカー" in raw_prompt),
+        False,
+    )
+    # デバッグ / 枠プランの指定は結果に反映する（お題・人数・尺・行目標）。
+    check(
+        "raw prompt reflects the slot theme",
+        ("お題: 「お題マーカー」" in raw_prompt) and ("【この枠のお題】" in raw_prompt),
+        True,
+    )
+    check(
+        "raw prompt asks every cast member to speak",
+        "この枠は 2 人です。" in raw_prompt and "2 人全員の speaker_id" in raw_prompt,
+        True,
+    )
+    check(
+        "raw prompt reflects the queue line target (minLines)",
+        ("約 200 行" in raw_prompt)
+        and ("240 行前後" in raw_prompt)
+        and ("最低 140 行" in raw_prompt),
+        True,
+    )
+    check(
+        "raw queue floor is 70% of the line target (min 20)",
+        (
+            generate.raw_queue_floor(100),
+            generate.raw_queue_floor(200),
+            generate.raw_queue_floor(0),
+        ),
+        (70, 140, 0),
+    )
+    repaired = generate.parse_json_object(
+        '{"lines": [{"speaker_id": "a", "text": "雪ですね。"},'
+        ' {"speaker_id": "b", "text": "本当に。"\n  ], "se": []}'
+    )
+    check(
+        "parse_json_object closes a missing brace before ]",
+        len(repaired.get("lines") or []),
+        2,
+    )
+    repaired_eof = generate.parse_json_object(
+        '{"lines": [{"speaker_id": "a", "text": "雪ですね。"'
+    )
+    check(
+        "parse_json_object closes a missing brace at EOF",
+        repaired_eof["lines"][0]["text"],
+        "雪ですね。",
+    )
+    invalid_raised = ""
+    try:
+        generate.parse_json_object('{"lines": [truncated')
+    except generate.GenerateError as err:
+        invalid_raised = err.code
+    check("parse_json_object still rejects broken json", invalid_raised, "gemini_invalid_json")
+    check(
+        "raw prompt treats the script as one block in a chain",
+        ("1 ブロックです" in raw_prompt)
+        and ("尺は次のブロックへ繋いで足します" in raw_prompt)
+        and ("前のブロックの会話の続きから始まり" in raw_prompt),
+        True,
+    )
+    check(
+        "raw prompt bans farewells even when someone leaves",
+        ("退店する場面でも" in raw_prompt)
+        and ("最後の挨拶" in raw_prompt)
+        and ("最後の 10 行" in raw_prompt)
+        and ("行頭の「……」" in raw_prompt),
+        True,
+    )
+    check(
+        "raw prompt reflects --queue-lines",
+        "約 500 行" in generate.build_raw_prompt(raw_config, 900.0, 500),
+        True,
+    )
+    saved_scene_profile = os.environ.get("SCENE_PROFILE")
+    try:
+        os.environ["SCENE_PROFILE"] = "normal"
+        raw_fixed_prompt = generate.build_raw_prompt(
+            {**raw_config, "durationMode": "fixed", "minLines": None, "durationSec": 900},
+            900.0,
+        )
+    finally:
+        if saved_scene_profile is None:
+            os.environ.pop("SCENE_PROFILE", None)
+        else:
+            os.environ["SCENE_PROFILE"] = saved_scene_profile
+    check(
+        "raw prompt reflects the fixed duration (--minutes)",
+        ("約 15 分" in raw_fixed_prompt) and ("100〜120 行" in raw_fixed_prompt),
+        True,
+    )
+    check(
+        "raw prompt scales the topic count to the line target",
+        ("6〜8 個" in raw_prompt) and ("3〜4 個" in raw_fixed_prompt),
+        True,
+    )
+    check("raw prompt has no unresolved placeholders", generate.unresolved_placeholders(raw_prompt), [])
+    check(
+        "raw prompt bans farewells and exit scenes",
+        ("別れ" in raw_prompt)
+        and ("exit_sequence" in raw_prompt)
+        and ("{ending_type}" not in raw_prompt),
+        True,
+    )
+    raw_sound_line = next(
+        (line for line in raw_prompt.splitlines() if "sound は次のキーだけを使います:" in line),
+        "",
+    )
+    check(
+        "raw prompt keeps door_bell out of the normal sound keys",
+        ("door_bell" not in raw_sound_line)
+        and ("chair_pull" in raw_sound_line)
+        and ("register_open" in raw_sound_line),
+        True,
+    )
+    check(
+        "raw prompt marks door_bell as a scenario-transition-only sound",
+        ("door_bell はシナリオ転換" in raw_prompt)
+        and ("通常の効果音とは別扱い" in raw_prompt)
+        and ("door_bell / door_open / door_close / exit_sequence は書きません" in raw_prompt),
+        True,
+    )
+    check(
+        "transition sfx are separated from normal sfx",
+        (
+            tuple(generate.TRANSITION_SFX),
+            tuple(generate.ENTRANCE_SFX),
+            tuple(generate.TRANSITION_SFX_LABELS.items()),
+        ),
+        (
+            ("door_bell", "exit_sequence"),
+            ("door_open",),
+            (("door_bell", "場面転換のベル"), ("exit_sequence", "店のドアが閉まる音")),
+        ),
+    )
+
+    raw_meta = generate.normalize_meta_raw(
+        {
+            "sceneNote": "朝の窓際で話す二人",
+            "cast": ["a", "b"],
+            "attributes": {"a": "落ち着いた女性", "b": "冗談好きな男性"},
+            "lines": [
+                {"t": 5.0, "speaker_id": "a", "text": "……窓の外は雨ですね。"},
+                {"t": 9.0, "speaker_id": "c", "text": "候補に無い話者"},
+                {"t": 10.0, "speaker_id": "b", "text": "……"},
+                {"t": 12.0, "speaker_id": "b", "text": "失礼します、少し席を外します。"},
+                {"t": 14.0, "speaker_id": "a", "text": "コーヒーが冷めてきましたね。"},
+                {"t": 16.0, "speaker_id": "b", "text": "穏やかな一日になりますように。"},
+                {"t": 18.0, "speaker_id": "a", "text": "では、また明日。"},
+                {"t": 20.0, "speaker_id": "b", "text": "……そうですね。"},
+            ],
+            "se": [
+                {"t": 3.0, "sound": "cup_put"},
+                {"t": 4.0, "sound": "unknown_sound_key"},
+            ],
+        },
+        raw_config,
+        600.0,
+    )
+    raw_texts = [line["text"] for line in raw_meta["lines"]]
+    check(
+        "raw normalize keeps the body and drops tail closings (block boundary)",
+        [line["speaker_id"] for line in raw_meta["lines"]],
+        ["a", "b", "a"],
+    )
+    check(
+        "raw normalize strips leading ellipsis and drops pause-only lines",
+        all(not text.startswith("…") for text in raw_texts)
+        and ("……" not in raw_texts),
+        True,
+    )
+    check(
+        "raw normalize trims trailing prayers, farewells and short acks",
+        ("穏やかな一日" not in raw_texts)
+        and ("では、また明日。" not in raw_texts)
+        and ("そうですね。" not in raw_texts),
+        True,
+    )
+    check(
+        "raw normalize keeps a farewell in the middle (quality repairs are off)",
+        "失礼します、少し席を外します。" in raw_texts,
+        True,
+    )
+    check(
+        "raw normalize drops non-cast speakers",
+        any(line["speaker_id"] == "c" for line in raw_meta["lines"]),
+        False,
+    )
+    check(
+        "raw normalize keeps known sounds only (save contract)",
+        [item["sound"] for item in raw_meta["se"]],
+        ["cup_put"],
+    )
+    check(
+        "raw normalize adds no entrance/exit sfx",
+        any(item["sound"] in {"door_bell", "exit_sequence"} for item in raw_meta["se"]),
+        False,
+    )
+    boundary_meta = generate.raw_block_boundaries(
+        {
+            "sceneNote": "朝の窓際で話す二人",
+            "durationSec": 120.0,
+            "cast": ["a", "b"],
+            "attributes": {},
+            "lines": [{"t": 10.0, "speaker_id": "a", "text": "窓の外は雨ですね。"}],
+            "se": [],
+        },
+        120.0,
+    )
+    boundary_sounds = [item["sound"] for item in boundary_meta["se"]]
+    check(
+        "raw block boundaries add an entrance bell and an exit sequence",
+        ("door_bell" in boundary_sounds) and ("exit_sequence" in boundary_sounds),
+        True,
+    )
+    check(
+        "raw block boundaries put the exit sequence last",
+        boundary_sounds[-1] if boundary_sounds else "",
+        "exit_sequence",
+    )
+    boundary_bell = next(
+        (item for item in boundary_meta["se"] if item.get("sound") == "door_bell"),
+        {},
+    )
+    check(
+        "raw block boundaries label the door bell as a scene transition",
+        boundary_bell.get("label"),
+        "場面転換のベル",
+    )
+    # モデルが会話の途中に書いた door_bell / exit_sequence は通常効果音ではない。
+    # 境界処理で落とし、機械側が置く境界の 1 組（冒頭のベル・末尾のシーケンス）だけにする。
+    dirty_boundary = generate.raw_block_boundaries(
+        {
+            "sceneNote": "朝の窓際で話す二人",
+            "durationSec": 300.0,
+            "cast": ["a", "b"],
+            "attributes": {},
+            "lines": [
+                {"t": 10.0, "speaker_id": "a", "text": "窓の外は雨ですね。"},
+                {"t": 40.0, "speaker_id": "b", "text": "午後は晴れるそうです。"},
+            ],
+            "se": [
+                {"t": 25.0, "sound": "door_bell", "label": "ドアベルの音"},
+                {"t": 30.0, "sound": "exit_sequence", "label": "店のドアが閉まる音"},
+                {"t": 50.0, "sound": "cup_put", "label": "カップを置く音"},
+            ],
+        },
+        300.0,
+    )
+    dirty_sounds = [item.get("sound") for item in dirty_boundary["se"]]
+    check(
+        "raw boundaries drop model-written transition sounds",
+        (
+            dirty_sounds.count("door_bell"),
+            dirty_sounds.count("exit_sequence"),
+            "cup_put" in dirty_sounds,
+        ),
+        (1, 1, True),
+    )
+    dirty_mid_bell = [
+        item
+        for item in dirty_boundary["se"]
+        if item.get("sound") == "door_bell"
+        and 1.0 < float(item.get("t") or 0.0) < 100.0
+    ]
+    check(
+        "raw boundaries keep only the opening door bell",
+        len(dirty_mid_bell) == 1 and float(dirty_mid_bell[0].get("t") or 0.0) < 10.0,
+        True,
+    )
+
+    # resolve_meta は raw モードで resolve_meta_raw へ委譲し、validate_meta_file を呼ばない
+    original_raw = generate.resolve_meta_raw
+    original_any = generate.call_gemini_any
+    original_model = generate.resolve_gemini_model
+    original_validate = generate.validate_meta_file
+    validate_calls: list[int] = []
+    seen_raw: dict[str, bool] = {}
+
+    def fake_delegate(args, config, work, extra_hint="", api_key=None):
+        seen_raw["called"] = True
+        return {"lines": []}, "llm", None
+
+    def fake_validate(*_args, **_kwargs):
+        validate_calls.append(1)
+
+    seen_prompts: list[str] = []
+    continuation_prompts: list[str] = []
+
+    def fake_any(_prompt, _model, _api_key):
+        seen_prompts.append(_prompt)
+        if "【追記（前回の続きを書く）】" in _prompt:
+            continuation_prompts.append(_prompt)
+            return {"lines": [], "se": []}, "fake-model"
+        return (
+            {
+                "sceneNote": "窓際で話す二人",
+                "cast": ["a", "b"],
+                "attributes": {},
+                "lines": [
+                    {"speaker_id": "a", "text": "窓の外は雨ですね。"},
+                    {"speaker_id": "b", "text": "窓の外は雨ですね。"},
+                ],
+                "se": [{"sound": "cup_put"}],
+            },
+            "fake-model",
+        )
+
+    try:
+        os.environ[generate.RAW_MODE_ENV] = "1"
+        generate.resolve_meta_raw = fake_delegate  # type: ignore[assignment]
+        try:
+            generate.resolve_meta(
+                generate.parse_args([]), raw_config, Path(tempfile.mkdtemp())
+            )
+        finally:
+            generate.resolve_meta_raw = original_raw  # type: ignore[assignment]
+        check(
+            "resolve_meta delegates to resolve_meta_raw in raw mode",
+            seen_raw.get("called"),
+            True,
+        )
+
+        generate.call_gemini_any = fake_any  # type: ignore[assignment]
+        generate.resolve_gemini_model = lambda *_a, **_k: "fake-model"  # type: ignore[assignment]
+        generate.validate_meta_file = fake_validate  # type: ignore[assignment]
+        raw_args = generate.parse_args([])
+        raw_args.from_meta = None
+        raw_args.prompt = ""
+        raw_args.prompt_file = None
+        raw_args.llm_attempts = 1
+        raw_work = Path(tempfile.mkdtemp())
+        raw_out, raw_source, _raw_window = generate.resolve_meta(
+            raw_args, raw_config, raw_work, api_key="k"
+        )
+        check("raw resolve_meta skips validate_meta_file", validate_calls, [])
+        check(
+            "raw resolve_meta keeps repeated lines (no quality gate)",
+            len(raw_out["lines"]),
+            2,
+        )
+        check("raw resolve_meta writes meta.json", (raw_work / "meta.json").exists(), True)
+        check(
+            "raw resolve_meta assigns t in order",
+            all(b["t"] > a["t"] for a, b in zip(raw_out["lines"], raw_out["lines"][1:])),
+            True,
+        )
+        check("raw resolve_meta reports source", raw_source, "llm")
+        check(
+            "raw resolve_meta asks for continuation below the queue floor",
+            bool(continuation_prompts)
+            and ("目標は 200 行" in continuation_prompts[-1]),
+            True,
+        )
+        check(
+            "raw resolve_meta sends the line target to the model",
+            ("約 200 行" in (seen_prompts[0] if seen_prompts else ""))
+            and ("最低 140 行" in (seen_prompts[0] if seen_prompts else "")),
+            True,
+        )
+        # 直置きプロンプト + `--prompt-timeline`（デバッグ画面の既定 ON）は
+        # raw モードでも行数・タイムコードの補足を足す。
+        fixed_config = {**raw_config, "durationMode": "fixed", "minLines": None, "durationSec": 900}
+        raw_args.prompt = "CUSTOM_PROMPT_MARKER {cast_blocks}"
+        raw_args.prompt_timeline = True
+        seen_prompts.clear()
+        generate.resolve_meta(raw_args, fixed_config, Path(tempfile.mkdtemp()), api_key="k")
+        custom_prompt = seen_prompts[-1] if seen_prompts else ""
+        check(
+            "raw mode honors --prompt-timeline on a custom prompt",
+            ("CUSTOM_PROMPT_MARKER" in custom_prompt)
+            and ("【タイムコード（最重要）】" in custom_prompt),
+            True,
+        )
+        # 直置き + 完全キュー型（`--queue-lines`）は行目標を足す（秒数補足は足さない）。
+        raw_args.prompt = "CUSTOM_PROMPT_MARKER {cast_blocks}"
+        raw_args.prompt_timeline = True
+        raw_args.queue_lines = 120
+        seen_prompts.clear()
+        generate.resolve_meta(raw_args, fixed_config, Path(tempfile.mkdtemp()), api_key="k")
+        queue_prompt = seen_prompts[-1] if seen_prompts else ""
+        check(
+            "raw mode passes --queue-lines to a custom prompt",
+            ("120 行以上" in queue_prompt)
+            and ("退店する場面でも最後の挨拶は書かない" in queue_prompt)
+            and ("【タイムコード（最重要）】" not in queue_prompt),
+            True,
+        )
+        # 完全キュー型で下限未満（2 行）のとき、続きの追記で下限以上まで伸ばす。
+        cont_calls: list[int] = []
+
+        def fake_append_any(_prompt, _model, _api_key):
+            if "【追記（前回の続きを書く）】" in _prompt:
+                cont_calls.append(1)
+                return (
+                    {
+                        "lines": [
+                            {"speaker_id": "a" if i % 2 == 0 else "b",
+                             "text": f"追記の具体的な会話 {i} ですね。"}
+                            for i in range(75)
+                        ],
+                        "se": [],
+                    },
+                    "fake-model",
+                )
+            return (
+                {
+                    "sceneNote": "窓際で話す二人",
+                    "cast": ["a", "b"],
+                    "attributes": {},
+                    "lines": [
+                        {"speaker_id": "a", "text": "窓の外は雨ですね。"},
+                        {"speaker_id": "b", "text": "窓の外は雨ですね。"},
+                    ],
+                    "se": [],
+                },
+                "fake-model",
+            )
+
+        generate.call_gemini_any = fake_append_any  # type: ignore[assignment]
+        raw_args.prompt = "CUSTOM_PROMPT_MARKER {cast_blocks}"
+        raw_args.prompt_timeline = False
+        raw_args.queue_lines = 100
+        appended_out, _appended_source, _appended_window = generate.resolve_meta(
+            raw_args, fixed_config, Path(tempfile.mkdtemp()), api_key="k"
+        )
+        check(
+            "raw queue mode appends a continuation below the floor",
+            bool(cont_calls) and len(appended_out.get("lines") or []) >= 70,
+            True,
+        )
+    finally:
+        generate.call_gemini_any = original_any  # type: ignore[assignment]
+        generate.resolve_gemini_model = original_model  # type: ignore[assignment]
+        generate.validate_meta_file = original_validate  # type: ignore[assignment]
+        if saved_raw is None:
+            os.environ.pop(generate.RAW_MODE_ENV, None)
+        else:
+            os.environ[generate.RAW_MODE_ENV] = saved_raw
 
     if failed:
         print(f"結果: NG（{failed} 件）")

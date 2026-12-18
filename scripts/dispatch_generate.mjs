@@ -12,11 +12,16 @@
  *   2. 欠けているときだけ、生成が実行中でないことを確認する
  *   3. hourly-generate.yml を workflow_dispatch で 1 本起こす
  * だけを行う。在庫が満ちている回は数秒で終わる。
+ * 連続生成の「続ける／止める」だけを見る `--loop-check` も持つ（下記）。
  *
  * 発火元（.github/workflows/generate-dispatch.yml）:
  *   - schedule: 5 分ごと … 取りこぼしの見張り
  *   - workflow_run: Hourly generate の完了 … 在庫が欠けていれば次の 1 本を連鎖
  *   - workflow_dispatch: 手動（dryRun=1 で見るだけ）
+ *
+ * 生成ジョブ自身（hourly-generate.yml）は通常実行のとき、1 回の run の中で
+ * 在庫が stockDepth（既定 12 件）に達するまで続けて作る。その「続ける／止める」の
+ * 判定が `--loop-check`（在庫だけを見る。GitHub の run は見ない）。
  *
  * 秘密は GitHub の secrets（INTERNAL_TOKEN）と github.token だけ。
  * ログには枠・理由・HTTP ステータスだけを出し、トークンと応答本文は出さない。
@@ -70,12 +75,29 @@ export function evaluateStockProbe(probe) {
 
   if (action === 'skip_paused') return skip('generation_paused');
   if (action === 'skip_full') return skip('stock_full');
-  // 窓の先まで quality_blocked の待ち時間中・試行回数上限の枠ばかり（作る枠が無い）
+  // 旧 5 値版のサーバーだけが返す（現行は待ち時間中の枠を飛ばして dispatch する）
   if (action === 'skip_blocked') return skip('retry_blocked');
   // 別の 1 本（台本＋音声）を生成中（1 本の音声作成中は次のシナリオを作らない）
   if (action === 'skip_running') return skip('generation_in_progress');
   if (action !== 'dispatch' || !slot) return skip('no_slot_to_build');
   return { action: 'check_runs', reason: 'stock_missing', slot };
+}
+
+/**
+ * 生成ジョブの連続生成（同じ run の中で続けて作るか）の判定。
+ * 在庫の判定が「作る枠がある（check_runs）」ときだけ続ける。
+ * 満ちた・停止中・別の生成中はもちろん、在庫が読めないときも止める
+ * （読めないまま回すと `alreadyGenerated` で空回りする）。
+ */
+export function evaluateLoopDecision(stockDecision) {
+  if (stockDecision && stockDecision.action === 'check_runs') {
+    return { action: 'continue', reason: stockDecision.reason, slot: stockDecision.slot };
+  }
+  return {
+    action: 'stop',
+    reason: (stockDecision && stockDecision.reason) || 'no_slot_to_build',
+    slot: null,
+  };
 }
 
 /**
@@ -250,6 +272,35 @@ export async function run(env = {}, options = {}) {
   return httpStatus === 204 ? 0 : 1;
 }
 
+/**
+ * 連続生成の続き判定（`--loop-check`）。在庫だけを見る（GitHub の run は見ない）。
+ * 終了コード: 0=続けて作る・10=止める・1=設定不備（止める扱い）。
+ */
+export async function checkLoopContinuation(env = {}) {
+  const site = normalizeBase(env.SITE_BASE_URL);
+  const internalToken = String(env.INTERNAL_TOKEN || '').trim();
+  if (!site) {
+    log({ step: 'loop', action: 'stop', reason: 'missing_site_base_url' });
+    return 1;
+  }
+  if (!internalToken) {
+    log({ step: 'loop', action: 'stop', reason: 'missing_internal_token' });
+    return 1;
+  }
+
+  const stock = await readStock(site, internalToken);
+  const probe = evaluateStockProbe({
+    hasSiteUrl: true,
+    hasInternalToken: true,
+    hasGithubToken: true,
+    httpStatus: stock.httpStatus,
+    body: stock.body,
+  });
+  const decision = evaluateLoopDecision(probe);
+  log({ step: 'loop', ...decision, httpStatus: stock.httpStatus });
+  return decision.action === 'continue' ? 0 : 10;
+}
+
 /** 構造化ログ（トークン・本文は出さない） */
 function log(payload) {
   console.log(JSON.stringify({ event: 'dispatch_generate', ...payload }));
@@ -258,8 +309,14 @@ function log(payload) {
 const invokedDirectly =
   process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (invokedDirectly) {
-  const dryRun = process.argv.includes('--dry-run');
-  run({ ...readEnv(), ...process.env }, { dryRun })
-    .then((code) => process.exit(code))
-    .catch(() => process.exit(1));
+  if (process.argv.includes('--loop-check')) {
+    checkLoopContinuation({ ...readEnv(), ...process.env })
+      .then((code) => process.exit(code))
+      .catch(() => process.exit(1));
+  } else {
+    const dryRun = process.argv.includes('--dry-run');
+    run({ ...readEnv(), ...process.env }, { dryRun })
+      .then((code) => process.exit(code))
+      .catch(() => process.exit(1));
+  }
 }

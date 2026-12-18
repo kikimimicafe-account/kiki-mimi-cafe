@@ -13,7 +13,7 @@
  * 配信は 30 分の枠で区切らない（完全キュー型）。自動生成（slot の指定なし）では:
  *   - 新しい回の slot は**キューの積み上げから求めた予想配信開始時刻**
  *     （再生中の回＋再生できる回に実尺を足した末尾。`_lib/queue.ts`）
- *   - キューの行数（再生中の回＋再生できる回）が `stockDepth` 件（既定 6 行）
+ *   - キューの行数（再生中の回＋再生できる回）が `stockDepth` 件（既定 12 行）
  *     に達していれば何も作らない（`alreadyGenerated: true`）
  *   - 予約（slot_plans のテーマ／台本／休止、sponsor_schedules）は
  *     **予約時刻を過ぎた最初に作る回**（予想配信開始時刻が予約時刻以降の
@@ -63,7 +63,7 @@ import {
   REST_DURATION_MINUTES,
   SPONSOR_FALLBACK_DURATION_SEC,
 } from '../_lib/queue';
-import { SFX_KEYS } from '../_lib/sfx';
+import { NORMAL_SFX_KEYS, TRANSITION_SFX_KEYS } from '../_lib/sfx';
 import { loadQueueSnapshot, readStockDepth, type QueueSnapshot } from '../_lib/stock-store';
 import {
   isValidSlot,
@@ -204,25 +204,14 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
             stockDepth,
           });
         }
-        if (snapshot.action === 'blocked') {
-          // テールの失敗が「quality_blocked の待ち時間中または試行回数上限」。
-          // 同じ回を作り直しても同じ検査で落ちるので、この回は何も作らない。
-          // generate.py は retryBlocked を見て数秒で終わる。管理画面の「作成」は
-          // slot を明示する（askedSlot）ので、この待ち時間・上限は効かない。
-          return noStoreJson({
-            ok: true,
-            slot: snapshot.blockedSlot ?? snapshot.nextSlot,
-            alreadyGenerated: false,
-            retryBlocked: true,
-            stockDepth,
-          });
-        }
         slot = snapshot.nextSlot;
         slotStart = slotStartMs(slot);
-        if (snapshot.tailRow && snapshot.tailRow.rebase) {
+        // 自動リトライ待ちで飛ばした枠（skipped）は動かさず、作り直しの
+        // 対象にもしない（作るのはその先の枠）
+        const tail = snapshot.tailRow && !snapshot.tailRow.skipped ? snapshot.tailRow : null;
+        if (tail && snapshot.tailRow && snapshot.tailRow.rebase) {
           await rebaseTailRow(env, snapshot.tailRow.fromSlot, snapshot.tailRow.slot);
         }
-        const tail = snapshot.tailRow;
         // 休止・案件はテールの未確定回を置き換えない（テールの retry を優先する）
         if (snapshot.plan && !(snapshot.plan.kind === 'rest' && tail)) {
           if (snapshot.plan.kind === 'rest') {
@@ -520,14 +509,16 @@ function resolveSlot(value: unknown, fallback: string): string | null {
 }
 
 /**
- * 完全キュー型（本番）の下限行数。
+ * 完全キュー型（本番）の下限行数（= 1 ブロックの目安）。
  *
  * 尺はシナリオ次第（行数と TTS の実測で決まり、固定の枠長にしない）。
- * 下限だけは「薄い台本を配信しない」ために置く。深夜（quiet と同じ
- * 21:00〜04:59）は 1 行の間が長いので少なめにする。
+ * 1 回の生成は約 100 行（11〜12 分）の短いブロックとして書き、配信の尺は
+ * ブロックを繋いで足していく（`broadcast_playhead` が各回の尺を積む）。
+ * 1 回で 200 行を書き切らせると息切れ・水増しが起きるため、昼夜とも 100 行。
+ * 下限だけは「薄い台本を配信しない」ために置く。
  */
-const SCENARIO_MIN_LINES = 200;
-const SCENARIO_MIN_LINES_NIGHT = 160;
+const SCENARIO_MIN_LINES = 100;
+const SCENARIO_MIN_LINES_NIGHT = 100;
 
 function scenarioMinLines(slot: string): number {
   return timeOfDay(slot) === 'night' ? SCENARIO_MIN_LINES_NIGHT : SCENARIO_MIN_LINES;
@@ -838,7 +829,7 @@ function buildMetaContract(
     '舞台は店内の同じ席。店外・帰り道・歩きながらの会話は書かない。退店・会計・別れの挨拶は書かない（場面転換のドアの開閉とドアベルは機械側が枠の冒頭と枠末に自動で置く）。枠の終わり方は base_prompt の【終わり方（場面転換）】に従い、動作の効果音と間で締める。退店した組を同じ枠で再入店させない（出て行った組がまた会話を始めると「退店したのに話している」になる）。',
     `lines[].t / se[].t は枠内の絶対秒（0〜${Math.round(Number(durationSec))}）。1 行は 15〜30 文字。会話の間隔（1 行の頭から次の行の頭まで）は 5.5〜8.5 秒（平均 7.5 秒）を目安に、5.5〜10 秒の範囲でテンポよくばらつかせる（1 行の発話が 2〜5 秒あるので、無言は 2〜6 秒）。10 秒を超える無言は作らない。6 秒以上空くときは、se の総数上限を超えない範囲で間に効果音を 1 つ置く。`,
     'speaker_id は characters.id（属性スラッグ）。字幕に出るのは attributes の値（無ければ characters.display_name）。',
-    'sound は soundKeys のいずれか。未定義キーは無音スキップで字幕だけ出る。coffee_brew は「ミル → エスプレッソ」の合成キー（マスターが淹れている背景）。',
+    'sound は soundKeys のいずれか。未定義キーは無音スキップで字幕だけ出る。coffee_brew は「ミル → エスプレッソ」の合成キー（マスターが淹れている背景）。door_bell / exit_sequence は場面転換専用（transitionSoundKeys）で通常の効果音には含めない。機械側がブロックの境界に置くので出力しない。',
     seCountNote(durationSec),
     '店内 BGM・有線・流れている曲は話題にしない（実際には流していない）。音の話はドアベル・カップ・足音など実際に鳴る音にする。',
     '客の動作音（cup_put / page_turn / typing / phone_tap / ice_glass など）は偏らせず、場面に合えば 1 枠で 1 回は使う。スマホ操作は phone_tap、PC のキーボードは typing（スマホに typing を使わない）。布は cloth_rustle（座り直す・上着を直す）と cloth_fall（上着を脱いで膝に置く）。手元の動作には専用の音がある（物を置く put_item・鞄を開ける bag_open / 置く bag_put・ファスナー zipper・スプーンで混ぜる cup_stir・紙を広げる paper_rustle・ペンで書く/サインする pen_write・ペンを置く pen_click・会計のレジ register_open）。音源の無い動作（食事をする・腕を伸ばすだけ）は効果音を置かない（無音でよい。typing や page_turn で代用しない）。背景の淹れる音は coffee_brew を 1 時間あたり 3〜6 回の割合で、鳴ったことに誰も触れなくてよい。',
@@ -886,7 +877,10 @@ function buildMetaContract(
       ],
       se: [{ t: 30.2, sound: 'cup_put', label: 'カップを置く音' }],
     },
-    soundKeys: [...SFX_KEYS],
+    // 通常の店内効果音だけを渡す。場面転換専用の door_bell / exit_sequence は
+    // transitionSoundKeys に分け、モデルには出力させない（境界は機械側が置く）。
+    soundKeys: [...NORMAL_SFX_KEYS],
+    transitionSoundKeys: [...TRANSITION_SFX_KEYS],
     notes,
   };
 }

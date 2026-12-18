@@ -45,8 +45,8 @@ import { isValidSlot, slotFromMs, slotStartMs } from './time';
 import type { Env, SlotPlanRow, SponsorRow } from './types';
 
 /**
- * 先読みする行数（`system_configs.generation_stock_slots`。未設定は既定 6＝
- * 再生中 1 行＋先読み 5 行）。
+ * 先読みする行数（`system_configs.generation_stock_slots`。未設定は既定 12＝
+ * 再生中 1 行＋先読み 11 行）。
  * 読めないときも既定値で続行する（設定の不備で生成を止めない）。
  */
 export async function readStockDepth(env: Env): Promise<number> {
@@ -66,6 +66,11 @@ export interface QueueTailState extends QueueTailRow {
   fromSlot: string;
   /** 予想配信開始時刻が過去だったので、いま（分）へ移し替えて作り直す */
   rebase: boolean;
+  /**
+   * 自動リトライ待ち（待ち時間中・試行回数上限）のため、この行を飛ばして
+   * 次の枠を作る。飛ばした行は rebase しない（作り直さない）
+   */
+  skipped: boolean;
 }
 
 /** キューの状態（stock-status / next-slot-config / admin が共用する） */
@@ -186,6 +191,7 @@ export async function loadQueueSnapshot(
       status: tailDb.status === 'failed' ? 'failed' : 'pending',
       retryBlocked,
       rebase: effective !== tailDb.slot,
+      skipped: false,
     };
   }
 
@@ -197,6 +203,10 @@ export async function loadQueueSnapshot(
       : null,
     predictedSlot,
   });
+  if (tailRow && decision.action === 'dispatch' && decision.nextSlot !== tailRow.slot) {
+    // 自動リトライ待ちの枠を飛ばして先を作る。飛ばした枠は動かさない
+    tailRow = { ...tailRow, skipped: true, rebase: false };
+  }
   const nextSlot = decision.nextSlot ?? predictedSlot;
   const nextStartMs = safeSlotStart(nextSlot) || nowMs;
 

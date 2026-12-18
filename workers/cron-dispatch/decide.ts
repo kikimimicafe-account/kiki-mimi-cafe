@@ -8,7 +8,7 @@
  * 在庫（2 枠＝60 分）が尽きて 12:00 枠が「準備中」のまま放送された。
  *
  * そこで Cloudflare Cron（`wrangler.toml` の `[triggers] crons`）から
- * 15 分ごとに「在庫が欠けているか」だけを見て、欠けているときだけ
+ * 5 分ごとに「在庫が欠けているか」だけを見て、欠けているときだけ
  * GitHub の workflow_dispatch を叩く。ここはその判定だけを持つ。
  *
  * 方針:
@@ -71,7 +71,7 @@ export function evaluateStockProbe(probe: StockProbe): Decision {
 
   if (action === 'skip_paused') return skip('generation_paused');
   if (action === 'skip_full') return skip('stock_full');
-  // 窓の先まで quality_blocked の待ち時間中・試行回数上限の枠ばかり（作る枠が無い）
+  // 旧 5 値版のサーバーだけが返す（現行は待ち時間中の枠を飛ばして dispatch する）
   if (action === 'skip_blocked') return skip('retry_blocked');
   // 別の 1 本（台本＋音声）を生成中（1 本の音声作成中は次のシナリオを作らない）
   if (action === 'skip_running') return skip('generation_in_progress');

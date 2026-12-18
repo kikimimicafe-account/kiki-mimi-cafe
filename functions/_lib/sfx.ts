@@ -57,6 +57,18 @@ export const SFX_KEYS = [
 
 export type SfxKey = (typeof SFX_KEYS)[number];
 
+/**
+ * シナリオ転換（配信ブロックの境界）専用の効果音。通常の店内効果音とは別扱いで、
+ * 生成モデルへ渡す `soundKeys` には含めない。
+ *   - door_bell      … ブロックの始まり（前のブロックからの場面転換）
+ *   - exit_sequence  … ブロックの終わり（退店シーケンス）
+ * 保存・再生の検証では SFX_KEYS の一部として受け付ける（機械側が境界に置くため）。
+ */
+export const TRANSITION_SFX_KEYS = ['door_bell', 'exit_sequence'] as const;
+export const NORMAL_SFX_KEYS = SFX_KEYS.filter(
+  (key) => !(TRANSITION_SFX_KEYS as readonly string[]).includes(key)
+);
+
 const SFX_KEY_SET: ReadonlySet<string> = new Set<string>(SFX_KEYS);
 
 export function isSfxKey(value: unknown): value is SfxKey {
@@ -71,7 +83,7 @@ export function isSfxKey(value: unknown): value is SfxKey {
  */
 export const SFX_LABEL_TEXT: Record<SfxKey, string> = {
   door_open: 'ドアが開く音',
-  door_bell: 'ドアベルの音',
+  door_bell: '場面転換のベル',
   door_close: 'ドアが閉まる音',
   chair_pull: '椅子を引く音',
   cup_put: 'カップを置く音',

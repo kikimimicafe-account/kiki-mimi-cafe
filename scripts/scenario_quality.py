@@ -784,8 +784,8 @@ BGM_TERMS: tuple[str, ...] = (
 )
 
 # 効果音の直前に「その音が話題になる」語。生成後の位置合わせに使う。
+# door_bell / exit_sequence は場面転換専用なので含めない（機械側が境界に置く）。
 SFX_CUE_TERMS: dict[str, tuple[str, ...]] = {
-    "door_bell": ("ベルが鳴", "チャイムが鳴", "カラン"),
     "phone_vibrate": ("バイブが鳴", "スマホが震", "通知が鳴", "着信が鳴"),
     "phone_tap": ("スマホを操作", "スマホをいじ", "画面をタップ", "端末を操作"),
     "typing": ("キーボードを叩", "キーボードの音", "タイプ音", "パソコンを打"),
@@ -812,6 +812,12 @@ SFX_CUE_TERMS: dict[str, tuple[str, ...]] = {
 # 「締めの閉まる音」として扱う（`is_exit_door_close()`）。
 # `SFX_FIT_RULES` の「ドア」の行から参照するため、定義はここに置く。
 EXIT_SEQUENCE_SFX = "exit_sequence"
+
+# シナリオ転換（配信ブロックの境目）専用の効果音。通常の店内効果音とは別扱い。
+#   door_bell      … ブロックの始まり（前のブロックからの場面転換）
+#   exit_sequence  … ブロックの終わり（退店シーケンス）
+# どちらもモデルには出力させず、生成側（raw_block_boundaries）が境界にだけ置く。
+TRANSITION_SFX: tuple[str, ...] = ("door_bell", EXIT_SEQUENCE_SFX)
 
 # 効果音の適否（動作に合わない音は「無音」にする）
 # ---------------------------------------------------------------
@@ -877,7 +883,8 @@ SFX_FIT_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
         ),
         ("cloth_rustle", "cloth_fall"),
     ),
-    (("ベル", "チャイム", "カラン"), ("door_bell",)),
+    # 場面転換専用の door_bell は通常の効果音として要求しない（右は「ドア」の
+    # 合図として許容するだけ。修復で新しく置くこともない）。
     (
         ("ドア", "扉", "入ってき", "出て行"),
         ("door_open", "door_close", "door_bell", EXIT_SEQUENCE_SFX),
@@ -990,6 +997,9 @@ def sfx_fit_finding(sound: str, label: str = "", near_text: str = "") -> dict | 
     name = str(sound or "")
     if not name:
         return None
+    # 場面転換専用の音は通常の動作に合わせて直さない（境界に機械側が置く）。
+    if name in TRANSITION_SFX:
+        return None
     # `label` が無いときだけ、前後のセリフから動作を推測する（手がかりは絞る）
     near = "" if label else str(near_text or "")
     near_allowed = bool(near) and any(term in near for term in SFX_FIT_NEAR_CUES)
@@ -1037,7 +1047,7 @@ SFX_FIT_LABELS: dict[str, str] = {
     "footsteps": "足音",
     "cloth_rustle": "衣擦れの音",
     "cloth_fall": "布が落ちる音",
-    "door_bell": "ドアベルの音",
+    "door_bell": "場面転換のベル",
     "door_open": "ドアが開く音",
     "door_close": "ドアが閉まる音",
     "coffee_grinder": "豆を挽く音",
@@ -1980,7 +1990,12 @@ def exit_resume_findings(
         return []
 
     doors = sorted(
-        (item for item in effects if str(item.get("sound") or "") in EXIT_DOOR_SFX),
+        (
+            item
+            for item in effects
+            if str(item.get("sound") or "") in EXIT_DOOR_SFX
+            and not is_short_scene_se(item)
+        ),
         key=lambda item: to_sec(item.get("t")),
     )
     clusters: list[list[dict]] = []
@@ -2517,8 +2532,10 @@ def promise_conflict_findings(
 # 人が増える／減るときは、その前後に**動作の音**を要求する。
 GROUP_SWAP_SFX_WINDOW_SEC = 30.0  # 交代の行の何秒前まで音を探すか
 GROUP_SWAP_SFX_GRACE_SEC = 10.0  # 交代の行の直後に鳴る音も許す
-ENTRY_SFX: tuple[str, ...] = ("door_bell", "door_open")
-CHANGE_SFX: tuple[str, ...] = ("door_bell", "door_open", "chair_pull", "footsteps")
+# シナリオ内で人が増える・入れ替わる合図は door_open（door_bell は
+# ブロックの場面転換専用にしたため、通常効果音として使わない）。
+ENTRY_SFX: tuple[str, ...] = ("door_open",)
+CHANGE_SFX: tuple[str, ...] = ("door_open", "chair_pull", "footsteps")
 # 合図の無い全員入れ替えへ足す入店の音（`ensure_group_swap_cues()`）。
 # 新しい組の最初の行の `GROUP_SWAP_CUE_LEAD_SEC` 秒前に置く。既存の音と
 # `GROUP_SWAP_CUE_MIN_GAP_SEC` 秒以内で重なるときは 1.5 秒ずつ前へずらす
@@ -2853,7 +2870,8 @@ def ensure_group_swap_cues(
     `group_swap_findings()` が見つけた組の変化へ、種類に応じた音を置く:
 
     - **全員入れ替え**（前の組と共通のメンバーが居ない）:
-      新しい組の最初の行の `GROUP_SWAP_CUE_LEAD_SEC` 秒前に `door_bell`。
+      新しい組の最初の行の `GROUP_SWAP_CUE_LEAD_SEC` 秒前に `door_open`
+      （`door_bell` は場面転換専用で、通常会話の合図には使わない）。
     - **途中参加**（added のみ）: 最初の行の直前に `chair_pull`（椅子を引く音）。
     - **途中退席**（removed のみ）: **前の組の最後の台詞の 1 秒後**に `footsteps`。
       新しい組の最初の行の直前だけを見ると、退席から次の組まで間が空く枠で
@@ -3333,6 +3351,11 @@ def topic_slot_findings(
 # 埋める。ただし**状態を変える音（ドア・ベル・椅子・足音）は使わない**
 # （「誰か来た／出た」という情報になるため、入退店と対応させる）。
 AMBIENCE_ROLE = "ambience"
+# 隙間へ差し込んだショートエピソードの入退店の音（`short_scene_se()`）。
+# `role` は生成中の目印で、保存時に落ちる（`save-script.ts` は t/sound/label だけ残す）。
+# 枠の途中のドア開閉の警告・退店の整形からは、この目印の付いた音を除く
+# （小話の中の出入りは「全員退店」ではない）。
+SHORT_SCENE_ROLE = "short_scene"
 AMBIENCE_SFX_LABELS: dict[str, str] = {
     "cup_put": "遠くの席で食器が触れる音",
     "page_turn": "遠くの席でページをめくる音",
@@ -3353,6 +3376,11 @@ def is_ambience_se(item: object) -> bool:
     `validate_meta.py` は反応・動作の判定から外す。
     """
     return isinstance(item, dict) and str(item.get("role") or "") == AMBIENCE_ROLE
+
+
+def is_short_scene_se(item: object) -> bool:
+    """`role: "short_scene"` を付けた小話の入退店・動作音か。"""
+    return isinstance(item, dict) and str(item.get("role") or "") == SHORT_SCENE_ROLE
 
 
 def door_pair_findings(se: list[dict], window: float = 1.5) -> list[dict]:
@@ -4443,7 +4471,9 @@ def exit_door_findings(
     doors = sorted(
         (to_sec(item.get("t")), str(item.get("sound") or ""))
         for item in (se or [])
-        if isinstance(item, dict) and str(item.get("sound") or "") in EXIT_DOOR_FAMILY
+        if isinstance(item, dict)
+        and str(item.get("sound") or "") in EXIT_DOOR_FAMILY
+        and not is_short_scene_se(item)
     )
     # 終盤のドアだけを見る（枠の途中の入退店は締めの手がかりにならない）
     tail_doors = [(at, sound) for at, sound in doors if at >= start]
@@ -4504,7 +4534,9 @@ def exit_departure_findings(
     doors = sorted(
         (to_sec(item.get("t")), str(item.get("sound") or ""))
         for item in (se or [])
-        if isinstance(item, dict) and str(item.get("sound") or "") in EXIT_DOOR_FAMILY
+        if isinstance(item, dict)
+        and str(item.get("sound") or "") in EXIT_DOOR_FAMILY
+        and not is_short_scene_se(item)
     )
     if any(sound == EXIT_SEQUENCE_SFX and at >= start for at, sound in doors):
         # 退店シーケンス（`exit_sequence`）は椅子・足音・ドアを 1 本に収録しているので、
@@ -4587,6 +4619,7 @@ def exit_tail_trailing_findings(
         for item in (se or [])
         if isinstance(item, dict)
         and str(item.get("sound") or "") in EXIT_DOOR_FAMILY
+        and not is_short_scene_se(item)
         and to_sec(item.get("t")) >= start
     ]
     closes = [at for at, sound in doors if is_exit_door_close(sound)]

@@ -3398,11 +3398,11 @@
     // 直置きのプロンプト（空なら D1 の base_prompt で作る）
     const prompt = scenarioPrompt();
     const withTimeline = Boolean(ui.debugPromptTimeline && ui.debugPromptTimeline.checked);
-    // 完全キュー型（時間指定なし・1 回で書き切る）。チェックしたときだけ行目標も送る。
+    // 完全キュー型（時間指定なし・1 ブロックを書く）。チェックしたときだけ行目標も送る。
     const queueMode = Boolean(ui.debugQueueMode && ui.debugQueueMode.checked);
     const queueLines = debugNumber(
-      ui.debugQueueLines ? ui.debugQueueLines.value : 200,
-      200,
+      ui.debugQueueLines ? ui.debugQueueLines.value : 100,
+      100,
       40,
       500
     );
@@ -3436,7 +3436,7 @@
         : data.geminiKey
           ? `開発用キー ${data.geminiKey}`
           : '開発用キー';
-    const queueLabel = data.queue ? `・完全キュー型（目標 ${data.queueLines} 行以上）` : '';
+    const queueLabel = data.queue ? `・完全キュー型（目標 ${data.queueLines} 行前後）` : '';
     setScenarioStatus(
       `台本を生成しました（${data.lineCount} 行${queueLabel} / ${minutesDone} 分 / 効果音 ${data.sfxCount} 個・` +
         `${promptLabel} / ${llmLabel}${data.model ? ` / ${data.model}` : ''}）。` +

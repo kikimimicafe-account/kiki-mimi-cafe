@@ -7,7 +7,7 @@
  * （2 枠＝60 分）はすぐ尽きる。2026-12-13 は 106 分間 1 本も発火せず、
  * 12:00 枠が「準備中」のまま放送された。
  *
- * そこで Cloudflare の Cron（`wrangler.toml` の 15 分間隔）から、
+ * そこで Cloudflare の Cron（`wrangler.toml` の 5 分間隔）から、
  * 「在庫が欠けているときだけ」GitHub の workflow_dispatch を叩く。
  *   - 在庫は Pages の /internal/stock-status（読み取り専用）で見る
  *   - 実行中の run があれば起こさない（二重確保を避ける）

@@ -11,9 +11,9 @@
         … テキストを読み、VOICEVOX で声を作って公開する（id を返す）
     python scripts/debug_track.py scenario --prompt-file .tmp/debug/prompt.txt
         … D1 の base_prompt を使わず、**貼り付けたプロンプト**（直置き）で作る
-    python scripts/debug_track.py scenario --queue [--queue-lines 200]
-        … 完全キュー型。秒数・タイムコードを書かせず、行数目標だけで 1 回で
-          書き切る（時間分割・ショート・追記なし。話し手は 2 人）
+    python scripts/debug_track.py scenario --queue [--queue-lines 100]
+        … 完全キュー型。秒数・タイムコードを書かせず、1 ブロック（既定 100 行・
+          約 11 分）を書く（時間分割・ショート・追記なし。話し手は 2 人）
 
 台本の生成は必ず **`.env` の開発用キー**で走る（`GEMINI_API_KEY_DEV` → 無ければ
 `GEMINI_API_KEY`）。本番の GitHub Secret とは別のキーにしておくと、試行錯誤で
@@ -97,7 +97,7 @@ TEXT_VERSION = "kikimimi-debug-scenario-v1"
 # 既定の尺は 15 分（試聴用の短い確認）。`--minutes` で伸縮できる。
 # 配信は 30 分の枠で区切らないので、本番の尺は台本の行数と TTS の実測で決まる。
 DEFAULT_MINUTES = 15
-# 完全キュー型の試行回数（未指定時）。1 回の出力は 100〜160 行で止まることも
+# 完全キュー型の試行回数（未指定時）。1 回の出力は 70〜120 行で止まることも
 # あるため、3 回目まで全書き直しを許して目標行数へ寄せる（実測 2026-12-15:
 # 2 回目で 146 行）。`--llm-attempts` で上書きできる。
 QUEUE_ATTEMPTS = 3
@@ -482,12 +482,12 @@ def run_scenario(args: argparse.Namespace) -> dict:
     model = debug_gemini_model(args) if llm == "gemini" else gen.ollama_model(args.model)
 
     api, _site, _token = open_api(args)
-    queue_note = f" queue=1 lines>={queue_lines}" if queue_lines else ""
+    queue_note = f" queue=1 lines~{queue_lines}" if queue_lines else ""
     print(f"[INFO] mode=scenario minutes={minutes} members={members or 'all'}{queue_note}")
     if queue_lines:
         print(
             f"[INFO] 完全キュー型: 時間指定なし・時間分割なし・ショート差し込みなし・"
-            f"追記なし（目標 {queue_lines} 行以上・話し手 2 人）"
+            f"追記なし（1 ブロック目標 {queue_lines} 行前後・話し手 2 人）"
         )
     if llm == "ollama":
         print(f"[INFO] llm=ollama url={gen.ollama_url()} model={model}（キーは不要）")
@@ -562,15 +562,18 @@ def run_scenario(args: argparse.Namespace) -> dict:
         )
         if queue_lines:
             # 完全キュー型は時間の目安（`is_thin_script`）ではなく、行数目標で知らせる。
+            # 1 回で目標へ無理に届かせない運用なので、警告は下限（目安の 7 割）を下回ったときだけ。
             queue_count = len(meta.get("lines") or [])
+            queue_floor = max(20, int(round(queue_lines * 0.7)))
             print(
                 f"[INFO] queue lines={queue_count}/{queue_lines}"
+                f"（目安 {queue_lines} 行前後・下限 {queue_floor} 行）"
                 f" duration={meta_duration:.0f}s（時間分割なし・追記なし）"
             )
-            if queue_count < queue_lines:
+            if queue_count < queue_floor:
                 print(
                     f"[WARN] status=queue_short lines={queue_count}/{queue_lines}"
-                    "（目標未満。追記はしていません）"
+                    "（下限未満。追記はしていません）"
                 )
         elif gen.is_thin_script(len(meta.get("lines") or []), meta_duration):
             print(
@@ -825,7 +828,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help=(
             "完全キュー型（時間指定なし）で台本を作る。時間分割・ショート差し込み・追記を"
-            "せず、行数目標だけで 1 回に書き切る（既定は OFF = 本番と同じ）"
+            "せず、1 ブロック（既定 100 行）を書く（既定は OFF = 本番と同じ）"
         ),
     )
     scenario.add_argument(

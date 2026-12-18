@@ -59,6 +59,7 @@ from scenario_quality import (  # noqa: E402
     group_segment_findings,
     group_swap_findings,
     is_ambience_se,
+    is_short_scene_se,
     is_pause_text,
     long_gap_findings,
     missing_sfx_label_findings,
@@ -661,6 +662,7 @@ def main() -> int:
         as_number(item.get("t"), 0.0)
         for item in se_items
         if str(item.get("sound") or "") in DOOR_EXIT_SFX
+        and not is_short_scene_se(item)
         and duration * 0.08 <= as_number(item.get("t"), 0.0) < duration * 0.90
     ]
     if mid_exits:
@@ -987,7 +989,7 @@ def main() -> int:
         warnings.append(
             f"t={first['t']:.0f} で組が入れ替わっています（{kind} "
             f"+{int(first['added'])}/-{int(first['removed'])} 人・動作の音なし）。"
-            "`present` を変える行の前後に入店（door_bell/door_open）か椅子（chair_pull）の音を置く"
+            "`present` を変える行の前後に入店（door_open）か椅子（chair_pull）の音を置く"
         )
 
     # --- 話者がその行の present に居ない（居ない人が喋っている）------------
@@ -1009,7 +1011,7 @@ def main() -> int:
         )
         warnings.append(
             f"途中で初めて席に現れた人物に合図の音がありません（{detail}）。"
-            "入店（door_bell/door_open）か椅子（chair_pull）の音を前後 30 秒に置く"
+            "入店（door_open）か椅子（chair_pull）の音を前後 30 秒に置く"
         )
 
     # --- 組をまたいだ話題の使い回し -------------------------------------

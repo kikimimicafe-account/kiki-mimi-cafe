@@ -269,6 +269,21 @@ if (same(sorted(tsKeys), sorted(engineKeys))) {
   ng('SFX_KEYS と audio-engine.js がずれている', `ts のみ: ${onlyTs.join(',') || 'なし'} / engine のみ: ${onlyEngine.join(',') || 'なし'}`);
 }
 
+// 場面転換専用（door_bell / exit_sequence）と通常の店内効果音を分けている。
+const sfxTs = read('functions/_lib/sfx.ts');
+if (
+  /TRANSITION_SFX_KEYS = \['door_bell', 'exit_sequence'\] as const/.test(sfxTs) &&
+  /NORMAL_SFX_KEYS = SFX_KEYS\.filter/.test(sfxTs) &&
+  /!\(TRANSITION_SFX_KEYS as readonly string\[\]\)\.includes/.test(sfxTs)
+) {
+  ok('場面転換専用の効果音を SFX_KEYS から分けている', 'door_bell / exit_sequence');
+} else {
+  ng(
+    '場面転換専用の効果音が通常キーと分かれていない',
+    'functions/_lib/sfx.ts の TRANSITION_SFX_KEYS / NORMAL_SFX_KEYS'
+  );
+}
+
 // ---------------------------------------------------------
 // 5. シナリオ側（generate.py / validate_meta.py / seed.sql）
 // ---------------------------------------------------------

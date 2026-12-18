@@ -984,7 +984,7 @@ check(
 # 入店のベルが直前にあるなら OK
 check(
     "group_swap 入店の音があれば OK",
-    group_swap_findings(swap_lines, [{"t": 298.0, "sound": "door_bell"}]),
+    group_swap_findings(swap_lines, [{"t": 298.0, "sound": "door_open"}]),
     [],
 )
 # 椅子だけの全員入れ替えは「別の組が来た」と分からないので拾う
@@ -1029,7 +1029,7 @@ check(
 )
 check(
     "group_swap present が無くても合図の音があれば OK",
-    group_swap_findings(pair_lines, [{"t": 298.0, "sound": "door_bell"}]),
+    group_swap_findings(pair_lines, [{"t": 298.0, "sound": "door_open"}]),
     [],
 )
 # 1 行だけの台本は組を推定しない（誤検知を出さない）
@@ -1044,9 +1044,9 @@ check(
 fixed_se, fixed_count = ensure_group_swap_cues(swap_lines, [], 600.0)
 check("group_swap 修復は入店の音を 1 つ足す", (fixed_count, len(fixed_se)), (1, 1))
 check(
-    "group_swap 修復は入店のベル",
+    "group_swap 修復は入店の音（door_open。door_bell は場面転換専用）",
     [item.get("sound") for item in fixed_se],
-    ["door_bell"],
+    ["door_open"],
 )
 check("group_swap 修復で警告が消える", group_swap_findings(swap_lines, fixed_se), [])
 check(
@@ -1110,7 +1110,7 @@ check(
     [
         round(float(item["t"]), 1)
         for item in shifted_se
-        if str(item.get("sound") or "") == "door_bell"
+        if str(item.get("sound") or "") == "door_open"
     ],
     [295.5],
 )
@@ -1834,7 +1834,7 @@ check(
 )
 check(
     "switch_pause 効果音があれば代用できる",
-    switch_pause_findings(switch_group, [{"t": 9.0, "sound": "door_bell"}]),
+    switch_pause_findings(switch_group, [{"t": 9.0, "sound": "door_open"}]),
     [],
 )
 # 2026-12-13 の smoke-33: t=453.3 の話題の切り替えは直前の行（t=439.3）から
