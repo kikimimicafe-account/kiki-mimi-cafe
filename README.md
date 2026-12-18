@@ -149,6 +149,7 @@ npm run sfx:normalize -- --only cup_put chair_pull
 | 背面タブ（別アプリを見ている間）だけ効果音が減る | ブラウザが `setInterval` を 1 秒〜1 分に間引き、その飛んだ分をまとめて捨てていた（効果音はセリフの 0.45 秒前にある） | 効果音は 3 秒まで遅れても鳴らし、それ以上遅れた分だけ捨てる（`nextIndexAfterGap` / `npm run check:schedule`）。ただし tick が間引かれたときだけで、音声へ寄せ直して位置が飛んだ直後は鳴らさない（`SFX_THROTTLE_GAP_MS`） |
 | 途中入店・再入店で字幕と音声がずれる／効果音が突然鳴る | 同じ枠の音声を「読み込み済み」と判断してシークし直さず、字幕の基準（`startOffsetSec`）だけが進んでいた（席を立っていた時間・開店待ちの時間・休止明けのぶん） | `setDialogueSource()` は同じ URL でも基準が 1 秒以上進んでいればシークし直す（`DIALOGUE_RESYNC_TOLERANCE_SEC`）。入店時は入店演出の裏で `/api/current` を取り直してから字幕を始める（`npm run check:sfx`） |
 | 特定の効果音がいつまでも出てこない | シナリオが同じ音（`cup_put` 等）に偏っている | プロンプトで動作音の分散を指示し、`validate_meta.py` が偏り・密度・背景の淹れる音の有無を警告 |
+| 効果音が重なってほぼ同時に鳴る（「カップを置く音」と「ページをめくる音」が 1 音に聞こえる） | 効果音どうしの最小間隔が無く、同じ秒に並んだまま鳴っていた | 生成時に `retime_timeline()` が `RETIME_SE_MIN_GAP_SEC`（0.8 秒）以上離す。保存済みの台本も `buildPublicEvents()`（`SFX_MIN_GAP_SEC`）が後ろの効果音だけずらして配信する（セリフの時刻は動かさない。`npm run check:timeline` が 2 つの値の一致を検証） |
 | 効果音が耳元で鳴っているように感じる | その音が「隣の席の音」なのに距離感の掛け率が掛かっていない（`SFX_NEARBY_KEYS` 未登録、または `SFX_GAIN` の持ち上げすぎ） | `SFX_NEARBY_KEYS` へ足すと `SFX_NEARBY_GAIN`（65%）が掛かる。ドア・食器・コーヒーは対象外（`npm run check:sfxmap` が未分類キーを検出） |
 | ミュートボタンを押しても色が変わらない | 状態を Tailwind のクラス名（`bg-primary` 等）の付け替えで表していたため、CDN が生成するクラスの順番に負けていた | 状態を `aria-pressed` に持たせ、`index.html` の `<style>` が `#btn-mute-stream[aria-pressed="true"]` で色を固定する（`npm run check:mute` が検証） |
 | PC の再生／一時停止キーで音だけ消えて字幕が進む | ブラウザが MediaSession 経由で `<audio>` を直接 `pause` させ、アプリの状態が変わらなかった | キーを `pause`→「席を立つ」・`play`→「席に着く」に割り当てる（`runMediaAction`）。外側から止められた `pause` も `onExternalPause` 経由で「席を立つ」に読み替える |
@@ -425,6 +426,11 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
   ドア開け → ドア閉め）を置きます（`raw_block_boundaries()`。ブロック内部の継ぎ目には置きません）。
 - モデルに `t`（秒数）と `durationSec` は書かせません（書かれていても捨てる）。
   時刻は `assign_queue_times()` → `lay_out_timeline()` → TTS 後の `retime_timeline()` が割り当てます。
+- 効果音どうしは `RETIME_SE_MIN_GAP_SEC`（0.8 秒）以上離します（`retime_timeline()` /
+  `_remap_se_along()`）。効果音には発話長が無く、続けて置くとほぼ同時に鳴って聞き分けられません。
+  保存済みの台本も、公開 API（`functions/_lib/events.ts` の `SFX_MIN_GAP_SEC`）が後ろの効果音だけ
+  ずらして配信します（セリフの時刻は音声の基準なので動かしません）。`npm run check:timeline` が
+  生成側と公開 API の値の一致を検証します。
 - 保存 API（`/internal/save-script`）が未定義の `sound` を 400 で拒否するため、音源の無い
   効果音キーだけは落とします（品質の検査ではありません）。
 - プロンプトの文言だけを変えたいときは `scripts/prompt_raw.txt` を編集します

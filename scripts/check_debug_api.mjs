@@ -280,6 +280,25 @@ let trackId = '';
   const noAudioId = String((await withoutAudio.json()).id);
   const silent = await (await getTrack(noAudioId)).json();
   eq('声が無ければ audioUrl は null', silent.audioUrl, null);
+
+  // 効果音どうしが近い台本（修正前に保存された台本）でも、同時に鳴らさない。
+  // 後ろの効果音だけをずらし、セリフの時刻（音声の基準）は動かさない。
+  // 間隔は generate.py の RETIME_SE_MIN_GAP_SEC と同じ 0.8 秒（check_timeline.py が一致を検証）。
+  const closeSfx = await postJson({
+    ...TRACK,
+    label: 'close-sfx',
+    lines: [{ t: 1, speaker_id: 'young_man', text: '……ここ、静かでいいですね。' }],
+    se: [
+      { t: 5.0, sound: 'cup_put', label: 'カップを置く音' },
+      { t: 5.1, sound: 'page_turn', label: 'ページをめくる音' },
+    ],
+  });
+  const closeSfxId = String((await closeSfx.json()).id);
+  const closePayload = await (await getTrack(closeSfxId)).json();
+  eq('近い効果音も 3 件そろう', closePayload.events.length, 3);
+  eq('1 行目は動かさない（1.0 秒）', closePayload.events[0].delayMs, 1000);
+  eq('1 つ目の効果音はそのまま（5.0 秒）', closePayload.events[1].delayMs, 4000);
+  eq('2 つ目の効果音は 0.8 秒後へずらす', closePayload.events[2].delayMs, 800);
 }
 
 if (failed) {

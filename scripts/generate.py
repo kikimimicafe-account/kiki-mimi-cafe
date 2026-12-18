@@ -262,6 +262,11 @@ META_MAX_BYTES = 512 * 1024
 # 実測した発話長で t を引き直すときの、行間の最小無音（息継ぎ）と効果音の余白
 RETIME_MIN_GAP_SEC = 0.35
 RETIME_SE_CLEARANCE_SEC = 0.45
+# 効果音どうしの最小間隔（音の頭から次の音の頭まで）。効果音には発話長のような
+# 実測が無く、続けて置かれると「ほぼ同時に鳴った」ように聞こえる（2026-12 の不具合）。
+# セリフの息継ぎ（RETIME_MIN_GAP_SEC）より少し広く取る。functions/_lib/events.ts の
+# SFX_MIN_GAP_SEC と同じ値（check_timeline.py が一致を検証する）。
+RETIME_SE_MIN_GAP_SEC = 0.8
 RETIME_EPS_SEC = 0.05
 # 最後のセリフが枠のこの割合より前なら「冒頭に固まっている」とみなして再配置する
 MIN_COVERAGE_RATIO = 0.55
@@ -6547,6 +6552,41 @@ def spread_timeline(
     return lines, se, scale
 
 
+def _avoid_se_line_zones(
+    start_t: float,
+    lines: list[dict],
+    durations: dict[int, float],
+    floor: float = 0.0,
+) -> float:
+    """効果音の時刻を、セリフの発話区間（前後 `RETIME_SE_CLEARANCE_SEC` 秒）の外へ寄せる。
+
+    手前へ寄せるのは `floor`（前の効果音 + 効果音どうしの間隔）より後ろに収まるときだけ。
+    押し出した先が次の行の区間に入っていたら、収まるまで繰り返す。
+    """
+    for _ in range(len(lines) + 1):
+        shifted: float | None = None
+        previous_end = 0.0
+        for index, line in enumerate(lines):
+            line_start = to_float(line.get("t"), 0.0)
+            line_end = line_start + max(0.0, float(durations.get(index, 0.0)))
+            if line_end <= line_start:
+                continue
+            if (
+                line_start - RETIME_SE_CLEARANCE_SEC
+                <= start_t
+                <= line_end + RETIME_SE_CLEARANCE_SEC
+            ):
+                before = line_start - RETIME_SE_CLEARANCE_SEC
+                # 直前の行と効果音の間隔にぶつからないなら手前へ、詰まっていれば直後へ
+                shifted = before if before >= max(previous_end + 0.1, floor) else line_end + RETIME_SE_CLEARANCE_SEC
+                break
+            previous_end = line_end
+        if shifted is None or abs(shifted - start_t) <= RETIME_EPS_SEC:
+            break
+        start_t = shifted
+    return start_t
+
+
 def retime_timeline(
     lines: list[dict],
     se: list[dict],
@@ -6559,7 +6599,8 @@ def retime_timeline(
     モデルが返す `t` は「だいたいこの辺で話す」程度の精度で、直前の行がまだ話して
     いる最中に次の行が始まることがある（声が重なると聞き取りづらく、字幕も濁る）。
     ここでは合成した WAV の実サンプル数から発話長を測り、「前の行の終わり +
-    min_gap 秒」を下限に `t` を押し出す。効果音もセリフの区間を避けて前後に寄せる。
+    min_gap 秒」を下限に `t` を押し出す。効果音もセリフの区間を避けて前後に寄せ、
+    効果音どうしは RETIME_SE_MIN_GAP_SEC 秒以上離す（続けて鳴らさない）。
 
     戻り値は (lines, se, 動かした件数, 枠に収まらず重なった行数)。
     入力の dict は変更しない。
@@ -6589,25 +6630,34 @@ def retime_timeline(
         cursor = start + length
 
     out_se: list[dict] = []
-    for item in se:
+    previous_se_t: float | None = None
+    for item in sorted(se, key=lambda entry: to_float(entry.get("t"), 0.0)):
         entry = dict(item)
-        start_t = to_float(entry.get("t"), 0.0)
-        previous_end = 0.0
-        for index, line in enumerate(out_lines):
-            line_start = to_float(line.get("t"), 0.0)
-            line_end = line_start + max(0.0, float(durations.get(index, 0.0)))
-            if line_end <= line_start:
-                continue
-            if line_start - RETIME_SE_CLEARANCE_SEC <= start_t <= line_end + RETIME_SE_CLEARANCE_SEC:
-                before = line_start - RETIME_SE_CLEARANCE_SEC
-                # 直前の行とぶつからないなら手前へ、詰まっていれば直後へ寄せる
-                start_t = before if before >= previous_end + 0.1 else line_end + RETIME_SE_CLEARANCE_SEC
-                moved += 1
-                break
-            previous_end = line_end
-        entry["t"] = round(max(0.0, min(start_t, span)), 2)
+        original = to_float(entry.get("t"), 0.0)
+        # 効果音どうしもセリフの息継ぎと同じように間隔を空ける。効果音には発話長が
+        # 無く、続けて置くと「ほぼ同時に鳴った」ように聞こえる（2026-12 の不具合）。
+        floor = 0.0 if previous_se_t is None else previous_se_t + RETIME_SE_MIN_GAP_SEC
+        start_t = _avoid_se_line_zones(max(original, floor), out_lines, durations, floor)
+        # 枠の終端を超える効果音は枠内へ戻す（元の実装と同じ）
+        start_t = round(max(0.0, min(start_t, span)), 2)
+        if abs(start_t - original) > RETIME_EPS_SEC:
+            moved += 1
+        entry["t"] = start_t
+        previous_se_t = start_t
         out_se.append(entry)
     out_se.sort(key=lambda item: to_float(item.get("t"), 0.0))
+    # 枠の終端で丸めた効果音が手前の効果音と詰まったときは、手前の方を下げて間隔を作る
+    for index in range(len(out_se) - 2, -1, -1):
+        later = to_float(out_se[index + 1].get("t"), 0.0)
+        earlier = to_float(out_se[index].get("t"), 0.0)
+        if later - earlier >= RETIME_SE_MIN_GAP_SEC - RETIME_EPS_SEC:
+            continue
+        target = _avoid_se_line_zones(
+            max(0.0, later - RETIME_SE_MIN_GAP_SEC), out_lines, durations, 0.0
+        )
+        if target <= later - RETIME_SE_MIN_GAP_SEC + RETIME_EPS_SEC:
+            out_se[index]["t"] = round(max(0.0, target), 2)
+            moved += 1
 
     return out_lines, out_se, moved, overlapped
 
@@ -6803,6 +6853,7 @@ def _remap_se_along(
     台詞との対応が崩れ、効果音が文脈と無関係な位置で鳴る（「効果音が唐突」の一因）。
     ここでは元の並びで「何行目の後ろか」を数え、置き直したあとの同じ行間へ移す。
     行間の終わり（次の台詞の直前）へ寄せるので、鳴った直後の行が反応として続く。
+    同じ行間へ複数入るときは RETIME_SE_MIN_GAP_SEC 以上離す（重ねて鳴らさない）。
     """
     if not se or not laid or duration <= 0:
         return se
@@ -6823,10 +6874,12 @@ def _remap_se_along(
             gap = max(0.0, gap_end - gap_start)
             # 「鳴った直後に誰かが反応する」形にしたいので、次の台詞の直前へ寄せる。
             pos = gap_end - min(1.5, gap * 0.4) if gap > 0 else gap_end
-        # 同じ行間へ複数入るときは少しずつ後ろへずらす（重ねて鳴らさない）
+        # 効果音どうしは RETIME_SE_MIN_GAP_SEC 以上離す（続けて鳴らさない）。
+        # 並び順を保つため、詰まったら後ろへずらす（行に近づきすぎた分は TTS 後の
+        # retime_timeline がセリフの区間の外へ寄せ直す）。
         for previous in used:
-            if abs(pos - previous) < 0.4:
-                pos = previous + 0.6
+            if abs(pos - previous) < RETIME_SE_MIN_GAP_SEC - 0.005:
+                pos = previous + RETIME_SE_MIN_GAP_SEC
         pos = round(max(0.0, min(pos, duration)), 2)
         used.append(pos)
         entry["t"] = pos

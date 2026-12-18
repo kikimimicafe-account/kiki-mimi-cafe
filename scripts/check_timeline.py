@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -49,6 +50,7 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     GAP_STDEV_WARN_SEC,
     RETIME_MIN_GAP_SEC,
     RETIME_SE_CLEARANCE_SEC,
+    RETIME_SE_MIN_GAP_SEC,
     SHORT_EPISODE_GAP_SEC,
     SHORT_FILL_GAP_MAX_SEC,
     SHORT_FILL_MIN_LINES,
@@ -157,6 +159,73 @@ def main() -> int:
     check("離れた効果音はそのまま", out_se[1]["t"], 300.0)
     check("効果音も件数に数える", moved, 1)
     check("セリフは動かさない", out_lines[0]["t"], 0.0)
+
+    # 5b. 効果音どうしも間隔を空ける（続けて鳴ると「ほぼ同時」に聞こえるため）
+    lines = [{"t": 0.0, "text": "a"}]
+    se = [
+        {"t": 10.0, "sound": "cup_put"},
+        {"t": 10.0, "sound": "page_turn"},
+        {"t": 10.1, "sound": "phone_tap"},
+    ]
+    _lines, out_se, moved, _over = retime_timeline(lines, se, {0: 3.0}, 3600.0)
+    check(
+        "効果音どうしの最小間隔",
+        [round(out_se[i + 1]["t"] - out_se[i]["t"], 2) for i in range(len(out_se) - 1)],
+        [RETIME_SE_MIN_GAP_SEC, RETIME_SE_MIN_GAP_SEC],
+    )
+    check("同時刻の効果音をずらす", [item["t"] for item in out_se], [10.0, 10.8, 11.6])
+    check(
+        "効果音の並びは保つ",
+        [item["sound"] for item in out_se],
+        ["cup_put", "page_turn", "phone_tap"],
+    )
+    check("効果音の移動も件数に数える", moved, 2)
+    check("se の入力は変更しない", [item["t"] for item in se], [10.0, 10.0, 10.1])
+
+    # 5c. セリフ区間へ押し出した結果、隣の効果音と重ならない
+    lines = [{"t": 10.0, "text": "a"}]
+    se = [{"t": 10.2, "sound": "cup_put"}, {"t": 10.3, "sound": "page_turn"}]
+    _lines, out_se, _moved, _over = retime_timeline(lines, se, {0: 2.0}, 3600.0)
+    check(
+        "押し出しでも効果音の間隔を保つ",
+        round(out_se[1]["t"] - out_se[0]["t"], 2) >= RETIME_SE_MIN_GAP_SEC,
+        True,
+    )
+    check(
+        "押し出した効果音はセリフ区間の外",
+        [
+            round(out_se[0]["t"], 2),
+            round(out_se[1]["t"], 2),
+        ],
+        [round(10.0 - RETIME_SE_CLEARANCE_SEC, 2), round(12.0 + RETIME_SE_CLEARANCE_SEC, 2)],
+    )
+    check("押し出しで件数に数える", _moved, 2)
+
+    # 5d. 枠の終端で丸めても、効果音どうしが重ならない
+    lines = [{"t": 0.0, "text": "a"}]
+    se = [{"t": 59.9, "sound": "cup_put"}, {"t": 60.0, "sound": "page_turn"}]
+    _lines, out_se, _moved, _over = retime_timeline(lines, se, {0: 2.0}, 60.0)
+    check(
+        "終端の効果音も間隔を保つ",
+        round(out_se[1]["t"] - out_se[0]["t"], 2),
+        RETIME_SE_MIN_GAP_SEC,
+    )
+    check(
+        "終端の効果音は枠内",
+        all(0.0 <= item["t"] <= 60.0 for item in out_se),
+        True,
+    )
+
+    # 5e. 公開 API（functions/_lib/events.ts）の効果音の間隔は生成と同じ値
+    events_ts = (
+        Path(__file__).resolve().parent.parent / "functions" / "_lib" / "events.ts"
+    ).read_text(encoding="utf-8")
+    gap_match = re.search(r"const SFX_MIN_GAP_SEC = ([0-9.]+);", events_ts)
+    check(
+        "公開 API の効果音の間隔は生成と同じ",
+        float(gap_match.group(1)) if gap_match else None,
+        RETIME_SE_MIN_GAP_SEC,
+    )
 
     # 6. 行数密度（「平均して何秒に 1 行か」から逆算。プロンプトの 5.5〜8.5 秒間隔）
     #    1 行 15〜30 文字＝発話 2〜5 秒＋無言 1〜6 秒 ≒ 7.5 秒/行。
@@ -810,6 +879,14 @@ def main() -> int:
         [True, True, True],
     )
     check("効果音は重ならない", len({item["t"] for item in laid_se}), 3)
+    check(
+        "効果音の間隔を空ける",
+        all(
+            laid_se[i + 1]["t"] - laid_se[i]["t"] >= RETIME_SE_MIN_GAP_SEC - 0.01
+            for i in range(len(laid_se) - 1)
+        ),
+        True,
+    )
     check("se の入力は変更しない", [item["t"] for item in se], [0.2, 7.0, 9.9])
     check("se が空なら空で返す", lay_out_timeline(lines, [], 60.0, {"a": {"speedScale": 1.0}})[1], [])
 
