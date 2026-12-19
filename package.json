@@ -43,6 +43,8 @@
     "check:quality": "python scripts/check_scenario_quality.py",
     "check:readings": "python scripts/audit_readings.py --self-test",
     "check:readings:rules": "node scripts/check_reading_rules.mjs",
+    "check:readings:prep": "node scripts/check_reading_prep.mjs",
+    "check:reading:prepass": "python scripts/check_reading_prepass.py",
     "check:dictlicense": "python scripts/check_dictionary_license.py --self-test",
     "readings:export": "python scripts/audit_readings.py --export-dict",
     "readings:fix": "python scripts/readings_fix.py",

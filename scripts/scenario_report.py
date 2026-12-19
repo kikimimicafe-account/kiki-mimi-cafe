@@ -36,6 +36,7 @@ import datetime
 import json
 import sys
 import uuid
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -82,6 +83,7 @@ AUDIT_LIMIT = 500
 DEFAULT_OUT_DIR = REPO_ROOT / ".tmp" / "reports"
 DEFAULT_READINGS_OUT = DEFAULT_OUT_DIR / "voicevox-user_dict.json"
 READINGS_LIST_LIMIT = 8  # レポートに並べる語数
+PREPASS_LIMIT = 500  # `/internal/reading-prep` の上限件数（1 時間 2 枠 × 168 時間でも足りる）
 
 
 # =========================================================
@@ -298,17 +300,121 @@ def slot_texts(scripts: dict[str, dict | None]) -> list[str]:
     return [text for text in texts if text]
 
 
+def summarize_prepass(rows: list[dict]) -> dict:
+    """先読み（`/internal/reading-prep`）の行を、消費と効き具合の合計へ畳む（I/O なし）。
+
+    1 行 = 1 枠。**クォータの消費（calls / tokens）と修正の効き具合（候補 → 送信 →
+    応答 → 採用 → 反映）を同じ場所に並べる**のが目的で、どちらか一方だけだと
+    段階（record → apply → 辞書）を上げ下げする判断ができない。
+    """
+    totals = {
+        "slots": 0,
+        "recorded": 0,
+        "calls": 0,
+        "promptTokens": 0,
+        "outputTokens": 0,
+        "candidates": 0,
+        "occurrences": 0,
+        "sent": 0,
+        "returned": 0,
+        "accepted": 0,
+        "contextDependent": 0,
+        "rejected": 0,
+        "applied": 0,
+        "linesChanged": 0,
+    }
+    skip_reasons: Counter = Counter()
+    decisions: Counter = Counter()
+    accepted_words: dict[str, dict[str, int]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        totals["slots"] += 1
+        reason = str(row.get("skipReason") or "").strip()
+        if reason:
+            skip_reasons[reason] += 1
+        else:
+            totals["recorded"] += 1
+        for key in (
+            "calls",
+            "promptTokens",
+            "outputTokens",
+            "candidates",
+            "occurrences",
+            "sent",
+            "returned",
+            "accepted",
+            "contextDependent",
+            "rejected",
+            "applied",
+            "linesChanged",
+        ):
+            totals[key] += int(_number(row.get(key), 0))
+        for item in row.get("words") or []:
+            if not isinstance(item, dict):
+                continue
+            decision = str(item.get("decision") or "").strip()
+            if decision:
+                decisions[decision] += 1
+            # 採用語は「語 → 読み」ごとに出現数を足す（文言は保存していない）
+            if decision != "accepted":
+                continue
+            word = str(item.get("word") or "").strip()
+            reading = str(item.get("reading") or "").strip()
+            if not word or not reading:
+                continue
+            bucket = accepted_words.setdefault(word, {})
+            bucket[reading] = bucket.get(reading, 0) + int(_number(item.get("count"), 0))
+    totals["skipped"] = sum(skip_reasons.values())
+    totals["skipReasons"] = dict(skip_reasons.most_common())
+    totals["decisions"] = dict(decisions.most_common())
+    totals["words"] = [
+        {"word": word, "reading": reading, "count": count}
+        for word, reading, count in sorted(
+            (
+                (word, max(readings.items(), key=lambda pair: pair[1])[0], max(readings.values()))
+                for word, readings in accepted_words.items()
+            ),
+            key=lambda item: (-item[2], item[0]),
+        )
+    ]
+    return totals
+
+
+def fetch_prepass(api: InternalApi, start_slot: str, end_slot: str) -> list[dict]:
+    """先読みの記録を範囲で読む（`GET /internal/reading-prep`）。
+
+    エンドポイント未デプロイ・通信失敗でもレポートは止めない（空で続行して節に
+    「記録なし」と出す）。台本・読みの集計とは別系統なので、ここだけ落ちても
+    日次レポートの本体は作れる。
+    """
+    try:
+        data = api.get(
+            "reading-prep",
+            {"from": start_slot, "to": end_slot, "limit": str(PREPASS_LIMIT)},
+        )
+    except GenerateError as err:
+        print(f"[WARN] reading-prep の取得に失敗（{err.code}）。先読みの集計は省略します")
+        return []
+    rows = data.get("rows") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict)]
+
+
 def build_readings_block(
     *,
     usage: dict,
     unpinned: list[dict],
     dict_sizes: dict,
+    prepass: dict | None = None,
     limit: int = READINGS_LIST_LIMIT,
 ) -> tuple[str, dict]:
     """「読み（TTS）と辞書の学習状況」の節と、Discord 用の集計を作る（I/O なし）。
 
     誤読の検出は外部プロジェクト（mp3 の文字起こし × 字幕）が担うので、ここでは
     辞書が今日どれだけ効いたか（未使用語の数）と、まだ読みを固定していない箇所だけを出す。
+    `prepass`（`summarize_prepass` の結果）を渡すと、先読みの消費と効き具合も並べる。
     """
     used = usage.get("used") or {}
     lines = ["## 読み（TTS）と辞書の学習状況", ""]
@@ -332,6 +438,40 @@ def build_readings_block(
     else:
         lines.append("- 読みが未固定の箇所: なし")
 
+    # 読みの先読み（TTS の直前に Gemini へ聞いた記録）。消費と効き具合を 1 行ずつ並べる
+    prepass_summary = prepass if isinstance(prepass, dict) else None
+    if not prepass_summary or not int(prepass_summary.get("slots") or 0):
+        lines.append("- 先読み（Gemini）: 記録なし")
+    else:
+        p = prepass_summary
+        lines.append(
+            f"- 先読み（Gemini）: {_comma(p.get('slots', 0))} 枠"
+            f"（記録 {_comma(p.get('recorded', 0))} / スキップ {_comma(p.get('skipped', 0))}）"
+            f" / 呼び出し {_comma(p.get('calls', 0))} 回"
+            f" / 入力 {_comma(p.get('promptTokens', 0))} tok・出力 {_comma(p.get('outputTokens', 0))} tok"
+        )
+        lines.append(
+            f"- 先読みの効き: 候補 {_comma(p.get('candidates', 0))} 語"
+            f" → 送信 {_comma(p.get('sent', 0))} → 応答 {_comma(p.get('returned', 0))}"
+            f" → 採用 {_comma(p.get('accepted', 0))}"
+            f"（文脈依存 {_comma(p.get('contextDependent', 0))}・不採用 {_comma(p.get('rejected', 0))}）"
+            f" → 反映 {_comma(p.get('applied', 0))} 語 / {_comma(p.get('linesChanged', 0))} 行"
+        )
+        reasons = p.get("skipReasons") or {}
+        if isinstance(reasons, dict) and reasons:
+            listed = "・".join(
+                f"{reason} {_comma(count)}" for reason, count in list(reasons.items())[:limit]
+            )
+            lines.append(f"- 先読みを飛ばした枠: {listed}")
+        words = p.get("words") or []
+        if isinstance(words, list) and words:
+            top = "、".join(
+                f"{item.get('word')}→{item.get('reading')} ×{_comma(item.get('count', 0))}"
+                for item in words[:limit]
+                if isinstance(item, dict)
+            )
+            lines.append(f"- 先読みの採用語: {top}")
+
     lines.append("")
     lines.append(
         "> 誤読の検出は外部の比較ツール（`GET /internal/audit-manifest` の字幕・TTS 文字と"
@@ -348,6 +488,13 @@ def build_readings_block(
         "hits": int(usage.get("hits", 0) or 0),
         "unused": int(usage.get("unused", 0) or 0),
         "unpinned": len(unpinned),
+        "prepassSlots": int((prepass_summary or {}).get("slots") or 0),
+        "prepassCalls": int((prepass_summary or {}).get("calls") or 0),
+        "prepassTokens": int((prepass_summary or {}).get("promptTokens") or 0)
+        + int((prepass_summary or {}).get("outputTokens") or 0),
+        "prepassAccepted": int((prepass_summary or {}).get("accepted") or 0),
+        "prepassApplied": int((prepass_summary or {}).get("applied") or 0),
+        "prepassLinesChanged": int((prepass_summary or {}).get("linesChanged") or 0),
     }
     return "\n".join(lines), summary
 
@@ -361,10 +508,13 @@ def _first_readings(scripts: dict[str, dict | None]) -> object:
     return None
 
 
-def gather_readings(scripts: dict[str, dict | None]) -> tuple[str, dict]:
+def gather_readings(
+    scripts: dict[str, dict | None], prepass_rows: list[dict] | None = None
+) -> tuple[str, dict]:
     """台本から読みの学習状況を集計し、節のテキストと集計を返す（I/O なし）。
 
     VOICEVOX には問い合わせない（誤読の検出は外部プロジェクトが担う）。
+    `prepass_rows`（`fetch_prepass` の結果）を渡すと、先読みの消費と効き具合も節に入る。
     """
     texts = slot_texts(scripts)
     d1 = parse_readings(_first_readings(scripts))
@@ -372,6 +522,7 @@ def gather_readings(scripts: dict[str, dict | None]) -> tuple[str, dict]:
     usage = dictionary_usage(texts, merged)
     risky = polyphonic_kanji(merged)
     unpinned = count_unpinned(texts, merged, risky)
+    prepass = summarize_prepass(prepass_rows or [])
 
     block, summary = build_readings_block(
         usage=usage,
@@ -381,6 +532,7 @@ def gather_readings(scripts: dict[str, dict | None]) -> tuple[str, dict]:
             "d1": len(d1),
             "merged": len(merged),
         },
+        prepass=prepass,
     )
     return block, summary
 
@@ -463,6 +615,14 @@ def build_discord_message(report: dict) -> str:
             f"（未使用 {_comma(readings.get('unused', 0))} 語）"
         )
         lines.append(f"・読みが未固定の箇所: {_comma(readings['unpinned'])} 種")
+        if int(readings.get("prepassSlots") or 0) > 0:
+            lines.append(
+                f"・先読み: {_comma(readings.get('prepassSlots', 0))} 枠"
+                f" / {_comma(readings.get('prepassCalls', 0))} 呼び出し"
+                f"（{_comma(readings.get('prepassTokens', 0))} tok）"
+                f" / 採用 {_comma(readings.get('prepassAccepted', 0))} 語"
+                f" / 反映 {_comma(readings.get('prepassLinesChanged', 0))} 行"
+            )
     if report["missing"]:
         listed = ", ".join(report["missing"][:6])
         more = " ほか" if len(report["missing"]) > 6 else ""
@@ -655,11 +815,16 @@ def main(argv: list[str] | None = None) -> int:
     readings_block = ""
     readings_summary: dict | None = None
     if not args.no_readings:
-        readings_block, readings_summary = gather_readings(scripts)
+        start_slot, end_slot_window = window_bounds(end_slot, args.hours)
+        prepass_rows = fetch_prepass(api, start_slot, end_slot_window)
+        readings_block, readings_summary = gather_readings(scripts, prepass_rows)
         print(
             f"[INFO] status=readings dict={readings_summary['dict']}"
             f" used={readings_summary['usedWords']}/{readings_summary['hits']}"
             f" unpinned={readings_summary['unpinned']}"
+            f" prepass={readings_summary['prepassSlots']}"
+            f" calls={readings_summary['prepassCalls']}"
+            f" accepted={readings_summary['prepassAccepted']}"
         )
 
     if args.export_dict:
@@ -933,6 +1098,146 @@ def self_test() -> int:
         True,
     )
     check("Discord の上限（読みあり）", len(message_readings) <= DISCORD_MAX_LEN, True)
+
+    # 先読み（reading prepass）: 消費（calls / tokens）と効き具合（候補 → 採用 → 反映）を並べる
+    prepass_rows = [
+        {
+            "slot": "2026-12-06T23:00",
+            "calls": 1,
+            "promptTokens": 320,
+            "outputTokens": 48,
+            "candidates": 3,
+            "occurrences": 6,
+            "sent": 3,
+            "returned": 2,
+            "accepted": 1,
+            "contextDependent": 1,
+            "rejected": 0,
+            "applied": 0,
+            "linesChanged": 0,
+            "skipReason": "",
+            "words": [
+                {"word": "焙煎", "reading": "バイセン", "decision": "accepted", "count": 4},
+                {"word": "銀杏", "reading": "イチョウ", "decision": "context_dependent", "count": 1},
+                {"word": "電波", "reading": "", "decision": "low_confidence", "count": 1},
+            ],
+        },
+        {
+            "slot": "2026-12-06T23:30",
+            "calls": 0,
+            "promptTokens": 0,
+            "outputTokens": 0,
+            "candidates": 0,
+            "skipReason": "quota_tight",
+            "words": [],
+        },
+        {
+            "slot": "2026-12-07T00:00",
+            "calls": 1,
+            "promptTokens": 300,
+            "outputTokens": 40,
+            "accepted": 1,
+            "skipReason": "failed",
+            "words": [{"word": "焙煎", "reading": "バイセン", "decision": "accepted", "count": 2}],
+        },
+    ]
+    prepass = summarize_prepass(prepass_rows)
+    check("先読みの枠数", (prepass["slots"], prepass["recorded"], prepass["skipped"]), (3, 1, 2))
+    check(
+        "先読みの消費",
+        (prepass["calls"], prepass["promptTokens"], prepass["outputTokens"]),
+        (2, 620, 88),
+    )
+    check("先読みの効き", (prepass["candidates"], prepass["sent"], prepass["accepted"]), (3, 3, 2))
+    check("先読みの飛ばした理由", prepass["skipReasons"], {"quota_tight": 1, "failed": 1})
+    check("先読みの判定の内訳", prepass["decisions"]["accepted"], 2)
+    check(
+        "先読みの採用語は出現数順",
+        prepass["words"][0],
+        {"word": "焙煎", "reading": "バイセン", "count": 6},
+    )
+    prepass_block, prepass_summary = build_readings_block(
+        usage={"total": 150, "usedWords": 0, "hits": 0, "unused": 150, "used": {}},
+        unpinned=[],
+        dict_sizes={"default": 142, "d1": 8, "merged": 150},
+        prepass=prepass,
+    )
+    check(
+        "先読みの枠の行",
+        "- 先読み（Gemini）: 3 枠（記録 1 / スキップ 2）" in prepass_block,
+        True,
+    )
+    check(
+        "先読みの消費の行",
+        "呼び出し 2 回 / 入力 620 tok・出力 88 tok" in prepass_block,
+        True,
+    )
+    check("先読みの効きの行", "候補 3 語 → 送信 3 → 応答 2 → 採用 2" in prepass_block, True)
+    check("先読みの反映の行", "反映 0 語 / 0 行" in prepass_block, True)
+    check(
+        "先読みのスキップ理由",
+        "- 先読みを飛ばした枠: quota_tight 1・failed 1" in prepass_block,
+        True,
+    )
+    check("先読みの採用語の行", "焙煎→バイセン ×6" in prepass_block, True)
+    check(
+        "先読みの集計",
+        (
+            prepass_summary["prepassSlots"],
+            prepass_summary["prepassCalls"],
+            prepass_summary["prepassTokens"],
+        ),
+        (3, 2, 708),
+    )
+    check(
+        "先読みの集計（効き）",
+        (prepass_summary["prepassAccepted"], prepass_summary["prepassLinesChanged"]),
+        (2, 0),
+    )
+    no_prepass_block, no_prepass_summary = build_readings_block(
+        usage={"total": 150, "usedWords": 0, "hits": 0, "unused": 150, "used": {}},
+        unpinned=[],
+        dict_sizes={"default": 142, "d1": 8, "merged": 150},
+    )
+    check("先読みの記録なし", "- 先読み（Gemini）: 記録なし" in no_prepass_block, True)
+    check("先読みなしの集計", no_prepass_summary["prepassSlots"], 0)
+    with_prepass = build_report(
+        ["2026-12-06T23:00"],
+        scripts,
+        generated_at=datetime.datetime(2026, 12, 7, 0, 10, tzinfo=JST),
+        readings_block=prepass_block,
+        readings_summary=prepass_summary,
+    )
+    message_prepass = build_discord_message(with_prepass)
+    check(
+        "Discord に先読みの集計",
+        "・先読み: 3 枠 / 2 呼び出し（708 tok） / 採用 2 語 / 反映 0 行" in message_prepass,
+        True,
+    )
+
+    # fetch_prepass: 通信失敗でも止めない（未デプロイの環境でレポートを落とさない）
+    class _Api:
+        def __init__(self, payload=None, fail: bool = False) -> None:
+            self.payload = payload
+            self.fail = fail
+            self.calls: list[tuple[str, dict]] = []
+
+        def get(self, endpoint: str, params: dict | None = None) -> dict:
+            self.calls.append((endpoint, params or {}))
+            if self.fail:
+                raise GenerateError("api_timeout", "test")
+            return self.payload or {}
+
+    api_ok = _Api({"rows": prepass_rows + ["x"]})
+    fetched = fetch_prepass(api_ok, "2026-12-06T00:00", "2026-12-07T00:00")
+    check("fetch_prepass の送り先", api_ok.calls[0][0], "reading-prep")
+    check("fetch_prepass の範囲", api_ok.calls[0][1].get("from"), "2026-12-06T00:00")
+    check("fetch_prepass は dict の行だけ", len(fetched), 3)
+    check(
+        "fetch_prepass は失敗で空",
+        fetch_prepass(_Api(fail=True), "2026-12-06T00:00", "2026-12-07T00:00"),
+        [],
+    )
 
     # multipart（payload_json + files[0]）
     body, boundary = build_multipart(

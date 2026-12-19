@@ -209,6 +209,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     switch_pause_findings,
     tail_pause_findings,
     time_of_day_mismatch_findings,
+    to_katakana,
     topic_concentration,
     topic_pingpong_findings,
     topic_scatter_findings,
@@ -10761,6 +10762,394 @@ def synth_all(
     return wavs
 
 
+# =========================================================
+# 読みの先読み（Gemini・段階導入）
+# =========================================================
+# TTS の直前に、読みが辞書で固定されていない語（`audit_readings.unpinned_forms`）
+# を Gemini へ 1 回だけ聞く。目的は **クォータ消費と修正の効き具合を同じ行に
+# 残し、段階を上げ下げする判断材料にすること**。
+#   - 既定は `READING_PREPASS=off`（何もしない）。
+#   - `record` … 記録だけ。TTS へ渡す文字は変えず、候補・応答・参照辞書との
+#     一致・呼び出し回数・トークン数を D1 `reading_prepass`
+#     （`POST /internal/reading-prep`）に 1 枠 1 行で残す。
+#   - `apply` … 段階 1（枠ローカルの読み適用）は未実装。指定されたら record
+#     として動く（警告を 1 回出す）。
+# 失敗・クォータ不足・予算切れのときは飛ばして TTS を続ける（配信を止めない）。
+DEFAULT_READING_PREPASS = "off"
+DEFAULT_READING_PREPASS_MAX_WORDS = 40
+DEFAULT_READING_PREPASS_MIN_COUNT = 1
+DEFAULT_READING_PREPASS_MIN_CONFIDENCE = 0.6
+_READING_PREPASS_WARNED = False
+_READING_PREPASS_KANA_RE = re.compile(r"^[ァ-ヶーヴ・]+$")
+
+
+def reading_prepass_mode() -> str:
+    """`READING_PREPASS` のモード（`off` / `record`）。未設定・不明は off。"""
+    global _READING_PREPASS_WARNED
+    raw = env("READING_PREPASS", DEFAULT_READING_PREPASS).strip().lower()
+    if raw in ("", "off", "none", "0", "false", "no", "-"):
+        return "off"
+    if raw in ("record", "log"):
+        return "record"
+    if raw == "apply":
+        if not _READING_PREPASS_WARNED:
+            _READING_PREPASS_WARNED = True
+            print("[WARN] READING_PREPASS=apply は未実装（段階 1）のため record で続行します")
+        return "record"
+    if not _READING_PREPASS_WARNED:
+        _READING_PREPASS_WARNED = True
+        print(f"[WARN] READING_PREPASS={raw} は不明です（off / record）。off にします")
+    return "off"
+
+
+def reading_prepass_max_words() -> int:
+    """1 枠で Gemini に送る候補の上限（`READING_PREPASS_MAX_WORDS`・既定 40）。"""
+    value = int(to_float(env("READING_PREPASS_MAX_WORDS"), DEFAULT_READING_PREPASS_MAX_WORDS))
+    return max(1, min(200, value))
+
+
+def reading_prepass_min_count() -> int:
+    """候補にする最低出現回数（`READING_PREPASS_MIN_COUNT`・既定 1）。"""
+    value = int(to_float(env("READING_PREPASS_MIN_COUNT"), DEFAULT_READING_PREPASS_MIN_COUNT))
+    return max(1, min(100, value))
+
+
+def reading_prepass_candidates(
+    lines: list[dict],
+    readings: dict[str, str],
+    *,
+    max_words: int = DEFAULT_READING_PREPASS_MAX_WORDS,
+    min_count: int = DEFAULT_READING_PREPASS_MIN_COUNT,
+) -> list[dict]:
+    """未固定の「漢字＋送り仮名」を、出現回数の多い順に集める（I/O なし）。
+
+    参照は `audit_readings.unpinned_forms()`（読みの割れる漢字だけに絞る）。
+    1 文字の語（辞書にできない）と `SKIP_UNKNOWN_WORDS`（文脈依存）は除く。
+    """
+    from audit_readings import SKIP_UNKNOWN_WORDS, polyphonic_kanji, unpinned_forms
+
+    risky = polyphonic_kanji(readings)
+    if not risky:
+        return []
+    counts: dict[str, int] = {}
+    first_line: dict[str, int] = {}
+    for index, line in enumerate(lines, start=1):
+        text = str(line.get("text") or "")
+        for form in unpinned_forms(text, readings, risky):
+            if len(form) < 2 or form in SKIP_UNKNOWN_WORDS:
+                continue
+            counts[form] = counts.get(form, 0) + 1
+            first_line.setdefault(form, index)
+    ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    result: list[dict] = []
+    floor = max(1, min_count)
+    for form, count in ordered:
+        if count < floor:
+            continue
+        result.append(
+            {
+                "word": form,
+                "count": count,
+                "line": first_line.get(form, 0),
+                "readings": list(risky.get(form[0], [])),
+            }
+        )
+        if len(result) >= max(1, max_words):
+            break
+    return result
+
+
+READING_PREPASS_PROMPT_HEADER = (
+    "次の日本語の語（漢字＋送り仮名）の読みを、カタカナで 1 語ずつ答えてください。\n"
+    "これらは音声合成（VOICEVOX）で誤って読まれる可能性があり、読み辞書に無い語だけを並べています。\n"
+    "- 対象は下の一覧の語だけ。一覧に無い語は返さない。\n"
+    "- 読みはカタカナのみ（長音は「ー」）。ひらがな・ローマ字は使わない。\n"
+    "- 文脈で読みが変わる語（例: 明日＝アス/アシタ）は context_dependent を true にし、"
+    "代表的な読みを reading に入れる。\n"
+    "- 確信が持てない語は confidence を低く（0〜1）。\n"
+    '出力は {"readings":[{"word":"表記","reading":"カタカナ",'
+    '"context_dependent":false,"confidence":0.0}]} の JSON だけ。\n'
+)
+
+
+def reading_prepass_prompt(candidates: list[dict]) -> str:
+    """候補の語だけを並べたプロンプト（I/O なし・台詞は入れない）。"""
+    words = "\n".join(f"- {item['word']}" for item in candidates)
+    return (
+        f"{READING_PREPASS_PROMPT_HEADER}\n"
+        f"語の一覧（{len(candidates)} 語）:\n{words}\n"
+    )
+
+
+def summarize_reading_prepass(
+    candidates: list[dict],
+    response: object,
+    *,
+    reference_readings: dict[str, str] | None = None,
+    min_confidence: float = DEFAULT_READING_PREPASS_MIN_CONFIDENCE,
+) -> dict:
+    """Gemini の応答を候補と突き合わせ、語ごとの判定と件数を返す（I/O なし）。
+
+    判定（decision）:
+      accepted … 候補にあり、カタカナ（ひらがなは寄せる）で、文脈依存でなく、
+                 確信度が足り、参照辞書（あれば）の読みと一致＝段階 1 で当ててよい
+      context_dependent … 文脈で読みが変わる
+      low_confidence … 確信度が min_confidence 未満
+      reference_mismatch … 参照辞書の読みと食い違う
+      invalid … 読みが空・カタカナでない
+      missing … 候補なのに応答に無い
+    候補に無い語（unknown）は words に入れず件数だけ数える。
+    """
+    from audit_readings import normalize_reading
+
+    reference = reference_readings or {}
+    candidates_by_word = {str(item.get("word") or ""): item for item in candidates}
+    raw = response.get("readings") if isinstance(response, dict) else None
+    if not isinstance(raw, list):
+        raw = []
+    answers: dict[str, dict] = {}
+    unknown = 0
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        word = str(item.get("word") or "").strip()
+        if word not in candidates_by_word:
+            unknown += 1
+            continue
+        if word in answers:
+            continue  # 同じ語が複数来たら最初の 1 つだけ使う
+        answers[word] = item
+
+    entries: list[dict] = []
+    counts = {
+        "accepted": 0,
+        "context_dependent": 0,
+        "low_confidence": 0,
+        "reference_mismatch": 0,
+        "invalid": 0,
+        "missing": 0,
+    }
+    for candidate in candidates:
+        word = str(candidate.get("word") or "")
+        expected = str(reference.get(word) or "")
+        base = {
+            "word": word,
+            "count": int(to_float(candidate.get("count"), 0)),
+            "line": int(to_float(candidate.get("line"), 0)),
+            "reference": expected,
+        }
+        answer = answers.get(word)
+        if answer is None:
+            entries.append({**base, "reading": "", "decision": "missing", "confidence": 0.0})
+            counts["missing"] += 1
+            continue
+        raw_reading = str(answer.get("reading") or "").strip()
+        reading = to_katakana(raw_reading).replace(" ", "").replace("　", "")
+        confidence = max(0.0, min(1.0, to_float(answer.get("confidence"), 0.0)))
+        context_dep = answer.get("context_dependent") is True
+        if not reading or not _READING_PREPASS_KANA_RE.match(reading):
+            decision = "invalid"
+        elif context_dep:
+            decision = "context_dependent"
+        elif confidence < min_confidence:
+            decision = "low_confidence"
+        elif expected and normalize_reading(expected) != normalize_reading(reading):
+            decision = "reference_mismatch"
+        else:
+            decision = "accepted"
+        entries.append(
+            {
+                **base,
+                "reading": reading,
+                "decision": decision,
+                "confidence": round(confidence, 3),
+            }
+        )
+        counts[decision] += 1
+
+    return {
+        "candidates": len(candidates),
+        "occurrences": sum(int(to_float(item.get("count"), 0)) for item in candidates),
+        "sent": len(candidates),
+        "returned": len(answers),
+        "accepted": counts["accepted"],
+        "contextDependent": counts["context_dependent"],
+        "rejected": counts["low_confidence"]
+        + counts["reference_mismatch"]
+        + counts["invalid"],
+        "unknown": unknown,
+        "words": entries,
+    }
+
+
+def reading_prepass_reference(words: list[str]) -> tuple[dict[str, str], str]:
+    """参照辞書（SudachiPy）で語の読みを引く。無い環境では空で返す（任意依存）。"""
+    if not words:
+        return {}, ""
+    try:
+        from audit_readings import SudachiReference
+
+        reference = SudachiReference()
+    except Exception:  # noqa: BLE001 — SudachiPy は任意依存。無くても先読みは続ける
+        return {}, ""
+    found: dict[str, str] = {}
+    for word in words:
+        try:
+            tokens = reference.analyze(word)
+        except Exception:  # noqa: BLE001 — 1 語の失敗で全体を止めない
+            continue
+        # 語全体が 1 語として解析できたときだけ参照にする（部分一致は使わない）
+        if len(tokens) == 1 and tokens[0].surface == word and tokens[0].reading:
+            found[word] = tokens[0].reading
+    return found, "sudachi"
+
+
+def reading_prepass_usage() -> dict[str, dict[str, float]]:
+    """この実行で使った Gemini の使用量の写し（差分で先読みぶんを数える）。"""
+    return {
+        model: {
+            "calls": to_float(usage.get("calls"), 0),
+            "prompt": to_float(usage.get("prompt"), 0),
+            "output": to_float(usage.get("output"), 0),
+        }
+        for model, usage in _MODEL_USAGE.items()
+    }
+
+
+def reading_prepass_usage_delta(
+    before: dict[str, dict[str, float]], after: dict[str, dict[str, float]]
+) -> dict:
+    """前後の写しから、先読みで消費した呼び出し・トークンを数える（失敗も含む）。"""
+    calls = prompt = output = 0.0
+    used_model = ""
+    biggest = -1.0
+    for model in set(before) | set(after):
+        old = before.get(model) or {}
+        new = after.get(model) or {}
+        delta_calls = to_float(new.get("calls"), 0) - to_float(old.get("calls"), 0)
+        calls += delta_calls
+        prompt += to_float(new.get("prompt"), 0) - to_float(old.get("prompt"), 0)
+        output += to_float(new.get("output"), 0) - to_float(old.get("output"), 0)
+        if delta_calls > biggest:
+            biggest = delta_calls
+            used_model = model
+    return {
+        "calls": int(max(0.0, calls)),
+        "promptTokens": int(max(0.0, prompt)),
+        "outputTokens": int(max(0.0, output)),
+        "model": used_model if biggest > 0 else "",
+    }
+
+
+def run_reading_prepass(
+    *,
+    slot: str,
+    lines: list[dict],
+    readings: dict[str, str],
+    api: "InternalApi | None" = None,
+) -> dict:
+    """未固定の読みを Gemini に聞き、記録だけ残す（TTS へ渡す文字は変えない）。
+
+    `READING_PREPASS=off` のときは何もせず `{"mode": "off", "skipped": True}` を返す。
+    失敗しても例外にしない（先読みで配信を止めない）。段階 1 の「当てる」処理は
+    まだ無い。戻り値は D1 へ送った記録（`saved` は保存できたか）。
+    """
+    mode = reading_prepass_mode()
+    if mode == "off":
+        return {"mode": "off", "skipped": True}
+    candidates = reading_prepass_candidates(
+        lines,
+        readings,
+        max_words=reading_prepass_max_words(),
+        min_count=reading_prepass_min_count(),
+    )
+    record: dict = {
+        "slot": slot,
+        "mode": mode,
+        "model": "",
+        "candidates": len(candidates),
+        "occurrences": sum(int(to_float(item.get("count"), 0)) for item in candidates),
+        "sent": 0,
+        "returned": 0,
+        "accepted": 0,
+        "contextDependent": 0,
+        "rejected": 0,
+        "applied": 0,
+        "linesChanged": 0,
+        "calls": 0,
+        "promptTokens": 0,
+        "outputTokens": 0,
+        "skipReason": None,
+        "reference": "",
+        "words": [],
+    }
+    if not candidates:
+        record["skipReason"] = "no_candidates"
+    elif llm_backend_is_ollama():
+        record["skipReason"] = "ollama"
+    elif gemini_quota_tight():
+        record["skipReason"] = "quota_tight"
+    elif gemini_slot_budget_left() <= 0:
+        record["skipReason"] = "slot_budget"
+    else:
+        record["sent"] = len(candidates)
+        prompt = reading_prepass_prompt(candidates)
+        model = env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+        before = reading_prepass_usage()
+        response: dict | None = None
+        try:
+            data, used_model = call_gemini_any(prompt, model, llm_api_key(), retries=1)
+            record["model"] = used_model
+            response = parse_json_object(extract_gemini_text(data))
+        except GenerateError as err:
+            record["skipReason"] = "quota_day" if err.code == "gemini_quota_day" else "failed"
+            print(f"[WARN] slot={slot} stage=readings mode={mode} error={err.code}")
+        except Exception as err:  # noqa: BLE001 — 先読みの失敗で枠を落とさない
+            record["skipReason"] = "failed"
+            print(f"[WARN] slot={slot} stage=readings mode={mode} error={type(err).__name__}")
+        delta = reading_prepass_usage_delta(before, reading_prepass_usage())
+        record["calls"] = delta["calls"]
+        record["promptTokens"] = delta["promptTokens"]
+        record["outputTokens"] = delta["outputTokens"]
+        if not record["model"]:
+            record["model"] = delta["model"]
+        if response is not None:
+            reference_readings, reference_name = reading_prepass_reference(
+                [str(item.get("word") or "") for item in candidates]
+            )
+            summary = summarize_reading_prepass(
+                candidates, response, reference_readings=reference_readings
+            )
+            record.update(
+                {
+                    "returned": summary["returned"],
+                    "accepted": summary["accepted"],
+                    "contextDependent": summary["contextDependent"],
+                    "rejected": summary["rejected"],
+                    "reference": reference_name,
+                    "words": summary["words"],
+                }
+            )
+    print(
+        f"[INFO] slot={slot} stage=readings mode={mode}"
+        f" candidates={record['candidates']} sent={record['sent']}"
+        f" returned={record['returned']} accepted={record['accepted']}"
+        f" context={record['contextDependent']} rejected={record['rejected']}"
+        f" calls={record['calls']} tokens_in={record['promptTokens']}"
+        f" tokens_out={record['outputTokens']} model={record['model'] or '-'}"
+        + (f" skip={record['skipReason']}" if record["skipReason"] else "")
+    )
+    client = api or internal_api()
+    record["saved"] = False
+    if client is not None:
+        try:
+            client.post("reading-prep", record, timeout=30.0)
+            record["saved"] = True
+        except Exception as err:  # noqa: BLE001 — 記録の失敗で枠を落とさない
+            print(f"[WARN] slot={slot} stage=readings record=failed ({type(err).__name__})")
+    return record
+
+
 def prepare_audio(
     *,
     engine: str,
@@ -12723,6 +13112,11 @@ def main(argv: list[str] | None = None) -> int:
         min_lines, _max_lines = pacing_target(
             duration_span or DEFAULT_SCENARIO_SPAN_SEC, profile
         )
+
+        # 読みの先読み（`READING_PREPASS=record` のときだけ）。TTS の前に 1 回だけ
+        # Gemini に聞き、D1 `reading_prepass` へ記録する。TTS へ渡す文字は変えない。
+        # --rebuild / dry_run はここへ来る前に終わるので Gemini を呼ばない。
+        run_reading_prepass(slot=slot, lines=lines, readings=readings)
 
         # TTS → 実測の検査 →（遅ければ speedScale を上げて TTS だけやり直す）。
         # --retake-on-audio のときだけ、それでも会話量が足りない場合に台本を作り直す

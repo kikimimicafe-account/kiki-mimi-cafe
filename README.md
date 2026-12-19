@@ -857,8 +857,9 @@ npx wrangler d1 execute kiki-mimi --remote --command \
 VOICEVOX の `/audio_query` を叩き直してモーラを比べる監査は行いません（生成バッチも
 日次レポートも VOICEVOX には問い合わせません）。
 
-- 予定: TTS の直前に未固定の語だけ Gemini に読ませる「読みの先読み」を段階的に入れる
-  計画があります（**未実装**。→「[読みの先読み（Gemini・段階導入の計画／未実装）](#読みの先読みgemini段階導入の計画未実装)」）。
+- TTS の直前に未固定の語だけ Gemini に読ませる「読みの先読み」は、**段階 0（記録だけ）**が
+  入りました（既定は `READING_PREPASS=off`。`record` で TTS へ渡す文字は変えずに消費と効きを
+  記録）。→「[読みの先読み（Gemini・段階 0 = 記録だけ 実装済み）](#読みの先読みgemini段階-0--記録だけ-実装済み)」
 
 - 辞書の語が正しく読めたかは、**外部の比較結果**（`reading_issues`）で判断します。
 - 辞書の健康診断（語数・未使用語・読みが未固定の箇所）は日次レポートと
@@ -1029,6 +1030,10 @@ python scripts/audit_readings.py --slot 2026-12-08T17:00 --check-pins
 | `今日の適用: 48 語 / 221 回（未使用の登録語 69 語）` | 登録語が本文のどこかに出た数。未使用が多いほど辞書が過剰 |
 | `よく効いた語: 珈琲 ×21、焙煎 ×9 …` | どの補正が実際に効いたか |
 | `読みが未固定の箇所: 2 種（読みの割れる漢字）` | 辞書の語に一致しない「漢字＋送り仮名」。**次の誤読候補**（例: 行ってきます） |
+| `先読み（Gemini）: 3 枠（記録 1 / スキップ 2） / 呼び出し 4 回 / 入力 1,230 tok・出力 456 tok` | 読みの先読み（`READING_PREPASS=record`）の消費。枠数・呼び出し回数・トークン。記録が無い日は `先読み（Gemini）: 記録なし` |
+| `先読みの効き: 候補 12 語 → 送信 12 → 応答 11 → 採用 7（文脈依存 1・不採用 3） → 反映 0 語 / 0 行` | 候補 → Gemini に送った語 → 応答にあった語 → 採用可（段階 1 で当ててよい語）→ 実際に反映した語と行（段階 0 は 0） |
+| `先読みを飛ばした枠: quota_tight 2・no_candidates 9` | 呼ばずに飛ばした枠と理由（`off` の日は出ない） |
+| `先読みの採用語: 焙煎→バイセン ×6 …` | 採用可になった語と読み（出現回数順） |
 
 - 「読みが未固定の箇所」は、`DEFAULT_READINGS` の語頭に出る漢字のうち **読みが割れる
   漢字**（行＝イ/ユ など）だけを対象にします。読みが 1 つに決まる漢字は
@@ -1036,7 +1041,9 @@ python scripts/audit_readings.py --slot 2026-12-08T17:00 --check-pins
   みなして除きます。
 - 誤読そのものの件数・内容は、日次レポートではなく `reading_issues` を見ます
   （`npm run readings:fix -- --list`。`GET /internal/reading-issues?summary=1` で状態別の件数）。
-  レポートは**辞書の健康診断**（語数・未使用語・未固定の読み）に絞っています。
+  レポートは**辞書の健康診断**（語数・未使用語・未固定の読み）と、先読みの消費・効き具合に
+  絞っています（先読みの行は `GET /internal/reading-prep` を読みます。未デプロイ・失敗でも
+  `先読み（Gemini）: 記録なし` で続行し、レポートは止まりません）。
 - 同じ辞書を **VOICEVOX のユーザー辞書（JSON）** として書き出せます。語 → UUID は
   固定なので、作り直しても差分が出ません（`accent_type` は 1 固定。ENGINE の GUI で
   聞いて直してください）。
@@ -1055,12 +1062,13 @@ python scripts/scenario_report.py --export-dict
   **ENGINE 上の試聴**や他のツールと読みを揃えるための副産物です。ENGINE へ入れるには
   VOICEVOX の「ユーザー辞書」画面から読み込みます（ENGINE を再起動すると消えます）。
 
-### 読みの先読み（Gemini・段階導入の計画／未実装）
+### 読みの先読み（Gemini・段階 0 = 記録だけ 実装済み）
 
-**これは計画です（2026-12-18 時点・未実装）。** いまの実装は上のとおり「誤読の検出は
-外部の比較プロジェクト」「Gemini は台本を書くだけ」のままです。ここには、無料枠に
-余裕があるときに **TTS の直前で未固定の読みを Gemini に聞く** 追加パスを、段階的に
-入れるための手順と止め方を残します。
+**段階 0（記録だけ）は 2026-12-18 に入りました（既定は `READING_PREPASS=off`）。**
+TTS の直前で未固定の読みを Gemini に 1 回だけ聞き、候補・応答・参照辞書との一致・
+消費（呼び出し回数とトークン数）を D1 `reading_prepass` に 1 枠 1 行で残します。
+**TTS へ渡す文字も字幕も変えません**（段階 1 の「当てる」処理はまだありません）。
+ここには段階的に広げるための手順と止め方を残します。
 
 - ねらい: 読み辞書で直る型（漢字の読み違い）を、mp3 の文字起こし（外部）を待たずに
   合成前に拾う。VOICEVOX は毎時の生成ジョブ内にあるので、TTS と同じ場所で確認できる。
@@ -1087,11 +1095,45 @@ python scripts/scenario_report.py --export-dict
 
 | 段階 | やること | TTS への効き方 | 見るもの | 戻し方 |
 | --- | --- | --- | --- | --- |
-| 0. 記録だけ | `prepare_audio()` の前に 1 回呼び、候補を `audio_manifest_payload()` の `geminiReadings` とログに残す | 変えない（字幕・音声そのまま） | 候補語数・参照辞書との一致率・`reading_issues` と一致した件数 | `READING_PREPASS=off` |
+| 0. 記録だけ（**実装済み**） | `prepare_audio()` の前に 1 回呼び、候補・応答・消費を D1 `reading_prepass`（`POST /internal/reading-prep`）とログに残す | 変えない（字幕・音声そのまま） | 呼び出し回数・トークン・候補語数・参照辞書との一致率 | `READING_PREPASS=off` |
 | 1. 枠ローカル適用 | 参照辞書と一致した語だけをその枠の `readings` に足す（`prepare_audio(..., readings=...)`。字幕は漢字のまま） | 合成文字だけ置換 | 読みが変わった行数、再試聴の誤採用 0 件、`reading_issues` の減少 | `READING_PREPASS=off` で即戻る |
 | 2. 辞書へ（人の承認） | 繰り返し出る語を `POST /internal/reading-issues`（`source: "gemini"`）へ。`readings:fix` の承認は今までどおり人 | 次枠から辞書で効く | 承認/却下の内訳、`applied` の語が再発しないか | 辞書から 1 語戻す |
 | 3. プロンプトで避ける（並行可・クォータ 0） | 辞書で直らない型（`word_too_short` / `word_kana_only` / 修正不能）を D1 の新キー（例: `tts_avoid_words`）に集め、`language_hint()` に「避ける語＋言い換え例」を数語足す | Gemini の生成文が変わる（読み辞書ではない） | 誤読の型の減少・行数の維持 | キーを空にする |
 | 4. モーラ差分（要方針変更） | `synth_line()` の `/audio_query` 応答（すでに叩いている）からモーラを残し、期待読みと食い違う語だけを候補に（VOICEVOX への追加問い合わせなし） | 検出のみ（自動修正しない） | 検出と `reading_issues` の一致 | 記録を止める |
+
+**いまの実装（段階 0 = `record`・2026-12-18）**
+
+- スイッチ: `READING_PREPASS`（`off` 既定 / `record`。`apply` は未実装のため `record` として動き、警告を 1 回出す）。
+  候補の絞り込みは `READING_PREPASS_MAX_WORDS`（既定 40 語）と `READING_PREPASS_MIN_COUNT`（既定 1 回）。
+- 呼ぶ場所: `scripts/generate.py` の `run_reading_prepass()` を `prepare_audio()` の直前に 1 回。
+  台本を保存したあと・TTS の前なので、`--rebuild` と `--dry-run` では呼びません（Gemini を 0 回に保つ）。
+- 候補: `audit_readings.unpinned_forms()`（読みの割れる漢字だけ）から、2 文字以上・
+  `SKIP_UNKNOWN_WORDS` 以外を出現回数の多い順に。**台詞の本文は Gemini にも D1 にも送りません**
+  （プロンプトは語の一覧だけ）。
+- 判定（`decision`）: `accepted`（カタカナ・非文脈依存・確信度 0.6 以上・参照辞書と一致＝段階 1 で当ててよい）
+  / `context_dependent` / `low_confidence` / `reference_mismatch` / `invalid` / `missing`。
+  参照辞書は SudachiPy（`audit_readings.SudachiReference`）。入っていない環境では空で続行します。
+- 飛ばす条件（配信を止めない）: `no_candidates`（候補 0 語）/ `ollama` / `quota_tight`
+  （`gemini_quota_tight()`）/ `slot_budget`（`GEMINI_SLOT_MAX_CALLS` の残り 0）/ `quota_day`
+  （`gemini_quota_day`）/ `failed`（通信・解析の失敗）。**飛んだ枠も 1 行残します**（消費が見えるように）。
+- 記録: `POST /internal/reading-prep` → D1 `reading_prepass`（`slot` が主キーの UPSERT＝作り直しは後勝ち）。
+  消費は `reading_prepass_usage_delta()` で「呼ぶ前後の差分」を数えるので、**失敗した試行も calls に入ります**。
+- ログ: `[INFO] slot=… stage=readings mode=record candidates=… sent=… returned=… accepted=… context=… rejected=… calls=… tokens_in=… tokens_out=… model=…`（飛んだ枠は `skip=…` 付き）
+- 日次レポート: 「読み（TTS）と辞書の学習状況」の節に次の行が増えます
+  （`GET /internal/reading-prep?from=&to=&limit=500`。未デプロイ・失敗でも `- 先読み（Gemini）: 記録なし` で続行）。
+  - `先読み（Gemini）: N 枠（記録 a / スキップ b） / 呼び出し c 回 / 入力 … tok・出力 … tok`
+  - `先読みの効き: 候補 … 語 → 送信 … → 応答 … → 採用 …（文脈依存 …・不採用 …） → 反映 0 語 / 0 行`
+  - `先読みを飛ばした枠: quota_tight 3・no_candidates 12 …`
+  - `先読みの採用語: 焙煎→バイセン ×6、…`
+- 有効にする手順: ① `schema.sql` の `reading_prepass` を D1 へ入れる ② `functions/internal/reading-prep.ts` をデプロイ
+  ③ GitHub の Variables に `READING_PREPASS=record`（`.github/workflows/hourly-generate.yml` が渡す）。
+  戻すときは `off`（または変数を消す）。
+- セルフテスト: `npm run check:readings:prep`（`scripts/check_reading_prep.mjs`・エンドポイントの
+  UPSERT・入力検証・範囲読み出し・認証）と `npm run check:reading:prepass`
+  （`scripts/check_reading_prepass.py`・候補・判定・消費の差分・スキップ・記録の失敗）。
+- 注意: `--retake-on-audio` は先読みの**あとに**台本を作り直すため、その枠の記録は
+  作り直す前の候補です（記録だけなので実害はありません）。段階 1 に入るときは、作り直し後に
+  `run_reading_prepass()` をもう一度呼ぶか、`apply` を retake のあとへ移します。
 
 - **段階 1 の注意（`--rebuild`）**: 枠ローカルの上書きは D1 の `tts_readings` に無いため、
   そのままだと `--rebuild` で元の読みに戻る。上書きを `audio_manifest` か専用の
@@ -1119,11 +1161,11 @@ python scripts/scenario_report.py --export-dict
   の状態別件数（`open` / `approved` / `applied`）、`readings:fix -- --list` の新規指摘。
   段階を上げる条件は「聞き取りでの誤採用 0 件」、下げる条件は「誤採用が 1 件」。
 
-**実装で触る場所（未着手）**: `scripts/generate.py`（`prepare_audio()` の前・
-`audio_manifest_payload()`）、`scripts/audit_readings.py`（`unpinned_forms()` の再利用）、
-`functions/internal/slot-script.ts`（段階 1）、`functions/internal/reading-issues.ts`
-（段階 2 の `source`）、`functions/internal/system-config.ts`（段階 3）、`scripts/check_*`
-のセルフテスト、この README の「生成とチェックの分担」「Gemini の使い方（生成だけ）」。
+**段階 1 以降で触る場所**: `scripts/generate.py`（`prepare_audio(..., readings=…)` へ枠ローカルの
+上書きを渡す）、`functions/internal/slot-script.ts`（段階 1 の上書きの保存）、
+`functions/internal/reading-issues.ts`（段階 2 の `source: "gemini"`）、
+`functions/internal/system-config.ts`（段階 3 の許可キー）、この README の
+「生成とチェックの分担」「Gemini の使い方（生成だけ）」。
 
 ## しゃべる速さ・会話量の点検
 
@@ -1238,9 +1280,9 @@ Gemini / Ollama（台本を書く。宛先は LLM_BACKEND で切り替える）
 - チェックを増やすときは「規則を足す」（`scripts/scenario_quality.py`）か「プロンプトで書かせ
   ない」（`language_hint()`・`base_prompt`）のどちらかです。AI に読ませて直す段はありません
   （結果が再現せず、失敗の原因も特定できないため）。
-- 予定として、TTS の直前で未固定の語の読みだけを Gemini に聞く「読みの先読み」を段階的に
-  入れる計画があります（**未実装**。辞書への自動登録はせず、候補は `reading_issues` 経由で
-  人の承認）。→「[読みの先読み（Gemini・段階導入の計画／未実装）](#読みの先読みgemini段階導入の計画未実装)」
+- TTS の直前で未固定の語の読みだけを Gemini に聞く「読みの先読み」は**段階 0（記録だけ）**が
+  入りました（既定は `READING_PREPASS=off`。辞書への自動登録はせず、台詞も TTS の文字も
+  変えません）。→「[読みの先読み（Gemini・段階 0 = 記録だけ 実装済み）](#読みの先読みgemini段階-0--記録だけ-実装済み)」
 
 ## ローカルの Ollama で作り溜めする（`LLM_BACKEND=ollama`）
 
@@ -1527,6 +1569,7 @@ npm run dev     # http://localhost:8788
 | `GENERATION_SEGMENT_MINUTES` | `15` | 本編 1 回の生成で受け持つ長さ（分・10〜45）。30 分枠（本番）は 15 分＝**本編 2 回＋ショート 1 回**。30 にすると本編が 1 回減り、入力トークンもほぼ半減する（無料枠の RPD 対策）。範囲外の値は 15 に戻す |
 | `GENERATION_SHORTS` | `0`（ショート無し） | ショートエピソードの本数（1 本＝Gemini 1 回）。`auto` で従来の自動（60 分で 2 本）。`--short-episodes` が優先 |
 | `PROOFREAD_MODE` | `rules` | 日本語チェックの強さ。`rules`＝機械で直せる型だけを決定的に直す（**AI は使わない**）／`off`＝何もしない（機械修正もしない）。`--proofread-mode` でも指定可。AI 校正（`suspect` / `full`）と `PROOFREAD_API_*` は 2026-12 に廃止（値を残していても `rules` で続行し、警告を 1 回出す） |
+| `READING_PREPASS` | `off` | 読みの先読み（TTS の直前に未固定語の読みを Gemini へ 1 回だけ聞く）。`record`＝記録だけ（D1 `reading_prepass` へ 1 枠 1 行・**台詞も TTS の文字も変えない**）／`off`＝何もしない。`apply` は未実装で `record` 扱い（警告を 1 回出す）。上限は `READING_PREPASS_MAX_WORDS`（既定 40 語）・`READING_PREPASS_MIN_COUNT`（既定 1）。→「読みの先読み（Gemini・段階 0）」 |
 | `GEMINI_TIMEOUT_SEC` | `300` | 1 リクエストの待ち時間（秒・下限 30）。応答が返らないときは同じモデルで粘らず、すぐ代替モデルへ回す |
 | `GEMINI_BUDGET_SEC` | `1500` | 生成フェーズ全体の予算（秒・0 以下で無制限）。超えたら `gemini_timeout` で failed にし、次の実行に回す（TTS 35 分と合わせて 75 分のジョブに収める） |
 | `R2_BUCKET` | `kikimimi-media` | アップロード先バケット名 |
@@ -1695,7 +1738,7 @@ npx wrangler d1 execute kiki-mimi --remote --json --command \
 - 呼び出し回数を減らす設定（品質とのトレードオフ。どれも任意）: `GENERATION_SEGMENT_MINUTES=30`（本編 4→2 回）・`GENERATION_SHORTS=0`（従来の自動 2 本から -2 回。既定）・`GEMINI_SHORT_FILL_MAX=0`（穴埋めをやめる）。全部入れると 1 枠 **2〜3 回**（48 枠/日で 96〜144 回）まで下がります。チェック（`PROOFREAD_MODE`）は既定で Gemini を呼ばないので、ここには効きません。
 - 集計は `npm run report:ai-usage`（`■ 行数（＝出力トークンの量）` に平均行数と「詰まりすぎ／薄い」の枠数が出ます。`--limit 72` で期間を広げる）。
 - 枠が枯れかけているとき（`gemini_quota_tight()`）と、1 枠の呼び出しが `GEMINI_SLOT_MAX_CALLS`（既定 20）に達したときは、**小話の穴埋めと行数不足の作り直しを飛ばして**本編の生成を優先します。
-- 未実装の予定: TTS 前の読み予習（1 枠 1 回・無料枠に余裕があるときだけ）を段階的に入れる計画があります（→「[読みの先読み（Gemini・段階導入の計画／未実装）](#読みの先読みgemini段階導入の計画未実装)」）。既定では入っていません。
+- 読みの先読み（TTS 前・1 枠 1 回）は段階 0（記録だけ）が入りました。**既定は `READING_PREPASS=off`** で、`record` にすると 1 枠 +1 回の呼び出しが増えます（→「[読みの先読み（Gemini・段階 0 = 記録だけ 実装済み）](#読みの先読みgemini段階-0--記録だけ-実装済み)」）。
 
 ### VOICEVOX ENGINE の置き場所（ローカル依存にするか / サーバー側に置くか）
 

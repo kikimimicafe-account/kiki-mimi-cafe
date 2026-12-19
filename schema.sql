@@ -253,6 +253,41 @@ CREATE INDEX IF NOT EXISTS idx_reading_issues_status ON reading_issues (status, 
 CREATE INDEX IF NOT EXISTS idx_reading_issues_slot ON reading_issues (slot);
 
 -- ------------------------------------------------------------
+-- 読みの先読み（Gemini に聞いた未固定語の読みと、その消費量）
+--   POST /internal/reading-prep が 1 枠 1 行を UPSERT する。
+--   TTS の直前に未固定語（漢字＋送り仮名）を Gemini へ 1 回だけ聞き、
+--   「クォータ消費（calls / prompt_tokens / output_tokens）」と
+--   「修正の効き具合（candidates / sent / returned / accepted /
+--   rejected / applied / lines_changed）」を**同じ行**に残す。
+--   日次レポート（scripts/scenario_report.py）が reading_issues と
+--   突き合わせて「消費 × 直る見込み / 直った件数」を出す。
+--   mode は段階（record＝記録のみ / apply＝枠の読みに当てる）。
+--   台詞・プロンプト本文は保存しない（語・読み・判定だけ）。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS reading_prepass (
+  slot           TEXT PRIMARY KEY,                   -- 例: 2026-12-18T15:00
+  mode           TEXT NOT NULL DEFAULT 'record',     -- record / apply
+  model          TEXT,                               -- 実際に応答したモデル（未呼び出しは NULL）
+  candidates     INTEGER NOT NULL DEFAULT 0,         -- 候補の異なり語数
+  occurrences    INTEGER NOT NULL DEFAULT 0,         -- 候補の延べ出現回数
+  sent           INTEGER NOT NULL DEFAULT 0,         -- Gemini に送った語数
+  returned       INTEGER NOT NULL DEFAULT 0,         -- 応答に含まれていた候補語数
+  accepted       INTEGER NOT NULL DEFAULT 0,         -- 採用可（カナ・非文脈依存・参照一致）
+  context_dep    INTEGER NOT NULL DEFAULT 0,         -- 文脈で読みが変わるとして保留
+  rejected       INTEGER NOT NULL DEFAULT 0,         -- 形・確信度・参照不一致で不採用
+  applied        INTEGER NOT NULL DEFAULT 0,         -- 実際に TTS へ当てた語（段階 1）
+  lines_changed  INTEGER NOT NULL DEFAULT 0,         -- 合成文字が変わった行数（段階 1）
+  calls          INTEGER NOT NULL DEFAULT 0,         -- 消費した呼び出し（失敗の試行も含む）
+  prompt_tokens  INTEGER NOT NULL DEFAULT 0,
+  output_tokens  INTEGER NOT NULL DEFAULT 0,
+  skip_reason    TEXT,                               -- no_candidates / quota_tight / slot_budget / ollama / quota_day / failed など
+  reference      TEXT,                               -- 参照辞書の名前（sudachi / 空）
+  words_json     TEXT NOT NULL DEFAULT '[]',         -- [{"word","reading","reference","decision","confidence","count","line"}]
+  created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- ------------------------------------------------------------
 -- Gemini の日次使用量（無料枠の残りを見積もるための台帳）
 --   POST /internal/gemini-usage が加算し、GET が当日の内訳を返す。
 --   生成バッチ（GitHub Actions）は 1 実行ごとに「その実行で使った回数」を
