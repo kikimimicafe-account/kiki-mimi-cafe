@@ -216,6 +216,49 @@ def main() -> int:
         True,
     )
 
+    # 5d-2. 場面転換の効果音（exit_sequence / door_bell）は台詞と前後させない。
+    #       実測（2026-12-18 18:20 枠）: 最後の台詞 496.37 秒に対して
+    #       exit_sequence 495.92 秒（最終台詞の前）へ手前寄せされていた。
+    lines = [
+        {"t": 0.0, "text": "あ"},
+        {"t": 496.37, "text": "そうね、自分のペースで選ぶのが一番気楽でいいわね。"},
+    ]
+    _lines, out_se, _moved, _over = retime_timeline(
+        lines, [{"t": 495.92, "sound": "exit_sequence"}], {0: 3.0, 1: 4.2}, 515.0
+    )
+    check(
+        "退店シーケンスは最後の台詞が終わってから",
+        round(out_se[0]["t"], 2),
+        round(496.37 + 4.2 + RETIME_SE_CLEARANCE_SEC, 2),
+    )
+    # 既に最後の台詞の後ろにある exit_sequence は動かさない
+    _lines, out_se, _moved, _over = retime_timeline(
+        [{"t": 10.0, "text": "あ"}, {"t": 20.0, "text": "い"}],
+        [{"t": 30.0, "sound": "exit_sequence"}],
+        {0: 2.0, 1: 3.0},
+        60.0,
+    )
+    check("退店シーケンスが後ろなら動かさない", out_se[0]["t"], 30.0)
+    # 入店ベルは先頭の台詞より前（台詞の区間へ入っていたら手前へ）
+    _lines, out_se, _moved, _over = retime_timeline(
+        [{"t": 2.57, "text": "あ"}, {"t": 10.0, "text": "い"}],
+        [{"t": 3.0, "sound": "door_bell"}],
+        {0: 4.0, 1: 3.0},
+        60.0,
+    )
+    check(
+        "入店ベルは先頭の台詞より前",
+        round(out_se[0]["t"], 2),
+        round(2.57 - RETIME_SE_CLEARANCE_SEC, 2),
+    )
+    _lines, out_se, _moved, _over = retime_timeline(
+        [{"t": 2.57, "text": "あ"}],
+        [{"t": 0.5, "sound": "door_bell"}],
+        {0: 4.0},
+        60.0,
+    )
+    check("冒頭の入店ベルはそのまま", out_se[0]["t"], 0.5)
+
     # 5e. 公開 API（functions/_lib/events.ts）の効果音の間隔は生成と同じ値
     events_ts = (
         Path(__file__).resolve().parent.parent / "functions" / "_lib" / "events.ts"

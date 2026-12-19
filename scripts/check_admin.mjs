@@ -1120,6 +1120,27 @@ eq(
   `${A.describeArchive(null).text}/${A.describeArchive(null).tone}`,
   '—/'
 );
+eq(
+  'アーカイブの実配信開始: 記録済みはそのまま',
+  A.formatArchiveAirStart({
+    slot: '2026-12-17T15:37',
+    label: '2026年12月17日 15時37分',
+    airStartedAtLabel: '2026年12月17日 15時41分',
+    airStartedAtRecorded: true,
+  }),
+  '2026年12月17日 15時41分'
+);
+eq(
+  'アーカイブの実配信開始: 記録が無ければ現在時刻の暫定と分かる',
+  A.formatArchiveAirStart({
+    slot: '2026-12-17T15:37',
+    label: '2026年12月17日 15時37分',
+    airStartedAtLabel: '2026年12月18日 10時00分',
+    airStartedAtRecorded: false,
+  }),
+  '2026年12月18日 10時00分（暫定）'
+);
+eq('アーカイブの実配信開始: 行が無ければ「—」', A.formatArchiveAirStart(null), '—');
 eq('アーカイブのクエリ（読めない日数は既定の 3 日）', A.archiveQuery('abc'), '?archive=3');
 eq('アーカイブのクエリは 30 日で頭打ち', A.archiveQuery(99), '?archive=30');
 eq('アーカイブのクエリは下限 1 日', A.archiveQuery(0), '?archive=1');
@@ -1155,8 +1176,8 @@ eq(
   '2026-12-17T15:49\n2026-12-17T15:37'
 );
 check(
-  'アーカイブの表は「配信時間（JST）」列で、枠の列を出さない',
-  /<th scope="col">配信時間（JST）<\/th>/.test(queueHtmlSrc) &&
+  'アーカイブの表は「実配信開始（JST）」列で、枠の列を出さない',
+  /<th scope="col">実配信開始（JST）<\/th>/.test(queueHtmlSrc) &&
     !/<th scope="col">枠（JST）<\/th>/.test(queueHtmlSrc) &&
     /id="archive-copy-slots">[^<]*ID[^<]*<\/button>/.test(queueHtmlSrc)
 );
@@ -1492,6 +1513,33 @@ check(
   'error_detail 列が無い古い DB でも読める（従来の列で読み直す）',
   /async function readLogRows/.test(apiSource) &&
     /SELECT slot, status, is_sponsor, r2_mp3_key, duration_sec FROM broadcast_logs/.test(apiSource)
+);
+const playheadStoreSource = read('functions/_lib/playhead-store.ts');
+const currentApiSource = read('functions/api/current.ts');
+check(
+  '再生を始めた時刻を broadcast_logs.air_started_at に残す（最初の 1 回だけ・best effort）',
+  /export async function recordAirStarted/.test(playheadStoreSource) &&
+    /UPDATE broadcast_logs SET air_started_at = \? WHERE slot = \? AND air_started_at IS NULL/.test(
+      playheadStoreSource
+    ) &&
+    /new Date\(state\.startedAtMs\)\.toISOString\(\)/.test(playheadStoreSource) &&
+    /recordAirStarted\(env, state\)/.test(playheadStoreSource) &&
+    /recordAirStarted\(env, airStartState\)/.test(currentApiSource)
+);
+check(
+  'アーカイブは実配信開始を返し、無い古い回は読み込み時刻で暫定にする（air_started_at 列が無い DB でも読める）',
+  /async function readArchiveLogRows/.test(apiSource) &&
+    /SELECT slot, status, is_sponsor, duration_sec, air_started_at FROM broadcast_logs/.test(
+      apiSource
+    ) &&
+    /airStartedAtMs/.test(apiSource) &&
+    /airStartedAtRecorded/.test(apiSource) &&
+    /airRecordedMs > 0 \? airRecordedMs : nowMs/.test(apiSource) &&
+    /SELECT slot, status, is_sponsor, duration_sec FROM broadcast_logs/.test(apiSource)
+);
+check(
+  'schema に air_started_at 列がある',
+  /air_started_at\s+TEXT/.test(read('schema.sql'))
 );
 check(
   '消去は始まった枠・案件枠を受け付けない',

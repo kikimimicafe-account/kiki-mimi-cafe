@@ -852,6 +852,16 @@
     return { text: '台本あり', tone: 'ready' };
   }
 
+  /**
+   * アーカイブの「実配信開始（JST）」列。
+   * 記録が無い古い回は API が読み込み時刻を暫定値として返すので、「（暫定）」を付ける。
+   */
+  function formatArchiveAirStart(row) {
+    if (!row || !row.slot) return '—';
+    const label = row.airStartedAtLabel || row.label || row.slot;
+    return row.airStartedAtRecorded === false ? `${label}（暫定）` : label;
+  }
+
   /** 台本 1 行の表示（属性名が無ければ speaker_id を attributes で解決し、それも無ければ ID のまま） */
   function lineText(line, names) {
     if (!line || typeof line !== 'object') return '';
@@ -1202,6 +1212,7 @@
     localGenerateKnown,
     timecode,
     describeArchive,
+    formatArchiveAirStart,
     formatScriptText,
     formatArchiveText,
     formatSlotList,
@@ -2105,7 +2116,11 @@
 
         const airCell = document.createElement('td');
         airCell.className = 'nowrap';
-        airCell.textContent = row.label;
+        airCell.textContent = formatArchiveAirStart(row);
+        airCell.title =
+          row.airStartedAtRecorded === false
+            ? `実配信開始の記録が無いため、一覧を読み込んだ時刻を暫定で表示しています（枠ID: ${row.slot}）`
+            : `枠ID（予想開始）: ${row.slot}`;
         tr.appendChild(airCell);
 
         const status = describeArchive(row);

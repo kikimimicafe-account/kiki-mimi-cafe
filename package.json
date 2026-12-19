@@ -24,6 +24,7 @@
     "check:audio": "node scripts/check_audio_recovery.mjs",
     "check:sfx": "node scripts/check_sfx_playback.mjs",
     "check:sfxmap": "node scripts/check_sfx_map.mjs",
+    "check:events": "node scripts/check_events.mjs",
     "check:schedule": "node scripts/check_schedule.mjs",
     "check:media": "node scripts/check_media_headers.mjs",
     "check:pwa": "node scripts/check_pwa.mjs",

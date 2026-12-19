@@ -120,7 +120,8 @@ CREATE TABLE IF NOT EXISTS broadcast_logs (
   error_code    TEXT,                                   -- quality_blocked / gemini_* / tts_* など 1 語のコード
   error_detail  TEXT,                                   -- 失敗の理由（どの検査で落ちたか。最大 300 文字）
   created_at    TEXT NOT NULL DEFAULT (datetime('now')),
-  completed_at  TEXT
+  completed_at  TEXT,
+  air_started_at TEXT                                   -- 実際に流し始めた時刻（ISO8601 UTC）。再生位置が進んだときに /api/current が書く。古い回は null
 );
 
 CREATE INDEX IF NOT EXISTS idx_broadcast_logs_created ON broadcast_logs (created_at DESC);
@@ -130,6 +131,9 @@ CREATE INDEX IF NOT EXISTS idx_broadcast_logs_status ON broadcast_logs (status, 
 --   ALTER TABLE broadcast_logs ADD COLUMN error_detail TEXT;
 --   2026-12-14: quality_blocked の理由（どの検査で落ちたか）を残すために追加。
 --   失敗時は r2_log_key が null なので、これが無いと D1 には 1 語の code しか残らない。
+--   ALTER TABLE broadcast_logs ADD COLUMN air_started_at TEXT;
+--   2026-12-18: 実際に流し始めた時刻（アーカイブの「実配信開始」）。列が無い古い DB でも
+--   配信は best effort で続き、アーカイブは読み込み時刻を暫定として表示する。
 
 
 -- ------------------------------------------------------------

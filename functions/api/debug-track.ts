@@ -90,8 +90,10 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
       resumeLabel: null,
       maintenanceUntil: null,
       retryAfterSec: 60,
-      // 本番と同じ組み立て（`_lib/events.ts`）で字幕と効果音を出す
-      events: buildPublicEvents(track, nameById, attributes, 0),
+      // 本番と同じ組み立て（`_lib/events.ts`）で字幕と効果音を出す。
+      // デバッグの台本は場面転換（door_bell / exit_sequence）をシステムで足さず、
+      // 台本の `se` をそのまま返す（収録した内容をそのまま確かめられるように）。
+      events: buildPublicEvents(track, nameById, attributes, 0, { systemTransitions: false }),
       // プレイヤーのログ用（余分なキーはフロントが捨てる）
       debugTrack: { id, label: track.label ?? null, durationSec },
     },

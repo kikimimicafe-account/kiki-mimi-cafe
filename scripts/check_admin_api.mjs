@@ -76,8 +76,14 @@ const store = {
   writes: [],
   deletedFiles: [],
 };
+/** true の間、air_started_at 列が無い古い DB を模す（アーカイブの読み直し確認用） */
+let oldDbWithoutAirStartedAt = false;
 
 function query(sql, params) {
+  // 古い DB（air_started_at 列が無い）を模す
+  if (oldDbWithoutAirStartedAt && sql.includes('air_started_at')) {
+    throw new Error('no such column: air_started_at');
+  }
   // 公開 API（/api/current）が読むキャスト
   if (sql.includes('FROM characters')) {
     return [{ id: 'char-1', display_name: 'マリィ', voicevox_credit_name: 'マリィ' }];
@@ -125,7 +131,11 @@ function query(sql, params) {
     // 期間で絞る（slot >= ? AND slot <= ?）
     if (/slot >= \? AND slot <= \?/.test(sql)) {
       const [from, to] = params;
-      return store.logs.filter((row) => row.slot >= from && row.slot <= to);
+      const rows = store.logs.filter((row) => row.slot >= from && row.slot <= to);
+      // 古い DB を模すときは、列が無いので air_started_at を落として返す
+      return oldDbWithoutAirStartedAt
+        ? rows.map(({ air_started_at: _airStartedAt, ...row }) => row)
+        : rows;
     }
     // 先頭から読む（admin の readLogRows: slot >= ? ORDER BY slot ASC LIMIT 400）
     const [from] = params;
@@ -267,6 +277,10 @@ function applyWrite(sql, params) {
     store.audio = store.audio.filter((row) => row.slot !== params[0]);
   } else if (sql.startsWith('DELETE FROM broadcast_logs')) {
     store.logs = store.logs.filter((row) => row.slot !== params[0]);
+  } else if (sql.startsWith('UPDATE broadcast_logs SET air_started_at = ?')) {
+    // recordAirStarted: 最初に記録された実配信開始だけを残す
+    const row = store.logs.find((item) => item.slot === params[1]);
+    if (row && row.air_started_at == null) row.air_started_at = params[0];
   } else {
     throw new Error(`想定外の書き込み: ${sql}`);
   }
@@ -626,6 +640,18 @@ check(
   JSON.stringify(store.writes.slice(writesBeforeAir).map((write) => write.params))
 );
 
+// 公開 API は再生中の枠の実配信開始（air_started_at）を残す。
+// すでに保存済みの基準（列を足す前に始まっていた枠）も、初回アクセスで 1 回だけ補完する。
+const liveCurrent = await callCurrent(0);
+const liveLog = store.logs.find((row) => row.slot === durationLogSlot) || {};
+check(
+  '/api/current は再生中の枠の実配信開始を air_started_at に記録する',
+  liveCurrent.status === 200 &&
+    liveCurrent.json?.status === 'live' &&
+    liveLog.air_started_at === new Date(playheadStartedAtMs).toISOString(),
+  JSON.stringify({ status: liveCurrent.json?.status, air_started_at: liveLog.air_started_at })
+);
+
 // 用意済みの回をすべて消化したら準備中（次に開く枠を返す）
 store.configs.set(
   'broadcast_playhead',
@@ -954,6 +980,12 @@ check(
     JSON.stringify({ slot: durationBothSlot, startedAtMs: currentStartAtMs + 1450 * 1000 }),
   store.configs.get('broadcast_playhead')
 );
+const nextAirLog = store.logs.find((row) => row.slot === durationBothSlot) || {};
+check(
+  '次の枠へ進んだときも実配信開始（air_started_at）を記録する',
+  nextAirLog.air_started_at === new Date(currentStartAtMs + 1450 * 1000).toISOString(),
+  String(nextAirLog.air_started_at)
+);
 check('テストモードは再生位置を消さない（次も続きから）', store.configs.has('broadcast_playhead'));
 
 // 停止（maintenance_mode）を押している間は停止が優先（再生位置を消して止める）
@@ -1098,8 +1130,12 @@ check('取消で is_active = 0', store.plans.get(soonSlot)?.is_active === 0);
 check('取消後は一覧から消える', !(cancel.json.plans || []).some((row) => row.slot === soonSlot));
 
 /* --- 8. 書き込み先は system_configs と slot_plans だけ --- */
+// `/api/current` が書く実配信開始（air_started_at）は管理 API の書き込みではないので除く
+const adminWrites = store.writes.filter(
+  (write) => !write.sql.startsWith('UPDATE broadcast_logs SET air_started_at = ?')
+);
 const tables = new Set(
-  store.writes.map((write) => {
+  adminWrites.map((write) => {
     const matched = /(?:INSERT INTO|UPDATE|DELETE FROM)\s+([a-z_]+)/.exec(write.sql);
     return matched ? matched[1] : 'unknown';
   })
@@ -1152,7 +1188,13 @@ store.scripts.push({
   lines_json: JSON.stringify([{ t: 0, speaker_id: 'koharu', text: '古い枠' }]),
   se_json: JSON.stringify([]),
 });
-store.logs.push({ slot: scriptSlot, status: 'done', is_sponsor: 0, duration_sec: 3512 });
+store.logs.push({
+  slot: scriptSlot,
+  status: 'done',
+  is_sponsor: 0,
+  duration_sec: 3512,
+  air_started_at: '2026-12-10T01:05:30.000Z',
+});
 store.logs.push({ slot: failSlot, status: 'failed', is_sponsor: 0, duration_sec: null });
 // 台本はできたが音声で失敗した回（一覧には「生成失敗」で出る）
 store.scripts.push({
@@ -1183,7 +1225,9 @@ store.plans.set(restSlot, {
 });
 
 const writesBefore = store.writes.length;
+const archiveReadStartMs = Date.now();
 const archive = await call('GET', null, 'secret-token', '?archive=3');
+const archiveReadEndMs = Date.now();
 check('アーカイブ一覧は 200', archive.status === 200, JSON.stringify(archive.json));
 const list = (archive.json && archive.json.archive) || {};
 const rows = list.scripts || [];
@@ -1214,8 +1258,24 @@ check(
   typeof scriptRow.label === 'string' && scriptRow.label.includes('時') && scriptRow.startMs > 0,
   `${scriptRow.label} / ${scriptRow.startMs}`
 );
+check(
+  '実配信開始（記録済み）を時刻とラベルで返す',
+  scriptRow.airStartedAtRecorded === true &&
+    scriptRow.airStartedAtMs === Date.parse('2026-12-10T01:05:30.000Z') &&
+    scriptRow.airStartedAtLabel === '2026年12月10日 10時05分',
+  `${scriptRow.airStartedAtRecorded} / ${scriptRow.airStartedAtMs} / ${scriptRow.airStartedAtLabel}`
+);
 const failRow = rows.find((row) => row.slot === failSlot) || {};
 check('生成失敗も状態で分かる', failRow.logStatus === 'failed' && failRow.lineCount === 2);
+check(
+  '実配信開始の記録が無い回は読み込み時刻を暫定値として返す',
+  failRow.airStartedAtRecorded === false &&
+    failRow.airStartedAtMs >= archiveReadStartMs &&
+    failRow.airStartedAtMs <= archiveReadEndMs &&
+    typeof failRow.airStartedAtLabel === 'string' &&
+    failRow.airStartedAtLabel.includes('時'),
+  `${failRow.airStartedAtRecorded} / ${failRow.airStartedAtMs} / ${failRow.airStartedAtLabel}`
+);
 check(
   '休止・台本なしの回は一覧に出さない（枠の格子を数えない）',
   !rows.some((row) => row.slot === restSlot) && rows.length === 2,
@@ -1238,6 +1298,26 @@ check(
 check(
   '読めない日数は既定の 3 日',
   (await call('GET', null, 'secret-token', '?archive=abc')).json.archive.days === 3
+);
+
+// air_started_at 列が無い古い DB でも、従来の列だけで読んで暫定表示にする（500 にしない）
+oldDbWithoutAirStartedAt = true;
+let archiveOldDb;
+try {
+  archiveOldDb = await call('GET', null, 'secret-token', '?archive=3');
+} finally {
+  oldDbWithoutAirStartedAt = false;
+}
+const oldDbScriptRow =
+  ((archiveOldDb.json && archiveOldDb.json.archive && archiveOldDb.json.archive.scripts) || []).find(
+    (row) => row.slot === scriptSlot
+  ) || {};
+check(
+  'air_started_at 列が無い古い DB でもアーカイブを読める（読み込み時刻で暫定）',
+  archiveOldDb.status === 200 &&
+    oldDbScriptRow.airStartedAtRecorded === false &&
+    oldDbScriptRow.airStartedAtMs > 0,
+  `status=${archiveOldDb.status} / ${JSON.stringify(oldDbScriptRow.airStartedAtMs)}`
 );
 
 const one = await call('GET', null, 'secret-token', `?script=${encodeURIComponent(scriptSlot)}`);

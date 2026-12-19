@@ -100,6 +100,15 @@
     return base + extra;
   }
 
+  /**
+   * 枠が切り替わったか（前の枠と別の枠）。
+   * 入店直後は `state.scheduleSlot` が null なので false（入店演出のベルは
+   * `audio.playEntrance()` が鳴らす）。枠の切り替わりだけを場面転換として扱う。
+   */
+  function isSlotSwitch(previousSlot, nextSlot) {
+    return Boolean(previousSlot && nextSlot && nextSlot !== previousSlot);
+  }
+
   /** デバッグモードの `subtitles=0`: 字幕を消して音だけ確かめる */
   function hideSubtitles() {
     const stage = document.getElementById('subtitle-stage');
@@ -1944,6 +1953,8 @@
     // 終わり際の会話をもう一度出し直して「ループ」に見える（slot は `YYYY-MM-DDTHH:00`
     // の固定長なので、文字列比較がそのまま時刻順になる）。
     if (state.scheduleSlot && payload.slot && payload.slot < state.scheduleSlot) return;
+    // 枠が切り替わったか（入店直後は null なので false）。
+    const switchedSlot = isSlotSwitch(state.scheduleSlot, payload.slot);
 
     debugLog(
       '配信',
@@ -2009,6 +2020,16 @@
     // 入店・枠切替時は「脚注 → その枠の空気感（sceneNote）→ 会話」の順に見せる
     const holdMs = renderSceneNote(payload.sceneNote) ? SCENE_NOTE_HOLD_MS : 0;
     state.scheduleSlot = payload.slot || null;
+    // 場面転換の音（ドアの開閉・ベル）は台本（meta.se）に依存させず、システムが枠の切り替わりで必ず鳴らす。
+    // 枠の終わりにドアを閉める音を置くと「閉まる → 環境音だけ → ベル単体」と分断されるため、
+    // 新しい枠の頭で「開く → ベル → 閉まる」をひと続きで、控えめな音量（TRANSITION_GAIN）で鳴らす。
+    // 自然な切り替えは前の枠の終わり +1.5 秒後に取得するため、台本の 0.5 秒のベルは
+    // 「過ぎたイベント」として落ちてしまう（＝台本のベルには頼れない）。
+    // 入店直後（switchedSlot=false）は playEntrance() が同じ並びを通常音量で鳴らすので重ねない。
+    if (switchedSlot) {
+      audio.playSlotTransition();
+      debugLog('場面転換', 'ドア開閉・ベル（システム）');
+    }
     startSchedule(payload.events, holdMs);
     // 枠が変わると音声 URL が差し替わり、<audio> は止まった状態になる。
     // 字幕の進行に合わせて、いまの位置から鳴らし直す。

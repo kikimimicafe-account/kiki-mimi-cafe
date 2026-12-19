@@ -9,7 +9,7 @@
  * 相対 `delayMs` へ直す。入店時点で過ぎたイベントは返さない。
  * ========================================================= */
 
-import { sfxCaption } from './sfx';
+import { sfxCaption, TRANSITION_SFX_KEYS } from './sfx';
 import type { SlotMetaFile } from './types';
 
 const MAX_LINES = 2000;
@@ -22,6 +22,21 @@ const FALLBACK_SFX_LABEL = '物音';
  * 台本（同じ秒に効果音が並ぶ）でも、ここで後ろをずらして同時に鳴らさない。
  */
 const SFX_MIN_GAP_SEC = 0.8;
+
+/**
+ * 場面転換（ドア・ベル）は台本の `se` ではなくシステムが持つ（2026-12-18 変更）。
+ *
+ * 台本（モデルや古い保存データ）が書いた transition キー（`door_bell` / `exit_sequence`）は
+ * ここで落とし、字幕イベントには載せない。鳴らすのはプレイヤー
+ * （public/js/app.js → audio-engine.js の `playSlotTransition()`）で、枠が切り替わった
+ * とき（switchedSlot）に新しい枠の頭で「ドアが開く → ベル → ドアが閉まる」を
+ * 控えめな音量で 1 続きに鳴らす。
+ *
+ * 以前は末尾に退店シーケンス（`exit_sequence`）を 1 件組み立てていたが、
+ * 「閉まる → 環境音だけ → ベル単体」と境界の前後が分断されて聞こえるため廃止した。
+ * 枠の終わりに退店音は置かない（古い台本の `exit_sequence` も配信しない）。
+ */
+const TRANSITION_SFX_SET: ReadonlySet<string> = new Set<string>(TRANSITION_SFX_KEYS);
 
 export interface PublicEvent {
   type: 'dialogue' | 'sfx';
@@ -36,23 +51,41 @@ export interface PublicEvent {
   presentIds?: string[];
 }
 
+export interface BuildPublicEventsOptions {
+  /**
+   * 台本の transition キー（door_bell / exit_sequence）を落とすか。
+   * 本番の `/api/current` は既定（true）で、デバッグの台本（`/api/debug-track`）は
+   * 台本の `se` をそのまま返したいので false を渡す。
+   */
+  systemTransitions?: boolean;
+}
+
 /** meta の lines / se を絶対秒 → 相対 delayMs のイベント列へ変換する */
 export function buildPublicEvents(
   meta: SlotMetaFile | null,
   nameById: Map<string, string>,
   attributeById: Map<string, string>,
-  fromSec: number
+  fromSec: number,
+  options: BuildPublicEventsOptions = {}
 ): PublicEvent[] {
   if (!meta) return [];
 
   const lines = Array.isArray(meta.lines) ? meta.lines.slice(0, MAX_LINES) : [];
-  const sfx = Array.isArray(meta.se) ? meta.se.slice(0, MAX_SFX) : [];
+  const rawSfx = Array.isArray(meta.se) ? meta.se.slice(0, MAX_SFX) : [];
+  // 場面転換の効果音（door_bell / exit_sequence）はシナリオではなくシステムが持つ。
+  // 台本（モデルや古い保存データ）が書いた transition キーは落とし、字幕イベントには
+  // 載せない（プレイヤーが枠の切り替わりで playSlotTransition() を鳴らす）。
+  // 末尾に退店音（exit_sequence）は置かない。
+  let playableSfx = rawSfx;
+  if (options.systemTransitions !== false) {
+    playableSfx = rawSfx.filter((se) => !TRANSITION_SFX_SET.has(String(se.sound || '')));
+  }
   // 効果音だけは間隔を空ける（セリフは音声と合わせる基準なので動かさない）
-  const sfxTimes = spreadSfxTimes(sfx.map((se) => toSeconds(se.t)));
+  const sfxTimes = spreadSfxTimes(playableSfx.map((se) => toSeconds(se.t)));
 
   const items: Array<{ t: number; type: 'dialogue' | 'sfx'; raw: unknown }> = [
     ...lines.map((line) => ({ t: toSeconds(line.t), type: 'dialogue' as const, raw: line })),
-    ...sfx.map((se, index) => ({ t: sfxTimes[index], type: 'sfx' as const, raw: se })),
+    ...playableSfx.map((se, index) => ({ t: sfxTimes[index], type: 'sfx' as const, raw: se })),
   ].sort((a, b) => a.t - b.t);
 
   const events: PublicEvent[] = [];

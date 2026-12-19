@@ -35,6 +35,13 @@
  *   1.8s ドアが閉まる
  *   2.8s 会話（VOICEVOX）フェードイン開始（1.5秒かけて）
  *
+ * 枠切替シーケンス（場面転換＝新しい枠の開始が 0.0 秒。playSlotTransition()）
+ *   0.0s ドアが開く
+ *   0.4s ドアベル
+ *   1.8s ドアが閉まる
+ *   並びは入店シーケンスと同じで、音量だけ TRANSITION_GAIN（0.7 倍）で控えめにする。
+ *   枠の終わりにドアを閉める音は置かない（開く→ベル→閉まるを枠の頭にまとめる）。
+ *
  * 「店内の環境音・効果音」OFF のときは入店用の効果音を鳴らさず、
  * 会話も 0.0 秒から合流させる。
  *
@@ -286,6 +293,14 @@
     voiceAt: 2800,
     voiceFadeMs: 1500,
   };
+
+  // 場面転換（枠の切り替わり）の 3 音（開く→ベル→閉まる）に掛ける音量係数（2026-12）。
+  // 入店演出と同じ並び（TIMELINE の 0.0 / 0.4 / 1.8 秒）だが、聞き手は既に席に着いて
+  // 会話を聞いているので控えめにする。既定の環境音・効果音 30% の基準は
+  // 0.3 × 0.4 × 0.72 = 0.0864 で、掛けると door_open 2.0 → 0.121 / door_bell 1.6 → 0.097 /
+  // door_close 1.8 → 0.109（環境音 0.12 と同じ帯。掛けないと 0.173 / 0.138 / 0.156 で
+  // 環境音より前に出る）。SFX_GAIN は変えないので入店演出の音量はそのまま。
+  const TRANSITION_GAIN = 0.7;
 
   // スライダー100%時の実音量（既定30%は 0.12。イヤホンで環境音が前に出すぎず、
   // 効果音（SFX_MASTER_GAIN 込み）が会話を埋もれさせない帯に収める）
@@ -784,6 +799,27 @@
     }
 
     /**
+     * 場面転換（枠の切り替わり）の 3 音「ドアが開く → ベル → ドアが閉まる」を鳴らす。
+     *
+     * 枠の終わりにドアを閉める音（旧 exit_sequence）を置くと「閉まる → 環境音だけ →
+     * ベル単体」と前後が分断されるため、新しい枠の頭で 1 続きの入店として鳴らす。
+     * 並びは入店演出（playEntrance）と同じ TIMELINE、音量だけ TRANSITION_GAIN で控えめ。
+     * 入店直後は playEntrance() が同じ並びを鳴らすので、呼び出し側（app.js）は
+     * 枠が変わったとき（switchedSlot）だけ呼ぶ。
+     * @returns {boolean} 鳴らしたかどうか
+     */
+    playSlotTransition() {
+      if (!this.state.seated || this.state.paused || !this._entranceDone) return false;
+      if (!this.state.ambienceEnabled || this.state.muted) return false;
+      // 前の切り替え・入店演出で残った予約（sfx グループ）は破棄してから組み直す
+      this._clearTimers('sfx');
+      this._after('sfx', TIMELINE.doorOpenAt, () => this._playOneShot('door_open', TRANSITION_GAIN));
+      this._after('sfx', TIMELINE.doorBellAt, () => this._playOneShot('door_bell', TRANSITION_GAIN));
+      this._after('sfx', TIMELINE.doorCloseAt, () => this._playOneShot('door_close', TRANSITION_GAIN));
+      return true;
+    }
+
+    /**
      * 単発効果音を鳴らす（meta/{slot}.json の `sound` 名をそのまま渡せる）。
      * `coffee_brew` のような合成キーは、決まった順番で複数素材を鳴らす。
      * @returns {boolean} 再生したかどうか（素材未定義なら false）
@@ -987,7 +1023,12 @@
     }
 
 
-    _playOneShot(name) {
+    /**
+     * 単発の効果音を鳴らす。
+     * @param {string} name SFX_FILES のキー
+     * @param {number} [gainScale] 呼び出し側でさらに掛ける音量係数（場面転換の TRANSITION_GAIN 用）
+     */
+    _playOneShot(name, gainScale) {
       const audio = this.sfx[name];
       if (!audio || !this.state.ambienceEnabled) return;
 
@@ -996,7 +1037,9 @@
       this._resetTrack(audio);
       // 客席（カウンター）からの距離感。隣の席の音だけ SFX_NEARBY_GAIN を掛ける
       const distance = SFX_NEARBY_KEYS.has(name) ? SFX_NEARBY_GAIN : 1;
-      audio.volume = clamp(this.sfxGain * (SFX_GAIN[name] || 1) * distance, 0, 1);
+      // 場面転換（playSlotTransition）は控えめな係数を渡す。未指定・不正値は 1（通常音量）。
+      const scale = Number.isFinite(gainScale) && gainScale > 0 ? gainScale : 1;
+      audio.volume = clamp(this.sfxGain * (SFX_GAIN[name] || 1) * distance * scale, 0, 1);
       const started = audio.play();
       this._notePlay(started);
     }

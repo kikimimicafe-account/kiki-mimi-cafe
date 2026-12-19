@@ -52,7 +52,7 @@ import {
   parseJsonBody,
   unauthorizedResponse,
 } from '../_lib/http';
-import { elapsedSecInItem, FALLBACK_DURATION_SEC } from '../_lib/playhead';
+import { elapsedSecInItem, FALLBACK_DURATION_SEC, parseD1UtcMs } from '../_lib/playhead';
 import { loadQueueSnapshot } from '../_lib/stock-store';
 import {
   isValidSlot,
@@ -187,12 +187,14 @@ interface ArchiveScriptRow {
   updated_at: string | null;
 }
 
-/** 一覧で読む配信ログの行（成否と長さだけ） */
+/** 一覧で読む配信ログの行（成否・長さ・実配信開始） */
 interface ArchiveLogRow {
   slot: string;
   status: string | null;
   is_sponsor: number | null;
   duration_sec: number | null;
+  /** 実際に流し始めた時刻（ISO8601 UTC）。古い DB では列が無いので任意 */
+  air_started_at?: string | null;
 }
 
 /** 本文で読む台本の行（一覧の列＋本文） */
@@ -206,15 +208,24 @@ type LogStatus = 'pending' | 'done' | 'failed';
 
 /**
  * 一覧の 1 行（画面はこの形だけを見る）。
- * 配信は回ごとに尺が違うため、回の時刻（`slot` ＝配信時間・分単位の JST）で並べる。
+ * 配信は回ごとに尺が違うため、回の時刻（`slot` ＝予想配信開始・分単位の JST）で並べる。
  */
 export interface AdminArchiveScript {
-  /** 配信時間（回の開始時刻・`YYYY-MM-DDTHH:MM` / JST）。`?script=` のキーでもある */
+  /** 枠の ID（予想配信開始時刻・`YYYY-MM-DDTHH:MM` / JST）。`?script=` のキーでもある */
   slot: string;
-  /** 配信時間のラベル（例: 2026年12月17日 15時37分） */
+  /** 予想配信開始時刻のラベル（例: 2026年12月17日 15時37分） */
   label: string;
-  /** 配信時間（epoch ms） */
+  /** 予想配信開始時刻（epoch ms） */
   startMs: number;
+  /**
+   * 実際に流し始めた時刻（epoch ms）。
+   * 記録が無い古い回は、一覧を読み込んだ時刻（`nowMs`）を暫定値として返す。
+   */
+  airStartedAtMs: number;
+  /** 実際に流し始めた時刻のラベル（JST） */
+  airStartedAtLabel: string;
+  /** true＝D1 の記録済み、false＝記録が無く読み込み時刻で暫定 */
+  airStartedAtRecorded: boolean;
   lineCount: number;
   sfxCount: number;
   durationSec: number | null;
@@ -1366,13 +1377,46 @@ function archiveDays(raw: string | null): number | null {
   return Math.min(ARCHIVE_MAX_DAYS, Math.max(1, value));
 }
 
-/** 過去 days 日ぶんの台本を配信時間の新しい順に返す（本文は含めない） */
+/**
+ * アーカイブ用に配信ログを読む（`air_started_at` つき）。
+ * `air_started_at` は 2026-12-18 に足した列なので、まだ足していない DB でも
+ * 管理画面が 500 にならないよう、読めなければ従来の列だけで読み直す。
+ */
+async function readArchiveLogRows(
+  env: Env,
+  fromSlot: string,
+  toSlot: string
+): Promise<ArchiveLogRow[]> {
+  try {
+    const result = await env.DB.prepare(
+      'SELECT slot, status, is_sponsor, duration_sec, air_started_at FROM broadcast_logs ' +
+        'WHERE slot >= ? AND slot <= ?'
+    )
+      .bind(fromSlot, toSlot)
+      .all<ArchiveLogRow>();
+    return result.results ?? [];
+  } catch {
+    try {
+      const fallback = await env.DB.prepare(
+        'SELECT slot, status, is_sponsor, duration_sec FROM broadcast_logs ' +
+          'WHERE slot >= ? AND slot <= ?'
+      )
+        .bind(fromSlot, toSlot)
+        .all<ArchiveLogRow>();
+      return fallback.results ?? [];
+    } catch {
+      return [];
+    }
+  }
+}
+
+/** 過去 days 日ぶんの台本を枠の新しい順に返す（本文は含めない） */
 async function buildArchive(env: Env, days: number): Promise<AdminArchive> {
   const nowMs = Date.now();
   const toSlot = slotFromMs(nowMs);
   const fromSlot = slotFromMs(nowMs - days * DAY_MS);
 
-  const [scripts, logs, counted] = await Promise.all([
+  const [scripts, logRows, counted] = await Promise.all([
     env.DB.prepare(
       'SELECT slot, cast_ids, attributes_json, scene_note, line_count, sfx_count, duration_sec, source, ' +
         'created_at, updated_at FROM slot_scripts WHERE slot >= ? AND slot <= ? ' +
@@ -1380,11 +1424,7 @@ async function buildArchive(env: Env, days: number): Promise<AdminArchive> {
     )
       .bind(fromSlot, toSlot, ARCHIVE_MAX_SCRIPTS)
       .all<ArchiveScriptRow>(),
-    env.DB.prepare(
-      'SELECT slot, status, is_sponsor, duration_sec FROM broadcast_logs WHERE slot >= ? AND slot <= ?'
-    )
-      .bind(fromSlot, toSlot)
-      .all<ArchiveLogRow>(),
+    readArchiveLogRows(env, fromSlot, toSlot),
     env.DB.prepare(
       'SELECT COUNT(*) AS count FROM slot_scripts WHERE slot >= ? AND slot <= ?'
     )
@@ -1393,7 +1433,7 @@ async function buildArchive(env: Env, days: number): Promise<AdminArchive> {
   ]);
 
   const logBySlot = new Map<string, ArchiveLogRow>();
-  for (const row of logs.results ?? []) logBySlot.set(row.slot, row);
+  for (const row of logRows) logBySlot.set(row.slot, row);
 
   // 台本がある回だけ（配信時間の新しい順。壊れた slot は並べない）
   const rows = (scripts.results ?? [])
@@ -1411,10 +1451,16 @@ async function buildArchive(env: Env, days: number): Promise<AdminArchive> {
     scripts: rows.map((script) => {
       const slot = script.slot;
       const log = logBySlot.get(slot) ?? null;
+      // 実配信開始の記録が無い古い回は、一覧を読み込んだ時刻を暫定値として出す。
+      const airRecordedMs = parseD1UtcMs(log?.air_started_at);
+      const airStartedAtMs = airRecordedMs > 0 ? airRecordedMs : nowMs;
       return {
         slot,
         label: jstSlotLabel(slot),
         startMs: slotStartMs(slot),
+        airStartedAtMs,
+        airStartedAtLabel: jstDateTimeLabel(airStartedAtMs),
+        airStartedAtRecorded: airRecordedMs > 0,
         lineCount: Number(script.line_count) || 0,
         sfxCount: Number(script.sfx_count) || 0,
         // 台本の長さが無ければ配信ログの長さ（mp3 の実測）で補う

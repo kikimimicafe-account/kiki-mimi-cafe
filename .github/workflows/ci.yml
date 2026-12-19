@@ -57,6 +57,9 @@ jobs:
       - name: 効果音の再生（合成キー・アンロック競合）のセルフテスト
         run: node scripts/check_sfx_playback.mjs
 
+      - name: 公開イベント（場面転換のドア・ベル）のセルフテスト
+        run: node scripts/check_events.mjs
+
       - name: 字幕・効果音の進行（背面タブでの取りこぼし）のセルフテスト
         run: node scripts/check_schedule.mjs
 

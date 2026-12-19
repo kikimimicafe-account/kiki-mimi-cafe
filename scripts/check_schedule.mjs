@@ -153,5 +153,47 @@ const D = { type: 'dialogue' };
   }
 }
 
+// 9. 場面転換の音（ドアの開閉・ベル）は台本（meta.se）に依存させず、システムが枠の切り替わりで鳴らす。
+//    自然な切り替えは前の枠の終わり +1.5 秒後に取得するため、台本の 0.5 秒のベルは
+//    「過ぎたイベント」として API に落とされる（＝ベルが抜ける）。
+//    末尾にドアを閉める音を置くと「閉まる → 環境音だけ → ベル単体」と分断されるので、
+//    新しい枠の頭で「開く → ベル → 閉まる」をひと続きで鳴らす（audio-engine.js の playSlotTransition）。
+//    入店直後（scheduleSlot が null）は playEntrance() が同じ並びを鳴らすので重ねない。
+{
+  const fnMatch = source.match(/function isSlotSwitch\(previousSlot, nextSlot\) \{[\s\S]*?\n {2}\}/);
+  if (!fnMatch) {
+    ng('枠切替の判定', 'app.js に isSlotSwitch(previousSlot, nextSlot) がない');
+  } else {
+    const isSlotSwitch = new Function(`${fnMatch[0]}\nreturn isSlotSwitch;`)();
+    const same = isSlotSwitch('2026-12-18T18:20', '2026-12-18T18:20');
+    const changed = isSlotSwitch('2026-12-18T18:20', '2026-12-18T18:35');
+    const first = isSlotSwitch(null, '2026-12-18T18:20');
+    if (!same && changed && !first) {
+      ok('枠切替の判定（同じ枠・入店直後は切替ではない）');
+    } else {
+      ng('枠切替の判定', `same=${same} changed=${changed} first=${first}`);
+    }
+  }
+
+  const startAt = source.indexOf('function startStream(payload) {');
+  const switchedAt = source.indexOf('const switchedSlot = isSlotSwitch(state.scheduleSlot, payload.slot);', startAt);
+  const slotAssignAt = source.indexOf('state.scheduleSlot = payload.slot || null;', startAt);
+  const transitionAt = source.indexOf('audio.playSlotTransition()', slotAssignAt);
+  const startScheduleAt = source.indexOf('startSchedule(payload.events, holdMs);', slotAssignAt);
+  if (startAt >= 0 && switchedAt > startAt && slotAssignAt > switchedAt && transitionAt > slotAssignAt && transitionAt < startScheduleAt) {
+    ok('枠切替でシステムが場面転換の 3 音（開く→ベル→閉まる）を鳴らす（startSchedule の前）');
+  } else {
+    ng(
+      '枠切替の場面転換',
+      `start=${startAt} switched=${switchedAt} assign=${slotAssignAt} transition=${transitionAt} schedule=${startScheduleAt}`
+    );
+  }
+  if (/if \(switchedSlot\) \{\s*audio\.playSlotTransition\(\);/.test(source)) {
+    ok('場面転換は switchedSlot のときだけ鳴らす');
+  } else {
+    ng('場面転換の条件', 'if (switchedSlot) { audio.playSlotTransition(); … } がない');
+  }
+}
+
 console.log(failed === 0 ? '\nALL OK' : `\nFAILED ${failed}`);
 process.exit(failed === 0 ? 0 : 1);

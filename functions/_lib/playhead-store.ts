@@ -206,6 +206,23 @@ async function readPlanCandidates(env: Env, fromSlot: string): Promise<PlanCandi
   }
 }
 
+/**
+ * その枠を実際に流し始めた時刻を broadcast_logs.air_started_at に残す（best effort）。
+ * すでに記録済みの枠は上書きしない（最初に流し始めた時刻を「実配信開始」とする）。
+ * 列を足していない古い DB でも配信は止めない（UPDATE が失敗しても黙って続ける）。
+ */
+export async function recordAirStarted(env: Env, state: PlayheadState): Promise<void> {
+  try {
+    await env.DB.prepare(
+      'UPDATE broadcast_logs SET air_started_at = ? WHERE slot = ? AND air_started_at IS NULL'
+    )
+      .bind(new Date(state.startedAtMs).toISOString(), state.slot)
+      .run();
+  } catch {
+    /* 古い DB（列が無い）でも配信は止めない */
+  }
+}
+
 /** 基準を保存する（進んだときだけ呼ぶ）。書けなくても配信は止めない */
 export async function writePlayhead(env: Env, state: PlayheadState): Promise<void> {
   try {
@@ -218,6 +235,8 @@ export async function writePlayhead(env: Env, state: PlayheadState): Promise<voi
   } catch {
     /* 次のリクエストでもう一度判定する（配信は止めない） */
   }
+  // 再生位置が進んだ枠の実際の開始時刻を配信ログに残す（アーカイブの「実配信開始」）
+  await recordAirStarted(env, state);
 }
 
 /** 基準を消す（メンテナンス開始時）。次に開くときは壁時計の枠から始め直す */

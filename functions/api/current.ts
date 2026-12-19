@@ -66,6 +66,7 @@ import {
   loadAirCandidates,
   parseQueueHead,
   readQueueHead,
+  recordAirStarted,
   writePlayhead,
   writeQueueHead,
   type AirItem,
@@ -100,6 +101,13 @@ const SNAPSHOT_TTL_MS = 5000;
  * 60 秒ごとに 1 枠ずつ進むだけなので 30 秒で十分。D1 の読み取りを増やさない。
  */
 const RESUME_TTL_MS = 30000;
+
+/**
+ * 再生中の枠の「実配信開始」（broadcast_logs.air_started_at）を書き戻す間隔（ms）。
+ * 通常は枠が進むときに writePlayhead が書くが、列を足す前に始まっていた枠も
+ * 取りこぼさないよう、同じ基準では 1 時間に 1 回だけ best effort で補う。
+ */
+const AIR_START_MEMO_MS = 60 * 60 * 1000;
 
 interface AirSnapshot {
   characters: CharacterRow[];
@@ -566,6 +574,19 @@ async function buildAirSnapshot(
 
   const anchor = resolution.anchor;
   const item = resolution.item;
+  // 再生中の枠の実際の開始時刻を配信ログへ残す（既存の基準の補完も兼ねる）。
+  // 同じ基準では isolate 内で 1 回だけ書き、古い DB でも配信は止めない。
+  if (anchor) {
+    const airStartState = anchor;
+    await memo(
+      `air-start:${airStartState.slot}:${airStartState.startedAtMs}`,
+      AIR_START_MEMO_MS,
+      async () => {
+        await recordAirStarted(env, airStartState);
+        return true;
+      }
+    );
+  }
   if (!anchor || !item) {
     // 待機中（次に流せる回がまだ無い）: キューに回が積まれたら始まる
     return {

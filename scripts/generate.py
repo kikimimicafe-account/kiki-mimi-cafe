@@ -6631,13 +6631,42 @@ def retime_timeline(
 
     out_se: list[dict] = []
     previous_se_t: float | None = None
+    # 場面転換専用の効果音（`exit_sequence` / `door_bell`）は、台詞との前後が
+    # 入れ替わらないように特別扱いする。実測（2026-12-18 の 18:20 枠）は
+    # 最後の台詞 496.37 秒に対して `exit_sequence` が 495.92 秒へ手前寄せされ、
+    # 「最後の台詞の途中でドアが閉まる」ように聞こえていた。
+    # `_avoid_se_line_zones()` は手前へ寄せる先（前の行の終わり + 0.1）に余裕が
+    # あると手前を選ぶため、末尾のシーケンスが最終台詞の前へ戻ることがある。
+    last_line_end = max(
+        (
+            to_float(line.get("t"), 0.0) + max(0.0, float(durations.get(index, 0.0)))
+            for index, line in enumerate(out_lines)
+            if isinstance(line, dict)
+        ),
+        default=0.0,
+    )
+    first_line_t = min(
+        (to_float(line.get("t"), 0.0) for line in out_lines if isinstance(line, dict)),
+        default=0.0,
+    )
     for item in sorted(se, key=lambda entry: to_float(entry.get("t"), 0.0)):
         entry = dict(item)
         original = to_float(entry.get("t"), 0.0)
+        sound = str(entry.get("sound") or "")
         # 効果音どうしもセリフの息継ぎと同じように間隔を空ける。効果音には発話長が
         # 無く、続けて置くと「ほぼ同時に鳴った」ように聞こえる（2026-12 の不具合）。
         floor = 0.0 if previous_se_t is None else previous_se_t + RETIME_SE_MIN_GAP_SEC
-        start_t = _avoid_se_line_zones(max(original, floor), out_lines, durations, floor)
+        if sound == EXIT_SEQUENCE_SFX:
+            # 退店シーケンスは最後の台詞が終わってから鳴らす（元の位置が既に
+            # 後ろなら尊重し、台詞の途中〜前なら言い終わりまで押し出す）。
+            start_t = max(original, floor, last_line_end + RETIME_SE_CLEARANCE_SEC)
+        elif sound == EXIT_DOOR_BELL_SFX:
+            # 入店ベルは先頭の台詞より前に置く（台詞の区間へ入っていたら手前へ）。
+            before_first = max(0.0, first_line_t - RETIME_SE_CLEARANCE_SEC)
+            start_t = max(floor, min(max(original, floor), before_first))
+            start_t = _avoid_se_line_zones(start_t, out_lines, durations, floor)
+        else:
+            start_t = _avoid_se_line_zones(max(original, floor), out_lines, durations, floor)
         # 枠の終端を超える効果音は枠内へ戻す（元の実装と同じ）
         start_t = round(max(0.0, min(start_t, span)), 2)
         if abs(start_t - original) > RETIME_EPS_SEC:

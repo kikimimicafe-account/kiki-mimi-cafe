@@ -634,9 +634,10 @@
           <summary>概要</summary>
         <p class="lead">
           生成した台本は D1（<code>slot_scripts</code>）に残っています（音声 <code>mp3</code> は容量対策で 1 日ほどで消えます）。
-          ここで<strong>過去の台本を配信時間の新しい順</strong>に一覧し、読む・コピーする・<code>.txt</code> で保存できます。
+          ここで<strong>過去の台本を枠（予想配信開始）の新しい順</strong>に一覧し、読む・コピーする・<code>.txt</code> で保存できます。
           配信は回ごとに尺が違うため、30 分ごとの枠は数えません（並ぶのは台本がある回だけ）。
-          ID（配信時間）はそのまま <code>python scripts/generate.py --rebuild &lt;ID&gt;</code> に貼れます。
+          <strong>実配信開始（JST）</strong>は実際に流し始めた時刻です。記録が無い古い回は、一覧を読み込んだ時刻を<strong>暫定</strong>として表示します。
+          ID（予想配信開始時刻）はそのまま <code>python scripts/generate.py --rebuild &lt;ID&gt;</code> に貼れます。
         </p>
         </details>
         <div class="grid two">
@@ -658,7 +659,7 @@
           <thead>
             <tr>
               <th scope="col">選ぶ</th>
-              <th scope="col">配信時間（JST）</th>
+              <th scope="col">実配信開始（JST）</th>
               <th scope="col">状態</th>
               <th scope="col">量</th>
               <th scope="col">場面・出演</th>
@@ -667,7 +668,7 @@
           </thead>
           <tbody id="archive-rows"></tbody>
         </table>
-        <p class="hint" id="archive-empty">「一覧を読み込む」を押すと、ここに過去の台本が配信時間の新しい順に出ます。</p>
+        <p class="hint" id="archive-empty">「一覧を読み込む」を押すと、ここに過去の台本が枠の新しい順に出ます。</p>
         <div class="actions">
           <button type="button" id="archive-select-all">すべて選ぶ</button>
           <button type="button" class="primary" id="archive-preview">選択した台本を表示</button>

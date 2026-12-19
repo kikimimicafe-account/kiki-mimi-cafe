@@ -415,6 +415,88 @@ engine.state.ambienceEnabled = true;
   );
 }
 
+// 17. 場面転換（枠の切り替わり）は「ドアが開く → ベル → ドアが閉まる」を控えめな音量で鳴らす（2026-12）
+//     枠の終わりにドアを閉める音を置くと「閉まる → 環境音だけ → ベル単体」と分断されるため、
+//     新しい枠の頭で 3 音をひと続きにする。並びは入店演出（TIMELINE）と同じで、音量だけ
+//     TRANSITION_GAIN（0.7 倍）を掛け、環境音（既定 30% で 0.12）と同じ帯に収める。
+{
+  engine.state.seated = true;
+  engine.state.paused = false;
+  engine.state.muted = false;
+  engine.state.ambienceEnabled = true;
+  engine.state.ambienceLevel = 0.3;
+  engine._entranceDone = true;
+
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('../public/js/audio-engine.js', import.meta.url), 'utf8');
+  const transitionGain = Number(source.match(/const TRANSITION_GAIN = ([0-9.]+);/)?.[1] || 0);
+  check('場面転換の音量係数（TRANSITION_GAIN）は 0.7', near(transitionGain, 0.7), `gain=${transitionGain}`);
+
+  const open = engine.sfx.door_open;
+  const bell = engine.sfx.door_bell;
+  const close = engine.sfx.door_close;
+  const before = { open: open.playCalls, bell: bell.playCalls, close: close.playCalls };
+
+  check('playSlotTransition は再生したことを返す', engine.playSlotTransition() === true);
+  advance(0); // 0ms の予約（開く音）を仮想時計で進める
+  check(
+    '0.0秒: ドアが開く（ベルと閉まる音はまだ）',
+    open.playCalls === before.open + 1 && bell.playCalls === before.bell && close.playCalls === before.close,
+    `${open.playCalls - before.open}/${bell.playCalls - before.bell}/${close.playCalls - before.close}`
+  );
+  advance(400);
+  check(
+    '0.4秒: ベルが鳴る（閉まる音はまだ）',
+    bell.playCalls === before.bell + 1 && close.playCalls === before.close,
+    `${bell.playCalls - before.bell}/${close.playCalls - before.close}`
+  );
+  advance(1400); // 1.8 秒
+  check(
+    '1.8秒: ドアが閉まる',
+    close.playCalls === before.close + 1,
+    `close=${close.playCalls - before.close}`
+  );
+  check(
+    '開く音は控えめ（door_open 2.0 × 0.7）',
+    near(open.volume, baseVolume(2.0 * transitionGain)),
+    `volume=${open.volume.toFixed(4)} / 期待 ${baseVolume(2.0 * transitionGain).toFixed(4)}`
+  );
+  check(
+    'ベルは控えめ（door_bell 1.6 × 0.7）',
+    near(bell.volume, baseVolume(1.6 * transitionGain)),
+    `volume=${bell.volume.toFixed(4)} / 期待 ${baseVolume(1.6 * transitionGain).toFixed(4)}`
+  );
+  check(
+    '閉まる音は控えめ（door_close 1.8 × 0.7）',
+    near(close.volume, baseVolume(1.8 * transitionGain)),
+    `volume=${close.volume.toFixed(4)} / 期待 ${baseVolume(1.8 * transitionGain).toFixed(4)}`
+  );
+  const ambienceVolume = 0.3 * 0.4; // 既定 30% の環境音（cafe-ambience は補正 1.0）
+  check(
+    '場面転換の 3 音は環境音と同じ帯（0.09〜0.13）に収まる',
+    [open.volume, bell.volume, close.volume].every((volume) => volume > 0.09 && volume < 0.13),
+    `${open.volume.toFixed(3)}/${bell.volume.toFixed(3)}/${close.volume.toFixed(3)}（環境音 ${ambienceVolume.toFixed(2)}）`
+  );
+
+  // 環境音・効果音 OFF（またはミュート）では鳴らさない
+  engine.state.ambienceEnabled = false;
+  check('環境音・効果音OFFでは鳴らさない', engine.playSlotTransition() === false);
+  engine.state.ambienceEnabled = true;
+  engine.state.muted = true;
+  check('ミュート中は鳴らさない', engine.playSlotTransition() === false);
+  engine.state.muted = false;
+
+  // 入店演出（playEntrance）のドア音は通常音量のまま（TRANSITION_GAIN は掛からない）
+  engine.playEntrance();
+  advance(0);
+  check(
+    '入店演出のドア音は通常音量（door_open 2.0 倍のまま）',
+    near(open.volume, baseVolume(2.0)),
+    `volume=${open.volume.toFixed(4)} / 期待 ${baseVolume(2.0).toFixed(4)}`
+  );
+  engine.leave();
+}
+
 console.warn = realWarn;
 console.log(failed === 0 ? '\nALL OK' : `\nFAILED ${failed}`);
 process.exit(failed === 0 ? 0 : 1);
