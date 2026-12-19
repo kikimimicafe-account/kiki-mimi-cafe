@@ -4606,6 +4606,44 @@ def main() -> int:
         and ("{ending_type}" not in raw_prompt),
         True,
     )
+    # 2026-12-20 06:08 の 33 本の実測: 最後が問いかけ（8 本）・天気の出だし（21 本）・
+    # 日付の数え方/干支・キャスト属性の重複。どれもプロンプトの規則で抑える。
+    check(
+        "raw prompt bans ending the script on a question",
+        ("最後の台詞は、話の途中の具体的な一言" in raw_prompt)
+        and ("質問・確認・同意を求める形" in raw_prompt)
+        and ("具体的な一言か質問" not in raw_prompt)
+        and ("一言・質問・言いかけ" not in raw_prompt),
+        True,
+    )
+    check(
+        "raw prompt keeps weather talk out of the opening lines",
+        ("天気・気温・空気の冷たさ・窓の外の明るさの話から始めず" in raw_prompt)
+        and ("最初の 5 行では触れません" in raw_prompt),
+        True,
+    )
+    check(
+        "raw prompt decides the relationship, reason to be there and distinct attributes",
+        ("二人（または組）の関係と呼び方" in raw_prompt)
+        and ("今日この店に来た理由" in raw_prompt)
+        and ("同じ雰囲気語を人数ぶん使い回さず" in raw_prompt),
+        True,
+    )
+    check(
+        "raw prompt bans counting days and zodiac years",
+        ("日付から日数を数える言い方" in raw_prompt) and ("干支" in raw_prompt),
+        True,
+    )
+    check(
+        "raw prompt bans lecture-style summaries",
+        ("説明・講義調" in raw_prompt) and ("〜の一つですね" in raw_prompt),
+        True,
+    )
+    check(
+        "raw prompt fixes the label text per sound",
+        "「ペンを置く」と「ペンを置く音」を混ぜません" in raw_prompt,
+        True,
+    )
     raw_sound_line = next(
         (line for line in raw_prompt.splitlines() if "sound は次のキーだけを使います:" in line),
         "",
@@ -4684,6 +4722,66 @@ def main() -> int:
         "raw normalize keeps a farewell in the middle (quality repairs are off)",
         "失礼します、少し席を外します。" in raw_texts,
         True,
+    )
+
+    # 最後の台詞が問いかけ・同意を求める形で終わったときは、末尾から最大 2 行だけ落とす
+    # （2026-12-20 の 33 本では 8 本が「？／〜ますか」で終わっていた。返事が来ないまま
+    # 切れて聞こえるため）。会話の途中の問いかけ・短い台本の末尾は触らない。
+    def _question_tail_meta(texts):
+        return generate.normalize_meta_raw(
+            {
+                "sceneNote": "朝の窓際で話す二人",
+                "cast": ["a", "b"],
+                "attributes": {"a": "穏やかな女性", "b": "軽やかな男性"},
+                "lines": [
+                    {
+                        "t": float(index + 1),
+                        "speaker_id": "a" if index % 2 == 0 else "b",
+                        "text": text,
+                    }
+                    for index, text in enumerate(texts)
+                ],
+                "se": [],
+            },
+            raw_config,
+            600.0,
+        )
+
+    quiet_twelve = [f"手元のカップを見る {index}。" for index in range(1, 13)]
+    mid_question = list(quiet_twelve)
+    mid_question[4] = "この席は窓際ですか？"
+    question_end_texts = [
+        line["text"]
+        for line in _question_tail_meta(mid_question + ["明日も晴れますか。"])["lines"]
+    ]
+    check(
+        "raw normalize drops a trailing question (no reply comes)",
+        (len(question_end_texts), question_end_texts[-1]),
+        (len(quiet_twelve), "手元のカップを見る 12。"),
+    )
+    check(
+        "raw normalize keeps a question in the middle of the talk",
+        "この席は窓際ですか？" in question_end_texts,
+        True,
+    )
+    capped_question_texts = [
+        line["text"]
+        for line in _question_tail_meta(
+            quiet_twelve + ["そう思いませんか？", "明日も晴れますか。", "雨は降りますか。"]
+        )["lines"]
+    ]
+    check(
+        "raw normalize drops at most two trailing questions",
+        (len(capped_question_texts), capped_question_texts[-1]),
+        (len(quiet_twelve) + 1, "そう思いませんか？"),
+    )
+    short_question = _question_tail_meta(
+        ["手元のカップを見る 1。", "手元のカップを見る 2。", "明日も晴れますか。"]
+    )
+    check(
+        "raw normalize keeps a trailing question in a short script",
+        [line["text"] for line in short_question["lines"]][-1],
+        "明日も晴れますか。",
     )
     check(
         "raw normalize drops non-cast speakers",

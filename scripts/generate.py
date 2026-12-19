@@ -162,6 +162,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     last_line_ratio_findings,
     long_gap_findings,
     long_sentence_findings,
+    looks_like_question,
     meal_pacing_findings,
     merge_readings,
     missing_sfx_label_findings,
@@ -9952,6 +9953,12 @@ RAW_TAIL_ACK_RE = re.compile(
     r"はい|ええ|うん|そうそう|ですよね|そうでしたね)[。、！!]*$"
 )
 RAW_TAIL_TRIM_MAX = 8
+# 末尾が問いかけ・同意を求める形で終わったとき、その行だけを落とす上限。
+# 最後の台詞が質問のままだと、返事が来ないまま台本が切れて聞こえる
+# （2026-12-20 の 33 本では 8 本が「〜ですか？」「〜か？」で終わっていた）。
+RAW_TAIL_QUESTION_MAX = 2
+# 問いかけを落とすのは、これ以上行が残る台本だけ（短いデバッグ台本を空にしない）。
+RAW_TAIL_QUESTION_MIN_LINES = 10
 
 
 def trim_raw_line_text(text: object) -> str:
@@ -9964,14 +9971,18 @@ def trim_raw_line_text(text: object) -> str:
 
 
 def trim_raw_tail_lines(lines: list[dict]) -> tuple[list[dict], int]:
-    """実験モードの台本の末尾から、締めの一言・記号だけの行を最小限だけ落とす。
+    """実験モードの台本の末尾から、締めの一言・記号だけの行・問いかけを最小限だけ落とす。
 
     落とすのは末尾から連続する行だけで、`RAW_TAIL_TRIM_MAX` 行を上限にする。
     途中の具体的な会話には触らない（ブロックの続きへそのまま繋げるため）。
-    戻り値は (lines, 落とした行数)。
+    一番最後の台詞が問いかけ（`looks_like_question()`）のときは、返事が来ないまま
+    台本が切れて聞こえるため、その行を `RAW_TAIL_QUESTION_MAX` 行まで落とす
+    （会話の途中の問いかけには触らない。残りが `RAW_TAIL_QUESTION_MIN_LINES` 行以下に
+    なる短い台本でも落とさない）。戻り値は (lines, 落とした行数)。
     """
     kept = list(lines or [])
     removed = 0
+    questions = 0
     while kept and removed < RAW_TAIL_TRIM_MAX:
         text = str(kept[-1].get("text") or "").strip()
         if not text or is_pause_text(text):
@@ -9985,6 +9996,15 @@ def trim_raw_tail_lines(lines: list[dict]) -> tuple[list[dict], int]:
         if farewell_tail_term(text) or RAW_TAIL_CLOSING_RE.search(text):
             kept.pop()
             removed += 1
+            continue
+        if (
+            questions < RAW_TAIL_QUESTION_MAX
+            and len(kept) > RAW_TAIL_QUESTION_MIN_LINES
+            and looks_like_question(text)
+        ):
+            kept.pop()
+            removed += 1
+            questions += 1
             continue
         break
     return kept, removed
@@ -11734,7 +11754,9 @@ def queue_mode_hint(min_lines: int, cast_size: int = 2) -> str:
             "明日や次回への祈りや約束（「穏やかな一日に」「また来よう」）は書かない。"
             "別れの挨拶（「良い一日を」「お気をつけて」"
             "「失礼します」「ありがとうございました」「またね」など）は書かない。"
-            "退店する場面でも同じ。最後の台詞は話の途中の一言か質問にする"
+            "退店する場面でも同じ。最後の台詞は話の途中の具体的な一言"
+            "（感想・気づいた事実・つぶやき）で終え、質問・同意を求める形"
+            "（「〜ですか」「〜よね」「〜かな」）にはしない"
             "（「……そうですね」「では、また」で終えない）。",
             "- 効果音は台詞で起きた出来事（置く・落とす・めくる・鳴る）に対応させ、"
             "置く間隔は不規則にする（等間隔に並べない）。同じ sound には同じ意味の label を付け、"
