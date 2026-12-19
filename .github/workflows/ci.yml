@@ -69,6 +69,9 @@ jobs:
       - name: ミュート／解除（音量だけ 0・再生は止めない）のセルフテスト
         run: node scripts/check_mute.mjs
 
+      - name: 枠の終わりのフェードアウト（最後の音を絞って終わりを伝える）のセルフテスト
+        run: node scripts/check_slot_end_fade.mjs
+
       - name: 停止・準備中の告知（次に開く時刻・カウントダウン）のセルフテスト
         run: node scripts/check_notice.mjs
 

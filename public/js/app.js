@@ -453,6 +453,8 @@
     tickId: null,
     refreshId: null,
     recheckId: null,
+    // 枠の終わりに最後の音をフェードアウトさせるタイマー（`slotEndMs` に合わせる）
+    slotFadeId: null,
     // 入店前画面で停止・再開の告知を見直すタイマー
     entranceWatchId: null,
     // 「ただいまはご入店いただけません」のアラートを自動で消すタイマー
@@ -1812,6 +1814,7 @@
 
   function stopSchedule() {
     stopTicker();
+    stopSlotFadeOut();
     state.events = [];
     state.baseMs = [];
     state.posMs = 0;
@@ -1892,6 +1895,13 @@
   const SLOT_WAIT_RETRY_MS = 10000; // 変わり目を越えたあとの取り直し間隔
   const SLOT_WAIT_MAX_MS = 5 * 60 * 1000; // 1 回の待ちの上限（早く終わった回でも 5 分おき）
 
+  // 枠の終わりのフェードアウト（その回の最後の会話を絞る）。
+  // 公開 API は台本の退店音（exit_sequence）を配信せず、最後のセリフは尺の
+  // 12〜25 秒手前で終わるため、最後は環境音だけが残って途切れていた
+  // （「この回が終わった」と耳で分からない）。終わる SLOT_END_FADE_MS 前から
+  // 会話を絞り、環境音と効果音はそのまま流したまま次の枠の場面転換へ繋ぐ。
+  const SLOT_END_FADE_MS = 5000;
+
   /**
    * いま流している回が終わる時刻（epoch ms・サーバ基準）。
    * `/api/current` の `slotEndMs`（＝実際に始めた時刻＋その回の尺）を優先し、
@@ -1921,6 +1931,47 @@
     if (remaining <= SLOT_WAIT_NEAR_MS) return SLOT_WAIT_RETRY_MS;
     // 変わり目ちょうどではなく、少し過ぎてから見る（サーバ側の切り替えを待つ）
     return Math.min(remaining + 1500, SLOT_WAIT_MAX_MS);
+  }
+
+  /** 枠の終わりのフェードアウトの予約を取り消す（枠が変わった・席を立った・告知へ移った） */
+  function stopSlotFadeOut() {
+    if (state.slotFadeId) {
+      clearTimeout(state.slotFadeId);
+      state.slotFadeId = null;
+    }
+  }
+
+  /**
+   * いま流している回の終わり（`slotEndMs`）に合わせて、最後の音のフェードアウトを予約する。
+   *
+   * 最後のセリフから枠の終わりまでは環境音だけの時間が残る（台本の退店音は配信して
+   * いない）ため、終わる SLOT_END_FADE_MS 前から会話を絞って
+   * 「この回はここで終わり」と耳で分かるようにする（環境音・効果音は絞らない）。
+   * 尺はシナリオ次第なので、
+   * 30 分に丸めず `slotEndMs`（サーバ基準の epoch ms）を使う。端末時計とのズレは
+   * `nowMs()` が吸収する。途中入店で残りが短いときは残り時間いっぱいで絞る。
+   *
+   * 予約は枠ごとに 1 本。同じ枠を取り直したときは張り直す（残り時間が減るため）。
+   */
+  function scheduleSlotFadeOut(payload) {
+    stopSlotFadeOut();
+    if (!state.seated || state.suspended) return;
+    const endMs = payload && Number(payload.slotEndMs);
+    if (!Number.isFinite(endMs) || endMs <= 0) return; // 終わる時刻が分からない枠では絞らない
+    const remainingMs = endMs - nowMs();
+    if (remainingMs <= 0) return; // すでに枠を越えている（次の取り直しを待つ）
+
+    const delayMs = Math.max(0, remainingMs - SLOT_END_FADE_MS);
+    state.slotFadeId = setTimeout(() => {
+      state.slotFadeId = null;
+      if (!state.seated || state.suspended) return;
+      // 背面タブで間引かれて遅れて来たときは、残り時間に合わせて短く絞る
+      const leftMs = endMs - nowMs();
+      const duration = Math.min(SLOT_END_FADE_MS, leftMs);
+      if (duration <= 0) return;
+      if (typeof audio.fadeOutSlotEnd === 'function') audio.fadeOutSlotEnd(duration);
+      debugLog('枠', `終わりのフェードアウト（会話を ${Math.round(duration / 100) / 10} 秒かけて絞る）`);
+    }, delayMs);
   }
 
   /**
@@ -1979,6 +2030,7 @@
 
     // メンテナンス・休止中は音を出さず（環境音も止める）、店内アナウンスだけを見せる
     if (!isPlayable(payload)) {
+      stopSlotFadeOut();
       audio.silence();
       showStreamNotice(payload);
       scheduleStreamRefresh(payload.retryAfterSec * 1000);
@@ -1993,6 +2045,9 @@
       audio.resumeTracks(600);
       if (state.currentIndex < state.events.length) startTicker();
       confirmDialogueAudio(payload);
+      // 同じ枠を取り直した: 終わりのフェードアウトは残り時間に合わせて張り直す
+      // （すでにフェードアウト済みなら残りが 0 以下なので、何も起きない）
+      scheduleSlotFadeOut(payload);
       return;
     }
 
@@ -2036,6 +2091,8 @@
     audio.resumeTracks(600);
     // 音声が本当に置かれているかを確かめる（無ければ告知へ戻す）
     confirmDialogueAudio(payload);
+    // 枠の終わりに最後の会話をフェードアウトさせる（環境音・効果音はそのまま）
+    scheduleSlotFadeOut(payload);
   }
 
   function stopStreamRefresh() {
@@ -2403,6 +2460,7 @@
 
     // 停止中（メンテナンス・休止）は入店演出も環境音も鳴らさない
     if (!playable) {
+      stopSlotFadeOut();
       audio.silence();
       showStreamNotice(currentPayload);
       scheduleStreamRefresh((currentPayload.retryAfterSec || 60) * 1000);

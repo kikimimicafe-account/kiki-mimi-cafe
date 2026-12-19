@@ -30,6 +30,7 @@
     "check:pwa": "node scripts/check_pwa.mjs",
     "check:layout": "node scripts/check_layout.mjs",
     "check:mute": "node scripts/check_mute.mjs",
+    "check:fade": "node scripts/check_slot_end_fade.mjs",
     "check:notice": "node scripts/check_notice.mjs",
     "check:autoseat": "node scripts/check_autoseat.mjs",
     "check:admin": "node scripts/check_admin.mjs",

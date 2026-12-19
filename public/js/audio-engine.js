@@ -42,6 +42,16 @@
  *   並びは入店シーケンスと同じで、音量だけ TRANSITION_GAIN（0.7 倍）で控えめにする。
  *   枠の終わりにドアを閉める音は置かない（開く→ベル→閉まるを枠の頭にまとめる）。
  *
+ * 枠の終わりのフェードアウト（fadeOutSlotEnd()）
+ *   旧 exit_sequence（椅子→足音→ドア）は公開イベントから外したため、最後のセリフの
+ *   あとは環境音だけが残って途切れ、「この回はここで終わり」という手掛かりが無かった。
+ *   そこで枠の終わりの数秒（app.js が slotEndMs から計算）で**会話だけ**を 0 まで絞り、
+ *   店内の環境音と効果音はそのまま流したまま次の枠の場面転換へ繋ぐ（環境音・効果音を
+ *   絞ると、そこだけ配信が落ちたように聞こえるため絞らない）。
+ *   フェード中は `_slotFadeTarget()` が会話の目標音量として 0 を返すので、ミュート解除・
+ *   音量スライダー・同じ枠の再受信で音量が戻らない。解除するのは新しい枠の会話を
+ *   組み直すとき（setDialogueSource）と入店・場面転換・退席・無音化。
+ *
  * 「店内の環境音・効果音」OFF のときは入店用の効果音を鳴らさず、
  * 会話も 0.0 秒から合流させる。
  *
@@ -302,6 +312,13 @@
   // 環境音より前に出る）。SFX_GAIN は変えないので入店演出の音量はそのまま。
   const TRANSITION_GAIN = 0.7;
 
+  // 枠の終わりのフェードアウト（最後の会話を絞る）の既定の長さ（ミリ秒）。
+  // 枠の最後のセリフは尺の 12〜25 秒手前で終わる（generate.py の tail 予約）ので、
+  // 最後の数秒は環境音だけの時間になる。そこに 5 秒かけて会話を 0 へ落とすと
+  // 「この回はここで終わり」が耳で分かり、次の枠の場面転換（ドア・ベル）へ自然に繋がる。
+  // 環境音・効果音は絞らない（店内の音は枠をまたいで流れ続ける）。
+  const SLOT_FADE_OUT_MS = 5000;
+
   // スライダー100%時の実音量（既定30%は 0.12。イヤホンで環境音が前に出すぎず、
   // 効果音（SFX_MASTER_GAIN 込み）が会話を埋もれさせない帯に収める）
   const AMBIENCE_MAX_GAIN = 0.4;
@@ -397,6 +414,14 @@
        */
       this._playBlocked = false;
       this._entranceDone = true;
+      /**
+       * 枠の終わりのフェードアウト中か（fadeOutSlotEnd）。
+       * true の間、会話トラックの目標音量は `_slotFadeTarget()` が 0 を返す。
+       * 環境音と効果音は絞らない（そのまま流す）。
+       * 新しい枠の会話を組み直すとき（setDialogueSource）と
+       * 入店・場面転換・退席・無音化で false に戻す。
+       */
+      this._slotFadeOut = false;
       this._timers = { sfx: [], voice: [], entrance: [] };
       this._fades = new WeakMap();
       // 合成キー（coffee_brew 等）の「あとから鳴らす分」のタイマー
@@ -579,7 +604,8 @@
     setVoiceVolume(percent) {
       this.state.voiceLevel = clamp(Number(percent) / 100, 0, 1);
       if (this.state.seated && this.state.voiceEnabled && !this.dialogue.paused) {
-        this._fade(this.dialogue, this.voiceGain, 150);
+        // 枠の終わりのフェードアウト中は 0 のまま（スライダーで音量が戻らない）
+        this._fade(this.dialogue, this._slotFadeTarget(this.voiceGain), 150);
       }
     }
 
@@ -587,6 +613,7 @@
     setAmbienceVolume(percent) {
       this.state.ambienceLevel = clamp(Number(percent) / 100, 0, 1);
       if (this.state.seated && this.state.ambienceEnabled && !this.ambience.paused) {
+        // 環境音は枠の終わりのフェードアウトで絞らない（会話だけを絞る）
         this._fade(this.ambience, this.ambienceGain, 150);
       }
     }
@@ -611,6 +638,9 @@
 
       const offset = typeof offsetSeconds === 'number' && offsetSeconds > 0 ? offsetSeconds : 0;
       const sameUrl = this._dialogueUrl === url;
+      // 別の音声ファイル＝次の枠。前の枠の終わりに掛けたフェードアウトを解く
+      // （同じ URL の再受信では解かない。枠の終わり際に音量が戻ってしまうため）
+      if (!sameUrl) this._slotFadeOut = false;
       // 同じ URL でも、前回は読み込めずに諦めている（`_dialogueGaveUp`）なら読み直す。
       // 生成・R2 への反映が遅れていただけの枠は、ここで拾い直せる。
       const retryAfterGiveUp = sameUrl && this._dialogueGaveUp;
@@ -714,7 +744,7 @@
       this.dialogue.volume = 0;
       const started = this.dialogue.play();
       this._notePlay(started);
-      this._fade(this.dialogue, this.voiceGain, 500);
+      this._fade(this.dialogue, this._slotFadeTarget(this.voiceGain), 500);
     }
 
     /** 復旧時に戻す再生位置（エラー時点の位置 → 枠の経過秒の順に使う） */
@@ -732,6 +762,8 @@
      */
     setAmbienceSource(url) {
       const src = normalizeAmbienceUrl(url) || soundUrl(DEFAULT_AMBIENCE_FILE);
+      // 環境音は枠の終わりのフェードアウトで絞らないので、ここでは解除しない
+      // （解除は会話を組み直す setDialogueSource・playEntrance・playSlotTransition 等）
       if (this.ambience.getAttribute('src') === src) return;
 
       // `src` の差し替えに伴う暗黙の pause を外側扱いしない（§ _handlePauseEvent）
@@ -770,6 +802,7 @@
       this.state.seated = true;
       this.state.paused = false;
       this._entranceDone = false;
+      this._slotFadeOut = false;
 
       // 前回分の環境音を確実に止めてから演出を組み直す
       this._fade(this.ambience, 0, 0, { pauseOnEnd: true });
@@ -809,6 +842,9 @@
      * @returns {boolean} 鳴らしたかどうか
      */
     playSlotTransition() {
+      // 新しい枠の頭。前の枠の終わりに掛けたフェードアウトはここで解く
+      // （ミュート中・環境音OFFでも解いておく。解除したときに音量が戻らないため）
+      this._slotFadeOut = false;
       if (!this.state.seated || this.state.paused || !this._entranceDone) return false;
       if (!this.state.ambienceEnabled || this.state.muted) return false;
       // 前の切り替え・入店演出で残った予約（sfx グループ）は破棄してから組み直す
@@ -820,12 +856,45 @@
     }
 
     /**
+     * 枠の終わりのフェードアウト（その回の最後の会話を絞る）。
+     *
+     * 旧 exit_sequence（椅子→足音→ドア）は公開イベントから外したため、最後のセリフの
+     * あとは環境音だけが残って途切れ、「この回はここで終わり」という手掛かりが無かった。
+     * 枠の終わり（app.js が `slotEndMs` から計算した時刻）で**会話だけ**を 0 まで絞り、
+     * 店内の環境音と効果音はそのまま流したまま次の枠の場面転換（playSlotTransition）へ
+     * 繋ぐ（環境音・効果音まで絞ると、そこだけ配信が落ちたように聞こえるため）。
+     *
+     * 音量の設定値（voiceLevel）は変えない。フェードアウト中は `_slotFadeTarget()` が
+     * 会話の目標音量として 0 を返すので、ミュート解除・音量スライダー・同じ枠の
+     * 再受信で会話の音量が戻ることはない。解除するのは setDialogueSource（新しい枠の
+     * 会話）・playEntrance・playSlotTransition・leave・silence。
+     *
+     * @param {number} [durationMs] フェードアウトの長さ（既定・上限とも SLOT_FADE_OUT_MS）
+     * @returns {boolean} 始めたかどうか
+     */
+    fadeOutSlotEnd(durationMs) {
+      if (!this.state.seated || this.state.paused) return false;
+      if (this.state.muted) return false; // すでに無音（解除時に音量を戻す邪魔をしない）
+      const requested = Number(durationMs);
+      const duration = Number.isFinite(requested) && requested > 0
+        ? Math.min(requested, SLOT_FADE_OUT_MS)
+        : SLOT_FADE_OUT_MS;
+
+      this._slotFadeOut = true;
+      // 会話だけを絞る。再生は止めない（位置はライブのまま）。
+      // 環境音・予約済みの効果音・鳴っている効果音には触らない。
+      if (this.state.voiceEnabled) this._fade(this.dialogue, 0, duration);
+      return true;
+    }
+
+    /**
      * 単発効果音を鳴らす（meta/{slot}.json の `sound` 名をそのまま渡せる）。
      * `coffee_brew` のような合成キーは、決まった順番で複数素材を鳴らす。
      * @returns {boolean} 再生したかどうか（素材未定義なら false）
      */
     playSfx(name) {
       if (!name || !this.state.ambienceEnabled || this.state.muted) return false;
+      // 枠の終わりのフェードアウトは会話だけ（効果音はいつもどおり鳴らす）
       const key = SFX_ALIASES[name] || name;
       if (SFX_SEQUENCES[key]) {
         this._playSequence(key);
@@ -859,7 +928,7 @@
       if (!this.state.seated || this.state.paused) return;
 
       // 再生は止めず、音量だけフェードさせる（位置はライブのまま）
-      if (this.state.voiceEnabled) this._fade(this.dialogue, this.voiceGain, 250);
+      if (this.state.voiceEnabled) this._fade(this.dialogue, this._slotFadeTarget(this.voiceGain), 250);
       if (this.state.ambienceEnabled) this._fade(this.ambience, this.ambienceGain, 250);
     }
 
@@ -955,6 +1024,7 @@
       this.state.seated = false;
       this.state.paused = false;
       this._entranceDone = true;
+      this._slotFadeOut = false;
 
       this._fade(this.ambience, 0, 450, { pauseOnEnd: true });
       this._fade(this.dialogue, 0, 450, { pauseOnEnd: true });
@@ -973,6 +1043,7 @@
       // 予約済みの入店演出・効果音・会話開始を破棄する
       this._clearTimers();
       this.state.paused = false;
+      this._slotFadeOut = false;
 
       this._fade(this.ambience, 0, duration, { pauseOnEnd: true });
       this._fade(this.dialogue, 0, duration, { pauseOnEnd: true });
@@ -982,6 +1053,15 @@
     /* ---------------------------------------------------------
      * 内部処理
      * ------------------------------------------------------- */
+
+    /**
+     * 会話トラックの目標音量に、枠の終わりのフェードアウトを重ねて返す。
+     * フェードアウト中は 0（途中で音量が戻らないようにする）。
+     * 環境音・効果音には使わない（それらは絞らない）。
+     */
+    _slotFadeTarget(gain) {
+      return this._slotFadeOut ? 0 : gain;
+    }
 
     _startAmbience(fadeMs) {
       if (!this.state.seated || !this.state.ambienceEnabled || this.state.paused) return;
@@ -1004,7 +1084,7 @@
         const started = this.dialogue.play();
         this._notePlay(started);
       }
-      this._fade(this.dialogue, this.voiceGain, fadeMs);
+      this._fade(this.dialogue, this._slotFadeTarget(this.voiceGain), fadeMs);
     }
 
     /**
