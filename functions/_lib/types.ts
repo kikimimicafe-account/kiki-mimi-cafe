@@ -24,6 +24,12 @@ export interface Env {
    * クローズドテスト扱いで noindex / robots.txt Disallow になる。
    */
   PRODUCTION_HOST?: string;
+  /**
+   * 検索エンジンへの公開を許可するスイッチ（`1` / `true` のときだけ有効）。
+   * 未設定・0 の間は本番ホストでも noindex と robots.txt Disallow を維持する
+   * （リリース前の試運転用）。解除するときは Cloudflare Pages の変数で `1` を設定する。
+   */
+  ALLOW_INDEXING?: string;
 }
 
 /** characters テーブルの行（属性ベース） */

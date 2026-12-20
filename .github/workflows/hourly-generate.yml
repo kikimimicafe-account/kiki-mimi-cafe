@@ -275,8 +275,11 @@ jobs:
           GENERATE_LOOP_BUDGET_SEC: ${{ vars.GENERATE_LOOP_BUDGET_SEC || '1800' }}
           GENERATE_LOOP_MIN_REMAINING_SEC: ${{ vars.GENERATE_LOOP_MIN_REMAINING_SEC || '360' }}
           # 通知（未設定なら generate.py 側が no-op）
+          # シナリオ出力（生成完了）は daily-scenario.yml の日次レポートへ集約するため、
+          # 枠ごとの即時通知は既定で送らない。一時的に戻すときだけ Variables で 1 を設定。
           DISCORD_WEBHOOK_ALERT: ${{ secrets.DISCORD_WEBHOOK_ALERT }}
           DISCORD_WEBHOOK_SCENARIO: ${{ secrets.DISCORD_WEBHOOK_SCENARIO }}
+          SCENARIO_IMMEDIATE_NOTIFY: ${{ vars.SCENARIO_IMMEDIATE_NOTIFY || '0' }}
         run: |
           if [ "$REBUILD" = "1" ]; then
             if [ -z "$TARGET_SLOT" ]; then

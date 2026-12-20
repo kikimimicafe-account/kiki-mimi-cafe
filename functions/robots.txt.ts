@@ -1,15 +1,17 @@
 /* =========================================================
  * GET /robots.txt
  * ---------------------------------------------------------
- * クローズドテスト中は全クロール拒否、本番ホストのみ許可する。
- * 判定は `_lib/hosts.ts`（PRODUCTION_HOST と一致するか）に従う。
+ * クローズドテスト中（`ALLOW_INDEXING` が未設定/0）は全クロール拒否。
+ * 本番ホストかつ `ALLOW_INDEXING=1` のときだけ許可し、Sitemap を案内する。
+ * 判定は `_lib/hosts.ts` に従う。
  * ========================================================= */
 
-import { isProductionRequest } from './_lib/hosts';
+import { isIndexableRequest, productionHost } from './_lib/hosts';
 import type { Env } from './_lib/types';
 
 const CLOSED = [
-  '# クローズドテスト中：検索エンジンへの登録は行いません',
+  '# 公開準備中：検索エンジンへの登録は行いません',
+  '# 解除は Cloudflare Pages の環境変数 ALLOW_INDEXING=1 で行います',
   'User-agent: *',
   'Disallow: /',
   '',
@@ -22,18 +24,23 @@ const OPEN = [
   // 念のためクロールも明示的に断る（404 でも URL を拾わせない）。
   'Disallow: /admin',
   'Disallow: /admin.html',
-  // 生成バッチ用の内部 API（トークン必須）。クロール対象にしない。
+  // 生成バッチ用の内部 API（トークン必須）と公開 API はクロール対象にしない。
   'Disallow: /internal/',
+  'Disallow: /api/',
   '',
 ].join('\n');
 
 export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
-  const body = isProductionRequest(request, env) ? OPEN : CLOSED;
+  const indexable = isIndexableRequest(request, env);
+  const host = productionHost(env);
+  const body = indexable && host
+    ? `${OPEN}Sitemap: https://${host}/sitemap.xml\n`
+    : CLOSED;
   return new Response(body, {
     status: 200,
     headers: {
       'content-type': 'text/plain; charset=utf-8',
-      'cache-control': 'public, max-age=300',
+      'cache-control': indexable ? 'public, max-age=300' : 'no-store',
     },
   });
 };

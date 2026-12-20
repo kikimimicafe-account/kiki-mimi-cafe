@@ -1,0 +1,210 @@
+#!/usr/bin/env node
+/* =========================================================
+ * 検索エンジン公開（SEO / GEO）のセルフテスト
+ * ---------------------------------------------------------
+ *   - robots.txt は本番ホストかつ ALLOW_INDEXING=1 のときだけ Allow + Sitemap
+ *   - それ以外（プレビュー・未設定・0）は Disallow: /
+ *   - ミドルウェアの X-Robots-Tag も ALLOW_INDEXING とホストで切り替わる
+ *   - sitemap.xml / llms.txt・各ページの canonical / JSON-LD・_headers を検査
+ *
+ *   npm run check:seo
+ * ========================================================= */
+
+import { execSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const OUT = path.join(ROOT, '.tmp', 'seo');
+const PROD = 'kikimimi.lifewarelab.com';
+const PREVIEW = 'closed-test.kiki-mimi-cafe.pages.dev';
+const SITE = `https://${PROD}`;
+
+execSync(
+  `npx tsc functions/robots.txt.ts functions/_middleware.ts --outDir "${OUT}" --target es2022 ` +
+    '--module commonjs --moduleResolution node10 --skipLibCheck --strict ' +
+    '--types @cloudflare/workers-types',
+  { cwd: ROOT, stdio: 'inherit' }
+);
+fs.writeFileSync(path.join(OUT, 'package.json'), JSON.stringify({ type: 'commonjs' }));
+
+const require = createRequire(import.meta.url);
+const { onRequestGet } = require(path.join(OUT, 'robots.txt.js'));
+const { onRequest } = require(path.join(OUT, '_middleware.js'));
+
+let failed = 0;
+function check(label, ok, detail) {
+  if (ok) {
+    console.log(`[OK] ${label}`);
+  } else {
+    failed += 1;
+    console.log(`[NG] ${label}${detail === undefined ? '' : ` — ${detail}`}`);
+  }
+}
+
+async function robots(host, env) {
+  const response = await onRequestGet({
+    request: new Request(`https://${host}/robots.txt`),
+    env,
+  });
+  return { status: response.status, text: await response.text(), headers: response.headers };
+}
+
+async function page(host, pathname, env) {
+  let nextCalls = 0;
+  const response = await onRequest({
+    request: new Request(`https://${host}${pathname}`, {
+      headers: { 'cf-connecting-ip': '203.0.113.40' },
+    }),
+    env,
+    next: async () => {
+      nextCalls += 1;
+      return new Response('ok', { status: 200, headers: { 'content-type': 'text/plain' } });
+    },
+  });
+  return { response, text: await response.text(), nextCalls };
+}
+
+/* --- 1. robots.txt --- */
+{
+  const closed = await robots(PROD, { PRODUCTION_HOST: PROD });
+  check('本番・ALLOW_INDEXING 未設定の robots.txt は 200', closed.status === 200);
+  check('未設定は Disallow: /', closed.text.includes('Disallow: /'));
+  check('未設定は Sitemap を案内しない', !closed.text.includes('Sitemap:'));
+  check('未設定は Allow: / を出さない', !/^Allow: \/$/m.test(closed.text));
+  check('未設定はキャッシュしない', (closed.headers.get('cache-control') || '').includes('no-store'));
+
+  const zero = await robots(PROD, { PRODUCTION_HOST: PROD, ALLOW_INDEXING: '0' });
+  check('ALLOW_INDEXING=0 は Disallow: /', zero.text.includes('Disallow: /'));
+
+  const open = await robots(PROD, { PRODUCTION_HOST: PROD, ALLOW_INDEXING: '1' });
+  check('本番＋ALLOW_INDEXING=1 は Allow: /', /^Allow: \/$/m.test(open.text));
+  check('公開時は Sitemap を案内する', open.text.includes(`Sitemap: ${SITE}/sitemap.xml`));
+  check(
+    '公開時も /admin・/internal・/api は Disallow',
+    ['Disallow: /admin', 'Disallow: /admin.html', 'Disallow: /internal/', 'Disallow: /api/'].every((line) =>
+      open.text.includes(line)
+    )
+  );
+  check('公開時はキャッシュしてよい', (open.headers.get('cache-control') || '').includes('public'));
+
+  const preview = await robots(PREVIEW, { PRODUCTION_HOST: PROD, ALLOW_INDEXING: '1' });
+  check('プレビューは ALLOW_INDEXING=1 でも Disallow: /', preview.text.includes('Disallow: /'));
+  check('プレビューは Sitemap を案内しない', !preview.text.includes('Sitemap:'));
+
+  const noHost = await robots(PROD, { ALLOW_INDEXING: '1' });
+  check('PRODUCTION_HOST 未設定は安全側で Disallow', noHost.text.includes('Disallow: /'));
+}
+
+/* --- 2. ミドルウェアの X-Robots-Tag --- */
+{
+  const closed = await page(PROD, '/', { PRODUCTION_HOST: PROD });
+  check(
+    '本番・未設定の / は X-Robots-Tag: noindex',
+    (closed.response.headers.get('x-robots-tag') || '').includes('noindex'),
+    closed.response.headers.get('x-robots-tag') || '(無し)'
+  );
+
+  const openEnv = { PRODUCTION_HOST: PROD, ALLOW_INDEXING: '1' };
+  const open = await page(PROD, '/', openEnv);
+  check('本番＋ALLOW_INDEXING=1 の / は noindex を付けない', !open.response.headers.has('x-robots-tag'));
+
+  const about = await page(PROD, '/about.html', openEnv);
+  check('公開時の /about.html も noindex を付けない', !about.response.headers.has('x-robots-tag'));
+
+  const preview = await page(PREVIEW, '/', openEnv);
+  check(
+    'プレビューは ALLOW_INDEXING=1 でも noindex',
+    (preview.response.headers.get('x-robots-tag') || '').includes('noindex')
+  );
+
+  const admin = await page(PROD, '/admin.html', openEnv);
+  check(
+    '公開時も /admin.html は 404 + noindex',
+    admin.response.status === 404 && /noindex/.test(admin.response.headers.get('x-robots-tag') || '')
+  );
+
+  const local = await page('localhost', '/admin.html', openEnv);
+  check('ローカルの /admin.html も noindex', (local.response.headers.get('x-robots-tag') || '').includes('noindex'));
+}
+
+/* --- 3. sitemap.xml / llms.txt --- */
+{
+  const sitemapPath = path.join(ROOT, 'public', 'sitemap.xml');
+  const llmsPath = path.join(ROOT, 'public', 'llms.txt');
+  check('public/sitemap.xml がある', fs.existsSync(sitemapPath));
+  check('public/llms.txt がある', fs.existsSync(llmsPath));
+
+  const sitemap = fs.existsSync(sitemapPath) ? fs.readFileSync(sitemapPath, 'utf8') : '';
+  check('sitemap は xml + urlset', sitemap.startsWith('<?xml version="1.0" encoding="UTF-8"?>') && sitemap.includes('urlset'));
+  const urls = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+  const expected = [`${SITE}/`, `${SITE}/about.html`, `${SITE}/terms.html`, `${SITE}/privacy.html`, `${SITE}/disclaimer.html`];
+  check('sitemap に 5 URL が本番ドメインで載る', expected.every((url) => urls.includes(url)), urls.join(', '));
+  check('sitemap に lastmod がある', /<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>/.test(sitemap));
+
+  const llms = fs.existsSync(llmsPath) ? fs.readFileSync(llmsPath, 'utf8') : '';
+  check('llms.txt に公式 URL と sitemap がある', llms.includes(SITE + '/') && llms.includes(`${SITE}/sitemap.xml`));
+  check(
+    'llms.txt にご案内ページのリンクがある',
+    ['about.html', 'terms.html', 'privacy.html', 'disclaimer.html'].every((p) => llms.includes(p))
+  );
+  check('llms.txt に引用時の注意がある', llms.includes('引用時の注意'));
+}
+
+
+/* --- 4. 各ページの head / フッター --- */
+{
+  const pages = [
+    ['index.html', `${SITE}/`],
+    ['about.html', `${SITE}/about.html`],
+    ['terms.html', `${SITE}/terms.html`],
+    ['privacy.html', `${SITE}/privacy.html`],
+    ['disclaimer.html', `${SITE}/disclaimer.html`],
+  ];
+  for (const [name, url] of pages) {
+    const html = fs.readFileSync(path.join(ROOT, 'public', name), 'utf8');
+    check(`${name} に canonical`, html.includes(`<link rel="canonical" href="${url}">`));
+    check(`${name} に og:url`, html.includes(`<meta property="og:url" content="${url}">`));
+    check(`${name} に JSON-LD`, html.includes('application/ld+json'));
+    check(
+      `${name} に analytics.js（defer）`,
+      /<script src="\.\/js\/analytics\.js\?v=[0-9a-f]{8}" defer><\/script>/.test(html)
+    );
+  }
+
+  const index = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
+  check(
+    'トップのフッターにご案内 4 ページへのリンク',
+    ['about.html', 'terms.html', 'privacy.html', 'disclaimer.html'].every((p) => index.includes(`href="./${p}"`))
+  );
+  const about = fs.readFileSync(path.join(ROOT, 'public', 'about.html'), 'utf8');
+  check('about.html に FAQPage の構造化データ', about.includes('"@type":"FAQPage"'));
+  check('about.html に公式サイトの案内', about.includes('kikimimi.lifewarelab.com'));
+}
+
+/* --- 5. 配信ヘッダ・設定テンプレート --- */
+{
+  const headers = fs.readFileSync(path.join(ROOT, 'public', '_headers'), 'utf8');
+  check(
+    '_headers に /sitemap.xml の Content-Type',
+    /\/sitemap\.xml[\s\S]*?Content-Type: application\/xml; charset=utf-8/.test(headers)
+  );
+  check(
+    '_headers に /llms.txt の Content-Type',
+    /\/llms\.txt[\s\S]*?Content-Type: text\/plain; charset=utf-8/.test(headers)
+  );
+  check('_headers で sitemap/llms をキャッシュする', (headers.match(/max-age=3600/g) || []).length >= 2);
+
+  const example = fs.readFileSync(path.join(ROOT, 'wrangler.toml.example'), 'utf8');
+  check('wrangler.toml.example に PRODUCTION_HOST', /PRODUCTION_HOST = "kikimimi\.lifewarelab\.com"/.test(example));
+  check('wrangler.toml.example の ALLOW_INDEXING は既定 0', /ALLOW_INDEXING = "0"/.test(example));
+}
+
+if (failed) {
+  console.error(`\n${failed} 件の NG`);
+  process.exit(1);
+}
+console.log('\nseo checks passed');
+

@@ -401,7 +401,7 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
 | プロンプト | `scripts/prompt_raw.txt` のみ（`{cast_blocks}` `{cast_guide}` `{slot_time}` `{time_of_day_hint}` `{season_label}` `{month}` `{calendar_context}` `{daylight_hint}` `{weather_hint}` `{theme_block}` `{length_guide}` `{topic_count}` を差し込む） | D1 `base_prompt` ＋ コード側ヒント（`timeline_hint` / `season_hint` / `plan_hint` / `sfx_hint` / `rotation_hint` / 場面転換の型 など） |
 | 使う設定 | cast（人数）・時間帯・季節・日付・明るさ・天気・お題（枠プラン）・尺／行数の目安 | 上記＋話題の種・直近履歴・避ける語・NG ワード・場面転換の型 |
 | 生成 | 1 回の呼び出しで 1 ブロック（既定 100 行・約 11 分）を最後まで（分割・追記・行数作り直しなし）。尺はブロックを繋いで足す | 分割生成・追記（`continue_queue_raw`）・行数不足の作り直し |
-| 整形 | `normalize_meta_raw()` の最小整形だけ＋ブロック結合前の最小トリム（行頭の「……」・記号だけの行・末尾の締め）＋境界の入店ベル／退店シーケンス（修復・整形・校正なし） | `normalize_meta()` の修復 25 段（退店・別れラリー・効果音・校正・環境音など） |
+| 整形 | `normalize_meta_raw()` の最小整形だけ＋ブロック結合前の最小トリム（行頭の「……」・記号だけの行・ナレーション調の塊・末尾の締め）＋境界の入店ベル／退店シーケンス（修復・整形・校正なし） | `normalize_meta()` の修復 25 段（退店・別れラリー・効果音・校正・環境音など） |
 | 検査 | `validate_meta.py` と `script_quality_blockers()` を回さない | 両方を実行（`quality_blocked` / `validate_failed` で枠を落とす） |
 | 尺 | 完全キュー型は `queue_layout_duration()` で台本から逆算、固定尺は枠のまま | 同じ（完全キュー型）／`pacing_target()` の行数目標 |
 
@@ -419,9 +419,16 @@ python scripts/validate_meta.py --meta .tmp/meta.json --phone   # 1人（電話�
   飛ばさない（100 行なら 3〜4 話題）」「退店する場面でも最後の挨拶は書かない」「最後の 10 行も
   本編と同じ温度の具体的な雑談（総括・価値づけ・祈り・約束を書かない）」「『……』だけの行・
   行頭の『……』を使わない」「効果音は台詞の出来事に対応させ間隔を不規則に」「同じ話者が
-  2〜3 行続くのは可・相槌だけの行は 5〜10% まで」を指示します。
-- ブロック結合前の最小トリム（`trim_raw_line_text()` / `trim_raw_tail_lines()`）は、行頭の「……」を外し、
-  「……」だけの行と末尾に残った締めの挨拶・祈り・短い相槌を最大 8 行まで落とします（本文の修復はしません）。
+  2〜3 行続くのは可・相槌だけの行は 5〜10% まで」「すべての行は cast の誰かが口にした会話文で、
+  『〜の音が静かに響いています』『〜を眺め直します』のような三人称のナレーション・動作説明で
+  行数を埋めない」を指示します。
+- ブロック結合前の最小トリム（`trim_raw_line_text()` / `trim_raw_tail_lines()` /
+  `trim_raw_narration_runs()`）は、行頭の「……」を外し、「……」だけの行、ナレーション調の説明行が
+  3 行以上続く塊（`RAW_NARRATION_RUN_MIN`。落とすと 10 行未満になる短い台本は触らない）、
+  末尾に残った締めの挨拶・祈り・短い相槌を最大 8 行まで落とします（本文の修復はしません）。
+  ナレーション調の判定は `scenario_quality.is_narration_style_text()`（丁寧形の「〜ます／〜ました／
+  〜ようです」で終わり、終助詞・問いかけ・一人称・会話の書き出しを持たない行）で、1 行では普通の
+  丁寧な発話と区別が付かないため塊だけで扱います。
   台本の境界（回の始まりと終わり）には機械側で `door_bell` と `exit_sequence`（椅子 → 足音 →
   ドア開け → ドア閉め）を置きます（`raw_block_boundaries()`。ブロック内部の継ぎ目には置きません）。
   配信側では場面転換をシステムが持ちます（2026-12-18）: 公開 API（`functions/_lib/events.ts`）は
@@ -1435,6 +1442,8 @@ npm run check:stock          # 先読み（ストック）枠の選び方（既�
 npm run check:playhead       # 再生位置（完全キュー型。尺の積み上げ・遅れて届いた回は届いた時刻から・待機）
 npm run check:usage          # Gemini の日次使用量（加算・90% で別モデルへ・認証と入力検証）＝CI でも実行
 npm run check:security       # 本番 /admin が 404・no-store・レート制限（ハンドラごと）
+npm run check:seo            # robots.txt・noindex・sitemap.xml・llms.txt・canonical / JSON-LD
+npm run check:analytics      # GA4 の dataLayer キュー・ローカル無効化・ファネルイベント
 npm run check:admin          # 運用コンソールの画面・JS の結線（過去の台本の一覧・書き出し、キューの操作を含む）・ローカル配信の配線
 npm run check:admin:local    # admin.bat のローカル配信と中継（127.0.0.1・トークン注入）
 npm run check:admin:api      # /internal/admin の通し試験
@@ -1573,6 +1582,7 @@ npm run dev     # http://localhost:8788
 | `GEMINI_TIMEOUT_SEC` | `300` | 1 リクエストの待ち時間（秒・下限 30）。応答が返らないときは同じモデルで粘らず、すぐ代替モデルへ回す |
 | `GEMINI_BUDGET_SEC` | `1500` | 生成フェーズ全体の予算（秒・0 以下で無制限）。超えたら `gemini_timeout` で failed にし、次の実行に回す（TTS 35 分と合わせて 75 分のジョブに収める） |
 | `R2_BUCKET` | `kikimimi-media` | アップロード先バケット名 |
+| `SCENARIO_IMMEDIATE_NOTIFY` | `0` | 枠ごとの「生成完了」Discord 通知を即時に送るか。既定は日次レポート（`daily-scenario.yml`）へ集約するため送らず、`1` のときだけ従来どおり枠ごとに送る（失敗・自動停止の `DISCORD_WEBHOOK_ALERT` は常に即時） |
 
 - ローカルで台本を溜めるときは `LLM_BACKEND=ollama` で宛先を手元の Ollama へ回せます（Actions では設定しません。→「[ローカルの Ollama で作り溜めする](#ローカルの-ollama-で作り溜めするllm_backendollama)」）。
 - 生成バッチは `.github/workflows/hourly-generate.yml`（10 分ごと UTC の入口 / `workflow_dispatch` で任意枠も可）と、その発火を補う `.github/workflows/generate-dispatch.yml`（5 分ごと＋生成完了後の `workflow_run`。在庫が欠けているときだけ `hourly-generate.yml` を起こす）で動きます。Cloudflare Cron（`workers/cron-dispatch`、5 分ごと）が主な発火元です。通常実行は **1 回の run の中で在庫が 12 件（`stockDepth`）に達するまで連続生成**し（時間予算 30 分・最大 12 本で打ち切り、次を始める残り時間が 6 分を切ったら止める）、12 件で停止、在庫が減ると自動で再開します。`ffmpeg` はジョブ内で自動インストールし、`--self-check` が VOICEVOX 起動前に ffmpeg・認証・UA・Gemini をまとめて検証します。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` / `--force-retry` あり）。
@@ -1801,11 +1811,14 @@ Gemini の**呼び出し回数・リテイク回数そのもの**は D1 に残�
   必要なら `end_slot` を指定して実行し、実行結果ページの成果物
   `scenario-report-<run_number>` をダウンロードします。Discord にも送りたいときは
   `send_discord=1` にします。
-- **毎日の送信:** 毎日 **00:10 JST** に前日 00:00〜23:00 の 24 枠を集計し、
+- **毎日の送信:** 毎日 **00:10 JST** に前日 00:00〜23:59 を集計し、
   `DISCORD_WEBHOOK_SCENARIO`（未設定なら `DISCORD_WEBHOOK_ALERT`）へ **.txt 添付**で送ります。
   Discord のメッセージ本文には枠数・行数・台本が無かった枠だけを出します
   （セリフ全文は 2000 文字に収まらないため添付側）。定期実行でどちらも未設定のときは、
   黙って成功に見えないよう preflight で失敗します。
+- **枠ごとの通知は送らない（既定）:** 生成バッチ（`hourly-generate.yml`）からの「生成完了」通知は
+  `SCENARIO_IMMEDIATE_NOTIFY=1` のときだけ送ります。通常はこの日次レポート 1 通に集約し、
+  失敗・クォータ枯渇の自動停止など対応が必要なものだけ `DISCORD_WEBHOOK_ALERT` へ即時に送ります。
 - **公開範囲（このリポジトリは PUBLIC）:** **手動実行の成果物（artifact）は GitHub に
   ログインしていれば誰でもダウンロードできます**（＝台本が公開されます）。台本は配信サイトの
   字幕 API でも配信しているため機密ではありませんが、成果物を残したくない場合は
@@ -2376,8 +2389,9 @@ curl -s  https://closed-test.kiki-mimi-cafe.pages.dev/robots.txt
 | 仕組み | 動き |
 | --- | --- |
 | `functions/_middleware.ts` | `PRODUCTION_HOST` と一致しないホストの全レスポンスに `X-Robots-Tag: noindex, nofollow` を付与 |
-| `functions/robots.txt.ts` | 本番以外は `Disallow: /`、本番ホストのみ `Allow: /` を返す |
+| `functions/robots.txt.ts` | 本番以外・`ALLOW_INDEXING` 未設定/0 は `Disallow: /`、本番ホストかつ `ALLOW_INDEXING=1` のときだけ `Allow: /` と Sitemap を返す |
 | `wrangler.toml.example` の `PRODUCTION_HOST` | `kikimimi.lifewarelab.com`。**カスタムドメインを変えたらここも変えて `npm run config:sync`**（未設定なら全ホスト noindex の安全側） |
+| `wrangler.toml.example` の `ALLOW_INDEXING` | 既定は `0`。本番ホストでも `1` にするまで `X-Robots-Tag: noindex, nofollow` と `robots.txt` の Disallow を維持（試運転中の誤インデックス防止） |
 | `public/_headers` | `nosniff` / `X-Frame-Options: DENY` などの静的配信ヘッダ |
 
 さらに URL 自体を限定したい場合は、Cloudflare Zero Trust の **Access** で
@@ -2405,7 +2419,8 @@ npm run check:deploy           # 配信後の確認（--token "$INTERNAL_TOKEN" 
 
 1. Pages のカスタムドメインに `kikimimi.lifewarelab.com` を追加（DNS は同アカウントの `lifewarelab.com` ゾーン）
 2. `PRODUCTION_HOST` が実際のドメインと一致していることを確認（一致しないと本番でも noindex になる）
-3. 余裕があれば Access のポリシーを外す（`*.pages.dev` は noindex のままなので直接アクセスは残る点に注意）
+3. 試運転が終わったら Cloudflare Pages の環境変数（または `wrangler.toml`）の `ALLOW_INDEXING` を `1` にして再デプロイ（それまでは本番ホストでも noindex / robots Disallow のまま。→「検索エンジン公開（SEO / GEO）」）
+4. 余裕があれば Access のポリシーを外す（`*.pages.dev` は noindex のままなので直接アクセスは残る点に注意）
 
 > `INTERNAL_TOKEN` は Pages の Secret と GitHub Secrets に**同じ値**を入れます。未設定の場合 `/internal/*` はすべて拒否（fail-closed）され、生成バッチが台本を保存できません。
 
@@ -2577,6 +2592,36 @@ DEBUG_SITE_BASE_URL=http://127.0.0.1:8788 python scripts/debug_track.py scenario
 | `privacy.html` | プライバシーポリシー |
 | `disclaimer.html` | 免責事項 |
 
+## 検索エンジン公開（SEO / GEO）
+
+検索エンジンと AI クローラ向けに、次を生成・配信します（HTML は `scripts/gen_pages.py` が生成）。
+
+| 出力 | 内容 |
+| --- | --- |
+| `public/sitemap.xml` | トップ＋ご案内 4 ページの URL（本番ドメインの canonical） |
+| `public/llms.txt` | サービス概要・主なページ・引用時の注意（AI クローラ向けの案内） |
+| 各 HTML の `<head>` | `canonical`・`og:url`・OG/Twitter カード・JSON-LD（`WebSite` / `WebApplication` / `AboutPage` / `FAQPage` / `Organization`） |
+| `functions/robots.txt.ts` | 本番ホストかつ `ALLOW_INDEXING=1` のときだけ `Allow: /` と `Sitemap:` を返す。それ以外は `Disallow: /` |
+
+**公開スイッチ（既定は非公開）:** `ALLOW_INDEXING` は未設定/0 の間は本番ホストでも
+`X-Robots-Tag: noindex, nofollow`（`functions/_middleware.ts`）と `robots.txt` の
+`Disallow: /` を維持します。試運転が終わったら Cloudflare Pages の環境変数で
+`ALLOW_INDEXING=1` を設定して再デプロイしてください（`wrangler.toml.example` の既定は `0`）。
+
+```bash
+# 公開前（既定）: noindex / Disallow を確認
+curl -sI https://kikimimi.lifewarelab.com/ | grep -i x-robots-tag
+curl -s  https://kikimimi.lifewarelab.com/robots.txt
+
+# 公開後: Allow / Sitemap と sitemap.xml・llms.txt を確認
+curl -s  https://kikimimi.lifewarelab.com/robots.txt
+curl -s  https://kikimimi.lifewarelab.com/sitemap.xml
+curl -s  https://kikimimi.lifewarelab.com/llms.txt
+```
+
+セルフテストは `npm run check:seo`（`robots.txt`・ミドルウェアの noindex を本番/プレビュー/`ALLOW_INDEXING` の組み合わせで実行し、
+`sitemap.xml`・`llms.txt`・各ページの canonical/JSON-LD・`_headers` を検査）。
+
 ## アイコン / ファビコン
 
 配布用のアイコン一式は **`kiki-mimi icon.svg` と `favicon.ico`（リポジトリ直下）から生成**します。手作業でサイズ違いを作らないでください。
@@ -2635,9 +2680,33 @@ const GA_MEASUREMENT_ID = 'G-XXXXXXXXXX';   // ← GA4 を直貼りする場合�
 - **プレースホルダで無効:** `GTM-XXXXXXX` / `G-XXXXXXXXXX` のまま／空文字なら、その経路は読み込まないだけで 404 も警告も出ません
 - **ローカルは計測しない:** `localhost` / `127.0.0.1` では自動的に無効（開発中のデータ混入を防ぐ）
 - **計測するホストの制御:** `GA_ALLOWED_HOSTS = []`（既定 = localhost 以外すべて）。本番ドメインだけで計測したい場合は `['kikimimi.lifewarelab.com']` を設定
-- **確認方法:** 本番を開いて DevTools の Network に `gtm.js?id=GTM-WCH4XPDW` が出るか、GTM のプレビュー／GA4 のリアルタイムで見る。`analytics.js` を変えたら `npm run assets:stamp`（`?v=` の更新。CI の `check:assets` が検査）と `npm run pages:build`（4 ページの再生成）を実行する
+- **確認方法:** 本番を開いて DevTools の Network に `gtm.js?id=GTM-WCH4XPDW` が出るか、GTM のプレビュー／GA4 のリアルタイムで見る。`analytics.js` / `app.js` を変えたら `npm run assets:stamp`（`?v=` の更新。CI の `check:assets` が検査）と `npm run pages:build`（4 ページの再生成）を実行する
 - **ページを増やすとき:** `<head>` に `<script src="./js/analytics.js" defer></script>` を 1 行足す（`scripts/gen_pages.py` の `page_head()` は対応済み）
 - **表記:** `privacy.html` の「5. 外部サービスの利用」「6. Cookie・アクセス解析・広告について」に GTM・GA4・Cookie・オプトアウトを記載済み（生成元は `scripts/gen_pages.py`）。解析ツールを変えたらこの記載も更新すること
+- **カスタムイベント（ファネル計測）:** `public/js/app.js` が `window.cafeAnalytics.track(name, params)` を呼び、`analytics.js` が dataLayer に積む。GTM 管理画面で GA4 設定タグの「カスタム イベント」トリガー（イベント名 = `cafe_...`）を登録すると GA4 に届く。送るのは操作・再生状態・時間だけで、会話本文・`sceneNote`・話者名は送らない（`?debug=1` とローカルは計測しない）
+- **GTM のデータ層変数（`slot_label` / `play_seconds`）:** `app.js` の `trackEvent()` が `cafe_*` イベントへ GTM のデータ層変数用の共通パラメータを自動で補い、`analytics.js` が同じ `dataLayer.push()` に載せる。GTM 側ではデータ層変数 `DLV - slot_label` / `DLV - play_seconds`（必要なら `DLV - slot_time` / `DLV - cast_count`）を作り、GA4 イベントタグの「イベント パラメータ」に同じキー名で紐付ける。`slot_label` は枠 ID（`2026-12-20T14:16`）、`slot_time` は時刻だけ（`14:16`）、`play_seconds` は再生秒数（`listened_sec` と同じ）、`cast_count` は人数（`cast_size` と同じ）。`slot_label` は枠ごとに値が増えるため、分析の軸には `slot_time` を使うとカーディナリティを抑えやすい（`slot_label` / `play_seconds` はそれぞれスコープ「イベント」のカスタム ディメンション／カスタム指標向き）
+- **イベント共通の追加パラメータ:** `slot_label`（= `slot_id`）・`slot_time`（`HH:MM`）・`cast_count`（= `cast_size`）は枠 ID が分かるイベント（入店中は全イベント）に付き、`play_seconds`（= `listened_sec`）は席に着いている間のイベントに付く。下表は既存の主なパラメータだけを挙げる
+
+  | イベント名 | 主なパラメータ | 発生タイミング |
+  | --- | --- | --- |
+  | `cafe_seat_enter` | `entry_method`（`button` / `auto` / `media_key`）, `status`, `offset_sec`, `is_standalone`, `slot_id`, `cast_size`, `is_sponsor`, `has_audio` | 席に着いたとき |
+  | `cafe_seat_blocked` | `status`, `slot_id`, `is_sponsor`, `has_audio` | 停止中・準備中などで入店を断ったとき |
+  | `cafe_listen_start` | `offset_sec`, `time_band`, `slot_id`, `cast_size`, `is_sponsor`, `has_audio` | 枠の再生を始めたとき（枠ごとに 1 回） |
+  | `cafe_listen_progress` | `progress_pct`（25 / 50 / 75）, `listened_sec`, `slot_id` ほか | 枠の進捗が 25%・50%・75% に到達したとき（各 1 回） |
+  | `cafe_listen_complete` | `listened_sec`, `slot_id` ほか | 枠の終わりまで再生したとき（1 枠 1 回） |
+  | `cafe_listen_end` | `reason`（`user` / `notice` / `switch` / `autoplay_blocked` / `media_key`）, `listened_sec`, `progress_pct`, `completed`, `slot_id` | 枠の再生が途切れたとき（退席・停止・枠切替） |
+  | `cafe_leave_seat` | `reason`（`user` / `notice` / `autoplay_blocked` / `media_key`）, `listened_sec`, `progress_pct`, `completed`, `slot_id` | 席を立ったとき |
+  | `cafe_autoplay_blocked` | `offset_sec`, `slot_id` ほか | 自動再生がブラウザに止められたとき |
+  | `cafe_audio_unavailable` | `reason`（`probe_failed` / `playback_error`）, `slot_id` ほか | 音声を再生できないと判定したとき |
+  | `cafe_mute_toggle` | `muted`, `source`, `seated` | ミュートを切り替えたとき |
+  | `cafe_voice_toggle` / `cafe_ambience_toggle` | `enabled`, `seated` | 会話音声・環境音の ON/OFF を切り替えたとき |
+  | `cafe_notice_view` | `context`, `status`, `slot_id`, `is_sponsor` | 停止・準備中の告知を表示したとき（同じ内容は 1 回） |
+  | `cafe_stream_fallback` | `reason` | `/api/current` 不通でモック表示へ落ちたとき |
+  | `cafe_pwa_hint_dismiss` | `seated` | 「ホーム画面に追加」の案内を閉じたとき |
+  | `cafe_pwa_install_click` | `method`, `platform` | 同案内からインストールを始めたとき |
+  | `cafe_pwa_installed` | `platform` | インストール完了イベントを受けたとき |
+
+  セルフテストは `npm run check:analytics`（`analytics.js` の dataLayer キュー・ローカル無効化と、`app.js` のイベント名・HTML 読み込みを検査）。
 - コンテナID・測定IDは計測タグとして HTML に載る公開情報です（秘匿扱い不要）。`G-` ID を知っていれば誰でもイベントを送れる点だけ留意
 - **現在の設定（確認済み）:** コンテナ `GTM-WCH4XPDW` には GA4 測定ID `G-PXDTPLG932` のタグが公開済み。したがってコード側の `GA_MEASUREMENT_ID` は**プレースホルダのまま**にする（設定すると GTM のタグと二重計測になる）
 - **本番の確認方法（外から見る）:**

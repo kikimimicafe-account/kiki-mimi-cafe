@@ -22,7 +22,7 @@
  * ========================================================= */
 
 import { errorResponse } from './_lib/http';
-import { isProductionRequest } from './_lib/hosts';
+import { isIndexableRequest } from './_lib/hosts';
 import { consume, isStaticAssetPath } from './_lib/ratelimit';
 import type { Env } from './_lib/types';
 
@@ -79,7 +79,9 @@ export const onRequest: PagesFunction<Env> = async (context) => {
   const headers = new Headers(response.headers);
   applySecurityHeaders(headers);
 
-  if (!isProductionRequest(context.request, context.env)) headers.set('x-robots-tag', NOINDEX);
+  // 本番ホストでも `ALLOW_INDEXING` が有効になるまでは noindex を維持する
+  // （リリース前の試運転でクロール・インデックスが始まらないようにする）。
+  if (!isIndexableRequest(context.request, context.env)) headers.set('x-robots-tag', NOINDEX);
   // ローカルで配る確認用の `/admin` も noindex（実体は tools/admin 側）
   else if (isAdminPath) headers.set('x-robots-tag', NOINDEX);
   else headers.delete('x-robots-tag');

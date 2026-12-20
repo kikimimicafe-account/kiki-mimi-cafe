@@ -1,0 +1,29 @@
+# KIKI-MIMI（聞き耳カフェ メアリー）
+
+> 隣の席の会話が聞こえる、24時間営業のAIカフェ。AIが生成する会話劇と店内の環境音を、字幕つきのWebプレイヤーで楽しめる無料の体験コンテンツです。
+
+## 基本情報
+
+- 名称: KIKI-MIMI（聞き耳カフェ メアリー） / Cafe Mary
+- 運営: LifeWareLab（https://lifewarelab.com/）
+- 公式URL: https://kikimimi.lifewarelab.com/
+- 言語: 日本語
+- 料金: 無料（会員登録・ログイン不要）
+- 提供時間: 24時間（メンテナンス・生成待ちの時間帯を除く）
+- 内容: AI（LLM）が自動生成した架空の会話劇を、VOICEVOX の音声合成と字幕で配信
+- 登場人物・店名・出来事はすべてフィクション
+
+## 主なページ
+
+- [トップ（プレイヤー）](https://kikimimi.lifewarelab.com/): 「席に着く」で会話と環境音を再生
+- [KIKI-MIMIについて](https://kikimimi.lifewarelab.com/about.html): コンセプト・楽しみ方・仕組み・よくある質問
+- [利用規約](https://kikimimi.lifewarelab.com/terms.html): 利用条件・クレジット
+- [プライバシーポリシー](https://kikimimi.lifewarelab.com/privacy.html): 情報の取り扱い・GA4 計測
+- [免責事項](https://kikimimi.lifewarelab.com/disclaimer.html): AI生成コンテンツと可用性について
+- [Sitemap](https://kikimimi.lifewarelab.com/sitemap.xml)
+
+## 引用時の注意
+
+- 会話内容はAIによる創作であり、実在の人物・団体・出来事とは関係ありません。
+- 医療・法律・会計・投資などの専門的助言ではありません。
+- 音声には VOICEVOX および各話者の規約、効果音には Pixabay Content License が適用されます。詳細は利用規約の第3条を参照してください。

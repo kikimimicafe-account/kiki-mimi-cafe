@@ -14,8 +14,9 @@
  *   GA_ALLOWED_HOSTS を空のままにする。除外したい場合は本番ホストだけを
  *   列挙する（例: ['kikimimi.lifewarelab.com']）。
  *
- * GTM コンテナ側の設定（GA4 の測定タグ・トリガー）は管理画面で行う。
- * このファイルはコンテナを読み込むだけで、GA4 のイベントは送らない。
+ * GTM コンテナ側の設定（GA4 の測定タグ・カスタムイベントのトリガー）は管理画面で行う。
+ * このファイルはコンテナを読み込み、画面側（app.js）が `window.cafeAnalytics.track()`
+ * で渡したイベントを dataLayer に積む。会話本文・sceneNote・話者名は積まない。
  * ========================================================= */
 (function () {
   'use strict';
@@ -94,7 +95,53 @@
     inject('https://www.googletagmanager.com/gtag/js?id=' + encodeURIComponent(id));
   }
 
+  /**
+   * GA4 へ送るカスタムイベントを dataLayer に積む（GTM の「カスタム イベント」トリガーで拾う）。
+   *
+   * - ローカル・計測無効（ID がプレースホルダ）のときは何もしない。
+   * - 値は文字列・数値・真偽値だけにする（undefined / NaN / オブジェクトは送らない）。
+   * - 会話の本文・sceneNote・話者名などのコンテンツは呼び出し側も送らない。
+   *
+   * @param {string} name イベント名（例: 'cafe_listen_start'）
+   * @param {object} [params] GA4 のイベントパラメータ
+   * @returns {boolean} dataLayer に積んだか
+   */
+  function track(name, params) {
+    if (typeof name !== 'string' || !name.trim()) return false;
+    if (!gtmEnabled() && !gaEnabled()) return false;
+    try {
+      window.dataLayer = window.dataLayer || [];
+      const payload = { event: name.trim() };
+      if (params && typeof params === 'object') {
+        Object.keys(params).forEach((key) => {
+          const value = params[key];
+          if (value === undefined || value === null) return;
+          if (typeof value === 'number') {
+            if (!Number.isFinite(value)) return;
+            payload[key] = value;
+            return;
+          }
+          if (typeof value === 'string' || typeof value === 'boolean') {
+            payload[key] = value;
+          }
+        });
+      }
+      window.dataLayer.push(payload);
+      return true;
+    } catch (error) {
+      return false;
+    }
+  }
+
   // GTM があれば GTM だけ（二重計測を防ぐ）。無ければ GA4 の直貼り。
   if (gtmEnabled()) loadGtm(GTM_CONTAINER_ID);
   else if (gaEnabled()) loadGtag(GA_MEASUREMENT_ID);
+
+  // app.js などの画面側から使う計測 API（計測できなくても再生を止めない）
+  window.cafeAnalytics = {
+    track: track,
+    enabled: function enabled() {
+      return gtmEnabled() || gaEnabled();
+    },
+  };
 })();

@@ -2,7 +2,11 @@ name: Daily scenario report
 
 # 過去 1 日ぶんの台本（シナリオ・会話劇）を 1 枚のテキストにまとめる。
 #   - 手動実行（workflow_dispatch）: 期間を指定して取得し、成果物としてダウンロード
-#   - 毎日 00:10 JST（= 15:10 UTC）: 前日 00:00〜23:00 を Discord へ .txt 添付で送信
+#   - 毎日 00:10 JST（= 15:10 UTC）: 前日 00:00〜23:59 を Discord へ .txt 添付で送信
+#
+# 生成バッチ（hourly-generate.yml）からの枠ごとの完了通知は既定で停止し、
+# シナリオの出力はこの日次レポート 1 通に集約する。失敗・クォータ枯渇の自動停止は
+# hourly-generate.yml / generate.py が DISCORD_WEBHOOK_ALERT へ即時に送る。
 #
 # 台本は /internal/slot-script（D1 slot_scripts）から読む。API は台本本文と
 # 話者パラメータしか返さないため、プロンプト・人格・NG ワードは含まれない。
@@ -22,7 +26,7 @@ name: Daily scenario report
 
 on:
   schedule:
-    - cron: '10 15 * * *'   # 00:10 JST（前日 00:00〜23:00 を集計）
+    - cron: '10 15 * * *'   # 00:10 JST（前日 00:00〜23:59 を集計）
   workflow_dispatch:
     inputs:
       hours:
@@ -91,13 +95,19 @@ jobs:
           INTERNAL_TOKEN: ${{ secrets.INTERNAL_TOKEN }}
           DISCORD_WEBHOOK_SCENARIO: ${{ secrets.DISCORD_WEBHOOK_SCENARIO }}
           DISCORD_WEBHOOK_ALERT: ${{ secrets.DISCORD_WEBHOOK_ALERT }}
-          HOURS: ${{ inputs.hours || '24' }}
+          HOURS: ${{ github.event_name == 'schedule' && '24' || inputs.hours || '24' }}
+          # 手動実行の終了枠。定期実行は下のシェルで「前日 23:59 JST」に固定する。
           END_SLOT: ${{ inputs.end_slot }}
           # 定期実行は常に送る。手動実行は入力（既定 0 = 成果物のみ）に従う。
           SEND_DISCORD: ${{ github.event_name == 'schedule' && '1' || inputs.send_discord }}
         run: |
           set -euo pipefail
           args=(--hours "${HOURS:-24}")
+          # 定期実行は「前日 00:00〜23:59 JST」を漏れなく覆う（00:10 時点の直近 24 時間だと
+          # 前日 00:00〜00:10 の枠が落ちるため、終了枠を前日 23:59 に固定する）。
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            END_SLOT="$(date -d 'yesterday 23:59' +%Y-%m-%dT%H:%M)"
+          fi
           if [ -n "${END_SLOT:-}" ]; then
             args+=(--end-slot "$END_SLOT")
           fi

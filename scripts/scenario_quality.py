@@ -2367,6 +2367,69 @@ def tokugaki_findings(lines: list[dict], limit: int = 4) -> list[dict[str, objec
 
 
 # ---------------------------------------------------------------
+# ナレーション調（丁寧形の三人称描写）がセリフに混ざる
+# ---------------------------------------------------------------
+# 2026-12-20T15:29 の実測: 会話が途切れた 12:31 以降の 25 行が、
+# 「〜の音が静かに響いています」「〜を眺め直します」「〜を確かめました」の
+# ように、話者を変えながら店内の動作・音を説明する**ナレーション**になった。
+# 既存の `narration_findings()` / `tokugaki_findings()` は句点で終わる常体
+# （「〜戻す。」）だけを見ており、丁寧形の「〜ます／〜ました」は拾えなかった。
+# 1 行だけなら普通の丁寧な発話と区別が付かないため、検出は行単位にし、
+# 消す・警告する側で「3 行以上続く塊」に限定する（generate.py 側）。
+NARRATION_STYLE_MIN_LEN = 12
+NARRATION_STYLE_MAX_LEN = 80
+NARRATION_STYLE_TAIL_RE = re.compile(r"(ます|ました|ようです)[。．]?$")
+_NARRATION_STYLE_HEAD_RE = re.compile(
+    r"^(そう|でも|いや|うん|ええ|なるほど|確か|たしか|だって|だから|"
+    r"ところで|そういえば|それでは|じゃあ|では|あの|えっと|まあ|"
+    r"もちろん|やっぱり|というか|ただ|ちょっと)"
+)
+
+
+def is_narration_style_text(text: object) -> bool:
+    """1 行が「ナレーション調の三人称描写」に見えるか。
+
+    「〜ます／〜ました／〜ようです」で終わり、目的語・主語の助詞（を／が）を
+    含み、終助詞・問いかけ・一人称・会話らしい書き出しを持たない行を候補にする。
+    普通の丁寧な発話（「その予定を確認しますね」）は終助詞で外れる。
+    """
+    body = str(text or "").strip()
+    if not body or is_pause_text(body):
+        return False
+    if len(body) < NARRATION_STYLE_MIN_LEN or len(body) > NARRATION_STYLE_MAX_LEN:
+        return False
+    if "？" in body or "?" in body:
+        return False
+    if _SPOKEN_TAIL_RE.search(body) or _FIRST_PERSON_RE.search(body):
+        return False
+    if _NARRATION_STYLE_HEAD_RE.match(body):
+        return False
+    if not NARRATION_STYLE_TAIL_RE.search(body):
+        return False
+    return "を" in body or "が" in body
+
+
+def narration_style_findings(lines: list[dict], limit: int = 4) -> list[dict[str, object]]:
+    """ナレーション調の行を返す（早い順・`limit` 件まで、本文は末尾 6 文字だけ）。
+
+    行単位では普通の丁寧な発話も混ざるため、単独の行を警告・削除する用途では
+    使わない。`generate.py` の `trim_raw_narration_runs()` が連続 3 行以上を塊で扱う。
+    """
+    found: list[dict[str, object]] = []
+    for line in sorted(
+        (item for item in (lines or []) if isinstance(item, dict)),
+        key=lambda item: to_sec(item.get("t")),
+    ):
+        text = str(line.get("text") or "").strip()
+        if not is_narration_style_text(text):
+            continue
+        found.append({"t": round(to_sec(line.get("t")), 1), "tail": text[-6:]})
+        if len(found) >= limit:
+            break
+    return found
+
+
+# ---------------------------------------------------------------
 # 1 人枠で「居ない相手」に話しかける
 # ---------------------------------------------------------------
 # 出演が 1 人の枠は独り言（モノローグ）だが、モデルは相手役を想像して

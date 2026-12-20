@@ -40,6 +40,8 @@
     "check:debug:api": "node scripts/check_debug_api.mjs",
     "check:debug:track": "python scripts/check_debug_track.py",
     "check:security": "node scripts/check_security.mjs",
+    "check:seo": "node scripts/check_seo.mjs",
+    "check:analytics": "node scripts/check_analytics.mjs",
     "check:deploy": "node scripts/check_deploy.mjs",
     "check:quality": "python scripts/check_scenario_quality.py",
     "check:readings": "python scripts/audit_readings.py --self-test",

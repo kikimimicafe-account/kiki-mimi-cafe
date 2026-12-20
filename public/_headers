@@ -44,6 +44,15 @@
   Content-Type: application/manifest+json
   Cache-Control: public, max-age=3600
 
+# 検索エンジン・AI クローラ向けの案内（SEO / GEO）。
+/sitemap.xml
+  Content-Type: application/xml; charset=utf-8
+  Cache-Control: public, max-age=3600
+
+/llms.txt
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: public, max-age=3600
+
 # Service Worker 本体はキャッシュさせない。指定が無いと Pages 既定の
 # `max-age=14400, must-revalidate` が付き、更新した SW が最大 4 時間届かない
 # （古い版が居座る）。`CACHE` を上げても、新しい sw.js 自体が読まれないと

@@ -36,6 +36,7 @@ jobs:
       - name: フロントの構文チェック
         run: |
           node --check public/js/app.js
+          node --check public/js/analytics.js
           node --check public/js/audio-engine.js
           node --check public/js/notice-time.js
           node --check public/js/pwa-hint.js
@@ -95,6 +96,12 @@ jobs:
 
       - name: ミドルウェア（/admin は 404・レート制限・no-store）のセルフテスト
         run: node scripts/check_security.mjs
+
+      - name: 検索エンジン公開（robots.txt・noindex・sitemap・llms.txt）のセルフテスト
+        run: node scripts/check_seo.mjs
+
+      - name: GA4 計測（dataLayer キュー・ファネルイベント）のセルフテスト
+        run: node scripts/check_analytics.mjs
 
       - name: UI 時計（JST 固定）のセルフテスト
         run: node scripts/check_clock.mjs

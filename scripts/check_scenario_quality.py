@@ -57,7 +57,9 @@ from scenario_quality import (
     monologue_findings,
     motif_repeat_findings,
     most_similar_scene_note,
+    is_narration_style_text,
     narration_findings,
+    narration_style_findings,
     natural_sfx_label,
     near_duplicate_findings,
     normalize_scene_profile,
@@ -1641,6 +1643,55 @@ check(
     "tokugaki 「〜てしまう」の会話は拾わない",
     tokugaki_findings([{"t": 3.0, "text": "机の上がもので埋まってしまう。"}]),
     [],
+)
+
+# 15b2. ナレーション調（丁寧形の三人称描写）がセリフに混ざる
+# 2026-12-20T15:29 の末尾 25 行（「〜の音が静かに響いています」「〜を眺め直します」）。
+style_rows = narration_style_findings(
+    [
+        {"t": 10.0, "text": "お皿の上のフォークの音が、静かな店内に小さく響いています"},
+        {"t": 20.0, "text": "カップをテーブルに置くときの乾いた音が、次の話題への合図のようです"},
+        {"t": 30.0, "text": "窓ガラスの向こう側を通り過ぎる人の影をぼんやりと目で追っています"},
+        {"t": 40.0, "text": "テーブルの上のスプーンをソーサーの上に静かに載せ直します"},
+    ]
+)
+check(
+    "narration_style 丁寧形の三人称描写を拾う（t）",
+    [row["t"] for row in style_rows],
+    [10.0, 20.0, 30.0, 40.0],
+)
+check("narration_style 抜粋は 6 文字まで", [len(str(row["tail"])) for row in style_rows], [6, 6, 6, 6])
+check(
+    "narration_style 終助詞付きの丁寧な会話は拾わない",
+    narration_style_findings([{"t": 1.0, "text": "その予定を確認しますね。"}]),
+    [],
+)
+check(
+    "narration_style 一人称の会話は拾わない",
+    narration_style_findings([{"t": 1.0, "text": "僕がその予定を確認します。"}]),
+    [],
+)
+check(
+    "narration_style 助詞の無い丁寧な発話は拾わない",
+    narration_style_findings([{"t": 1.0, "text": "明日は早めに起きることにします。"}]),
+    [],
+)
+check(
+    "narration_style 会話の書き出し（それでは）は拾わない",
+    narration_style_findings(
+        [
+            {
+                "t": 1.0,
+                "text": "それでは最後のひと切れを味わって、カップのコーヒーも綺麗に飲み干すことにします",
+            }
+        ]
+    ),
+    [],
+)
+check(
+    "narration_style 直前が会話なら普通の丁寧な説明は候補になる（塊で扱う前提）",
+    is_narration_style_text("薬味のネギや生姜の香りだけでも、台所の雰囲気が一気に冬らしくなって気分が変わります"),
+    True,
 )
 
 # 15c. 1 人枠で「居ない相手」に話しかける

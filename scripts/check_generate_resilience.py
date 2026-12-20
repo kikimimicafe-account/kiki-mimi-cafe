@@ -4640,6 +4640,14 @@ def main() -> int:
         True,
     )
     check(
+        "raw prompt bans narration-style lines",
+        ("三人称のナレーション" in raw_prompt)
+        and ("静かな店内に小さく響いています" in raw_prompt)
+        and ("ナレーション・動作説明・情景描写で行数を埋めません" in raw_prompt)
+        and ("ナレーションや動作説明で行数を埋めることはしません" in raw_prompt),
+        True,
+    )
+    check(
         "raw prompt fixes the label text per sound",
         "「ペンを置く」と「ペンを置く音」を混ぜません" in raw_prompt,
         True,
@@ -4782,6 +4790,58 @@ def main() -> int:
         "raw normalize keeps a trailing question in a short script",
         [line["text"] for line in short_question["lines"]][-1],
         "明日も晴れますか。",
+    )
+
+    # 2026-12-20T15:29 の実測: 会話が尽きた後半 25 行が「〜の音が静かに響いています」
+    # 「〜を眺め直します」「〜を確かめました」のナレーションに置き換わった。
+    # 行単位では普通の丁寧な発話も混ざるため、連続 3 行以上の塊だけを落とす。
+    narration_run = [
+        "カップの持ち手を指先で軽く拭いて確かめます。",
+        "窓ガラスの向こう側を通り過ぎる人の影をぼんやりと目で追っています。",
+        "テーブルの上のスプーンをソーサーの上に静かに載せ直します。",
+    ]
+    narration_tail_texts = [
+        line["text"]
+        for line in _question_tail_meta(
+            quiet_twelve
+            + [
+                "お皿の上のフォークの音が、静かな店内に小さく響いています。",
+                "カップをテーブルに置くときの乾いた音が、次の話題への合図のようです。",
+                "飲み終わったあとのティーカップの中をふと覗き込んでしまいます。",
+            ]
+        )["lines"]
+    ]
+    check(
+        "raw normalize drops a trailing narration run",
+        (len(narration_tail_texts), narration_tail_texts[-1]),
+        (len(quiet_twelve), "手元のカップを見る 12。"),
+    )
+    narration_mid_texts = [
+        line["text"]
+        for line in _question_tail_meta(
+            quiet_twelve[:6] + narration_run + quiet_twelve[6:]
+        )["lines"]
+    ]
+    check(
+        "raw normalize drops a narration run in the middle of the talk",
+        narration_mid_texts,
+        quiet_twelve,
+    )
+    check(
+        "raw normalize keeps a short narration run (2 lines or fewer)",
+        len(_question_tail_meta(quiet_twelve + narration_run[:2])["lines"]),
+        len(quiet_twelve) + 2,
+    )
+    short_narration_texts = [
+        line["text"]
+        for line in _question_tail_meta(
+            ["手元のカップを見る 1。", "手元のカップを見る 2。"] + narration_run
+        )["lines"]
+    ]
+    check(
+        "raw normalize keeps a narration run in a short script",
+        short_narration_texts,
+        ["手元のカップを見る 1。", "手元のカップを見る 2。"] + narration_run,
     )
     check(
         "raw normalize drops non-cast speakers",

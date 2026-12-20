@@ -11,16 +11,19 @@
 使い方: `python scripts/gen_pages.py`（`npm run pages:build`）
 本文を直すときはこのファイルを編集して再生成する（HTML を直接編集しない）。
 """
+import json
+from html import escape as html_escape
 from pathlib import Path
 from textwrap import indent
+from xml.sax.saxutils import escape as xml_escape
 
 from asset_versions import stamp_dir
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "public"
 
-UPDATED = "2026-12-05"
-UPDATED_LABEL = "2026.12.05 改定"
+UPDATED = "2026-12-19"
+UPDATED_LABEL = "2026.12.19 改定"
 
 NAV_ITEMS = [
     ("about.html", "KIKI-MIMIについて"),
@@ -143,6 +146,8 @@ INLINE_LINK = ('underline decoration-outline/40 underline-offset-2 '
 LOGO_SRC = "./img/lifewarelab-logo.svg"
 SITE_URL = "https://kikimimi.lifewarelab.com"
 LAB_URL = "https://lifewarelab.com/"
+SITE_NAME = "KIKI-MIMI｜聞き耳カフェ メアリー"
+OG_IMAGE = SITE_URL + "/img/icon-512.png"
 # 利用規約に載せる連絡先（+ 付きアドレスでフィルタリングできるようにする）
 CONTACT_EMAIL = "info+kikimimi@lifewarelab.com"
 # Cloudflare の Email Address Obfuscation（Scrape Shield）は素のアドレスを
@@ -237,12 +242,93 @@ def footer_nav():
             f'{links}\n</nav>')
 
 
-def page_head(title, eyebrow, heading, lead, active):
+def page_url(path):
+    """サイト内パスを正規 URL（canonical）にする。"""
+    clean = str(path or "/").strip()
+    if not clean.startswith("/"):
+        clean = "/" + clean
+    return SITE_URL + clean
+
+
+def json_ld(data):
+    """JSON-LD を 1 行の script にする（`</` を壊さない）。"""
+    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    return f'<script type="application/ld+json">{raw}</script>'
+
+
+def page_schema(title, description, path, page_type="WebPage", schema_extra=None):
+    """ページ共通の構造化データ（WebSite / Organization / WebPage + 追加分）。"""
+    url = page_url(path)
+    graph = [
+        {
+            "@type": "WebSite",
+            "@id": SITE_URL + "/#website",
+            "url": SITE_URL + "/",
+            "name": SITE_NAME,
+            "alternateName": ["KIKI-MIMI", "聞き耳カフェ メアリー", "Cafe Mary"],
+            "inLanguage": "ja",
+        },
+        {
+            "@type": "Organization",
+            "@id": SITE_URL + "/#organization",
+            "name": "LifeWareLab",
+            "url": LAB_URL,
+            "logo": SITE_URL + "/img/lifewarelab-logo.svg",
+        },
+        {
+            "@type": page_type,
+            "@id": url + "#page",
+            "url": url,
+            "name": title,
+            "description": description,
+            "inLanguage": "ja",
+            "isPartOf": {"@id": SITE_URL + "/#website"},
+            "publisher": {"@id": SITE_URL + "/#organization"},
+            "dateModified": UPDATED,
+        },
+    ]
+    if schema_extra:
+        graph.extend(schema_extra)
+    return {"@context": "https://schema.org", "@graph": graph}
+
+
+def page_head(
+    title,
+    eyebrow,
+    heading,
+    lead,
+    active,
+    description=None,
+    path=None,
+    page_type="WebPage",
+    schema_extra=None,
+):
+    canonical = page_url(path or ("/" + active))
+    desc = description or f"{eyebrow}｜KIKI-MIMI（聞き耳カフェ メアリー）のご案内ページ。"
+    title_html = html_escape(title, quote=True)
+    desc_html = html_escape(desc, quote=True)
+    url_html = html_escape(canonical, quote=True)
+    schema_html = json_ld(page_schema(title, desc, path or ("/" + active), page_type, schema_extra))
     return f"""<!DOCTYPE html><html lang="ja"><head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{title}</title>
-  <meta name="description" content="{eyebrow}｜KIKI-MIMI（聞き耳カフェ メアリー）のご案内ページ。">
+  <meta name="description" content="{desc_html}">
+  <link rel="canonical" href="{url_html}">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="{SITE_NAME}">
+  <meta property="og:title" content="{title_html}">
+  <meta property="og:description" content="{desc_html}">
+  <meta property="og:url" content="{url_html}">
+  <meta property="og:image" content="{OG_IMAGE}">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:locale" content="ja_JP">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="{title_html}">
+  <meta name="twitter:description" content="{desc_html}">
+  <meta name="twitter:image" content="{OG_IMAGE}">
+  {schema_html}
   <!-- アイコン / ファビコン（生成: npm run icons:build） -->
   <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="icon" type="image/png" sizes="32x32" href="/img/icon-32.png">
@@ -350,19 +436,65 @@ __FOOTER_NAV__
 """
 
 
-def page(filename, title, eyebrow, heading, lead, sections, active):
-    html = page_head(title, eyebrow, heading, lead, active)
+def page(
+    filename,
+    title,
+    eyebrow,
+    heading,
+    lead,
+    sections,
+    active,
+    description=None,
+    page_type="WebPage",
+    schema_extra=None,
+):
+    path = "/" + filename
+    html = page_head(
+        title,
+        eyebrow,
+        heading,
+        lead,
+        active,
+        description=description,
+        path=path,
+        page_type=page_type,
+        schema_extra=schema_extra,
+    )
     html = html.replace("__DOC_NAV__", indent(doc_nav(active), "        "))
     html += indent("\n\n".join(sections), "        ")
     html += "\n" + page_foot().replace("__FOOTER_NAV__", indent(footer_nav(), "        "))
-    path = OUT / filename
-    path.write_text(html, encoding="utf-8")
-    print(f"wrote {path.relative_to(ROOT)} ({len(html)} bytes)")
+    out_path = OUT / filename
+    out_path.write_text(html, encoding="utf-8")
+    print(f"wrote {out_path.relative_to(ROOT)} ({len(html)} bytes)")
 
 
 # ============================================================
 # about.html — KIKI-MIMIについて
 # ============================================================
+# GEO（生成AI検索）でも答えとして引用されやすいよう、事実だけの Q&A を用意する。
+ABOUT_FAQ = [
+    (
+        "KIKI-MIMIはどんなサービスですか？",
+        "AIが24時間生成する架空の喫茶店の会話劇を、字幕と音声で聞けるWebプレイヤーです。ページを開いて「席に着く」を押すと、いま流れている会話と店内の環境音が再生されます。",
+    ),
+    (
+        "利用に料金や会員登録は必要ですか？",
+        "無料で、会員登録・ログインは不要です。氏名やメールアドレスなどの入力を求めることはありません。",
+    ),
+    (
+        "会話の内容は誰が作っていますか？",
+        "会話はすべてAI（大規模言語モデル）が自動生成し、VOICEVOXで音声合成しています。登場する人物・店名・出来事はすべてフィクションです。",
+    ),
+    (
+        "いつ聞けますか？",
+        "24時間いつでも利用できます。ただしメンテナンスや生成待ちの時間帯は、店内の準備中としてお休みする場合があります。",
+    ),
+    (
+        "音声や音量は調整できますか？",
+        "会話音声と店内の環境音・効果音は、それぞれON/OFFと音量を個別に調整できます。設定はお使いのブラウザ内に保存されます。",
+    ),
+]
+
 about_sections = [
     section(
         "KIKI-MIMIとは",
@@ -408,6 +540,17 @@ about_sections = [
             '</a>',
             p_sm(a(LAB_URL, "https://lifewarelab.com/", external=True)),
         ),
+    ),
+    section(
+        "よくある質問",
+        *[
+            '<div class="flex flex-col gap-gutter-xs">\n'
+            f'  {h3(question)}\n'
+            f'  {p(answer)}\n'
+            '</div>'
+            for question, answer in ABOUT_FAQ
+        ],
+        anchor="faq",
     ),
     section(
         "ご案内",
@@ -533,7 +676,8 @@ privacy_sections = [
     section(
         "6. Cookie・アクセス解析・広告について",
         p("本サービスでは、利用状況の把握のために Google タグマネージャ（GTM）経由で Google Analytics 4（GA4）を利用しています。GA4 は Cookie（_ga など）を用いて、閲覧されたページ、参照元、端末・ブラウザの種類、おおよその地域などの統計情報を収集します。個人を特定する情報は含まれず、IPアドレスは Google により匿名化されます。"),
-        p("収集された情報は Google のプライバシーポリシーに従って処理され、当サービスでは利用状況の把握（統計分析）のみに使用します。行動ターゲティング広告の配信や、情報の第三者への販売は行いません。"),
+        p("品質改善のため、再生開始・再生時間・進捗・ミュートや音量の操作・再生エラー・利用中の枠の識別子（日時）などの操作イベントを計測します。会話の本文・場面の要約・話者名は送信しません。"),
+        p("収集された情報は Google のプライバシーポリシーに従って処理され、当サービスでは利用状況の把握（統計分析）と品質改善のみに使用します。行動ターゲティング広告の配信や、情報の第三者への販売は行いません。"),
         p("計測を望まない場合は、ブラウザの設定で Cookie を拒否するか、" + a("https://tools.google.com/dlpage/gaoptout?hl=ja", "Google Analytics オプトアウト アドオン", external=True) + " を利用して無効化できます（計測を停止しても本サービスの利用に支障はありません）。"),
         p("店内のスポンサー提供枠（PR表記）は、会話劇の設定として表示されるものであり、利用者の情報を収集するものではありません。"),
     ),
@@ -611,6 +755,22 @@ page(
     lead="このページでは、KIKI-MIMI（聞き耳カフェ メアリー）がどんな場所で、どうやって生まれ、何を使っているのかをまとめています。はじめて席に着く前に、ひととおり目を通してみてください。",
     sections=about_sections,
     active="about.html",
+    description="KIKI-MIMI（聞き耳カフェ メアリー）のコンセプト・楽しみ方・仕組み・クレジット・よくある質問。AIが24時間つくる架空の喫茶店の会話劇を、字幕と音声で楽しめる無料のWebプレイヤーです。",
+    page_type="AboutPage",
+    schema_extra=[
+        {
+            "@type": "FAQPage",
+            "@id": SITE_URL + "/about.html#faq",
+            "mainEntity": [
+                {
+                    "@type": "Question",
+                    "name": question,
+                    "acceptedAnswer": {"@type": "Answer", "text": answer},
+                }
+                for question, answer in ABOUT_FAQ
+            ],
+        }
+    ],
 )
 
 page(
@@ -621,6 +781,7 @@ page(
     lead="本ページは、KIKI-MIMI（聞き耳カフェ メアリー）を安心して楽しむためのルールをまとめた利用規約です。「席に着く」前に、一度ご確認ください。",
     sections=terms_sections,
     active="terms.html",
+    description="KIKI-MIMI（聞き耳カフェ メアリー）の利用規約。サービスの性質、AI生成コンテンツとクレジット、禁止事項、配信の変更・停止、免責について定めています。",
 )
 
 page(
@@ -631,6 +792,7 @@ page(
     lead="本ページは、KIKI-MIMI（聞き耳カフェ メアリー）における情報の取り扱いについて説明します。会員登録や個人情報の入力は不要です。",
     sections=privacy_sections,
     active="privacy.html",
+    description="KIKI-MIMI（聞き耳カフェ メアリー）のプライバシーポリシー。取得しない情報、端末内に保存される設定、GA4 によるアクセス解析とオプトアウトについて説明します。",
 )
 
 page(
@@ -641,7 +803,75 @@ page(
     lead="本ページは、KIKI-MIMI（聞き耳カフェ メアリー）のご利用にあたっての免責事項と、AI生成コンテンツ・音声素材の取り扱いについてまとめたものです。",
     sections=disclaimer_sections,
     active="disclaimer.html",
+    description="KIKI-MIMI（聞き耳カフェ メアリー）の免責事項。AI生成コンテンツの性質、音声・効果音の権利、外部リンク、サービスの可用性について記載しています。",
 )
+
+
+# ============================================================
+# sitemap.xml / llms.txt（SEO / GEO）
+# ============================================================
+def write_crawler_files():
+    entries = [
+        ("/", "daily", "1.0"),
+        ("/about.html", "monthly", "0.8"),
+        ("/terms.html", "monthly", "0.4"),
+        ("/privacy.html", "monthly", "0.4"),
+        ("/disclaimer.html", "monthly", "0.4"),
+    ]
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    ]
+    for path, changefreq, priority in entries:
+        lines.extend([
+            "  <url>",
+            f"    <loc>{xml_escape(page_url(path))}</loc>",
+            f"    <lastmod>{UPDATED}</lastmod>",
+            f"    <changefreq>{changefreq}</changefreq>",
+            f"    <priority>{priority}</priority>",
+            "  </url>",
+        ])
+    lines.append("</urlset>")
+    sitemap_path = OUT / "sitemap.xml"
+    sitemap_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"wrote {sitemap_path.relative_to(ROOT)}")
+
+    llms = f"""# KIKI-MIMI（聞き耳カフェ メアリー）
+
+> 隣の席の会話が聞こえる、24時間営業のAIカフェ。AIが生成する会話劇と店内の環境音を、字幕つきのWebプレイヤーで楽しめる無料の体験コンテンツです。
+
+## 基本情報
+
+- 名称: KIKI-MIMI（聞き耳カフェ メアリー） / Cafe Mary
+- 運営: LifeWareLab（{LAB_URL}）
+- 公式URL: {SITE_URL}/
+- 言語: 日本語
+- 料金: 無料（会員登録・ログイン不要）
+- 提供時間: 24時間（メンテナンス・生成待ちの時間帯を除く）
+- 内容: AI（LLM）が自動生成した架空の会話劇を、VOICEVOX の音声合成と字幕で配信
+- 登場人物・店名・出来事はすべてフィクション
+
+## 主なページ
+
+- [トップ（プレイヤー）]({SITE_URL}/): 「席に着く」で会話と環境音を再生
+- [KIKI-MIMIについて]({SITE_URL}/about.html): コンセプト・楽しみ方・仕組み・よくある質問
+- [利用規約]({SITE_URL}/terms.html): 利用条件・クレジット
+- [プライバシーポリシー]({SITE_URL}/privacy.html): 情報の取り扱い・GA4 計測
+- [免責事項]({SITE_URL}/disclaimer.html): AI生成コンテンツと可用性について
+- [Sitemap]({SITE_URL}/sitemap.xml)
+
+## 引用時の注意
+
+- 会話内容はAIによる創作であり、実在の人物・団体・出来事とは関係ありません。
+- 医療・法律・会計・投資などの専門的助言ではありません。
+- 音声には VOICEVOX および各話者の規約、効果音には Pixabay Content License が適用されます。詳細は利用規約の第3条を参照してください。
+"""
+    llms_path = OUT / "llms.txt"
+    llms_path.write_text(llms, encoding="utf-8")
+    print(f"wrote {llms_path.relative_to(ROOT)}")
+
+
+write_crawler_files()
 
 # 生成した HTML が参照する JS にも内容ハッシュ（?v=）を付ける。
 # テンプレートは素の `./js/analytics.js` を書くので、書き出したあとに揃える。

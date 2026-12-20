@@ -41,6 +41,25 @@
     return api.parse(search);
   })();
 
+  // =========================================================
+  // 0.5 GA4 計測（品質改善用）
+  // ---------------------------------------------------------
+  // public/js/analytics.js が window.cafeAnalytics.track() を公開する。
+  // 送るのは「操作・再生状態・時間」だけで、セリフ本文・sceneNote・話者名は送らない。
+  // デバッグ（?debug=1）は確認・収録用なので計測しない。
+  // 計測の失敗で再生を止めない。
+  // =========================================================
+  function trackEvent(name, params) {
+    if (debug) return;
+    try {
+      const api = window.cafeAnalytics;
+      if (!api || typeof api.track !== 'function') return;
+      api.track(name, analyticsEventDefaults(params));
+    } catch (error) {
+      /* 計測できなくても再生には影響させない */
+    }
+  }
+
   /** デバッグログの行数上限（1 枠ぶんの字幕を積んでも古い行から捨てる） */
   const DEBUG_LOG_MAX = 240;
 
@@ -272,6 +291,9 @@
    */
   audio.onDialogueUnavailable = () => {
     if (!state.seated || state.suspended) return;
+    trackEvent('cafe_audio_unavailable', Object.assign(analyticsSlotParams(currentPayload), {
+      reason: 'playback_error',
+    }));
     suspendForNotice(currentPayload);
   };
 
@@ -478,6 +500,18 @@
     // 会話音声の読み込み確認（`confirmDialogueAudio`）の世代番号。
     // 別の枠を始めたら、古い確認の結果で告知へ戻さないための目印
     dialogueProbe: 0,
+    // --- GA4 計測（品質改善用。デバッグ中は送らない） ---
+    analyticsSeatedAt: 0,
+    analyticsSlot: null,
+    analyticsSlotStartMs: 0,
+    analyticsSlotEndMs: 0,
+    analyticsProgressSent: {},
+    analyticsSlotCompleted: false,
+    analyticsEntryMethod: 'button',
+    analyticsLeaveReason: '',
+    analyticsMuteSource: '',
+    analyticsNoticeKey: '',
+    analyticsStreamFallbackSent: false,
   };
 
   // =========================================================
@@ -779,6 +813,7 @@
     audio.setVoiceEnabled(state.voiceEnabled);
     syncAllControls();
     savePrefs();
+    trackEvent('cafe_voice_toggle', { enabled: state.voiceEnabled, seated: state.seated });
   }
 
   function toggleAmbience() {
@@ -786,6 +821,7 @@
     audio.setAmbienceEnabled(state.ambienceEnabled);
     syncAllControls();
     savePrefs();
+    trackEvent('cafe_ambience_toggle', { enabled: state.ambienceEnabled, seated: state.seated });
   }
 
   if (entranceToggleVoice) entranceToggleVoice.addEventListener('click', toggleVoice);
@@ -974,6 +1010,9 @@
         nextSlot: typeof payload.nextSlot === 'string' && payload.nextSlot ? payload.nextSlot : null,
         // 告知のカウントダウンをサーバ基準で出すための現在時刻（epoch ms）
         serverNowMs: Number(payload.serverNowMs) > 0 ? Number(payload.serverNowMs) : 0,
+        // いま流している回の開始・経過（GA4 の進捗計測にも使う）
+        slotStartMs: Number(payload.slotStartMs) > 0 ? Number(payload.slotStartMs) : 0,
+        elapsedSec: Number(payload.elapsedSec) > 0 ? Number(payload.elapsedSec) : 0,
         // いま流している回が終わる時刻（epoch ms・サーバ基準）。
         // 完全キュー型では 30 分の枠の頭ではなく「その回の尺のぶん」で終わる
         slotEndMs: Number(payload.slotEndMs) > 0 ? Number(payload.slotEndMs) : 0,
@@ -1019,6 +1058,10 @@
       }
       console.warn('[kiki-mimi] /api/current を取得できませんでした。フォールバックで再生します:', err.message);
       debugLog('API', `取得できませんでした（${err.message}）。フォールバックで再生します`);
+      if (!state.analyticsStreamFallbackSent) {
+        state.analyticsStreamFallbackSent = true;
+        trackEvent('cafe_stream_fallback', { reason: 'api_unavailable' });
+      }
       return MOCK_STREAM_PAYLOAD;
     }
   }
@@ -1163,6 +1206,144 @@
     scheduleNoticeRecheck(plan);
   }
 
+  // ---------------------------------------------------------
+  // GA4 計測ヘルパー（品質改善用）
+  // 会話の本文・sceneNote・話者名は送らない（操作と再生状態だけ）。
+  // ---------------------------------------------------------
+  function analyticsStandalone() {
+    try {
+      const hint = window.cafePwaHint;
+      if (hint && typeof hint.isStandalone === 'function') return hint.isStandalone(window);
+      return false;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function analyticsTimeBand() {
+    const hour = new Date(nowMs() + JST_OFFSET_MS).getUTCHours();
+    if (hour < 6) return 'late_night';
+    if (hour < 12) return 'morning';
+    if (hour < 18) return 'afternoon';
+    return 'evening';
+  }
+
+  /** 枠の識別子（例: 2026-12-20T14:16）から時刻ラベル（14:16）を作る。読めない枠は空 */
+  function analyticsSlotTime(slot) {
+    if (typeof slot !== 'string') return '';
+    const matched = /^\d{4}-\d{2}-\d{2}T(\d{2}:\d{2})/.exec(slot);
+    return matched ? matched[1] : '';
+  }
+
+  function analyticsSlotParams(payload) {
+    const target = payload || currentPayload || {};
+    const cast = Array.isArray(target.cast) ? target.cast : [];
+    const slot = typeof target.slot === 'string' && target.slot ? target.slot : 'mock';
+    const params = {
+      slot_id: slot,
+      // GTM のデータ層変数（DLV - slot_label）用。slot_id と同じ枠の識別子
+      slot_label: slot,
+      cast_size: cast.length,
+      // GTM のデータ層変数（DLV - cast_count）用。cast_size と同じ人数
+      cast_count: cast.length,
+      is_sponsor: Boolean(target.isSponsor),
+      has_audio: Boolean(target.audioUrl),
+    };
+    const slotTime = analyticsSlotTime(slot);
+    if (slotTime) params.slot_time = slotTime;
+    return params;
+  }
+
+  function analyticsListenSeconds() {
+    if (!state.analyticsSeatedAt) return 0;
+    return Math.max(0, Math.round((Date.now() - state.analyticsSeatedAt) / 1000));
+  }
+
+  /**
+   * GTM のデータ層変数へ渡す共通パラメータを補う（GA4 のイベントパラメータと同名）。
+   * - slot_label: 枠の識別子（slot_id と同じ。例: 2026-12-20T14:16）
+   * - slot_time: 枠の時刻だけ（14:16）。値が増えすぎないよう分析の軸に使う
+   * - play_seconds: 席に着いてからの再生秒数（listened_sec と同じ）。未入店では付けない
+   */
+  function analyticsEventDefaults(params) {
+    const next = Object.assign({}, params || {});
+    let slot = typeof next.slot_id === 'string' && next.slot_id ? next.slot_id : '';
+    if (!slot && state.seated && currentPayload && typeof currentPayload.slot === 'string') {
+      slot = currentPayload.slot;
+    }
+    if (slot) {
+      next.slot_label = slot;
+      if (!next.slot_time) {
+        const slotTime = analyticsSlotTime(slot);
+        if (slotTime) next.slot_time = slotTime;
+      }
+    }
+    if (next.play_seconds === undefined && state.analyticsSeatedAt) {
+      next.play_seconds = analyticsListenSeconds();
+    }
+    return next;
+  }
+
+  function analyticsProgressPct() {
+    if (!state.analyticsSlot) return 0;
+    const start = Number(state.analyticsSlotStartMs);
+    const end = Number(state.analyticsSlotEndMs);
+    if (!(end > start)) return 0;
+    return clamp(Math.round(((nowMs() - start) / (end - start)) * 100), 0, 100);
+  }
+
+  function trackListenStart(payload) {
+    if (!payload || !payload.slot) return;
+    if (state.analyticsSlot === payload.slot) return;
+    const offsetSec = Math.max(0, Number(payload.startOffsetSec) || 0);
+    const startMs = Number(payload.slotStartMs) > 0
+      ? Number(payload.slotStartMs)
+      : nowMs() - offsetSec * 1000;
+    const endMs = Number(payload.slotEndMs) > startMs
+      ? Number(payload.slotEndMs)
+      : startMs + Math.max(0, Number(payload.durationSec) || 0) * 1000;
+    state.analyticsSlot = payload.slot;
+    state.analyticsSlotStartMs = startMs;
+    state.analyticsSlotEndMs = endMs;
+    state.analyticsProgressSent = {};
+    state.analyticsSlotCompleted = false;
+    trackEvent('cafe_listen_start', Object.assign(analyticsSlotParams(payload), {
+      offset_sec: Math.round(offsetSec),
+      time_band: analyticsTimeBand(),
+    }));
+  }
+
+  function trackSlotEnd(reason) {
+    if (!state.analyticsSlot) return;
+    const params = analyticsSlotParams(currentPayload || {});
+    params.slot_id = state.analyticsSlot;
+    params.reason = reason || 'leave';
+    params.listened_sec = analyticsListenSeconds();
+    params.progress_pct = analyticsProgressPct();
+    params.completed = Boolean(state.analyticsSlotCompleted);
+    trackEvent('cafe_listen_end', params);
+    state.analyticsSlot = null;
+    state.analyticsSlotStartMs = 0;
+    state.analyticsSlotEndMs = 0;
+    state.analyticsProgressSent = {};
+    state.analyticsSlotCompleted = false;
+  }
+
+  function trackNoticeView(payload, context) {
+    if (!payload) return;
+    const status = typeof payload.status === 'string' ? payload.status : '';
+    if (!['maintenance', 'paused', 'pending', 'live'].includes(status)) return;
+    const key = `${context || 'stage'}|${status}|${payload.slot || ''}`;
+    if (state.analyticsNoticeKey === key) return;
+    state.analyticsNoticeKey = key;
+    trackEvent('cafe_notice_view', {
+      context: context || 'stage',
+      status,
+      slot_id: typeof payload.slot === 'string' && payload.slot ? payload.slot : '',
+      is_sponsor: Boolean(payload.isSponsor),
+    });
+  }
+
   /** 音を出してよい状態か（'mock' は /api/current 不通時のフォールバック） */
   function isPlayable(payload) {
     return Boolean(payload) && PLAYABLE_STATUSES.includes(payload.status);
@@ -1177,6 +1358,7 @@
   function renderEntranceNotice(payload) {
     if (!entranceNotice) return;
     const offline = Boolean(payload) && NOTICE_STATUSES.includes(payload.status);
+    if (offline) trackNoticeView(payload, 'entrance');
     // 「再開したら自動で入店する」は停止中だけ出す（開店後は「席に着く」の 1 手だけ。
     // デバッグ・収録では勝手に入らないよう出さない）
     updateAutoSeatRow(offline && !debug);
@@ -1237,6 +1419,7 @@
     // （戻ってきたときは visibilitychange → refreshEntranceNoticeNow が拾う）
     if (document.visibilityState && document.visibilityState !== 'visible') return false;
 
+    state.analyticsEntryMethod = 'auto';
     debugLog('入店', '告知が明けたので自動で入店します');
     void seatNow();
     // 音が出せたかを確かめる（ドアの音は 0.0 秒なので 1.2 秒見れば足りる）
@@ -1258,6 +1441,7 @@
     state.autoSeat = false;
     syncAllControls();
     debugLog('入店', '自動入店で音を出せませんでした（自動再生の制限）。席を立たせます');
+    state.analyticsLeaveReason = 'autoplay_blocked';
     leaveSeat();
     showEntranceAlert(currentPayload, 'opened', AUTO_SEAT_BLOCKED_MESSAGE);
   }
@@ -1358,6 +1542,7 @@
    * ミュートボタンは音が無いため無効化する（席を立つは常に可能）。
    */
   function showStreamNotice(payload) {
+    trackNoticeView(payload, 'stage');
     stopSchedule();
     clearHistory();
     renderNotice(subtitleCurrent, payload, 'stage');
@@ -1749,6 +1934,23 @@
     if (!state.seated || state.suspended) return;
     if (!state.events || !state.events.length) return;
 
+    // GA4: 25% / 50% / 75% の通過を、同じ枠で 1 回ずつ記録する
+    const progressPct = analyticsProgressPct();
+    const marks = [25, 50, 75];
+    let highestMark = 0;
+    marks.forEach((mark) => {
+      if (progressPct >= mark) highestMark = mark;
+    });
+    if (highestMark > 0 && !state.analyticsProgressSent[highestMark]) {
+      marks.forEach((mark) => {
+        if (mark <= highestMark) state.analyticsProgressSent[mark] = true;
+      });
+      trackEvent('cafe_listen_progress', Object.assign(analyticsSlotParams(currentPayload), {
+        progress_pct: highestMark,
+        listened_sec: analyticsListenSeconds(),
+      }));
+    }
+
     // 直前の tick から間が空いている＝背面タブで setInterval が間引かれた。
     // そのときだけ「遅れた効果音」を鳴らしてよい（音声との合わせ直しで飛ばした分は鳴らさない）
     const now = Date.now();
@@ -1770,6 +1972,12 @@
     if (state.currentIndex >= state.events.length) {
       stopTicker();
       scheduleSlotWait();
+      if (!state.analyticsSlotCompleted) {
+        state.analyticsSlotCompleted = true;
+        trackEvent('cafe_listen_complete', Object.assign(analyticsSlotParams(currentPayload), {
+          listened_sec: analyticsListenSeconds(),
+        }));
+      }
       return;
     }
 
@@ -1843,6 +2051,9 @@
     audio.setMuted(state.muted);
     updateMuteButton();
     savePrefs();
+    const source = state.analyticsMuteSource || 'ui';
+    state.analyticsMuteSource = '';
+    trackEvent('cafe_mute_toggle', { muted: state.muted, source, seated: state.seated });
   }
 
   /**
@@ -1995,6 +2206,9 @@
       if (token !== state.dialogueProbe) return; // 別の枠を始めていた
       if (!state.seated || ok !== false) return;
       if (state.suspended) return; // すでに告知を出している
+      trackEvent('cafe_audio_unavailable', Object.assign(analyticsSlotParams(payload), {
+        reason: 'probe_failed',
+      }));
       suspendForNotice(payload);
     });
   }
@@ -2006,6 +2220,7 @@
     if (state.scheduleSlot && payload.slot && payload.slot < state.scheduleSlot) return;
     // 枠が切り替わったか（入店直後は null なので false）。
     const switchedSlot = isSlotSwitch(state.scheduleSlot, payload.slot);
+    if (switchedSlot) trackSlotEnd('switch');
 
     debugLog(
       '配信',
@@ -2075,6 +2290,7 @@
     // 入店・枠切替時は「脚注 → その枠の空気感（sceneNote）→ 会話」の順に見せる
     const holdMs = renderSceneNote(payload.sceneNote) ? SCENE_NOTE_HOLD_MS : 0;
     state.scheduleSlot = payload.slot || null;
+    trackListenStart(payload);
     // 場面転換の音（ドアの開閉・ベル）は台本（meta.se）に依存させず、システムが枠の切り替わりで必ず鳴らす。
     // 枠の終わりにドアを閉める音を置くと「閉まる → 環境音だけ → ベル単体」と分断されるため、
     // 新しい枠の頭で「開く → ベル → 閉まる」をひと続きで、控えめな音量（TRANSITION_GAIN）で鳴らす。
@@ -2323,6 +2539,7 @@
    */
   function suspendForNotice(payload) {
     currentPayload = payload;
+    state.analyticsLeaveReason = 'notice';
 
     if (state.seated) {
       returnToEntrance();
@@ -2365,6 +2582,9 @@
 
       if (ok === false) {
         // 音声が無い: 演出を鳴らさず、告知のまま次の確認を待つ
+        trackEvent('cafe_audio_unavailable', Object.assign(analyticsSlotParams(payload), {
+          reason: 'probe_failed',
+        }));
         setMediaPlaybackState('paused');
         showStreamNotice(payload);
         scheduleStreamRefresh((payload.retryAfterSec || 60) * 1000);
@@ -2405,6 +2625,10 @@
     // アラートで「入れない理由」と再開予定を伝える（音も字幕も無い席に通さない）。
     if (currentPayload && NOTICE_STATUSES.includes(currentPayload.status)) {
       showEntranceAlert(currentPayload, 'closed');
+      trackEvent('cafe_seat_blocked', Object.assign(analyticsSlotParams(currentPayload), {
+        status: currentPayload.status,
+      }));
+      state.analyticsEntryMethod = 'button';
       state.presentIds = null;
       renderRoster([], null);
       return;
@@ -2413,6 +2637,23 @@
     hideEntranceAlert();
 
     debugLog('入店', `status=${currentPayload && currentPayload.status} offset=${dialogueOffsetSec(currentPayload)}s`);
+
+    const entryMethod = state.analyticsEntryMethod || 'button';
+    state.analyticsEntryMethod = 'button';
+    state.analyticsLeaveReason = '';
+    state.analyticsSeatedAt = Date.now();
+    state.analyticsSlot = null;
+    state.analyticsSlotStartMs = 0;
+    state.analyticsSlotEndMs = 0;
+    state.analyticsSlotCompleted = false;
+    state.analyticsProgressSent = {};
+    state.analyticsNoticeKey = '';
+    trackEvent('cafe_seat_enter', Object.assign(analyticsSlotParams(currentPayload), {
+      entry_method: entryMethod,
+      status: currentPayload && currentPayload.status ? currentPayload.status : '',
+      offset_sec: Math.round(dialogueOffsetSec(currentPayload)),
+      is_standalone: analyticsStandalone(),
+    }));
 
     const playable = isPlayable(currentPayload);
 
@@ -2509,6 +2750,26 @@
    * 告知とアラートは呼び出し側で出す（手動の退席は告知なし、停止時は再開予定つき）。
    */
   function returnToEntrance() {
+    const leaveReason = state.analyticsLeaveReason || 'user';
+    state.analyticsLeaveReason = '';
+    const listenedSec = analyticsListenSeconds();
+    const completed = Boolean(state.analyticsSlotCompleted);
+    const progressPct = analyticsProgressPct();
+    if (state.seated) {
+      trackSlotEnd(leaveReason);
+      if (leaveReason === 'autoplay_blocked') {
+        trackEvent('cafe_autoplay_blocked', Object.assign(analyticsSlotParams(currentPayload), {
+          offset_sec: Math.round(dialogueOffsetSec(currentPayload)),
+        }));
+      }
+      trackEvent('cafe_leave_seat', Object.assign(analyticsSlotParams(currentPayload), {
+        reason: leaveReason,
+        listened_sec: listenedSec,
+        progress_pct: progressPct,
+        completed,
+      }));
+    }
+    state.analyticsSeatedAt = 0;
     state.seated = false;
     state.suspended = false;
     stopSchedule();
@@ -2603,6 +2864,10 @@
     const now = Date.now();
     if (now - (mediaActionAt.get(name) || 0) < MEDIA_ACTION_GUARD_MS) return;
     mediaActionAt.set(name, now);
+
+    if (name === 'mute') state.analyticsMuteSource = 'media_key';
+    if (name === 'pause' || name === 'stop') state.analyticsLeaveReason = 'media_key';
+    if (name === 'play' && !state.seated) state.analyticsEntryMethod = 'media_key';
 
     if (name === 'mute') {
       setMuted(!state.muted);
@@ -2819,6 +3084,7 @@
     // 先に控えを立てる（同じ読み込みで `beforeinstallprompt` が来ても再表示しない）
     pwaVisit.dismissed = true;
     if (entrancePwaHint) entrancePwaHint.classList.add('hidden');
+    trackEvent('cafe_pwa_hint_dismiss', { seated: state.seated });
     if (!pwaHint || debug) return;
     pwaHint.write(pwaLocal, { visits: pwaVisit.visits, dismissed: true });
   }
@@ -2826,6 +3092,11 @@
   if (btnPwaInstall) {
     btnPwaInstall.addEventListener('click', () => {
       const prompt = pwaInstallPrompt;
+      const method = prompt && typeof prompt.prompt === 'function' ? 'prompt' : 'help';
+      trackEvent('cafe_pwa_install_click', {
+        method,
+        platform: pwaHint && pwaHint.isIos(window.navigator) ? 'ios' : 'other',
+      });
       if (prompt && typeof prompt.prompt === 'function') {
         pwaInstallPrompt = null;
         Promise.resolve(prompt.prompt()).catch(() => {});
@@ -2847,6 +3118,7 @@
     pwaInstalled = true;
     pwaInstallPrompt = null;
     if (entrancePwaHint) entrancePwaHint.classList.add('hidden');
+    trackEvent('cafe_pwa_installed', { platform: pwaHint && pwaHint.isIos(window.navigator) ? 'ios' : 'other' });
   });
 
   renderPwaHint();

@@ -157,6 +157,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     group_segment_findings,
     group_swap_findings,
     is_ambience_se,
+    is_narration_style_text,
     is_pause_text,
     is_short_scene_se,
     last_line_ratio_findings,
@@ -620,7 +621,7 @@ def queue_gates_relaxed() -> bool:
 #     行数作り直し・再試行指示なし）。尺はブロックを繋いで足す。
 #   - 整形: `normalize_meta_raw()` の最小整形だけ（修復・整形・校正は回さない）。
 #     例外はブロック結合の前処理としての最小トリム（行頭の「……」・記号だけの行・
-#     末尾の締めの一言）と、台本の境界に置く入店ベル・退店シーケンスだけ。
+#     ナレーション調の塊・末尾の締めの一言）と、台本の境界に置く入店ベル・退店シーケンスだけ。
 #   - 検査: `validate_meta.py` と `script_quality_blockers()` を回さない
 #     （`quality_blocked` / `validate_failed` で止まらない）。
 # 配信に必要な機械処理（尺の逆算 `queue_layout_duration()`・時刻割当
@@ -1020,6 +1021,17 @@ def http_json(url: str, **kwargs: object) -> dict:
 
 DISCORD_MAX_LEN = 1900  # Discord の 2000 文字制限に対する安全マージン
 
+# 枠ごとの「生成完了」通知（既定は送らない）。
+# シナリオの出力は daily-scenario.yml の日次レポート（毎日 00:10 JST・前日ぶんを .txt 添付）
+# に集約する。失敗・クォータ枯渇の自動停止などの緊急通知（DISCORD_WEBHOOK_ALERT）だけは
+# これまでどおり即時に送る。即時通知へ一時的に戻すときだけ 1 を設定する。
+IMMEDIATE_TOPIC_NOTIFY_ENV = "SCENARIO_IMMEDIATE_NOTIFY"
+
+
+def immediate_topic_notify_enabled() -> bool:
+    """枠ごとの即時シナリオ通知を送るか（既定 OFF・日次レポートへ集約）。"""
+    return env(IMMEDIATE_TOPIC_NOTIFY_ENV, "0").lower() in {"1", "true", "on", "yes"}
+
 # クォータ（429）で止まったと判断するコード。
 # `gemini_quota_day` は「429 のうち日次上限（PerDay）」＝その日はもう戻らない状態。
 QUOTA_CODES = ("gemini_http_429", "gemini_quota_day")
@@ -1054,7 +1066,11 @@ def notify_alert(content: str) -> bool:
 
 
 def notify_topic(content: str) -> bool:
-    """生成された場面・話題の記録（#scenario 用。未設定なら alert へ）"""
+    """生成された場面・話題の記録（#scenario 用。未設定なら alert へ）
+
+    通常の生成では呼ばない（`immediate_topic_notify_enabled()` が有効なときだけ）。
+    日次レポートは `scripts/scenario_report.py` が別経路で送る。
+    """
     return notify(env("DISCORD_WEBHOOK_SCENARIO") or env("DISCORD_WEBHOOK_ALERT"), content)
 
 
@@ -1232,9 +1248,9 @@ def notify_topic_created(
 ) -> None:
     """生成された場面・話題を Discord へ記録する（秘匿情報は送らない）
 
-    行数が目安（`density_target`）の `THIN_SCRIPT_RATIO` 未満の枠は「⚠️ 薄い」と
-    明示する。以前は 28 行の枠でも「生成完了」とだけ出ていて、ほぼ無音の枠が
-    配信されたことに通知からは気づけなかった（2026-12-07 の夜間）。
+    既定では呼ばれない（`SCENARIO_IMMEDIATE_NOTIFY=1` のときだけ即時送信）。
+    シナリオの出力は日次レポートへ集約する。行数が目安の `THIN_SCRIPT_RATIO`
+    未満の枠は「⚠️ 薄い」と明示する（薄い台本の見落とし防止）。
     """
     scene = str(meta.get("sceneNote") or "").replace("\n", " ").strip() or "(場面の記録なし)"
     lines = save.get("lineCount")
@@ -5439,8 +5455,9 @@ def raw_span_guide(
                 f"- 行数の目安は約 {low} 行（{high} 行前後まで。上限はありません）。"
                 f"1 回の応答で最低 {soft_low} 行は書いてから返します。",
                 f"- {soft_low} 行を下回りそうなときは、会話をまとめず、直前の話題から"
-                "連想する具体的な小話を続けて書きます"
-                "（水増し・要約・同じ話の繰り返しで行数を埋めません）。",
+                "連想する具体的な小話を登場人物たちの会話として続けて書きます"
+                "（水増し・要約・同じ話の繰り返し・ナレーションや動作説明で行数を"
+                "埋めません）。",
                 f"- {low} 行に合わせて話題を細切れに切り替えません。"
                 "会話の流れを優先しつつ、"
                 f"具体的な会話が続く限り {high} 行を超えてもかまいません。",
@@ -9959,6 +9976,12 @@ RAW_TAIL_TRIM_MAX = 8
 RAW_TAIL_QUESTION_MAX = 2
 # 問いかけを落とすのは、これ以上行が残る台本だけ（短いデバッグ台本を空にしない）。
 RAW_TAIL_QUESTION_MIN_LINES = 10
+# ナレーション調の行が何行以上続いたら「会話が尽きて説明に切り替わった」とみなすか。
+# 1 行だけなら普通の丁寧な発話（「〜を確認します」）と区別が付かないため、
+# 連続する塊だけを落とす。2026-12-20T15:29 は末尾 25 行が該当した。
+RAW_NARRATION_RUN_MIN = 3
+# 落とした結果、これ未満の行数になる短い台本は触らない（空同然にしない）。
+RAW_NARRATION_KEEP_MIN = 10
 
 
 def trim_raw_line_text(text: object) -> str:
@@ -10010,6 +10033,55 @@ def trim_raw_tail_lines(lines: list[dict]) -> tuple[list[dict], int]:
     return kept, removed
 
 
+def trim_raw_narration_runs(lines: list[dict]) -> tuple[list[dict], int]:
+    """ナレーション調の説明行が `RAW_NARRATION_RUN_MIN` 行以上続く塊を落とす。
+
+    2026-12-20T15:29 の実測では、会話が途切れたあと「〜の音が静かに響いています」
+    「〜を眺め直します」「〜を確かめました」のような三人称の動作・情景描写が
+    話者を変えながら 25 行続いた。プロンプトで禁止したうえで、モデルがそれでも
+    書いた場合の保険として、連続する塊だけを機械的に落とす。
+
+    1 行単位では普通の丁寧な発話も混ざる（`is_narration_style_text()` 参照）ため、
+    前後の会話に挟まれた 2 行以下の候補は残す。落とした結果が
+    `RAW_NARRATION_KEEP_MIN` 行未満になる短い台本も触らない。
+    戻り値は (lines, 落とした行数)。
+    """
+    items = list(lines or [])
+    if len(items) < RAW_NARRATION_RUN_MIN:
+        return items, 0
+    flags = [is_narration_style_text(item.get("text")) for item in items]
+    keep = [True] * len(items)
+    removed = 0
+    index = 0
+    while index < len(items):
+        if not flags[index]:
+            index += 1
+            continue
+        end = index
+        while end < len(items) and flags[end]:
+            end += 1
+        if end - index >= RAW_NARRATION_RUN_MIN:
+            for position in range(index, end):
+                keep[position] = False
+            removed += end - index
+        index = end
+    if not removed:
+        return items, 0
+    kept = [item for item, flag in zip(items, keep) if flag]
+    if len(kept) < RAW_NARRATION_KEEP_MIN:
+        return items, 0
+    return kept, removed
+
+
+def trim_raw_narration(raw: dict) -> tuple[dict, int]:
+    """raw の `lines` からナレーション調の塊を落とす（`trim_raw_narration_runs()`）。"""
+    lines = [item for item in (raw.get("lines") or []) if isinstance(item, dict)]
+    kept, removed = trim_raw_narration_runs(lines)
+    if not removed:
+        return raw, 0
+    return {**raw, "lines": kept}, removed
+
+
 def normalize_meta_raw(raw: dict, config: dict, duration_sec: float | None = None) -> dict:
     """実験モード（`SCENARIO_RAW_MODE`）の最小整形。修復・整形・校正はしない。
 
@@ -10021,6 +10093,7 @@ def normalize_meta_raw(raw: dict, config: dict, duration_sec: float | None = Non
 
     ブロック結合の前処理としてだけ、最小のトリムを行う:
       - 「……」だけの行を落とす・行頭の「……」を外す
+      - ナレーション調の説明行が 3 行以上続く塊を落とす（`trim_raw_narration_runs()`）
       - 末尾に残った締めの挨拶・祈り・短い相槌を `RAW_TAIL_TRIM_MAX` 行まで落とす
       （本文の修復・別れラリーの削除・効果音の校正などはしない）
 
@@ -10090,9 +10163,13 @@ def normalize_meta_raw(raw: dict, config: dict, duration_sec: float | None = Non
                     entry["cue"] = cue_text
             lines.append(entry)
     lines.sort(key=lambda line: line["t"])
+    lines, narration_trimmed = trim_raw_narration_runs(lines)
     lines, tail_trimmed = trim_raw_tail_lines(lines)
-    if trimmed or tail_trimmed:
-        print(f"[INFO] raw 最小トリム: ellipsis={trimmed} tail={tail_trimmed}")
+    if trimmed or narration_trimmed or tail_trimmed:
+        print(
+            f"[INFO] raw 最小トリム: ellipsis={trimmed} narration={narration_trimmed}"
+            f" tail={tail_trimmed}"
+        )
 
     se: list[dict] = []
     # 保存 API（/internal/save-script）は未定義の sound を 400 で拒否するため、
@@ -12135,11 +12212,18 @@ def resolve_meta_raw(
                 if isinstance(item, dict)
             ],
         }
+        # ナレーション調の塊は尺を逆算する前に落とす（残した行数で duration を
+        # 決めるため。normalize_meta_raw() の後半トリムだけで落とすと、消した行の
+        # ぶん尺だけが残って行間が間延びする）。
+        raw, narration_removed = trim_raw_narration(raw)
+        if narration_removed:
+            print(f"[INFO] raw ナレーション調トリム: {narration_removed} 行を落としました")
+        raw_lines = [item for item in (raw.get("lines") or []) if isinstance(item, dict)]
         # 完全キュー型: 1 ブロックが短すぎる（目標の 7 割未満）ときは、丸ごと
         # 書き直さず続きの追加ぶんだけを追記で頼む。実測 2026-12-17 のデバッグで
         # 100 行目標に対して 39 行（331 秒）で終わり、下限 70 行を下回った。
         if queue_lines:
-            line_count = len([item for item in (raw.get("lines") or []) if isinstance(item, dict)])
+            line_count = len(raw_lines)
             floor = raw_queue_floor(queue_lines)
             if line_count < floor:
                 print(
@@ -12154,6 +12238,13 @@ def resolve_meta_raw(
                     queue_lines,
                     max_rounds=RAW_QUEUE_CONTINUE_MAX_ROUNDS,
                 )
+                # 追記でもナレーション調が続いた場合に備えて、もう一度落とす。
+                raw, narration_removed = trim_raw_narration(raw)
+                if narration_removed:
+                    print(
+                        "[INFO] raw ナレーション調トリム: 追記から"
+                        f" {narration_removed} 行を落としました"
+                    )
                 raw_lines = [
                     item for item in (raw.get("lines") or []) if isinstance(item, dict)
                 ]
@@ -13107,7 +13198,7 @@ def main(argv: list[str] | None = None) -> int:
         # 台本を保存した直後に「生成完了」を送ると、まだ音声が無い枠を完了と誤って知らせる
         # （実測: 台本の保存 20:27:50 → 音声の完成 20:33:17）。
         if args.dry_run:
-            if not args.no_notify:
+            if not args.no_notify and immediate_topic_notify_enabled():
                 notify_topic_created(config, meta, save, slot, True)
             print(f"[INFO] slot={slot} status=dry_run")
             return 0
@@ -13281,8 +13372,9 @@ def main(argv: list[str] | None = None) -> int:
         if not args.keep_work:
             shutil.rmtree(work, ignore_errors=True)
 
-        # 音声の配置と broadcast_logs の確定が済んだので、ここで初めて「完了」を知らせる
-        if not args.no_notify:
+        # 音声の配置と broadcast_logs の確定が済んだ。通常は日次レポートへ集約するため
+        # 枠ごとの Discord 通知は送らない（緊急通知は handle_failure が即時に送る）。
+        if not args.no_notify and immediate_topic_notify_enabled():
             notify_topic_created(config, meta, save, slot, False)
         # 台本づくりの後に増えたぶん（TTS の作り直しなど）を D1 へ足す（差分だけ）
         if not args.dry_run:
