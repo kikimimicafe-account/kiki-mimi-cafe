@@ -1215,6 +1215,27 @@ def main() -> int:
         and tail_rebuilt[-1]["t"] > 1750.0,
         True,
     )
+    # 完全キュー型（fit_end=False）は末尾の余韻が短い（RAW_END_TAIL_SEC）ので、
+    # シーケンスを枠に収めるため 8 秒手前へずらさず、最後の台詞の直後へ置く
+    # （raw の exit_sequence は公開イベントから落ち、公開の枠の境目は次の枠の頭の
+    # 場面転換に置き換わる）。
+    raw_exit_se, raw_exit_added = generate.repair_exit_sequence(
+        exit_lines, exit_se, 1800.0, fit_end=False
+    )
+    raw_exit = next(
+        (item for item in raw_exit_se if item.get("sound") == "exit_sequence"), {}
+    )
+    check("raw の exit_sequence は 1 本置く", raw_exit_added, 1)
+    check(
+        "raw は exit_sequence を最後の台詞の直後へ置く（枠に収めるため手前へずらさない）",
+        raw_exit.get("t", 0.0) > 1742.8
+        and raw_exit.get("t", 0.0)
+        <= 1742.8
+        + generate.estimate_line_sec(exit_lines[-1])
+        + generate.EXIT_SEQUENCE_LEAD_SEC
+        + 0.01,
+        True,
+    )
     # 終わり方の型（v17）: 枠の時刻から決定的に選び、隣り合う枠は必ず別の型になる。
     # 1 人（電話）枠・次の枠が案件枠（nextIsSponsor）は専用の巡回表を使う。
     slots = ["2026-12-17T09:00", "2026-12-17T09:30", "2026-12-17T10:00"]
@@ -4888,6 +4909,58 @@ def main() -> int:
         "raw block boundaries label the door bell as a scene transition",
         boundary_bell.get("label"),
         "場面転換のベル",
+    )
+    # 完全キュー型の並べ直し（`raw_lay_out`）は、最後の台詞のあとに短い余韻
+    # （RAW_END_TAIL_SEC）だけを残す（2026-12-22: 末尾の 25〜40 秒の無音をなくす）。
+    raw_tail_fill = {
+        "sceneNote": "朝の窓際で話す二人",
+        "durationSec": 1800.0,
+        "cast": ["a", "b"],
+        "attributes": {},
+        "lines": [
+            {"t": float(index * 5), "speaker_id": "a", "text": "あ" * 20}
+            for index in range(300)
+        ],
+        "se": [],
+    }
+    raw_tail_laid = generate.raw_lay_out(raw_tail_fill, 1800.0)
+    raw_tail_last = raw_tail_laid["lines"][-1]
+    raw_tail_gap = 1800.0 - (
+        raw_tail_last["t"] + generate.estimate_line_sec(raw_tail_last) * 1.08
+    )
+    check(
+        "raw lay_out leaves only the short end tail",
+        abs(raw_tail_gap - generate.RAW_END_TAIL_SEC) < 0.1,
+        True,
+    )
+    # 自然尺（`queue_layout_duration`）は話し終わり＋行間＋先頭の余白（0.5%・最大 10 秒）
+    # ＋末尾の余韻（RAW_END_TAIL_SEC）で、退店シーケンスの 8 秒や旧 24 秒は足さない。
+    queue_items = [{"text": "あ" * 20} for _ in range(300)]
+    queue_natural = generate.queue_layout_duration(queue_items, {}, max_duration=3600.0)
+    queue_floor = (
+        sum(generate.estimate_line_sec(item, {}) for item in queue_items) * 1.08
+        + 299 * generate.QUEUE_GAP_MEAN_SEC
+    )
+    check(
+        "完全キュー型の自然尺は末尾の余韻 1.5 秒ぶんだけ足す",
+        abs(queue_natural - (queue_floor + generate.RAW_END_TAIL_SEC + min(10.0, queue_natural * 0.005)))
+        < 0.05,
+        True,
+    )
+    raw_tail_boundary = generate.raw_block_boundaries(raw_tail_laid, 1800.0)
+    raw_tail_exit = next(
+        (
+            item
+            for item in raw_tail_boundary["se"]
+            if item.get("sound") == "exit_sequence"
+        ),
+        {},
+    )
+    check(
+        "raw block boundaries put the exit sequence right after the last line",
+        raw_tail_exit.get("t", 0.0) > raw_tail_last["t"]
+        and raw_tail_exit.get("t", 0.0) <= 1800.0,
+        True,
     )
     # モデルが会話の途中に書いた door_bell / exit_sequence は通常効果音ではない。
     # 境界処理で落とし、機械側が置く境界の 1 組（冒頭のベル・末尾のシーケンス）だけにする。

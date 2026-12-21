@@ -12,7 +12,7 @@ import sys
 from scenario_quality import (
     AMBIENCE_SFX,
     DEFAULT_READINGS,
-    LAST_LINE_MAX_RATIO,
+    LAST_LINE_MIN_TAIL_SEC,
     LINE_GAP_WARN_SEC,
     MEAL_MIN_GAP_SEC,
     NEAR_DUPLICATE_RATIO,
@@ -48,6 +48,7 @@ from scenario_quality import (
     group_swap_findings,
     is_pause_text,
     katakana_only_readings,
+    last_line_allowed_ratio,
     last_line_ratio_findings,
     long_gap_findings,
     long_sentence_findings,
@@ -2751,39 +2752,45 @@ check(
     [],
 )
 
-# 15. 最後の台詞が枠の終わりに寄りすぎていないか（97% 以内）
+# 15. 最後の台詞が枠の終わりに重なっていないか（枠の終わり 1 秒以内に始まる行は警告）
+# 2026-12-22: 以前の「97% 以内」は末尾に 25〜40 秒の無音を残す原因だったため、
+# 「台詞が枠の終わりに重ならない」だけを見る規則へ変えた（`RAW_END_TAIL_SEC` = 1.5 秒）。
 check(
-    "last_line 97% 超えは返す",
-    [item["max_ratio"] for item in last_line_ratio_findings([{"t": 1782.0, "text": "さようなら。"}], 1800.0)],
-    [LAST_LINE_MAX_RATIO],
+    "last_line 枠の終わり 1 秒以内は返す",
+    [item["max_ratio"] for item in last_line_ratio_findings([{"t": 1799.5, "text": "さようなら。"}], 1800.0)],
+    [round(last_line_allowed_ratio(1800.0), 4)],
 )
 check(
-    "last_line 97% 以内は返さない",
-    last_line_ratio_findings([{"t": 1740.0, "text": "さようなら。"}], 1800.0),
+    "last_line 1 秒より前なら返さない（終わり 1 秒の余白）",
+    last_line_ratio_findings([{"t": 1798.0, "text": "さようなら。"}], 1800.0),
+    [],
+)
+check(
+    "last_line 97% でも返さない（旧 97% 上限は廃止）",
+    last_line_ratio_findings([{"t": 1770.0, "text": "さようなら。"}], 1800.0),
     [],
 )
 check(
     "last_line 短い枠は見ない",
-    last_line_ratio_findings([{"t": 290.0, "text": "さようなら。"}], 300.0),
+    last_line_ratio_findings([{"t": 299.5, "text": "さようなら。"}], 300.0),
     [],
 )
 check(
     "last_line 記号だけの行は数えない",
     last_line_ratio_findings(
-        [{"t": 1700.0, "text": "さようなら。"}, {"t": 1799.0, "text": "……。"}],
+        [{"t": 1700.0, "text": "さようなら。"}, {"t": 1799.9, "text": "……。"}],
         1800.0,
     ),
     [],
 )
-# 1 時間枠は末尾の余韻を 54 秒で頭打ちにする（3% = 108 秒は締めが長すぎる）
 check(
-    "last_line 1 時間枠は 54 秒の余韻まで許す",
-    last_line_ratio_findings([{"t": 3540.0, "text": "さようなら。"}], 3600.0),
+    "last_line 1 時間枠も終わり 1 秒手前まで",
+    last_line_ratio_findings([{"t": 3500.0, "text": "さようなら。"}], 3600.0),
     [],
 )
 check(
-    "last_line 1 時間枠でも寄りすぎは返す",
-    len(last_line_ratio_findings([{"t": 3560.0, "text": "さようなら。"}], 3600.0)),
+    "last_line 1 時間枠でも重なりは返す",
+    len(last_line_ratio_findings([{"t": 3599.5, "text": "さようなら。"}], 3600.0)),
     1,
 )
 

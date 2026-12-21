@@ -4712,31 +4712,32 @@ def exit_tail_trailing_findings(
 
 
 # ---------------------------------------------------------------
-# 最後の台詞が枠の終わりに寄りすぎていないか
+# 最後の台詞が枠の終わりに重なっていないか
 # ---------------------------------------------------------------
-# プロンプトは「最後の台詞は尺の 97% 以内」と指示しているが機械側の検証が無く、
-# 実測（2026-12-11 のデバッグ 3 本）はすべて 98.9〜99.0% だった。`generate.py` の
-# `lay_out_timeline()` も末尾に 1% しか残していなかったため、規則と実装が食い違って
-# いた（`LAYOUT_TAIL_RATIO` を 3% に揃えた）。
-LAST_LINE_MAX_RATIO = 0.97
-# `lay_out_timeline()` が末尾に残す余韻の上限。30 分枠の 3%（54 秒）を上限にして、
-# 1 時間枠でも末尾の無音が `TAIL_SILENCE_WARN_SEC`（60 秒）を超えないようにする。
-# 60 分枠では 3% = 108 秒になり、締めが 1 分半の無音になるため。
-LAST_LINE_TAIL_MAX_SEC = 54.0
+# 以前は「最後の台詞は尺の 97% 以内」を規則にしていた（30 分枠で末尾 54 秒、
+# 1 時間枠で 54 秒の頭打ち）。だが実測では最後の台詞は尺の終わり 25〜40 秒手前で
+# 終わり、プレイヤーは退店音を流さないので、聞き手には末尾が 30 秒の無音に聞えて
+# いた（2026-12-22 の指摘）。いまの完全キュー型（`prompt_raw.txt`）は最後の台詞の
+# あとに短い余韻（`generate.RAW_END_TAIL_SEC` = 1.5 秒）だけ残して枠を閉じ、枠の
+# 境目は次の枠の頭の場面転換（ドア開け → ベル → ドア閉め）で示す。
+# ここでは規則も実装（`lay_out_timeline()`）に合わせ、「最後の台詞の**始まり**が
+# 枠の終わりの `LAST_LINE_MIN_TAIL_SEC` 以内」＝台詞が枠の終わりに重なるときだけ
+# 返す（台詞の長さのぶんは手前にあるので、実際の終わりはさらに前になる）。
+LAST_LINE_MIN_TAIL_SEC = 1.0
 LAST_LINE_MIN_SPAN_SEC = 600.0  # 10 分未満の枠は比率が暴れるので見ない
 
 
 def last_line_allowed_ratio(duration: float) -> float:
-    """その尺で許される「最後の台詞の位置」（`lay_out_timeline()` の余韻と揃える）。
+    """その尺で許される「最後の台詞の始まりの位置」（`lay_out_timeline()` の余韻と揃える）。
 
-    30 分枠は 97%（末尾 54 秒）。1 時間枠は 3% = 108 秒の余韻になって締めが
-    長すぎるので、余韻を `LAST_LINE_TAIL_MAX_SEC` で頭打ちにし、比率を緩める。
+    枠の終わりに `LAST_LINE_MIN_TAIL_SEC`（1 秒）だけ余白を残した位置を上限にする。
+    尺がごく短いときは尺の半分まで（`lay_out_timeline()` の `span * 0.5` と同じ）。
     """
     span = to_sec(duration)
     if span <= 0:
-        return LAST_LINE_MAX_RATIO
-    tail = min(LAST_LINE_TAIL_MAX_SEC, span * (1.0 - LAST_LINE_MAX_RATIO))
-    return max(LAST_LINE_MAX_RATIO, min(1.0, 1.0 - tail / span))
+        return 1.0
+    tail = min(LAST_LINE_MIN_TAIL_SEC, span * 0.5)
+    return max(0.0, min(1.0, 1.0 - tail / span))
 
 
 def last_line_ratio_findings(
@@ -4747,7 +4748,7 @@ def last_line_ratio_findings(
 ) -> list[dict[str, object]]:
     """最後の台詞が尺の `ratio` を超えた位置にあるか（`[{"t","ratio","max_ratio"}]`）。
 
-    `ratio` を渡さないときは `last_line_allowed_ratio()`（30 分枠は 0.97）。
+    `ratio` を渡さないときは `last_line_allowed_ratio()`（枠の終わり 1 秒手前）。
     「……」だけの行は数えない（末尾を記号で埋める型は `tail_pause_findings()` の担当）。
     """
     span = to_sec(duration)

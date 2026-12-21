@@ -35,7 +35,8 @@ from generate import (  # noqa: E402  （scripts/ を import パスに足して�
     LINE_GAP_TARGET_SEC,
     LINE_INTERVAL_MAX_SEC,
     LINE_INTERVAL_MIN_SEC,
-    LAST_LINE_MAX_RATIO,
+    EXIT_SEQUENCE_TAIL_MIN_SEC,
+    RAW_END_TAIL_SEC,
     LONG_GAP_WARN_SEC,
     GAP_JITTER_SEC,
     GAP_SAMPLES_MIN,
@@ -690,18 +691,49 @@ def main() -> int:
         laid[-1]["t"] <= 3600.0 * last_line_allowed_ratio(3600.0),
         True,
     )
+    # 固定尺（従来）は末尾に退店シーケンス（約 8 秒）を収める余韻を残す。
+    fixed_lines, _fixed_se, _fixed_worst = lay_out_timeline(
+        [
+            {"t": float(index * 5), "speaker_id": "a", "text": "あ" * 20}
+            for index in range(300)
+        ],
+        [],
+        1800.0,
+        voices,
+    )
+    fixed_tail = 1800.0 - (
+        fixed_lines[-1]["t"] + estimate_line_sec(fixed_lines[-1], voices) * 1.08
+    )
     check(
-        "30 分枠は 97% 以内",
-        lay_out_timeline(
-            [
-                {"t": float(index * 5), "speaker_id": "a", "text": "あ" * 20}
-                for index in range(300)
-            ],
-            [],
-            1800.0,
-            voices,
-        )[0][-1]["t"]
-        <= 1800.0 * LAST_LINE_MAX_RATIO,
+        "固定尺の末尾余韻は EXIT_SEQUENCE_TAIL_MIN_SEC（12 秒）",
+        abs(fixed_tail - EXIT_SEQUENCE_TAIL_MIN_SEC) < 0.1,
+        True,
+    )
+    # 完全キュー型は最後の台詞のあとに短い余韻（RAW_END_TAIL_SEC）だけを残す
+    # （2026-12-22: 末尾の 25〜40 秒の無音をなくす）。
+    raw_lines, _raw_se, _raw_worst = lay_out_timeline(
+        [
+            {"t": float(index * 5), "speaker_id": "a", "text": "あ" * 20}
+            for index in range(300)
+        ],
+        [],
+        1800.0,
+        voices,
+        tail_sec=RAW_END_TAIL_SEC,
+    )
+    raw_tail = 1800.0 - (
+        raw_lines[-1]["t"] + estimate_line_sec(raw_lines[-1], voices) * 1.08
+    )
+    check(
+        "完全キュー型の末尾余韻は RAW_END_TAIL_SEC（1.5 秒）",
+        abs(raw_tail - RAW_END_TAIL_SEC) < 0.1,
+        True,
+    )
+    check(
+        "完全キュー型は最後の台詞の終わりが枠の終わり 2 秒以内",
+        1800.0
+        - (raw_lines[-1]["t"] + estimate_line_sec(raw_lines[-1], voices) * 1.08)
+        < 2.0,
         True,
     )
     check("行の順序は保つ", [line["text"] for line in laid] == [line["text"] for line in bursty], True)

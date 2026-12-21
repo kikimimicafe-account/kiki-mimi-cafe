@@ -111,7 +111,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     FAREWELL_LOOP_WINDOW_SEC,
     FAREWELL_RESUME_MIN_LEN,
     FAREWELL_TERMS,
-    LAST_LINE_MAX_RATIO,
+    LAST_LINE_MIN_TAIL_SEC,
     is_exit_door_close,
     last_line_allowed_ratio,
     MEAL_MIN_GAP_SEC,
@@ -573,9 +573,11 @@ MAX_SCENARIO_DURATION_SEC = 3 * 60 * 60
 QUEUE_BLOCK_LINES = 40
 # 完全キュー型で尺を逆算するときの、1 行あたりの間（発話の終わりから次の頭まで）
 QUEUE_GAP_MEAN_SEC = 2.5
-# 最初の行の前（最大 10 秒）と最後の行のあと（退店シーケンス 8 秒 + 余韻 12 秒）
-# に残す余白（秒）。`lay_out_timeline()` の lead / tail と同じ幅を自然尺に含める。
-QUEUE_LEAD_TAIL_SEC = 24.0
+# 完全キュー型の自然尺は、`lay_out_timeline()` と同じ式で最初の行の前の余白
+# （尺の 0.5%・最大 10 秒）と末尾の余韻（`RAW_END_TAIL_SEC` 1.5 秒）を足す
+# （`queue_layout_duration()`）。以前は 24 秒（退店シーケンス 8 秒 + 余韻 12 秒）を
+# 末尾に足していたため、そのぶん末尾が無音になっていた（2026-12-22 の指摘で
+# 末尾の余韻を 1.5 秒へ縮めた）。
 # 範囲の行数が下限を割っても、6 割以上あれば作り直さない（作り直しは効かず、
 # 追記のぶんの呼び出しを食う。実測 2026-12-13: 77 行 → 作り直しで 37 行）。
 CHUNK_RETRY_RATIO = 0.6
@@ -740,8 +742,16 @@ DOOR_EXIT_SFX = ("door_open", "door_close", "exit_sequence")
 # public/sounds/exit-sequence.m4a は 8.04 秒）。モデルには出力させず、生成側の
 # `repair_exit_sequence()` が枠の末尾へ自動で置く。
 EXIT_SEQUENCE_DURATION_SEC = 8.0
-# 枠の末尾に空ける最低の余白。シーケンス（8 秒）+ 置く前の間（0.8 秒）+ 余韻。
+# 固定尺（従来）の枠の末尾に空ける最低の余白。シーケンス（8 秒）+ 置く前の間（0.8 秒）
+# + 余韻。`lay_out_timeline()` の `tail_sec` を指定しないときの下限。
 EXIT_SEQUENCE_TAIL_MIN_SEC = 12.0
+# 完全キュー型（`prompt_raw.txt`）の末尾に残す余韻（秒）。最後の台詞の発話が終わって
+# から枠の終わりまでの無音。公開プレイヤーは退店シーケンス（`exit_sequence`）を配信
+# せず、枠の境目は次の枠の頭の場面転換（ドア開け → ベル → ドア閉め）で示すので、
+# 空けるのは「次の枠を取りに行く間 + 場面転換の 3 音（2.8 秒）」に繋がる短い間だけに
+# する。以前は末尾が 17〜40 秒（実測 2026-12-22T04:22 の枠は 29.7 秒・59 本の中央値
+# 25 秒）空いていて、聞き手には「30 秒の無音」に聞こえていた（同日の指摘）。
+RAW_END_TAIL_SEC = 1.5
 # モデルへのプロンプトに並べる退場のキー（`exit_sequence` は自動なので含めない）。
 EXIT_MANUAL_SFX = ("chair_pull", "door_open", "door_close")
 # 退店の直前によく出る言葉（場面転換で店を出させないための検出用）。
@@ -4599,14 +4609,15 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             "。閉めたあとは台詞も効果音も置かない"
         )
 
-    # 最後の台詞が枠の終わりに寄りすぎていないか（97% 以内に置く）
+    # 最後の台詞が枠の終わりに重なっていないか（枠の終わり 1 秒以内に始まる行は警告）
     last_ratio = last_line_ratio_findings(lines, duration)
     if last_ratio:
         first = last_ratio[0]
         print(
             f"[WARN] last_line={float(first['ratio']) * 100:.1f}%"
-            f" > {LAST_LINE_MAX_RATIO * 100:.0f}%（最後の台詞が t="
-            f"{to_float(first.get('t'), 0.0):.0f}）。終わりに余韻を残す"
+            f" > {float(first['max_ratio']) * 100:.2f}%（最後の台詞が t="
+            f"{to_float(first.get('t'), 0.0):.0f}・枠の終わり {LAST_LINE_MIN_TAIL_SEC:.0f} 秒以内）。"
+            "最後の台詞を枠の終わりに重ねない"
         )
 
     # 「帰ろう」と言ったのに退店せず会話が続く（帰りそうで帰らない）
@@ -6942,6 +6953,7 @@ def lay_out_timeline(
     duration: float,
     voices: dict[str, dict] | None = None,
     phone: bool = False,
+    tail_sec: float | None = None,
 ) -> tuple[list[dict], list[dict], float]:
     """行間の無音が長くなりすぎないように `t` を置き直す（TTS の前）。
 
@@ -6955,24 +6967,31 @@ def lay_out_timeline(
     効果音は行の並びに追従させる（`_remap_se_along`。se を元の t のまま残すと
     台詞と無関係な位置で鳴る）。
 
+    末尾に残す余韻は `tail_sec` で指定する。指定しないときは固定尺（従来）向けの
+    余韻（`EXIT_SEQUENCE_TAIL_MIN_SEC` を下限に、判定側の
+    `last_line_allowed_ratio()` と揃える）。完全キュー型は短い余韻
+    （`RAW_END_TAIL_SEC`）を渡す。
+
     戻り値は (lines, se, 置き直した後の最長の無音)。
     """
     if not lines or duration <= 0:
         return lines, se, 0.0
     span = float(duration)
     lead = min(10.0, span * 0.005)
-    # 枠の末尾に残す余韻。最後の台詞は尺の 97% 以内（`LAST_LINE_MAX_RATIO`）に置く。
-    # 以前は 1%（30 分枠で 18 秒）だけ残していたため、実測は 99% で終わり、
-    # プロンプトの「97% 以内」と食い違っていた（2026-12-11 に 3% へ揃えた）。
-    # 1 時間枠では 3% = 108 秒になり締めが長すぎるので、`LAST_LINE_TAIL_MAX_SEC`
-    # （54 秒 = 30 分枠の 3%）で頭打ちにする。判定側の
-    # `last_line_allowed_ratio()` と同じ式を使う（規則と実装をずらさない）。
-    # 末尾には退店シーケンス（`exit_sequence`、約 8 秒）を置くので、最低
-    # `EXIT_SEQUENCE_TAIL_MIN_SEC` だけは空ける（短い枠でも必ず収める）。
-    tail = max(
-        span * (1.0 - last_line_allowed_ratio(span)),
-        min(EXIT_SEQUENCE_TAIL_MIN_SEC, span * 0.5),
-    )
+    if tail_sec is None:
+        # 固定尺（従来）の余韻。最後の台詞の始まりは `last_line_allowed_ratio()` の
+        # 位置までに置き（判定側と同じ式を使う。規則と実装をずらさない）、末尾には
+        # 退店シーケンス（`exit_sequence`、約 8 秒）を収める最低
+        # `EXIT_SEQUENCE_TAIL_MIN_SEC`（12 秒）を空ける。
+        tail = max(
+            span * (1.0 - last_line_allowed_ratio(span)),
+            min(EXIT_SEQUENCE_TAIL_MIN_SEC, span * 0.5),
+        )
+    else:
+        # 完全キュー型は末尾に短い余韻（`RAW_END_TAIL_SEC`）だけを残す。最後の台詞の
+        # あとは、次の枠の頭の場面転換（ドア開け → ベル → ドア閉め）まで間を空けない
+        # （公開プレイヤーは退店シーケンスを流さないので、長い余韻は無音に聞こえる）。
+        tail = max(0.0, min(float(tail_sec), span * 0.5))
     # 推定誤差（実測との差 1 割）で末尾がはみ出さないよう 8% 長めに見る
     lengths = [estimate_line_sec(line, voices) * 1.08 for line in lines]
     budget = max(0.0, span - lead - tail - sum(lengths))
@@ -8991,6 +9010,7 @@ def repair_exit_sequence(
     se: list[dict],
     duration: float,
     voices: dict | None = None,
+    fit_end: bool = True,
 ) -> tuple[list[dict], int]:
     """枠の末尾を「最後の台詞 → 退店シーケンス（`exit_sequence`）」に組み直す。
 
@@ -8998,6 +9018,12 @@ def repair_exit_sequence(
     閉めて、次の回が入店音から始まる」流れになった。退店は 1 本の専用音源
     `exit-sequence.m4a`（椅子 → 足音 → ドア開け → ドア閉めの 4 音、約 8 秒）を
     `exit_sequence` として**最後の台詞の直後へ必ず置く**。
+
+    `fit_end=True`（既定）はシーケンスが枠の外へはみ出さない位置までに収める
+    （固定尺・デバッグ）。`fit_end=False` は完全キュー型（`raw_block_boundaries()`）
+    用で、末尾の余韻（`RAW_END_TAIL_SEC`）が短いぶんシーケンスが尺を少し越える
+    ことを許す（raw の `exit_sequence` は公開イベントから落ち、公開の枠の境目は
+    次の枠の頭の場面転換に置き換わる。台本ログ・デバッグ再生では鳴る）。
 
     以前は個別の 4 キー（chair_pull / footsteps / door_open / door_close）を
     2 秒間隔で並べ直していたが、条件を満たさない枠（最後の台詞が終盤 180 秒より
@@ -9030,7 +9056,12 @@ def repair_exit_sequence(
         return se, 0
     line_end = last_t + max(0.0, estimate_line_sec(last_line, voices))
     # シーケンス（約 8 秒）が枠の外へはみ出さない位置まで。末尾には余白を残す。
-    latest = max(1.0, span - EXIT_SEQUENCE_END_PAD_SEC - EXIT_SEQUENCE_DURATION_SEC)
+    # `fit_end=False`（完全キュー型）では枠に収める必要が無いので、末尾の余白だけを
+    # 残した位置を上限にする（最後の台詞の直後に置く）。
+    if fit_end:
+        latest = max(1.0, span - EXIT_SEQUENCE_END_PAD_SEC - EXIT_SEQUENCE_DURATION_SEC)
+    else:
+        latest = max(1.0, span - EXIT_SEQUENCE_END_PAD_SEC)
     # 最後の台詞のあとに置かれた「終わりの動作音」（ドア系・気配ロール以外）を
     # 最大 EXIT_ACTION_SE_MAX 個まで残す（旧実装はここを全部落としていた）。
     tail_actions: list[dict] = []
@@ -10227,12 +10258,16 @@ def raw_lay_out(
 
     発話の推定長から行間を配り直し、効果音を行の並びへ追従させる。内容の修復や
     検査はしない（無音の山を作らないためだけのレイアウト）。
+    末尾に残すのは短い余韻（`RAW_END_TAIL_SEC`）だけにする（最後の台詞のあとを
+    無音で埋めない）。
     """
     lines = list(meta.get("lines") or [])
     se = list(meta.get("se") or [])
     if not lines or duration <= 0:
         return meta
-    laid_lines, laid_se, _worst = lay_out_timeline(lines, se, duration, voices, phone)
+    laid_lines, laid_se, _worst = lay_out_timeline(
+        lines, se, duration, voices, phone, tail_sec=RAW_END_TAIL_SEC
+    )
     return {**meta, "lines": laid_lines, "se": laid_se}
 
 
@@ -10258,7 +10293,9 @@ def raw_block_boundaries(meta: dict, duration: float) -> dict:
             f"[INFO] raw 境界: モデルが書いた場面転換音を除去 dropped={dropped}"
         )
     se, _entrance = ensure_entrance_sequence(lines, se, duration)
-    se, _exit = repair_exit_sequence(lines, se, duration)
+    # 末尾の余韻は短い（`RAW_END_TAIL_SEC`）ので、シーケンスは枠に収めずに最後の
+    # 台詞の直後へ置く（公開イベントからは落ちる。台本ログ・デバッグ再生用）。
+    se, _exit = repair_exit_sequence(lines, se, duration, fit_end=False)
     se.sort(key=lambda item: to_float(item.get("t"), 0.0))
     return {**meta, "se": se}
 
@@ -10619,7 +10656,7 @@ def quality_retry_hint(blockers: list[str]) -> str:
         "（締めをベルだけで終えない。door_bell はシナリオ転換専用）。\n"
         "- 閉めたドア（door_close）のあとには台詞も効果音も置かない。"
         "最後の台詞は chair_pull より前に置く。\n"
-        "- 最後の台詞は尺の 97% 以内に置き、残りは効果音と無音で余韻にする。\n"
+        "- 最後の台詞は尺の終わりに重ねない（尺の終わり 1 秒以内に始まる行は置かない）。\n"
         "- 顔ぶれが変わるとき（入店・席を譲る・合流）は、必ず合図の音を置く"
         "（入店は door_open → footsteps → chair_pull、席の移動は chair_pull → footsteps）。"
         "音の無いまま次の組の会話を始めない。\n"
@@ -12064,7 +12101,12 @@ def queue_layout_duration(
         return round(max(60.0, min(cap, DEFAULT_SCENARIO_SPAN_SEC)), 2)
     speech = sum(estimate_line_sec(line, voices) for line in items) * 1.08
     gaps = max(0, len(items) - 1) * QUEUE_GAP_MEAN_SEC
-    natural = speech + gaps + QUEUE_LEAD_TAIL_SEC
+    # `lay_out_timeline()` と同じ式で、最初の行の前の余白（尺の 0.5%・最大 10 秒）と
+    # 末尾の余韻（`RAW_END_TAIL_SEC` 1.5 秒）を自然尺に含める。退店シーケンス
+    # （`exit_sequence`）は公開イベントから落ちるので尺には数えない。
+    base = speech + gaps + RAW_END_TAIL_SEC
+    lead = min(10.0, base * 0.005)
+    natural = base + lead
     return round(max(60.0, min(cap, natural)), 2)
 
 
