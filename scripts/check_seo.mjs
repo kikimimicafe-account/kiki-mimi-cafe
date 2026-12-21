@@ -181,7 +181,19 @@ async function page(host, pathname, env) {
   );
   const about = fs.readFileSync(path.join(ROOT, 'public', 'about.html'), 'utf8');
   check('about.html に FAQPage の構造化データ', about.includes('"@type":"FAQPage"'));
-  check('about.html に公式サイトの案内', about.includes('kikimimi.lifewarelab.com'));
+
+  /* 公式サイトの案内: 文字列の部分一致ではなく、URL をパースしてホスト名を完全一致で見る
+     （部分一致だと evil-kikimimi.lifewarelab.com や他人のホストのパスに埋め込まれた
+       本番ドメインでも通ってしまうため） */
+  const aboutHosts = new Set();
+  for (const m of about.matchAll(/https?:\/\/[^\s"'<>]+/g)) {
+    try {
+      aboutHosts.add(new URL(m[0]).hostname);
+    } catch {
+      /* 切れた URL は無視 */
+    }
+  }
+  check('about.html に公式サイトの案内', aboutHosts.has(PROD), [...aboutHosts].join(', '));
 }
 
 /* --- 5. 配信ヘッダ・設定テンプレート --- */
