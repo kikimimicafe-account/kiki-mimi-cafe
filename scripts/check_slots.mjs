@@ -167,6 +167,19 @@ const report = fs.readFileSync(path.join(ROOT, 'scripts/scenario_report.py'), 'u
 check('レポートに 30 分の格子（SLOT_MINUTES）が無い', /SLOT_MINUTES/.test(report), false);
 check('レポートは実在する回を窓で拾う', /def window_slots/.test(report), true);
 check('レポートは audit-manifest から回の一覧を読む', /audit-manifest/.test(report), true);
+// 一覧は 30 日 × 最大 500 件。withAudio=0 は R2 を HEAD しない契約（500 件を
+// 直列に HEAD すると 30 秒を超え、日次レポートが api_timeout で落ちた）。
+const auditManifest = fs.readFileSync(path.join(ROOT, 'functions/internal/audit-manifest.ts'), 'utf8');
+check(
+  'audit-manifest は withAudio=0 で R2 を HEAD しない',
+  auditManifest.includes('const head = withAudio ? await headOf(env, mp3Key) : null;'),
+  true
+);
+check(
+  'レポートの一覧取得は 60 秒待つ',
+  /"withAudio": "0"\},\s*\n\s*timeout=60\.0/.test(report),
+  true
+);
 check('レポートの既定の末尾は分単位', /def report_end_slot/.test(report), true);
 
 const validateMeta = fs.readFileSync(path.join(ROOT, 'scripts/validate_meta.py'), 'utf8');

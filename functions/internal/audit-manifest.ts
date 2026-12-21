@@ -239,7 +239,13 @@ async function list(env: Env, url: URL, retentionDays: number): Promise<Response
   const slots = [];
   for (const row of rows.results ?? []) {
     const mp3Key = row.r2_mp3_key || `audio/${row.slot}.mp3`;
-    const head = await headOf(env, mp3Key);
+    // `withAudio=0` は「mp3 の有無」で絞らないので R2 を HEAD しない。
+    // 30 日 × 上限 500 件を直列に HEAD すると 30 秒を超え、日次レポート
+    // （scripts/scenario_report.py・タイムアウト 60 秒）が api_timeout で落ちる
+    // （2026-12-22 の Daily scenario report #17）。
+    // HEAD しないぶん、mp3 の実体に依存する値は DB の記録だけを返し、
+    // 確認できなかった `hasAudio` は null にする（false と区別する）。
+    const head = withAudio ? await headOf(env, mp3Key) : null;
     if (withAudio && head === null) continue;
     slots.push({
       slot: row.slot,
@@ -250,7 +256,7 @@ async function list(env: Env, url: URL, retentionDays: number): Promise<Response
       status: row.status ?? null,
       scriptUpdatedAt: row.updated_at,
       mp3Key,
-      hasAudio: head !== null,
+      hasAudio: withAudio ? head !== null : null,
       size: head?.size ?? row.size_bytes ?? null,
       uploadedAt: head?.uploaded ? head.uploaded.toISOString() : null,
       retentionDays,

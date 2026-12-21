@@ -127,9 +127,13 @@ def list_slots(api: InternalApi, end_slot: str, hours: int) -> list[str]:
     配信は 30 分の枠で区切らないので、時刻の格子では数えず
     `/internal/audit-manifest`（台本がある回の一覧）から拾う。
     """
+    # 一覧は最大 500 件（`withAudio=0` なので R2 は HEAD しない）。それでも
+    # D1 の突き合わせと JSON 化で 30 秒を超えることがあり、既定の 30 秒だと
+    # 2026-12-22 の Daily scenario report #17 が api_timeout で落ちた。
     data = api.get(
         "audit-manifest",
         {"days": str(AUDIT_DAYS), "limit": str(AUDIT_LIMIT), "withAudio": "0"},
+        timeout=60.0,
     )
     rows = data.get("slots") if isinstance(data, dict) else None
     if not isinstance(rows, list):
@@ -1238,6 +1242,32 @@ def self_test() -> int:
         fetch_prepass(_Api(fail=True), "2026-12-06T00:00", "2026-12-07T00:00"),
         [],
     )
+
+    # list_slots: 一覧は withAudio=0（サーバーが R2 を HEAD しない）で引き、
+    # 30 秒では切らない（2026-12-22 の Daily scenario report #17 は api_timeout）。
+    class _ListApi:
+        def __init__(self) -> None:
+            self.call: dict = {}
+
+        def get(self, endpoint: str, params: dict | None = None, **kwargs) -> dict:
+            self.call = {"endpoint": endpoint, "params": params or {}, **kwargs}
+            return {
+                "slots": [
+                    {"slot": "2026-12-06T10:00"},
+                    {"slot": "2026-12-07T10:00"},
+                ]
+            }
+
+    list_api = _ListApi()
+    listed = list_slots(list_api, "2026-12-06T23:59", 24)
+    check("list_slots の送り先", list_api.call.get("endpoint"), "audit-manifest")
+    check(
+        "list_slots は withAudio=0",
+        (list_api.call.get("params") or {}).get("withAudio"),
+        "0",
+    )
+    check("list_slots は 60 秒待つ", list_api.call.get("timeout"), 60.0)
+    check("list_slots は窓で絞る", listed, ["2026-12-06T10:00"])
 
     # multipart（payload_json + files[0]）
     body, boundary = build_multipart(
