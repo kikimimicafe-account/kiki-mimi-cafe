@@ -456,7 +456,8 @@ def main() -> int:
         check("本番の台帳は書かない（dryRun の読み出し）", captured["endpoint"], "next-slot-config")
         check("dryRun で枠を消費しない", captured["payload"].get("dryRun"), True)
         check("尺は既定 15 分を設定へ渡す", captured["payload"].get("durationSec"), 900)
-        check("台本づくりは開発用キーで走る", captured["api_key"], "dev-key")
+        # キーの値はログに出さない（CodeQL の clear-text logging 対策。一致したかだけを見る）
+        check("台本づくりは開発用キーで走る", captured["api_key"] == "dev-key", True)
         check("本番の R2・D1 へは書かない", (args.skip_upload, args.no_complete, args.no_notify), (True, True, True))
         with tempfile.TemporaryDirectory() as tmp:
             debug_track.WORK_ROOT = Path(tmp)

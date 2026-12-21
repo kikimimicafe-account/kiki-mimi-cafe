@@ -1567,10 +1567,10 @@ npm run dev     # http://localhost:8788
 | --- | --- | --- |
 | `SITE_BASE_URL` | （必須） | 例 `https://kikimimi.pages.dev`。`/internal/*` の呼び出し先 |
 | `VOICEVOX_ENGINE_URL` | `http://127.0.0.1:50021` | VOICEVOX ENGINE の接続先。既定はジョブ内サービスコンテナ（＝GitHub のランナー上で起動）。常時起動のサーバーに置く場合はその URL を設定（下記「VOICEVOX ENGINE の置き場所」） |
-| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | 使用モデル。404（提供終了）・503（高需要 = `UNAVAILABLE`）・429・応答なし（タイムアウト）の場合は `gemini-3.1-flash-lite` → `gemini-flash-lite-latest` 等へ自動フォールバック（生成中も切替） |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | 使用モデル。404（提供終了）・503（高需要 = `UNAVAILABLE`）・429・応答なし（タイムアウト）の場合は `gemini-3.1-flash-lite` → `gemini-flash-lite-latest` 等へ自動フォールバック（生成中も切替）。代替の既定は `gemini-3-flash-preview` → `gemma-4-26b-a4b-it` → `gemma-4-31b-it` → `gemini-4-hydrogen` → `gemini-3.6-flash` も含む（2026-12-22） |
 | `GEMINI_MODEL_POOL` | `gemini-3.5-flash-lite,gemini-3.1-flash-lite`（Actions の既定） | 無料枠の負担分散。カンマ区切りで並べたモデルへ **枠ごとに開始位置をずらして巡回**させる。**Variables 未設定でもワークフローが 2 本プールを既定にする**ので設定は任意。`none`（`off` / `0`）で 1 モデルに戻せる。ローカルの `.env` では未設定＝従来どおり `GEMINI_MODEL`（＋代替）だけ。下記「Gemini 無料枠の配分」を参照 |
 | `GEMINI_QUOTA_RATIO` | `0.75` | 1 回の実行で、そのモデルの **日次上限の何割まで**使うか。残りは安全マージン（上限を超えると自然回復しないため）。日次上限（429 `PerDay`）に当たったモデルはその実行では使わない |
-| `GEMINI_PACE_FACTOR` | `1.0` | `GEMINI_MODEL_POOL` 使用時、同じモデルへの連続呼び出しの間隔（RPM から逆算）に掛ける倍率。`0` で無効 |
+| `GEMINI_PACE_FACTOR` | `1.0` | `GEMINI_MODEL_POOL` 使用時、同じモデルへの連続呼び出しの間隔（RPM から逆算）に掛ける倍率。`0` で無効。TPM が 32K 以下のモデル（Gemma 4 26B/31B は 16K）は倍率に関係なく 60 秒以上あける |
 | `GEMINI_DAY_RATIO` | `0.9` | **本日ぶん**の使用量がそのモデルの日次上限の何割に達したら、その日はもう使わないか（`/internal/gemini-usage` の記録で判定。日付は Gemini の日次リセットに合わせた **PT**、実行の途中でも超えたら次の呼び出しから外す）。`0.9` なら 3.5 が 450/500 になった時点で残りは 3.1 だけで回る＝実質一本化。**日次上限に当たる前に逃がす**ための安全弁 | 
 | `GEMINI_USAGE_SYNC` | （未設定＝有効） | 日次使用量の共有（`GET`/`POST /internal/gemini-usage`）の on/off。`off` で止める（エンドポイント未デプロイの環境・オフラインの単発実行用）。`SITE_BASE_URL` と `INTERNAL_TOKEN` が無いときも自動で止まる |
 | `GEMINI_SHORT_FILL_MAX` | `3` | 無音の穴を埋める小話（入店→会話→退店）の上限。枠が苦しいときは `1`〜`2` に下げる |
@@ -1581,12 +1581,14 @@ npm run dev     # http://localhost:8788
 | `READING_PREPASS` | `off` | 読みの先読み（TTS の直前に未固定語の読みを Gemini へ 1 回だけ聞く）。`record`＝記録だけ（D1 `reading_prepass` へ 1 枠 1 行・**台詞も TTS の文字も変えない**）／`off`＝何もしない。`apply` は未実装で `record` 扱い（警告を 1 回出す）。上限は `READING_PREPASS_MAX_WORDS`（既定 40 語）・`READING_PREPASS_MIN_COUNT`（既定 1）。→「読みの先読み（Gemini・段階 0）」 |
 | `GEMINI_TIMEOUT_SEC` | `300` | 1 リクエストの待ち時間（秒・下限 30）。応答が返らないときは同じモデルで粘らず、すぐ代替モデルへ回す |
 | `GEMINI_BUDGET_SEC` | `1500` | 生成フェーズ全体の予算（秒・0 以下で無制限）。超えたら `gemini_timeout` で failed にし、次の実行に回す（TTS 35 分と合わせて 75 分のジョブに収める） |
+| `GEMINI_OUTAGE_WAIT_SEC` | `210` | **全モデル**が 5xx（503 高需要など）で落ちたとき、同じ並びをやり直す前に待つ合計秒（既定は 30 / 60 / 120 に配分）。`0` 以下で待ち直さない。待つと `GEMINI_BUDGET_SEC` の残りを超える場合は待たずに failed にする |
 | `R2_BUCKET` | `kikimimi-media` | アップロード先バケット名 |
 | `SCENARIO_IMMEDIATE_NOTIFY` | `0` | 枠ごとの「生成完了」Discord 通知を即時に送るか。既定は日次レポート（`daily-scenario.yml`）へ集約するため送らず、`1` のときだけ従来どおり枠ごとに送る（失敗・自動停止の `DISCORD_WEBHOOK_ALERT` は常に即時） |
 
 - ローカルで台本を溜めるときは `LLM_BACKEND=ollama` で宛先を手元の Ollama へ回せます（Actions では設定しません。→「[ローカルの Ollama で作り溜めする](#ローカルの-ollama-で作り溜めするllm_backendollama)」）。
 - 生成バッチは `.github/workflows/hourly-generate.yml`（10 分ごと UTC の入口 / `workflow_dispatch` で任意枠も可）と、その発火を補う `.github/workflows/generate-dispatch.yml`（5 分ごと＋生成完了後の `workflow_run`。在庫が欠けているときだけ `hourly-generate.yml` を起こす）で動きます。Cloudflare Cron（`workers/cron-dispatch`、5 分ごと）が主な発火元です。通常実行は **1 回の run の中で在庫が 12 件（`stockDepth`）に達するまで連続生成**し（時間予算 30 分・最大 12 本で打ち切り、次を始める残り時間が 6 分を切ったら止める）、12 件で停止、在庫が減ると自動で再開します。`ffmpeg` はジョブ内で自動インストールし、`--self-check` が VOICEVOX 起動前に ffmpeg・認証・UA・Gemini をまとめて検証します。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` / `--force-retry` あり）。
 - Gemini の応答が返らない（読み取りタイムアウト・接続断）ときは、待ち続けずに `gemini_timeout` / `gemini_network` として代替モデルへ回し、それでも駄目なら **`complete-slot(failed)` と Discord 通知を必ず出して** 次の実行に渡します（2026-12-08 の `#67` は生の `TimeoutError` が `main()` をすり抜け、15 分 49 秒待ったうえで failed 記録も通知も残しませんでした）。待ち時間は `GEMINI_TIMEOUT_SEC`、生成フェーズ全体は `GEMINI_BUDGET_SEC` で調整できます。
+- **全モデルが 503（高需要）で落ちたとき**は、モデルを変えても直らない「面の障害」なので、`GEMINI_OUTAGE_WAIT_SEC`（既定 210 秒）の範囲で少し待ってから同じ並びをやり直します（2026-12-22T01:02 は 4 モデルすべて 503 を返し、約 2 分で諦めて枠を failed にしていました）。予算の残りが待ち時間以下のときは待たずに failed に戻すので、`:25` などの再試行に回れます。
 - 台本のレビュー用に `.github/workflows/daily-scenario.yml`（毎日 00:10 JST / `workflow_dispatch` で任意期間）があります。下記「シナリオの日次レポート」を参照してください。
 - 実行ログには `slot` と `status` のみを出し、プロンプト・人格・案件内容は出力しません。Discord 通知も同じ方針（枠・状態・件数・`sceneNote` まで）。
 - `wrangler.toml` は `.env` から生成します（`npm run config:sync`）。R2 のバケット名を変えるときは `wrangler.toml.example` を編集してください（`database_name` / `database_id` は生成時に `.env` で上書きされます）。
@@ -1702,6 +1704,8 @@ GEMINI_QUOTA_RATIO=0.75
 - 実際の使用量は AI Studio のコンソール（プロジェクト × モデル）でも見られます。D1 の記録と大きくずれる（＝記録が送られていない）ときは、`POST /internal/gemini-usage` のデプロイ漏れか `GEMINI_USAGE_SYNC=off` を疑ってください。
 - 旧 JST キーの行は新しい判定では読まないので、D1 に残っていても害はありません（掃除するなら `DELETE FROM gemini_usage_daily WHERE usage_date NOT LIKE 'pt:%'`）。
 - 枠が苦しいとき（日次上限に当たったモデルがある、または実行内の上限の 8 割に達した）は、**会話量が足りない台本の作り直しを止めて** 1 回目の台本で進めます（`--force-retry` で強制できます）。
+
+**フェイルセーフ用の追加モデル（2026-12-22）**: 無料枠が未使用のまま残っていた `gemini-3-flash-preview`（5 RPM / 20 RPD）・`gemma-4-26b-a4b-it` / `gemma-4-31b-it`（30 RPM / 16K TPM / 14,400 RPD）・`gemini-4-hydrogen`（5 RPM / 20 RPD）・`gemini-3.6-flash`（5 RPM / 20 RPD）を、**プールではなく代替チェーン（`GEMINI_MODEL_FALLBACKS` の既定）の後ろ**に足しています。プールの 2 本（3.5 / 3.1 flash-lite）が全滅したときだけ使います。Gemma は `responseMimeType` が効きにくく JSON 以外を混ぜることがあるため、JSON 不正（`gemini_invalid_json`）は同じモデルで粘らず次の候補へ回します（Gemini 系は従来どおり即失敗）。`gemini-2.5-flash-lite` は無料枠の行が残っていても新規ユーザーは 404（提供終了）になるため既定には入れていません（`GEMINI_MODEL_QUOTAS` の表には残しています）。
 
 ### Gemini の使い方（生成だけ）と使用量の見直し
 

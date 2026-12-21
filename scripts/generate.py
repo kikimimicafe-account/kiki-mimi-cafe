@@ -1512,17 +1512,29 @@ GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
 # Google の案内どおり lite 系を使い、廃止時は自動フォールバックで救う。
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 # 要求モデルが使えないときに順に試す候補。
-#   404: 提供終了（例: gemini-2.5-flash は新規ユーザー向け提供を終了）
+#   404: 提供終了（例: gemini-2.5-flash / gemini-2.5-flash-lite は新規ユーザー向け提供を終了）
 #   503: 高需要（"This model is currently experiencing high demand" = UNAVAILABLE）
 # 2026-12-07T22:00 は 3.5-flash-lite の 503 UNAVAILABLE で枠が丸ごと落ちたため、
 # まず 3.1 系（別のキャパシティ）へ逃がし、それでも駄目なら "latest" エイリアス、
 # 最後に lite でない flash へ回す。GEMINI_MODEL_FALLBACKS 環境変数（カンマ区切り）で
 # 上書きできる（デプロイせずに候補を差し替えたいとき用）。
+# 2026-12-22: 無料枠が未使用のまま残っていたモデル（Gemini 4 Hydrogen / 3.6 Flash /
+#   3 Flash Preview / Gemma 4 26B・31B）をフェイルセーフに追加した。プール
+#   （負担分散）には入れず、プールのモデルが全滅したときだけ使う。
+#   - Gemma は responseMimeType が効きにくく JSON 以外を混ぜることがあるため最後に置く
+#     （JSON 不正は次の候補へ回す。`is_gemma_model()`）。
+#   - gemini-2.5-flash-lite は無料枠の行は残っているが、新規ユーザーは 404 になるので
+#     既定には入れない（`GEMINI_MODEL_QUOTAS` には残す）。
 GEMINI_MODEL_FALLBACKS = (
     "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
     "gemini-flash-lite-latest",
     "gemini-flash-latest",
+    "gemini-3-flash-preview",
+    "gemma-4-26b-a4b-it",
+    "gemma-4-31b-it",
+    "gemini-4-hydrogen",
+    "gemini-3.6-flash",
 )
 
 # =========================================================
@@ -1543,6 +1555,7 @@ GEMINI_MODEL_FALLBACKS = (
 # 不明なモデルは保守的に 20 RPD とみなす（使いすぎて枯らすより、早めに別モデルへ回す）。
 GEMINI_MODEL_QUOTAS: dict[str, dict[str, int]] = {
     "gemini-3.8-flash": {"rpm": 5, "tpm": 250_000, "rpd": 20},
+    "gemini-4-hydrogen": {"rpm": 5, "tpm": 250_000, "rpd": 20},
     "gemini-3.6-flash": {"rpm": 5, "tpm": 250_000, "rpd": 20},
     "gemini-3-flash": {"rpm": 5, "tpm": 250_000, "rpd": 20},
     "gemini-flash-latest": {"rpm": 5, "tpm": 250_000, "rpd": 20},
@@ -1550,6 +1563,11 @@ GEMINI_MODEL_QUOTAS: dict[str, dict[str, int]] = {
     "gemini-3.1-flash-lite": {"rpm": 15, "tpm": 250_000, "rpd": 500},
     "gemini-flash-lite-latest": {"rpm": 15, "tpm": 250_000, "rpd": 500},
     "gemini-2.5-flash-lite": {"rpm": 10, "tpm": 250_000, "rpd": 20},
+    # Gemma 4 は無料枠が大きい（14,400 RPD）が TPM が 16K と小さい。
+    # 1 回の台本生成（プロンプト＋出力）で 1 万トークン前後使うため、
+    # `gemini_pace_sec()` が 1 分に 1 回へ抑える。
+    "gemma-4-26b-a4b-it": {"rpm": 30, "tpm": 16_000, "rpd": 14_400},
+    "gemma-4-31b-it": {"rpm": 30, "tpm": 16_000, "rpd": 14_400},
 }
 DEFAULT_MODEL_QUOTA = {"rpm": 5, "tpm": 250_000, "rpd": 20}
 DEFAULT_QUOTA_RATIO = 0.75
@@ -1600,6 +1618,16 @@ def model_known(model: str) -> bool:
 def model_run_cap(model: str) -> int:
     """1 回の実行でそのモデルに許す呼び出し回数（日次上限 × 安全マージン）。"""
     return max(1, int(to_float(model_quota(model).get("rpd"), 20) * gemini_quota_ratio()))
+
+
+def is_gemma_model(model: str) -> bool:
+    """Gemma 系（構造化出力 `responseMimeType` が効きにくいモデル）か。
+
+    Gemma 4 26B/31B は generateContent で JSON モードを受け付けるが、応答に
+    地の文を混ぜることがある（2026-12-22 の実測）。JSON として読めなかったときは
+    同じモデルで粘らず、次の候補へ回すための判定。
+    """
+    return (model or "").strip().lower().startswith("gemma-")
 
 
 def model_usage(model: str) -> dict[str, float]:
@@ -1724,10 +1752,18 @@ def advance_gemini_pool(used: str) -> None:
 
 
 def gemini_pace_sec(model: str) -> float:
-    """同じモデルへの連続呼び出しの最小間隔（RPM から逆算・`GEMINI_PACE_FACTOR` 倍）。"""
-    rpm = max(1, int(to_float(model_quota(model).get("rpm"), 5)))
+    """同じモデルへの連続呼び出しの最小間隔（RPM・TPM から逆算・`GEMINI_PACE_FACTOR` 倍）。"""
+    quota = model_quota(model)
+    rpm = max(1, int(to_float(quota.get("rpm"), 5)))
     factor = to_float(env("GEMINI_PACE_FACTOR"), 1.0)
-    return (60.0 / rpm) * max(0.0, factor)
+    interval = (60.0 / rpm) * max(0.0, factor)
+    # TPM が小さいモデル（Gemma 4 26B/31B は 16K トークン/分）は、1 回の台本生成で
+    # プロンプト＋出力を 1 万トークン前後使う。RPM だけの間隔（30 RPM → 2 秒）では
+    # 2 回目が 429 になるので、1 分に 1 回までに抑える（フェイルセーフ用途なので十分）。
+    tpm = int(to_float(quota.get("tpm"), 0))
+    if 0 < tpm <= 32_000:
+        interval = max(interval, 60.0)
+    return interval
 
 
 def pace_gemini_model(model: str) -> None:
@@ -2074,6 +2110,20 @@ GEMINI_SWITCHABLE_CODES = (
 # 同じモデルで待って再試行する価値がある HTTP ステータス（時間をおくと直る種類）。
 RETRYABLE_HTTP_STATUSES = (429, 500, 502, 503, 504)
 
+# 全モデルが同時に 5xx（503 UNAVAILABLE 等）で落ちたときの「面の障害」の待ち。
+# 2026-12-22T01:02 の枠は 4 モデルすべてが 503（high demand）を返し、2 回目の
+# やり直し（約 2 分）で諦めて failed にした（Google 側の混雑は数分で解ける）。
+# モデルを変えても直らないので、少し待って同じ並びをもう一度試す。合計は
+# `GEMINI_OUTAGE_WAIT_SEC` で変更できる（0 以下で無効）。待つ時間は生成フェーズの
+# 予算（`GEMINI_BUDGET_SEC`）の残りに収まる範囲だけで使い、超えるなら待たずに諦める。
+DEFAULT_GEMINI_OUTAGE_WAITS = (30.0, 60.0, 120.0)
+GEMINI_OUTAGE_CODES = (
+    "gemini_http_500",
+    "gemini_http_502",
+    "gemini_http_503",
+    "gemini_http_504",
+)
+
 # 1 リクエストの待ち時間と、生成フェーズ全体の予算（秒）。
 # 以前は 1 リクエスト 900 秒 × 3 回 × モデル数だけ待てたため、1 回の無応答で
 # 枠が丸ごと落ちた（2026-12-08T10:00 は 15 分 49 秒で run ごと失敗）。
@@ -2094,6 +2144,29 @@ def gemini_timeout_sec() -> float:
 def gemini_budget_sec() -> float:
     """生成フェーズ全体の予算（`GEMINI_BUDGET_SEC` で変更可。0 以下は無制限）。"""
     return to_float(env("GEMINI_BUDGET_SEC"), DEFAULT_GEMINI_BUDGET_SEC)
+
+
+def gemini_outage_waits() -> tuple[float, ...]:
+    """全モデル 5xx のとき、並びをやり直す前に待つ秒数（1 回ずつ増やす）。
+
+    合計は `GEMINI_OUTAGE_WAIT_SEC`（既定 210 秒 = 30 + 60 + 120）。0 以下なら空
+    （＝やり直さない）。比率は既定（30:60:120）のまま合計だけを合わせる。
+    """
+    default_total = sum(DEFAULT_GEMINI_OUTAGE_WAITS)
+    total = to_float(env("GEMINI_OUTAGE_WAIT_SEC"), default_total)
+    if total <= 0:
+        return ()
+    ratio = total / default_total
+    return tuple(max(1.0, part * ratio) for part in DEFAULT_GEMINI_OUTAGE_WAITS)
+
+
+def gemini_outage_exhausted(err: GenerateError) -> bool:
+    """`call_gemini_any()` が待ち直しまで使い切った「全モデル 5xx」の失敗か。
+
+    外側のやり直し（raw 生成の `--llm-attempts` 等）でもう一度呼ぶと、待ち時間と
+    生成予算を二重に使うだけなので、そのまま failed に回すための判定。
+    """
+    return err.code in GEMINI_OUTAGE_CODES and err.detail.startswith("全モデルで失敗")
 
 
 def start_gemini_budget(seconds: float | None = None) -> None:
@@ -6271,34 +6344,67 @@ def call_gemini_any(
             "全モデルが日次上限に達しました（" + " / ".join(pool) + "）",
         )
     last_error: GenerateError | None = None
-    for candidate in chain:
-        try:
-            pace_gemini_model(candidate)
-            data = call_gemini(prompt, candidate, api_key, retries)
-        except GenerateError as err:
-            model_usage(candidate)["failed"] = model_usage(candidate).get("failed", 0) + 1
-            if err.code not in GEMINI_SWITCHABLE_CODES:
-                raise
-            if err.code == "gemini_quota_day":
-                mark_model_exhausted(candidate, err.detail[:120])
-            last_error = err
+    waits = gemini_outage_waits()
+    tried = chain
+    for round_index in range(len(waits) + 1):
+        if round_index:
+            # 日次上限に当たったモデルを除いて引き直す（全部枯渇なら前の失敗のまま終わる）。
+            tried = gemini_call_chain(preferred)
+            if not tried:
+                break
+        for candidate in tried:
+            try:
+                pace_gemini_model(candidate)
+                data = call_gemini(prompt, candidate, api_key, retries)
+            except GenerateError as err:
+                model_usage(candidate)["failed"] = model_usage(candidate).get("failed", 0) + 1
+                # Gemma は JSON モードを無視して地の文を混ぜることがあるため、JSON 不正は
+                # 同じモデルで諦めずに次の候補へ回す（Gemini 系は従来どおり即失敗）。
+                switchable = err.code in GEMINI_SWITCHABLE_CODES or (
+                    err.code == "gemini_invalid_json" and is_gemma_model(candidate)
+                )
+                if not switchable:
+                    raise
+                if err.code == "gemini_quota_day":
+                    mark_model_exhausted(candidate, err.detail[:120])
+                last_error = err
+                print(
+                    f"[WARN] gemini model={candidate} 失敗（{err.code}）。"
+                    "代替モデルを試します"
+                )
+                continue
+            if candidate != preferred and last_error is not None:
+                # 失敗して別モデルへ逃げたときだけ「切り替え」として覚える。
+                # プール巡回（GEMINI_MODEL_POOL）で最初から別モデルが選ばれた場合は
+                # 切り替えではないので、WARN を出さず `_MODEL_SWITCHES` も触らない
+                # （毎枠 WARN が出ると、本当の 503・429 と区別できなくなる）。
+                _MODEL_SWITCHES[origin] = candidate
+                print(f"[WARN] gemini model={origin} → {candidate} に切り替えました")
+            advance_gemini_pool(candidate)
+            return data, candidate
+        # 全モデルが失敗した。5xx（高需要 503 等）は面の障害なので、少し待って
+        # 同じ並びをもう一度試す（モデルを変えても直らない種類）。
+        if last_error is None or last_error.code not in GEMINI_OUTAGE_CODES:
+            break
+        if round_index >= len(waits):
+            break
+        wait = waits[round_index]
+        left = gemini_budget_left()
+        if left is not None and left <= wait:
+            # 待つと生成フェーズの予算を超える。ここで諦めて failed 記録・通知に回す。
             print(
-                f"[WARN] gemini model={candidate} 失敗（{err.code}）。"
-                "代替モデルを試します"
+                f"[WARN] gemini 全モデルが {last_error.code}（予算の残り {max(0.0, left):.0f} 秒"
+                f" < 待ち {wait:.0f} 秒）。やり直しません"
             )
-            continue
-        if candidate != preferred and last_error is not None:
-            # 失敗して別モデルへ逃げたときだけ「切り替え」として覚える。
-            # プール巡回（GEMINI_MODEL_POOL）で最初から別モデルが選ばれた場合は
-            # 切り替えではないので、WARN を出さず `_MODEL_SWITCHES` も触らない
-            # （毎枠 WARN が出ると、本当の 503・429 と区別できなくなる）。
-            _MODEL_SWITCHES[origin] = candidate
-            print(f"[WARN] gemini model={origin} → {candidate} に切り替えました")
-        advance_gemini_pool(candidate)
-        return data, candidate
+            break
+        print(
+            f"[WARN] gemini 全モデルが {last_error.code}（高需要）。{wait:.0f} 秒待って"
+            f"同じ並びをやり直します（{round_index + 1}/{len(waits)}）"
+        )
+        time.sleep(wait)
     raise GenerateError(
         last_error.code if last_error else "gemini_failed",
-        f"全モデルで失敗（{' / '.join(chain)}）"
+        f"全モデルで失敗（{' / '.join(tried)}）"
         f"{': ' + last_error.detail[:300] if last_error else ''}",
     )
 
@@ -12239,6 +12345,11 @@ def resolve_meta_raw(
             last_error = err
             if err.code in LLM_ABORT_CODES or attempt >= attempts:
                 raise
+            if gemini_outage_exhausted(err):
+                # 全モデル 5xx は `call_gemini_any()` が予算の範囲で待ち直したうえでの
+                # 失敗（2026-12-22T01:02 の 503）。ここで同じだけ待つと時間と予算を
+                # 二重に使うので、やり直さず failed 記録・通知に回す。
+                raise
             print(f"[WARN] raw 生成に失敗（{err.code}）。{attempt}/{attempts} 回目をやり直します")
             time.sleep(3 * attempt)
             continue
@@ -12688,6 +12799,9 @@ def resolve_meta(
                 "missing_config",
                 "missing_env",
             ):
+                raise
+            if gemini_outage_exhausted(err):
+                # raw モードと同じ理由（待ち直しは `call_gemini_any()` 側で済み）。
                 raise
             last_error = err
             if attempt < attempts:

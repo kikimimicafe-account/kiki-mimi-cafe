@@ -13,6 +13,12 @@
   - 生成フェーズ全体の予算（`GEMINI_BUDGET_SEC`）を超えたら待たずに失敗させる
   - 想定外の例外でも枠を failed にし、通知に理由を出す（`handle_failure`）
 
+2026-12-22T01:02 の失敗（全モデルが 503 high demand で、約 2 分で諦めて枠を failed に
+した）から追加した:
+  - 全モデルが 5xx のときは、少し待って同じ並びをやり直す（`gemini_outage_waits()`）
+  - 待つと生成予算を超える／`GEMINI_OUTAGE_WAIT_SEC=0` のときは待たずに諦める
+  - 外側のやり直し（raw 生成の `--llm-attempts`）では二重に待たない
+
 2026-12-09 / 2026-12-12: Gemini は「会話を書く」ためだけに使い、チェック（校正）は
 AI を使わない決定的な処理だけにした。ここでは次の契約を固定する:
   - 既定は `PROOFREAD_MODE=rules`（`autofix_proofread()` が機械で直し、Gemini 0 回）
@@ -41,6 +47,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -1679,6 +1686,144 @@ def main() -> int:
         check("call 403 does not switch", unauthorized_code, "gemini_unauthorized")
         check("call 403 single request", len(unauthorized_calls), 1)
 
+        # Gemma は responseMimeType を無視して JSON 以外を返すことがある。JSON 不正は
+        # 同じモデルで諦めず、次の候補へ回す（Gemini 系の JSON 不正は従来どおり即失敗）。
+        generate._MODEL_SWITCHES.clear()
+        generate.reset_gemini_usage()
+        gemma_calls: list[str] = []
+
+        def gemma_json_http(url: str, **_kwargs) -> dict:
+            name = url.split("/models/")[1].split(":")[0]
+            gemma_calls.append(name)
+            if name == "gemma-4-26b-a4b-it":
+                return {
+                    "candidates": [
+                        {"content": {"parts": [{"text": "Here is the script (not json)"}]}}
+                    ]
+                }
+            return {"candidates": [{"content": {"parts": [{"text": '{"lines": []}'}]}}]}
+
+        try:
+            generate.http_json = gemma_json_http  # type: ignore[assignment]
+            generate.time.sleep = lambda _seconds: None  # type: ignore[assignment]
+            _data, gemma_used = generate.call_gemini_any(
+                "prompt", "gemma-4-26b-a4b-it", "key"
+            )
+        finally:
+            generate.http_json = original_http  # type: ignore[assignment]
+            generate.time.sleep = original_sleep  # type: ignore[assignment]
+        check("gemma invalid json falls back to next model", gemma_used, "model-b")
+        check(
+            "gemma invalid json retries then switches",
+            gemma_calls,
+            ["gemma-4-26b-a4b-it"] * 3 + ["model-b"],
+        )
+
+        # 全モデルが 503（高需要）のときは、少し待って同じ並びをやり直す
+        # （2026-12-22T01:02 は 4 モデルすべて 503 で、約 2 分で諦めて枠を落とした）。
+        generate._MODEL_SWITCHES.clear()
+        generate.reset_gemini_usage()
+        outage_calls: list[str] = []
+        outage_sleeps: list[float] = []
+
+        def outage_http(url: str, **_kwargs) -> dict:
+            name = url.split("/models/")[1].split(":")[0]
+            outage_calls.append(name)
+            # 1 周目（3 モデル × 3 回 = 9 呼び出し）はすべて 503、2 周目の先頭で通す
+            if len(outage_calls) <= 9:
+                raise generate.ApiError(503, "This model is currently experiencing high demand")
+            return {"candidates": [{"content": {"parts": [{"text": '{"lines": []}'}]}}]}
+
+        try:
+            generate.http_json = outage_http  # type: ignore[assignment]
+            generate.time.sleep = lambda seconds: outage_sleeps.append(float(seconds))  # type: ignore[assignment]
+            _data, outage_used = generate.call_gemini_any("prompt", "model-a", "key")
+        finally:
+            generate.http_json = original_http  # type: ignore[assignment]
+            generate.time.sleep = original_sleep  # type: ignore[assignment]
+        check("outage retries chain and succeeds", outage_used, "model-a")
+        check(
+            "outage first round hits every model 3 times",
+            outage_calls[:9],
+            ["model-a"] * 3 + ["model-b"] * 3 + ["model-c"] * 3,
+        )
+        check("outage second round calls", len(outage_calls), 10)
+        check("outage waits 30s before retry", 30.0 in outage_sleeps, True)
+
+        # 予算が待ち時間より少なければ待たずに諦める（時間を使い切らない）
+        generate._MODEL_SWITCHES.clear()
+        generate.reset_gemini_usage()
+        budget_outage_calls: list[str] = []
+        budget_outage_sleeps: list[float] = []
+
+        def budget_outage_http(url: str, **_kwargs) -> dict:
+            budget_outage_calls.append(url)
+            raise generate.ApiError(503, "high demand")
+
+        try:
+            generate.http_json = budget_outage_http  # type: ignore[assignment]
+            generate.time.sleep = lambda seconds: budget_outage_sleeps.append(float(seconds))  # type: ignore[assignment]
+            generate.start_gemini_budget(10.0)
+            try:
+                generate.call_gemini_any("prompt", "model-a", "key")
+                budget_outage_code = "none"
+            except generate.GenerateError as err:
+                budget_outage_code = err.code
+        finally:
+            generate.http_json = original_http  # type: ignore[assignment]
+            generate.time.sleep = original_sleep  # type: ignore[assignment]
+            generate.reset_gemini_budget()
+        check("outage short budget fails with last code", budget_outage_code, "gemini_http_503")
+        check("outage short budget does not wait 30s", 30.0 in budget_outage_sleeps, False)
+        check("outage short budget single round", len(budget_outage_calls), 9)
+
+        # `GEMINI_OUTAGE_WAIT_SEC=0` なら待ち直さない（待ちたくないときの逃げ道）
+        generate._MODEL_SWITCHES.clear()
+        generate.reset_gemini_usage()
+        disabled_calls: list[str] = []
+        previous_outage = generate.os.environ.get("GEMINI_OUTAGE_WAIT_SEC")
+        generate.os.environ["GEMINI_OUTAGE_WAIT_SEC"] = "0"
+
+        def disabled_outage_http(url: str, **_kwargs) -> dict:
+            disabled_calls.append(url)
+            raise generate.ApiError(503, "high demand")
+
+        try:
+            generate.http_json = disabled_outage_http  # type: ignore[assignment]
+            generate.time.sleep = lambda _seconds: None  # type: ignore[assignment]
+            try:
+                generate.call_gemini_any("prompt", "model-a", "key")
+                disabled_code = "none"
+            except generate.GenerateError as err:
+                disabled_code = err.code
+        finally:
+            generate.http_json = original_http  # type: ignore[assignment]
+            generate.time.sleep = original_sleep  # type: ignore[assignment]
+            if previous_outage is None:
+                generate.os.environ.pop("GEMINI_OUTAGE_WAIT_SEC", None)
+            else:
+                generate.os.environ["GEMINI_OUTAGE_WAIT_SEC"] = previous_outage
+        check("outage wait can be disabled", disabled_code, "gemini_http_503")
+        check("outage wait disabled single round", len(disabled_calls), 9)
+
+        # 外側のやり直しは二重に待たない（`全モデルで失敗` の 5xx だけを対象にする）
+        check(
+            "outage exhausted detects all-model 5xx",
+            generate.gemini_outage_exhausted(
+                generate.GenerateError(
+                    "gemini_http_503", "全モデルで失敗（model-a / model-b）: 503 high demand"
+                )
+            ),
+            True,
+        )
+        check(
+            "outage exhausted ignores single model failure",
+            generate.gemini_outage_exhausted(
+                generate.GenerateError("gemini_http_503", "503 high demand")
+            ),
+            False,
+        )
+
         # 22:00 の再現: 3.5-flash-lite が 503 UNAVAILABLE でも、分割生成の全範囲を
         # 代替モデルで作り切る（以前は 4 範囲すべてが落ちて枠ごと失敗した）。
         generate._MODEL_SWITCHES.clear()
@@ -2206,6 +2351,55 @@ def main() -> int:
     check("quota ratio from env", generate.model_run_cap("gemini-3.5-flash-lite"), 250)
     os.environ.pop("GEMINI_QUOTA_RATIO", None)
 
+    # 2026-12-22: 未使用の無料枠（Gemini 4 Hydrogen / 3.6 Flash / 3 Flash Preview /
+    # Gemma 4 26B・31B）をフェイルセーフに追加した。プール（負担分散）には入れず、
+    # 既定の代替チェーンの後ろに並べる（Gemma は JSON 不正を次の候補へ回す）。
+    check("quota hydrogen model", generate.model_quota("gemini-4-hydrogen")["rpd"], 20)
+    check(
+        "quota gemma 26b model",
+        generate.model_quota("gemma-4-26b-a4b-it"),
+        {"rpm": 30, "tpm": 16_000, "rpd": 14_400},
+    )
+    check("quota gemma 31b model", generate.model_quota("gemma-4-31b-it")["rpd"], 14_400)
+    check(
+        "gemma models are recognized",
+        (
+            generate.is_gemma_model("gemma-4-26b-a4b-it"),
+            generate.is_gemma_model("gemini-3.5-flash-lite"),
+        ),
+        (True, False),
+    )
+    saved_fallbacks = os.environ.pop("GEMINI_MODEL_FALLBACKS", None)
+    try:
+        default_chain = generate.gemini_model_chain("gemini-3.5-flash-lite")
+    finally:
+        if saved_fallbacks is not None:
+            os.environ["GEMINI_MODEL_FALLBACKS"] = saved_fallbacks
+    check(
+        "default fallbacks keep lite first",
+        default_chain[:3],
+        ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"),
+    )
+    check(
+        "default fallbacks include spare free-tier models",
+        all(
+            name in default_chain
+            for name in (
+                "gemini-3-flash-preview",
+                "gemma-4-26b-a4b-it",
+                "gemma-4-31b-it",
+                "gemini-4-hydrogen",
+                "gemini-3.6-flash",
+            )
+        ),
+        True,
+    )
+    check(
+        "default fallbacks skip retired 2.5 lite",
+        "gemini-2.5-flash-lite" in default_chain,
+        False,
+    )
+
     check("pool empty by default", generate.gemini_model_pool(), ())
     check("pool disabled by default", generate.gemini_pool_enabled(), False)
     os.environ["GEMINI_MODEL_POOL"] = (
@@ -2303,6 +2497,18 @@ def main() -> int:
         generate.time.sleep = original_sleep  # type: ignore[assignment]
     check("pace waits on same model", len(slept), 1)
     check("pace uses rpm interval", round(slept[0]) if slept else 0, 4)
+
+    # Gemma は TPM が 16K と小さいので、RPM から逆算した 2 秒ではなく 60 秒待つ
+    generate.reset_gemini_usage()
+    generate.touch_gemini_model("gemma-4-26b-a4b-it")
+    gemma_slept: list[float] = []
+    original_sleep = generate.time.sleep
+    generate.time.sleep = lambda sec: gemma_slept.append(sec)  # type: ignore[assignment]
+    try:
+        generate.pace_gemini_model("gemma-4-26b-a4b-it")
+    finally:
+        generate.time.sleep = original_sleep  # type: ignore[assignment]
+    check("gemma pace waits for tpm", round(gemma_slept[0]) if gemma_slept else 0, 60)
 
     # 429（PerDay）は待っても戻らないので、同じモデルで再試行せず専用コードで返す
     daily_calls: list[str] = []
@@ -2521,8 +2727,10 @@ def main() -> int:
     # 無料枠はプロジェクト単位なので、別プロジェクトのキーを混ぜたときだけ効く。
     os.environ.pop("GEMINI_MODEL_POOL", None)
     generate.reset_gemini_usage()
-    check("split api keys", generate.split_api_keys(" a , b ,, "), ("a", "b"))
-    check("split api keys keeps empty", generate.split_api_keys(""), ("",))
+    # キーそのものはログに出さず、分解結果が期待どおりか（bool）だけを見る。
+    # （CodeQL の py/clear-text-logging-sensitive-data は `api_key` 名の値の print を指摘する）
+    check("split api keys", generate.split_api_keys(" a , b ,, ") == ("a", "b"), True)
+    check("split api keys keeps empty", generate.split_api_keys("") == ("",), True)
     key_calls: list[str] = []
 
     def key_http(url: str, **kwargs) -> dict:
@@ -2542,7 +2750,8 @@ def main() -> int:
             single_key_code = err.code
     finally:
         generate.http_json = original_http  # type: ignore[assignment]
-    check("key rotation uses next key", key_calls, ["bad", "good", "bad"])
+    # 使われたキーの並びもログには出さない（比較の結果だけを見る）
+    check("key rotation uses next key", key_calls == ["bad", "good", "bad"], True)
     check("key rotation returns json", rotated, {"ok": 1})
     check("single bad key raises", single_key_code, "gemini_unauthorized")
 
@@ -3521,7 +3730,8 @@ def main() -> int:
     # キーは Ollama のとき不要（未設定でも止めない）。Gemini のときは従来どおり必須。
     os.environ.pop("GEMINI_API_KEY", None)
     os.environ["LLM_BACKEND"] = "ollama"
-    check("ollama needs no key", generate.llm_api_key(), "")
+    # キーの値はログに出さない（空かどうかだけを見る）
+    check("ollama needs no key", generate.llm_api_key() == "", True)
     os.environ["LLM_BACKEND"] = "gemini"
     try:
         generate.llm_api_key()
@@ -3644,9 +3854,10 @@ def main() -> int:
         generate.reset_gemini_usage()
         out = generate.call_gemini("prompt", "gemini-3.5-flash-lite", "key")
         check("gemini path keeps working", out.get("sceneNote"), "カフェ")
+        # URL の部分一致ではなく、パースしたホスト名で判定する（CodeQL の URL 検査対策）
         check(
             "gemini endpoint used",
-            "generativelanguage.googleapis.com" in gemini_urls[-1],
+            urlparse(gemini_urls[-1]).hostname == "generativelanguage.googleapis.com",
             True,
         )
         check("gemini usage summary", "gemini-3.5-flash-lite:calls=1" in generate.gemini_usage_summary(), True)
