@@ -402,6 +402,7 @@
     database_not_configured: 'D1 が設定されていません（wrangler.toml を確認）',
     internal_error: 'サーバー側で失敗しました。少し置いて再度お試しください',
     rate_limited: '操作が多すぎます。少し待ってからお試しください',
+    too_many_slots: '一度に読み込める台本の数が多すぎます（選ぶ本数を減らしてください）',
     network: 'つながりませんでした（通信環境を確認してください）',
     local_token_missing: 'ローカル中継のトークンが未設定です（.env / .dev.vars の INTERNAL_TOKEN）',
     upstream_unreachable: '本番 API に届きませんでした（通信環境と本番ホスト名を確認してください）',
@@ -432,6 +433,16 @@
     if (status === 429) return ERROR_TEXT.rate_limited;
     if (status === 0) return ERROR_TEXT.network;
     return `${ERROR_TEXT.internal_error}（${code || status || 'unknown'}）`;
+  }
+
+  /**
+   * 429 のときに待つ時間（ms）。`Retry-After`（秒）をそのまま使う。
+   * 読めない・0 以下なら 1 秒。待ちすぎないよう上限は 61 秒（制限の窓は 60 秒）。
+   */
+  function rateLimitWaitMs(retryAfter) {
+    const seconds = Number(String(retryAfter ?? '').trim());
+    if (!Number.isFinite(seconds) || seconds <= 0) return 1000;
+    return Math.min(61_000, Math.max(1000, Math.ceil(seconds) * 1000));
   }
 
   /* ---------------------------------------------------------
@@ -961,6 +972,36 @@
     return `?script=${encodeURIComponent(String(slot || ''))}`;
   }
 
+  /**
+   * 台本 1 回でまとめて取る本数。
+   * 1 本ずつ取ると 1 日分（約 120 本。生成ペースを上げて 2026-12 は 1 日 100 本超）で
+   * 60 回/分のレート制限に当たるため、まとめて取れる `?scripts=` を使う
+   * （24 本ずつ＝1 日分で 5 往復。サーバーの上限 48 本より小さい）。
+   */
+  const SCRIPT_BATCH_SIZE = 24;
+
+  /** 台本をまとめて読むクエリ（`?scripts=<枠>,<枠>,…`） */
+  function scriptsQuery(slots) {
+    const list = (Array.isArray(slots) ? slots : [])
+      .map((slot) => String(slot || '').trim())
+      .filter((slot) => slot);
+    return `?scripts=${encodeURIComponent(list.join(','))}`;
+  }
+
+  /** 台本を取る順番のまま、重複を落として `size` 本ずつの組に分ける */
+  function scriptBatches(slots, size) {
+    const value = Number(size);
+    const limit = Number.isFinite(value) && value >= 1 ? Math.floor(value) : SCRIPT_BATCH_SIZE;
+    const unique = [];
+    for (const slot of Array.isArray(slots) ? slots : []) {
+      const key = String(slot || '').trim();
+      if (key && !unique.includes(key)) unique.push(key);
+    }
+    const batches = [];
+    for (let i = 0; i < unique.length; i += limit) batches.push(unique.slice(i, i + limit));
+    return batches;
+  }
+
   /* ---------------------------------------------------------
    * デバッグモード（起動画面を決めた条件で別ウィンドウに開く）
    * ---------------------------------------------------------
@@ -1219,6 +1260,9 @@
     scriptFileName,
     archiveQuery,
     scriptQuery,
+    scriptsQuery,
+    scriptBatches,
+    SCRIPT_BATCH_SIZE,
     DEBUG_KEY,
     DEBUG_DEFAULTS,
     normalizeDebugOrigin,
@@ -1236,6 +1280,7 @@
     buildTestModePayload,
     buildPlanPayload,
     errorText,
+    rateLimitWaitMs,
     authHeaders,
     canConnect,
     connectionNote,
@@ -1694,6 +1739,12 @@
     let response;
     try {
       response = await fetch(`${ENDPOINT}${query || ''}`, init);
+      // 429 は `Retry-After` のぶんだけ待って 1 回だけやり直す
+      // （台本はまとめて取るので通常は来ないが、連続操作のときに備える）
+      if (response.status === 429) {
+        await new Promise((resolve) => setTimeout(resolve, rateLimitWaitMs(response.headers.get('retry-after'))));
+        response = await fetch(`${ENDPOINT}${query || ''}`, init);
+      }
     } catch (error) {
       throw new AdminError('network', 0);
     }
@@ -2282,20 +2333,37 @@
     }
   }
 
-  /** 選んだ台本を取る（同じ配信時間の台本は 1 回しか取らない） */
+  /**
+   * 選んだ台本を取る（同じ配信時間の台本は 1 回しか取らない）。
+   * 1 本ずつ取ると 1 日分（約 120 本）で 60 回/分のレート制限に当たるため、
+   * `?scripts=` で 24 本ずつまとめて取る（1 日分 119 本でも 5 往復）。
+   */
   async function fetchScripts(slots) {
-    const scripts = [];
-    for (const slot of slots) {
-      const cached = state.scripts.get(slot);
-      if (cached) {
-        scripts.push(cached);
+    const wanted = (Array.isArray(slots) ? slots : [])
+      .map((slot) => String(slot || '').trim())
+      .filter((slot) => slot);
+    const missing = [];
+    for (const slot of wanted) {
+      if (!state.scripts.has(slot) && !missing.includes(slot)) missing.push(slot);
+    }
+    for (const batch of scriptBatches(missing, SCRIPT_BATCH_SIZE)) {
+      const data = await api('GET', null, scriptsQuery(batch));
+      if (Array.isArray(data.scripts)) {
+        for (const script of data.scripts) {
+          if (script && script.slot) state.scripts.set(script.slot, script);
+        }
         continue;
       }
-      const data = await api('GET', null, scriptQuery(slot));
-      if (data.script) {
-        state.scripts.set(slot, data.script);
-        scripts.push(data.script);
+      // 中継先が `?scripts=` を知らない古い版: 1 本ずつ取る（デプロイ前でも書き出せる）
+      for (const slot of batch) {
+        const one = await api('GET', null, scriptQuery(slot));
+        if (one && one.script) state.scripts.set(slot, one.script);
       }
+    }
+    const scripts = [];
+    for (const slot of wanted) {
+      const script = state.scripts.get(slot);
+      if (script && !scripts.includes(script)) scripts.push(script);
     }
     return scripts;
   }

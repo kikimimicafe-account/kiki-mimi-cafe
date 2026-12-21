@@ -16,6 +16,8 @@
  *   - 枠のテーマ予約／休止／取消（過去の枠・31 日より先は 400）
  *   - アーカイブ（過去の台本）: GET ?archive=<日数> の一覧（台本がある回だけ・配信時間の
  *     新しい順）と GET ?script=<ID> の本文（形が違えば 400、無ければ 404。読むだけで書き込まない）
+ *   - GET ?scripts=<ID>,<ID>,…（まとめ読み）: 要求した順・無い枠は落とす・重複は 1 回・
+ *     上限 24 枠（超えれば 400 too_many_slots）。1 日分の書き出しで 429 にしないため
  *   - 書き込み先が system_configs と slot_plans だけ
  *
  * functions/internal/admin.ts は Pages Functions の型（PagesFunction）を
@@ -150,6 +152,11 @@ function query(sql, params) {
   }
   if (sql.includes('FROM slot_scripts')) {
     if (/WHERE slot = \?/.test(sql)) return store.scripts.filter((row) => row.slot === params[0]);
+    // 複数本まとめて（admin）: WHERE slot IN (?, ?, …)
+    if (/WHERE slot IN \(/.test(sql)) {
+      const wanted = new Set(params);
+      return store.scripts.filter((row) => wanted.has(row.slot));
+    }
     // アーカイブの件数（admin）: COUNT(*) AS count WHERE slot >= ? AND slot <= ?
     if (/SELECT COUNT\(\*\) AS count/.test(sql)) {
       const [from, to] = params;
@@ -1349,6 +1356,107 @@ check(
   '枠の形が違えば 400 invalid_slot',
   badSlot.status === 400 && badSlot.json && badSlot.json.error === 'invalid_slot',
   `status=${badSlot.status} / ${JSON.stringify(badSlot.json)}`
+);
+
+// まとめて取得（?scripts=<枠>,<枠>…）: 1 日分の書き出しで 1 本ずつ取ると 429 になるため
+const batchSlots = [scriptSlot, '2020-01-01T09:00'];
+const many = await call('GET', null, 'secret-token', `?scripts=${encodeURIComponent(batchSlots.join(','))}`);
+const manyScripts = (many.json && many.json.scripts) || [];
+check(
+  'まとめて取得は 200 で、ある枠だけ返す（無い枠は落とす）',
+  many.status === 200 &&
+    many.json &&
+    many.json.ok === true &&
+    manyScripts.length === 1 &&
+    manyScripts[0].slot === scriptSlot,
+  `status=${many.status} / ${JSON.stringify((many.json && many.json.scripts || []).map((row) => row.slot))}`
+);
+check(
+  'まとめて取得も 1 本ずつと同じ形（行・効果音・出演・話者名）',
+  Array.isArray(manyScripts[0] && manyScripts[0].lines) &&
+    manyScripts[0].lines.length === 4 &&
+    Array.isArray(manyScripts[0].se) &&
+    manyScripts[0].se.length === 1 &&
+    JSON.stringify(manyScripts[0].cast) === JSON.stringify(['こはる', 'みなみ']) &&
+    manyScripts[0].attributes.koharu === 'こはる',
+  JSON.stringify(manyScripts[0] && manyScripts[0].cast)
+);
+const ordered = await call(
+  'GET',
+  null,
+  'secret-token',
+  `?scripts=${encodeURIComponent([oldSlot, scriptSlot].join(','))}`
+);
+check(
+  'まとめて取得は要求した順に返す（重複は 1 回）',
+  ordered.status === 200 &&
+    JSON.stringify(((ordered.json && ordered.json.scripts) || []).map((row) => row.slot)) ===
+      JSON.stringify([oldSlot, scriptSlot]),
+  JSON.stringify(((ordered.json && ordered.json.scripts) || []).map((row) => row.slot))
+);
+const dupBatch = await call(
+  'GET',
+  null,
+  'secret-token',
+  `?scripts=${encodeURIComponent([scriptSlot, scriptSlot].join(','))}`
+);
+check(
+  '同じ枠を並べても 1 本だけ返す',
+  dupBatch.status === 200 && ((dupBatch.json && dupBatch.json.scripts) || []).length === 1,
+  JSON.stringify(((dupBatch.json && dupBatch.json.scripts) || []).length)
+);
+const badBatch = await call(
+  'GET',
+  null,
+  'secret-token',
+  `?scripts=${encodeURIComponent([scriptSlot, '2026-12-10T9:00'].join(','))}`
+);
+check(
+  'まとめて取得でも形が違う枠があれば 400 invalid_slot',
+  badBatch.status === 400 && badBatch.json && badBatch.json.error === 'invalid_slot',
+  `status=${badBatch.status} / ${JSON.stringify(badBatch.json)}`
+);
+const emptyBatch = await call('GET', null, 'secret-token', '?scripts=');
+check(
+  '空の ?scripts= は 400 invalid_slot',
+  emptyBatch.status === 400 && emptyBatch.json && emptyBatch.json.error === 'invalid_slot',
+  `status=${emptyBatch.status} / ${JSON.stringify(emptyBatch.json)}`
+);
+// 上限は 48 枠（1 日分 ≈ 120 本をまとめて取り切れる大きさ。画面は 24 本ずつ呼ぶ）
+const tooManySlots = Array.from({ length: 49 }, (_, index) =>
+  slotOf(nowMs - (index + 1) * 30 * 60 * 1000)
+);
+const tooManyBatch = await call(
+  'GET',
+  null,
+  'secret-token',
+  `?scripts=${encodeURIComponent(tooManySlots.join(','))}`
+);
+check(
+  '上限を超えた ?scripts= は 400 too_many_slots',
+  tooManyBatch.status === 400 && tooManyBatch.json && tooManyBatch.json.error === 'too_many_slots',
+  `status=${tooManyBatch.status} / ${JSON.stringify(tooManyBatch.json)}`
+);
+// 上限ちょうどの 48 枠に台本を置いて、まとめて取り切れることを見る
+for (const slot of tooManySlots.slice(0, 48)) store.scripts.push({ slot });
+const maxBatch = await call(
+  'GET',
+  null,
+  'secret-token',
+  `?scripts=${encodeURIComponent(tooManySlots.slice(0, 48).join(','))}`
+);
+check(
+  '上限ちょうど（48 枠）の ?scripts= は 200',
+  maxBatch.status === 200 && maxBatch.json && maxBatch.json.ok === true,
+  `status=${maxBatch.status} / ${JSON.stringify(maxBatch.json && maxBatch.json.error)}`
+);
+check(
+  '上限ちょうどでも 48 枠ぶんの配列を返す（要求した順）',
+  Array.isArray(maxBatch.json && maxBatch.json.scripts) &&
+    maxBatch.json.scripts.length === 48 &&
+    maxBatch.json.scripts[0].slot === tooManySlots[0] &&
+    maxBatch.json.scripts[47].slot === tooManySlots[47],
+  JSON.stringify(((maxBatch.json && maxBatch.json.scripts) || []).length)
 );
 check('アーカイブは 1 件も書き込まない', store.writes.length === writesBefore, String(store.writes.length - writesBefore));
 

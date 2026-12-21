@@ -1145,6 +1145,54 @@ eq('アーカイブのクエリ（読めない日数は既定の 3 日）', A.ar
 eq('アーカイブのクエリは 30 日で頭打ち', A.archiveQuery(99), '?archive=30');
 eq('アーカイブのクエリは下限 1 日', A.archiveQuery(0), '?archive=1');
 
+/* --- 9b. 台本はまとめて取る（1 日分の書き出しで 429 にしない） --- */
+eq(
+  'まとめて取得のクエリ（?scripts=<枠>,<枠>）',
+  A.scriptsQuery(['2026-12-21T09:00', '2026-12-21T09:30']),
+  '?scripts=2026-12-21T09%3A00%2C2026-12-21T09%3A30'
+);
+eq('まとめて取得のクエリは空の枠を落とす', A.scriptsQuery([' 2026-12-21T09:00 ', '']), '?scripts=2026-12-21T09%3A00');
+const batchOf49 = A.scriptBatches(
+  Array.from({ length: 49 }, (_, index) => `2026-12-21T${String(index).padStart(2, '0')}:00`)
+);
+eq(
+  '1 日分（119 本）は 24 本ずつに分ける（5 往復）',
+  A.scriptBatches(Array.from({ length: 119 }, (_, index) => `slot-${index}`))
+    .map((batch) => batch.length)
+    .join(','),
+  '24,24,24,24,23'
+);
+eq('端数は最後の組に入れる', batchOf49.map((batch) => batch.length).join(','), '24,24,1');
+eq(
+  '組分けは重複を 1 回だけにする',
+  JSON.stringify(A.scriptBatches(['a', 'b', 'a'])),
+  JSON.stringify([['a', 'b']])
+);
+check('組分けの既定は 24 本', A.SCRIPT_BATCH_SIZE === 24, String(A.SCRIPT_BATCH_SIZE));
+check(
+  'まとめて取る本数はサーバーの上限（admin.ts の SCRIPTS_BATCH_MAX）より小さい',
+  Number((read('functions/internal/admin.ts').match(/const SCRIPTS_BATCH_MAX = (\d+);/) || [])[1]) >
+    A.SCRIPT_BATCH_SIZE
+);
+const fetchScriptsSrc = (queueJsSrc.match(/async function fetchScripts[\s\S]*?\r?\n  \}\r?\n/) || [''])[0];
+check(
+  '書き出しは台本をまとめて取る（まとめて取れない古い版だけ 1 本ずつに落とす）',
+  /scriptsQuery\(batch\)/.test(fetchScriptsSrc) &&
+    /scriptBatches\(missing, SCRIPT_BATCH_SIZE\)/.test(fetchScriptsSrc) &&
+    /Array\.isArray\(data\.scripts\)/.test(fetchScriptsSrc) &&
+    fetchScriptsSrc.indexOf('scriptsQuery(batch)') < fetchScriptsSrc.indexOf('scriptQuery(slot)'),
+  fetchScriptsSrc.slice(0, 80)
+);
+eq('Retry-After（秒）はそのまま待ち時間（ms）に', A.rateLimitWaitMs('7'), 7000);
+eq('Retry-After が読めなければ 1 秒待つ', A.rateLimitWaitMs(null), 1000);
+eq('Retry-After が 0 以下でも 1 秒待つ', A.rateLimitWaitMs('0'), 1000);
+eq('Retry-After が長すぎるときは 61 秒で頭打ち', A.rateLimitWaitMs('600'), 61000);
+check(
+  '429 は Retry-After のぶん待って 1 回だけやり直す',
+  /if \(response\.status === 429\)/.test(queueJsSrc) &&
+    /rateLimitWaitMs\(response\.headers\.get\('retry-after'\)\)/.test(queueJsSrc)
+);
+
 const archiveText = A.formatScriptText({
   slot: '2026-12-17T15:37',
   label: '2026年12月17日 15時37分',

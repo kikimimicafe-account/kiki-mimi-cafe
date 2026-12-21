@@ -8,6 +8,10 @@
  *   GET  … いまの状態（停止中か／解除予定／自動生成の停止／次の 24 枠の生成状況と予約）
  *          `?archive=<日数>` … 過去の台本の一覧（配信時間の新しい順。本文は含めない）
  *          `?script=<枠>`    … その枠の台本 1 本（本文つき）※ 未来の枠も読める
+ *          `?scripts=<枠>,<枠>,…` … 複数の枠の台本をまとめて（1 日分の書き出し用。
+ *                                    1 本ずつ取ると `/internal/admin` の
+ *                                    レート制限（60 回/分）に当たるため。
+ *                                    上限 48 枠・画面は 24 本ずつ呼ぶ）
  *          ※ アーカイブと台本は **読むだけ**（slot_scripts / broadcast_logs へは書き込まない）
  *   POST … action で 1 つだけ操作する
  *     maintenance  … 中断オン（mode='on'）／解除（mode='off'）／
@@ -79,8 +83,18 @@ const FUTURE_SLOT_HORIZON_HOURS = 24;
 const ARCHIVE_DEFAULT_DAYS = 3;
 /** さかのぼれる上限（誤操作で全件を読まないため） */
 const ARCHIVE_MAX_DAYS = 30;
-/** 一覧で返す最大の本数（30 日ぶんをそのまま返さない。1 本 12 分前後なので 3 日で約 360 本） */
-const ARCHIVE_MAX_SCRIPTS = 500;
+/**
+ * 一覧で返す最大の本数（30 日ぶんをそのまま返さない）。
+ * 1 本 12 分前後で 1 日 ≈ 120 本なので、1,000 本 ≒ 8 日ぶん（画面の既定 3 日は約 360 本）。
+ */
+const ARCHIVE_MAX_SCRIPTS = 1000;
+/**
+ * `?scripts=` で一度に読む台本の上限。
+ * 1 日分（約 120 本）の書き出しでも、まとめて数回で取り切れる大きさにする
+ * （1 本ずつ取ると `/internal/admin` のレート制限 60 回/分に当たる）。
+ * 画面は 24 本ずつ呼ぶ（1 日分で 5 往復）。上限は将来まとめて増やせるよう余裕を持たせる。
+ */
+const SCRIPTS_BATCH_MAX = 48;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** 誤操作で数年先に予約しないための上限（internal/system-config と同じ 31 日） */
@@ -254,7 +268,7 @@ export interface AdminArchive {
   scripts: AdminArchiveScript[];
 }
 
-/** GET ?script=<枠> の応答（台本 1 本） */
+/** GET ?script=<枠> / ?scripts=<枠>,… の応答（台本 1 本ぶんの形） */
 export interface AdminScript {
   slot: string;
   label: string;
@@ -475,6 +489,11 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
   if (method === 'GET') {
     const url = new URL(request.url);
     try {
+      // 複数の台本をまとめて（本文つき）: `?scripts=2026-12-10T15:00,2026-12-10T15:12`
+      // （1 日分の書き出しで 1 本ずつ取るとレート制限 60 回/分に当たるため）
+      const scriptSlots = url.searchParams.get('scripts');
+      if (scriptSlots !== null) return await scriptsResponse(env, scriptSlots);
+
       // 台本 1 本（本文つき）: `?script=2026-12-10T15:00`
       const scriptSlot = url.searchParams.get('script');
       if (scriptSlot !== null) return await scriptResponse(env, scriptSlot);
@@ -1477,17 +1496,13 @@ async function buildArchive(env: Env, days: number): Promise<AdminArchive> {
   };
 }
 
-/** 台本 1 本を D1 から読む（無ければ null） */
-async function readScript(env: Env, slot: string): Promise<AdminScript | null> {
-  const row = await env.DB.prepare(
-    'SELECT slot, cast_ids, attributes_json, scene_note, lines_json, se_json, line_count, sfx_count, ' +
-      'duration_sec, source, created_at, updated_at FROM slot_scripts WHERE slot = ?'
-  )
-    .bind(slot)
-    .first<ScriptDbRow>();
+/** 台本の SELECT 列（1 本でも複数本でも同じ形で読む） */
+const SCRIPT_COLUMNS =
+  'slot, cast_ids, attributes_json, scene_note, lines_json, se_json, line_count, sfx_count, ' +
+  'duration_sec, source, created_at, updated_at';
 
-  if (!row) return null;
-
+/** slot_scripts の行 → 画面・書き出し用の台本 */
+function scriptFromRow(row: ScriptDbRow): AdminScript {
   const lines = parseArray(row.lines_json);
   const se = parseArray(row.se_json);
   return {
@@ -1509,6 +1524,37 @@ async function readScript(env: Env, slot: string): Promise<AdminScript | null> {
   };
 }
 
+/** 台本 1 本を D1 から読む（無ければ null） */
+async function readScript(env: Env, slot: string): Promise<AdminScript | null> {
+  const row = await env.DB.prepare(`SELECT ${SCRIPT_COLUMNS} FROM slot_scripts WHERE slot = ?`)
+    .bind(slot)
+    .first<ScriptDbRow>();
+
+  return row ? scriptFromRow(row) : null;
+}
+
+/**
+ * 複数の台本を 1 回のクエリで読む（無い枠は結果に含めない）。
+ * 返す順番は要求した順番のまま（書き出しの並びを画面と揃える）。
+ */
+async function readScripts(env: Env, slots: string[]): Promise<AdminScript[]> {
+  if (!slots.length) return [];
+  const placeholders = slots.map(() => '?').join(', ');
+  const result = await env.DB.prepare(
+    `SELECT ${SCRIPT_COLUMNS} FROM slot_scripts WHERE slot IN (${placeholders})`
+  )
+    .bind(...slots)
+    .all<ScriptDbRow>();
+
+  const bySlot = new Map<string, AdminScript>();
+  for (const row of result.results ?? []) {
+    if (isValidSlot(row.slot)) bySlot.set(row.slot, scriptFromRow(row));
+  }
+  return slots
+    .map((slot) => bySlot.get(slot))
+    .filter((script): script is AdminScript => Boolean(script));
+}
+
 /** `?script=<枠>` の応答（枠の形が違えば 400、無ければ 404） */
 async function scriptResponse(env: Env, rawSlot: string): Promise<Response> {
   if (!isValidSlot(rawSlot)) return errorResponse(400, 'invalid_slot');
@@ -1519,6 +1565,33 @@ async function scriptResponse(env: Env, rawSlot: string): Promise<Response> {
     });
   }
   return jsonResponse({ ok: true, script }, 200, { 'cache-control': NO_STORE });
+}
+
+/**
+ * `?scripts=<枠>,<枠>,…` の値を枠の一覧にする。
+ * 形が違う枠が混ざれば null（400 invalid_slot）、上限を超えれば 'too_many'。
+ * 空要素と重複は落とす。
+ */
+function parseSlotList(raw: string): string[] | 'too_many' | null {
+  const slots: string[] = [];
+  for (const part of raw.split(',')) {
+    const slot = part.trim();
+    if (!slot) continue;
+    if (!isValidSlot(slot)) return null;
+    if (!slots.includes(slot)) slots.push(slot);
+    if (slots.length > SCRIPTS_BATCH_MAX) return 'too_many';
+  }
+  if (!slots.length) return null;
+  return slots.length > SCRIPTS_BATCH_MAX ? 'too_many' : slots;
+}
+
+/** `?scripts=<枠>,<枠>,…` の応答（無い枠は `scripts` に含めない） */
+async function scriptsResponse(env: Env, rawSlots: string): Promise<Response> {
+  const slots = parseSlotList(rawSlots);
+  if (slots === null) return errorResponse(400, 'invalid_slot');
+  if (slots === 'too_many') return errorResponse(400, 'too_many_slots');
+  const scripts = await readScripts(env, slots);
+  return jsonResponse({ ok: true, scripts }, 200, { 'cache-control': NO_STORE });
 }
 
 /** 出演者の属性名（cast_ids の順。ID が引けなければ attributes の値で補う） */
