@@ -154,6 +154,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     farewell_resume_findings,
     farewell_tail_term,
     farewell_term,
+    fix_wording_text,
     group_segment_findings,
     group_swap_findings,
     is_ambience_se,
@@ -186,6 +187,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     repeated_scene_phrases,
     same_speaker_near_duplicate_findings,
     same_speaker_run_findings,
+    sanitize_brand_text,
     scene_ambience,
     scene_brew_per_hour,
     scene_coverage_min,
@@ -210,6 +212,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     strip_scene_annotations,
     switch_pause_findings,
     tail_pause_findings,
+    text_anomaly_findings,
     time_of_day_mismatch_findings,
     to_katakana,
     topic_concentration,
@@ -218,6 +221,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     topic_slot_findings,
     topic_switch_findings,
     tokugaki_findings,
+    tone_findings,
     trim_tail_pauses,
 )
 # 廃止キーの読み替え表（audio-engine.js の SFX_ALIASES）を検証側と同じ関数で読む。
@@ -4722,6 +4726,47 @@ def warn_scenario_quality(meta: dict, config: dict) -> None:
             "実際に鳴る音（ドアベル・カップ・足音）の話にする"
         )
 
+    # 台詞に英単語・日本語以外の文字が混ざっていないか（2026-12-23 の実測）
+    anomalies = text_anomaly_findings(lines)
+    if anomalies:
+        where = ", ".join(f"t={to_float(item.get('t'), 0.0):.0f}" for item in anomalies)
+        kinds = sorted({term for item in anomalies for term in item.get("terms") or []})
+        print(
+            f"[WARN] text_anomaly={len(anomalies)}（{where} に {'/'.join(kinds)}）。"
+            "台詞は日本語だけで書く"
+        )
+
+    # 枠の中で口調（丁寧さ）が崩れていないか（2026-12-23 の指摘）。
+    # 常体そのものは普通にあるので（127 枠中 43 枠）、途中で丁寧さが変わる・
+    # ぶっきらぼうな語尾・「丁寧／上品」の属性なのに常体、の 3 つだけを拾う。
+    tones = tone_findings(lines, meta.get("attributes"))
+    if tones:
+        drift = [item for item in tones if item.get("kind") == "drift"]
+        rough = [item for item in tones if item.get("kind") == "rough"]
+        mismatch = [item for item in tones if item.get("kind") == "attribute"]
+        if drift:
+            first = drift[0]
+            print(
+                f"[WARN] tone_drift={len(drift)}（t={to_float(first.get('t'), 0.0):.0f} の"
+                f" {first.get('speaker')} が前半 {float(first.get('before') or 0.0):.2f}"
+                f" → 後半 {float(first.get('after') or 0.0):.2f}）。"
+                "同じ人の丁寧さを枠の最後まで変えない"
+            )
+        if rough:
+            where = ", ".join(f"t={to_float(item.get('t'), 0.0):.0f}" for item in rough[:3])
+            terms = sorted({str(item.get("term") or "") for item in rough})
+            print(
+                f"[WARN] tone_rough={len(rough)}（{where} に {'/'.join(terms)}）。"
+                "ぶっきらぼうな語尾（じゃん・だぜ・だろ？・しなさい）は使わない"
+            )
+        if mismatch:
+            first = mismatch[0]
+            print(
+                f"[WARN] tone_attribute={len(mismatch)}（t={to_float(first.get('t'), 0.0):.0f} の"
+                f" {first.get('speaker')} が常体 {float(first.get('ratio') or 0.0):.2f}）。"
+                "属性が「丁寧」「上品」なら丁寧語で通す"
+            )
+
     # sceneNote の人数が、実際に喋った人数と食い違っていないか
     # （範囲ごとに生成して `merge_chunks()` が最初の sceneNote を採ると起こる）
     speakers = spoken_cast_count(lines)
@@ -5535,7 +5580,7 @@ def raw_span_guide(
         soft_low = raw_queue_floor(low)
         length_guide = "\n".join(
             [
-                "- この台本は長い配信の 1 ブロックです（尺は次のブロックへ繋いで足します）。",
+                "- この台本は 1 回分の配信枠です（前後の枠とは別の会話として、この 1 本だけで着地させます）。",
                 f"- 行数の目安は約 {low} 行（{high} 行前後まで。上限はありません）。"
                 f"1 回の応答で最低 {soft_low} 行は書いてから返します。",
                 f"- {soft_low} 行を下回りそうなときは、会話をまとめず、直前の話題から"
@@ -10082,7 +10127,7 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
         print(f"[INFO] sceneNote の舞台をカフェへ直しました（{fixed_stage}）")
         scene_note = fixed_note
 
-    return {
+    meta = {
         "sceneNote": scene_note,
         "durationSec": round(duration, 2),
         "cast": cast_ids,
@@ -10090,6 +10135,9 @@ def normalize_meta(raw: dict, config: dict, duration_sec: float | None = None) -
         "lines": lines,
         "se": se,
     }
+    # 実在の企業・サービス名は最後にも一般名詞へ言い換える（raw は
+    # `normalize_meta_raw()` の行ループで先に置き換えている）。
+    return sanitize_meta_brands(meta)
 
 
 # 実験モードのブロック結合前の最小トリム。プロンプト（`prompt_raw.txt`）で禁止して
@@ -10113,6 +10161,13 @@ RAW_TAIL_TRIM_MAX = 8
 RAW_TAIL_QUESTION_MAX = 2
 # 問いかけを落とすのは、これ以上行が残る台本だけ（短いデバッグ台本を空にしない）。
 RAW_TAIL_QUESTION_MIN_LINES = 10
+# 最後の台詞が「…」「...」で途切れているとき、その行を落とす上限。
+# 2026-12-23 のアーカイブ 127 枠では 0 件だった（「2026-12-23T11:37 が
+# 『すぐ...』で切れている」という指摘は、書き出し側の入力が途中で切れていた
+# もので、台本は 112 行・17:30 まで完結していた）。モデルが言いかけたまま
+# 返した場合の保険として、末尾だけを機械的に落とす。
+RAW_TAIL_DANGLE_MAX = 2
+RAW_TAIL_DANGLE_RE = re.compile(r"(?:…|‥|\.{2,}|．{2,})\s*$")
 # ナレーション調の行が何行以上続いたら「会話が尽きて説明に切り替わった」とみなすか。
 # 1 行だけなら普通の丁寧な発話（「〜を確認します」）と区別が付かないため、
 # 連続する塊だけを落とす。2026-12-20T15:29 は末尾 25 行が該当した。
@@ -10138,11 +10193,14 @@ def trim_raw_tail_lines(lines: list[dict]) -> tuple[list[dict], int]:
     一番最後の台詞が問いかけ（`looks_like_question()`）のときは、返事が来ないまま
     台本が切れて聞こえるため、その行を `RAW_TAIL_QUESTION_MAX` 行まで落とす
     （会話の途中の問いかけには触らない。残りが `RAW_TAIL_QUESTION_MIN_LINES` 行以下に
-    なる短い台本でも落とさない）。戻り値は (lines, 落とした行数)。
+    なる短い台本でも落とさない）。末尾が「…」「...」で途切れた行は
+    `RAW_TAIL_DANGLE_MAX` 行まで落とす（言いかけたまま終わっている）。
+    戻り値は (lines, 落とした行数)。
     """
     kept = list(lines or [])
     removed = 0
     questions = 0
+    dangles = 0
     while kept and removed < RAW_TAIL_TRIM_MAX:
         text = str(kept[-1].get("text") or "").strip()
         if not text or is_pause_text(text):
@@ -10156,6 +10214,15 @@ def trim_raw_tail_lines(lines: list[dict]) -> tuple[list[dict], int]:
         if farewell_tail_term(text) or RAW_TAIL_CLOSING_RE.search(text):
             kept.pop()
             removed += 1
+            continue
+        if (
+            dangles < RAW_TAIL_DANGLE_MAX
+            and len(kept) > RAW_TAIL_QUESTION_MIN_LINES
+            and RAW_TAIL_DANGLE_RE.search(text)
+        ):
+            kept.pop()
+            removed += 1
+            dangles += 1
             continue
         if (
             questions < RAW_TAIL_QUESTION_MAX
@@ -10219,6 +10286,64 @@ def trim_raw_narration(raw: dict) -> tuple[dict, int]:
     return {**raw, "lines": kept}, removed
 
 
+# 台詞に混ざった英単語・他言語の文字を落とす下限（短いデバッグ台本を空にしない）。
+RAW_ANOMALY_KEEP_MIN = 10
+
+
+def trim_raw_anomaly_lines(lines: list[dict]) -> tuple[list[dict], int]:
+    """台詞に英単語・日本語以外の文字が混ざった行を落とす（raw の保険）。
+
+    2026-12-23 の実測で「舞っている flakes が」「ざわざواした」が残った。
+    プロンプトで禁止したうえで、モデルが出した場合に TTS へ渡さないための掃除。
+    落とした結果が `RAW_ANOMALY_KEEP_MIN` 行未満になる短い台本は触らない。
+    戻り値は (lines, 落とした行数)。
+    """
+    items = list(lines or [])
+    kept = [
+        item
+        for item in items
+        if not (isinstance(item, dict) and text_anomaly_findings([item], limit=1))
+    ]
+    removed = len(items) - len(kept)
+    if not removed or len(kept) < RAW_ANOMALY_KEEP_MIN:
+        return items, 0
+    return kept, removed
+
+
+def sanitize_meta_brands(meta: dict) -> dict:
+    """台詞と sceneNote に残った実在ブランド名を一般名詞へ置き換える。
+
+    raw 経路は `normalize_meta_raw()` の行ループで先に置き換える（英単語の混入
+    として行ごと落とされる前に行うため）。こちらは非 raw（検証・修復を通る経路）の
+    最後の掃除。本文はログに出さず、置き換えた件数と実名だけを出す。
+    """
+    brands: list[str] = []
+    lines_out: list[dict] = []
+    for line in meta.get("lines") or []:
+        if not isinstance(line, dict):
+            continue
+        text, names = sanitize_brand_text(str(line.get("text") or ""))
+        if names:
+            brands.extend(names)
+            line = {**line, "text": text}
+        lines_out.append(line)
+    out = {**meta, "lines": lines_out}
+    scene_note = out.get("sceneNote")
+    if isinstance(scene_note, str) and scene_note:
+        fixed, names = sanitize_brand_text(scene_note)
+        if names:
+            brands.extend(names)
+            if len(fixed) > SCENE_NOTE_MAX_CHARS:
+                clipped = fixed[:SCENE_NOTE_MAX_CHARS]
+                stop = clipped.rfind("。")
+                fixed = clipped[: stop + 1] if stop >= 20 else clipped
+            out["sceneNote"] = fixed
+    if brands:
+        unique = ", ".join(list(dict.fromkeys(brands))[:6])
+        print(f"[INFO] 実在ブランド名を言い換え: {len(brands)} 件（{unique}）")
+    return out
+
+
 def normalize_meta_raw(raw: dict, config: dict, duration_sec: float | None = None) -> dict:
     """実験モード（`SCENARIO_RAW_MODE`）の最小整形。修復・整形・校正はしない。
 
@@ -10231,6 +10356,9 @@ def normalize_meta_raw(raw: dict, config: dict, duration_sec: float | None = Non
     ブロック結合の前処理としてだけ、最小のトリムを行う:
       - 「……」だけの行を落とす・行頭の「……」を外す
       - ナレーション調の説明行が 3 行以上続く塊を落とす（`trim_raw_narration_runs()`）
+      - 台詞に混ざった英単語・日本語以外の文字の行を落とす（`trim_raw_anomaly_lines()`）
+      - 店内 BGM・選曲を話題にした行を落とす（`trim_bgm_topic_lines()`）
+      - 語の誤変換（「いいんばあ配」「ホームペジ」など）は置き換える（`fix_wording_text()`）
       - 末尾に残った締めの挨拶・祈り・短い相槌を `RAW_TAIL_TRIM_MAX` 行まで落とす
       （本文の修復・別れラリーの削除・効果音の校正などはしない）
 
@@ -10266,6 +10394,8 @@ def normalize_meta_raw(raw: dict, config: dict, duration_sec: float | None = Non
 
     lines: list[dict] = []
     trimmed = 0
+    replaced_brands: list[str] = []
+    fixed_wordings: list[str] = []
     lines_raw = raw.get("lines")
     if isinstance(lines_raw, list):
         for item in lines_raw:
@@ -10279,6 +10409,16 @@ def normalize_meta_raw(raw: dict, config: dict, duration_sec: float | None = Non
             if not text_clean:
                 trimmed += 1
                 continue
+            # 実在の企業・サービス名は TTS へ渡す前に一般名詞へ言い換える（raw は
+            # 検証・修復を通らないため、プロンプトの禁止だけでは残る。英単語の混入
+            # として行ごと落とされる前に、ここで直す）。
+            text_clean, brand_names = sanitize_brand_text(text_clean)
+            replaced_brands.extend(brand_names)
+            # 語の誤変換（「いいんばあ配」「ホームペジ」＝ 2026-12-23 の実測）だけは
+            # raw でも直す。校正（句読点・助詞・括弧）は回さないが、意味の通らない語は
+            # 残さない（TTS が別の言葉として読む）。
+            text_clean, wording_fixes = fix_wording_text(text_clean)
+            fixed_wordings.extend(wording_fixes)
             entry = {
                 "t": round(max(0.0, min(to_float(item.get("t"), 0.0), duration)), 2),
                 "speaker_id": speaker_id,
@@ -10301,11 +10441,13 @@ def normalize_meta_raw(raw: dict, config: dict, duration_sec: float | None = Non
             lines.append(entry)
     lines.sort(key=lambda line: line["t"])
     lines, narration_trimmed = trim_raw_narration_runs(lines)
+    lines, anomaly_trimmed = trim_raw_anomaly_lines(lines)
+    lines, bgm_trimmed = trim_bgm_topic_lines(lines)
     lines, tail_trimmed = trim_raw_tail_lines(lines)
-    if trimmed or narration_trimmed or tail_trimmed:
+    if trimmed or narration_trimmed or anomaly_trimmed or bgm_trimmed or tail_trimmed:
         print(
             f"[INFO] raw 最小トリム: ellipsis={trimmed} narration={narration_trimmed}"
-            f" tail={tail_trimmed}"
+            f" anomaly={anomaly_trimmed} bgm={bgm_trimmed} tail={tail_trimmed}"
         )
 
     se: list[dict] = []
@@ -10339,10 +10481,23 @@ def normalize_meta_raw(raw: dict, config: dict, duration_sec: float | None = Non
 
     scene_note = raw.get("sceneNote")
     scene_note = re.sub(r"\s+", " ", scene_note).strip() if isinstance(scene_note, str) else ""
+    scene_note, scene_brands = sanitize_brand_text(scene_note)
+    replaced_brands.extend(scene_brands)
     if len(scene_note) > SCENE_NOTE_MAX_CHARS:
         clipped = scene_note[:SCENE_NOTE_MAX_CHARS]
         stop = clipped.rfind("。")
         scene_note = clipped[: stop + 1] if stop >= 20 else clipped
+    if replaced_brands:
+        unique_brands = list(dict.fromkeys(replaced_brands))
+        print(
+            f"[INFO] raw 実名の言い換え: {len(replaced_brands)} 件"
+            f"（{', '.join(unique_brands[:6])}）"
+        )
+    if fixed_wordings:
+        print(
+            f"[INFO] raw 語の誤変換を修正: {len(fixed_wordings)} 件"
+            f"（{', '.join(list(dict.fromkeys(fixed_wordings))[:6])}）"
+        )
 
     return {
         "sceneNote": scene_note,

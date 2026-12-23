@@ -18,6 +18,8 @@ from scenario_quality import (
     NEAR_DUPLICATE_RATIO,
     QUIET_END_HOUR,
     QUIET_START_HOUR,
+    REAL_BRAND_NAMES,
+    REAL_BRAND_REPLACEMENTS,
     SAME_SPEAKER_RUN_BLOCK_LINES,
     apply_readings,
     align_scene_note_cast,
@@ -43,6 +45,7 @@ from scenario_quality import (
     farewell_tail_term,
     farewell_term,
     first_appearance_cue_findings,
+    fix_wording_text,
     group_blocks,
     group_segment_findings,
     group_swap_findings,
@@ -73,8 +76,10 @@ from scenario_quality import (
     proofread_issues,
     repeated_line_findings,
     repeated_scene_phrases,
+    rough_tone_term,
     same_speaker_near_duplicate_findings,
     same_speaker_run_findings,
+    sanitize_brand_text,
     scene_ambience,
     scene_brew_per_hour,
     scene_coverage_min,
@@ -100,7 +105,11 @@ from scenario_quality import (
     switch_pause_findings,
     switch_term_in_head,
     tail_pause_findings,
+    text_anomaly_findings,
+    text_anomaly_terms,
     tokugaki_findings,
+    tone_findings,
+    tone_polite_ratio,
     topic_concentration,
     topic_pingpong_findings,
     topic_scatter_findings,
@@ -1829,6 +1838,75 @@ check(
     brand_name_findings([{"t": 0.0, "text": "隣の喫茶店、レシピアプリの話だった。"}]),
     [],
 )
+# 2026-12-23 のアーカイブで「Suica」「無印」が出た。カタカナ・漢字の実名も拾い、
+# 英字は語の途中に埋もれた一致（LINE ⊂ ONLINE）を拾わない。
+check(
+    "brand 交通系IC・略称の実名も拾う",
+    brand_name_findings(
+        [
+            {"t": 0.0, "text": "駅の改札でSuicaが反応しない時くらい焦ります。"},
+            {"t": 15.0, "text": "無印の小さなブラシがあると便利ですよ。"},
+        ]
+    ),
+    [{"t": 0.0, "name": "Suica"}, {"t": 15.0, "name": "無印"}],
+)
+check(
+    "brand 英字は語の境界だけ（ONLINE の LINE を拾わない）",
+    brand_name_findings([{"t": 0.0, "text": "ONLINE で注文した。"}]),
+    [],
+)
+check(
+    "brand 長い名前を優先（Amazonプライムは 1 件）",
+    brand_name_findings([{"t": 0.0, "text": "Amazonプライムで見た。"}]),
+    [{"t": 0.0, "name": "Amazonプライム"}],
+)
+check(
+    "brand 一般語の中の実名は拾わない（インスタント・楽天的）",
+    brand_name_findings(
+        [
+            {"t": 0.0, "text": "インスタントで我慢した夜があったの。"},
+            {"t": 10.0, "text": "楽天的な性格だね。"},
+        ]
+    ),
+    [],
+)
+check(
+    "brand すべての実名に言い換え先がある",
+    all(bool(REAL_BRAND_REPLACEMENTS[name].strip()) for name in REAL_BRAND_NAMES),
+    True,
+)
+check(
+    "brand 言い換え Suica → 交通系ICカード",
+    sanitize_brand_text("駅の改札でSuicaが反応しない時くらい焦ります。"),
+    ("駅の改札で交通系ICカードが反応しない時くらい焦ります。", ["Suica"]),
+)
+check(
+    "brand 言い換え 無印 → 雑貨店",
+    sanitize_brand_text("無印の小さなブラシがあると便利ですよ。"),
+    ("雑貨店の小さなブラシがあると便利ですよ。", ["無印"]),
+)
+check(
+    "brand 一般語・人名の中の実名は拾わない（王将戦・松屋さん）",
+    brand_name_findings(
+        [
+            {"t": 0.0, "text": "王将戦のニュースを見た。"},
+            {"t": 10.0, "text": "松屋さんに聞いてみたら。"},
+        ]
+    ),
+    [],
+)
+check(
+    "brand 言い換え 長い名前から（Amazonプライム → 動画配信）",
+    sanitize_brand_text("Amazonプライムで見た。"),
+    ("動画配信で見た。", ["Amazonプライム"]),
+)
+check(
+    "brand 言い換え 一般語は変えない",
+    sanitize_brand_text(
+        "駅の改札でICカードが反応しない。インスタントコーヒーを飲む。"
+    ),
+    ("駅の改札でICカードが反応しない。インスタントコーヒーを飲む。", []),
+)
 
 # 21. 話題・席の組が変わるところの「間」（2026-12-08 の試聴: 同じ組のまま話題が
 #     いきなり変わると唐突。切り替えの前に「……。」を 2〜3 行置く）
@@ -2664,6 +2742,143 @@ check(
         [{"t": 10.0, "text": "音楽の趣味は広いほうで、ピアノも習っていた。"}]
     ),
     [],
+)
+
+# 14c-2. 台詞に混ざった英単語・他言語の文字（2026-12-23 の実測）
+check(
+    "text_anomaly 英単語の混入を拾う",
+    text_anomaly_terms("外の街灯に照らされて、舞っている flakes がはっきり見えますもんね。"),
+    ["英単語"],
+)
+check(
+    "text_anomaly アラビア文字の混入を拾う",
+    text_anomaly_terms("普段のざわざواした時間帯とは全く違う響きがしますね"),
+    ["アラビア文字"],
+)
+check(
+    "text_anomaly 全角英字の小文字も拾う",
+    text_anomaly_terms("ｆｌａｋｅｓ が舞っている"),
+    ["英単語"],
+)
+check(
+    "text_anomaly 大文字の略語は通す",
+    text_anomaly_terms("LED になってから光が真っすぐ飛ぶようになった。"),
+    [],
+)
+check(
+    "text_anomaly 普通の日本語は触らない",
+    text_anomaly_terms("温かいコーヒーを飲みながら、窓の外の雪を眺めています。"),
+    [],
+)
+check(
+    "text_anomaly 行の時刻と種類だけを返す",
+    text_anomaly_findings(
+        [
+            {"t": 12.3, "text": "舞っている flakes がはっきり見えますね。"},
+            {"t": 20.0, "text": "普段のざわざواした時間帯とは違いますね。"},
+            {"t": 30.0, "text": "静かですね。"},
+        ]
+    ),
+    [{"t": 12.3, "terms": ["英単語"]}, {"t": 20.0, "terms": ["アラビア文字"]}],
+)
+
+# 14c-3. 口調（丁寧さ）の崩れ（2026-12-23 の指摘）。常体そのものは拾わない。
+tone_polite_rows = [
+    {"t": float(index * 6), "speaker_id": "a", "text": "そうですね、いいと思います。"}
+    for index in range(6)
+] + [
+    {"t": float(36 + index * 6), "speaker_id": "a", "text": "そうだな、いいと思うよ。"}
+    for index in range(6)
+]
+check(
+    "tone 途中で丁寧さが変わる（drift）を拾う",
+    [
+        (item["kind"], item["speaker"], item["before"], item["after"])
+        for item in tone_findings(tone_polite_rows, {"a": "落ち着いた大人の女性"})
+    ],
+    [("drift", "a", 1.0, 0.0)],
+)
+check(
+    "tone 全編が常体なら拾わない",
+    tone_findings(
+        [
+            {"t": float(index * 6), "speaker_id": "a", "text": "寒いな、雪が降ってきたよ。"}
+            for index in range(12)
+        ],
+        {"a": "落ち着いた雰囲気の男性"},
+    ),
+    [],
+)
+check(
+    "tone ぶっきらぼうな語尾を拾う",
+    [rough_tone_term(text) for text in ("そんなわけないじゃん。", "行くかい？", "早くしなさい。")],
+    ["じゃん", "かい？", "しなさい"],
+)
+check(
+    "tone 柔らかい常体と普通の語は拾わない",
+    [rough_tone_term(text) for text in ("そうだね、いいと思うよ。", "じゃんけんをしよう。", "静かよ。")],
+    ["", "", ""],
+)
+check(
+    "tone 属性が「丁寧」「上品」なのに常体を拾う",
+    [
+        (item["kind"], item["speaker"], item["ratio"])
+        for item in tone_findings(
+            [
+                {"t": float(index * 6), "speaker_id": "a", "text": "そうだな、いいと思うよ。"}
+                for index in range(6)
+            ],
+            {"a": "上品な大人の女性"},
+        )
+    ],
+    [("attribute", "a", 0.0)],
+)
+check(
+    "tone 属性が落ち着きでも常体なら属性違いは見ない",
+    tone_findings(
+        [
+            {"t": float(index * 6), "speaker_id": "a", "text": "そうだな、いいと思うよ。"}
+            for index in range(6)
+        ],
+        {"a": "落ち着いた大人の女性"},
+    ),
+    [],
+)
+check(
+    "tone 属性が無ければ speaker_id を属性とみなす",
+    [
+        item["kind"]
+        for item in tone_findings(
+            [
+                {"t": float(index * 6), "speaker_id": "丁寧な口調の女性", "text": "そうだな。"}
+                for index in range(6)
+            ]
+        )
+    ],
+    ["attribute"],
+)
+check("tone 丁寧率", tone_polite_ratio(["そうですね。", "ありがとう。"]), 0.5)
+
+# 14c-4. 語の誤変換（raw 経路でも直す）
+check(
+    "wording いいんばあ配を直す",
+    fix_wording_text("照明の明るさもちょうどいいんばあ配ですね。"),
+    ("照明の明るさもちょうどいい塩梅ですね。", ["いい塩梅"]),
+)
+check(
+    "wording ホームペジを直す",
+    fix_wording_text("ホームペジで早めに探しておきます。"),
+    ("ホームセンターで早めに探しておきます。", ["ホームセンター"]),
+)
+check(
+    "wording 直す必要が無い文は触らない",
+    fix_wording_text("ホームページを開いて確認します。"),
+    ("ホームページを開いて確認します。", []),
+)
+check(
+    "wording 誤変換は proofread でも拾う",
+    [item["kind"] for item in proofread_issues("ちょうどいいんばあ配ですね。")],
+    ["wording"],
 )
 
 # 14d. sceneNote の人数を、実際に喋った人数へ合わせる（範囲ごとの生成でずれる）

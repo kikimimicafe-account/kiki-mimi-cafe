@@ -213,6 +213,112 @@ const callsBeforeReady = unavailableCalls;
 engine.dialogue.dispatchEvent(new Event('loadedmetadata'));
 check('読めている間は告知へ戻さない', unavailableCalls === callsBeforeReady, `calls=${unavailableCalls}`);
 
+// ---- 音声が止まったまま進まないときの立て直し（2026-12-23 の試聴）--------
+// `<audio>` は error を出さずに読み込み待ちのまま止まることがあり、その間も
+// 字幕は壁時計で進む（音だけが消え、リロードで戻る）。話し中かどうかを
+// dialogueStallMs()（timeupdate からの経過）で測り、recoverDialogue() で
+// 本来の位置へ立て直す。
+const URL_STALL = 'https://kikimimi.lifewarelab.com/api/media/audio/2026-12-10T12:00.mp3';
+engine.state.seated = true;
+engine.state.paused = false;
+engine.state.voiceEnabled = true;
+engine.state.muted = false;
+engine._entranceDone = true;
+engine.onDialogueUnavailable = () => {};
+engine.setDialogueSource(URL_STALL, 300);
+engine.dialogue.readyState = 4;
+engine.dialogue.error = null;
+engine.dialogue.ended = false;
+engine.dialogue.duration = 900;
+engine.dialogue.currentTime = 300;
+engine.dialogue.paused = false;
+
+const stallNow = Date.now();
+engine._dialogueProgressAt = stallNow - 12000;
+check('止まってからの経過を返す（timeupdate から）', engine.dialogueStallMs(stallNow) >= 11000, engine.dialogueStallMs(stallNow));
+engine._dialogueProgressAt = stallNow;
+check('進んでいれば経過は 0 に近い', engine.dialogueStallMs(stallNow) < 100, engine.dialogueStallMs(stallNow));
+engine.state.paused = true;
+check('一時停止中は止まったとみなさない', engine.dialogueStallMs(stallNow) === 0, engine.dialogueStallMs(stallNow));
+engine.state.paused = false;
+engine.state.voiceEnabled = false;
+check('音声OFFなら止まったとみなさない', engine.dialogueStallMs(stallNow) === 0, engine.dialogueStallMs(stallNow));
+engine.state.voiceEnabled = true;
+engine._entranceDone = false;
+check('入店演出の途中は止まったとみなさない', engine.dialogueStallMs(stallNow) === 0, engine.dialogueStallMs(stallNow));
+engine._entranceDone = true;
+
+// 1) 読み込めていて一時停止しているだけ → 期待位置へ合わせて鳴らし直す
+engine.dialogue.readyState = 4;
+engine.dialogue.paused = true;
+engine.dialogue.currentTime = 300;
+const playsBeforeResume = engine.dialogue.playCalls;
+const resumed = engine.recoverDialogue(345);
+check(
+  '一時停止なら期待位置へ合わせて鳴らし直す',
+  resumed === true &&
+    engine.dialogue.paused === false &&
+    engine.dialogue.playCalls === playsBeforeResume + 1 &&
+    Math.abs(engine.dialogue.currentTime - 345) < 0.01,
+  `resumed=${resumed} paused=${engine.dialogue.paused} t=${engine.dialogue.currentTime}`
+);
+
+// 2) 読み込み待ちのまま（readyState 0）→ キャッシュを避けて期待位置から読み直す
+const URL_STALL2 = 'https://kikimimi.lifewarelab.com/api/media/audio/2026-12-10T13:00.mp3';
+engine.setDialogueSource(URL_STALL2, 60);
+engine.dialogue.readyState = 0;
+engine.dialogue.error = null;
+engine.dialogue.ended = false;
+engine.dialogue.duration = NaN;
+engine.dialogue.currentTime = 0;
+engine.dialogue.paused = true;
+const playsBeforeReload = engine.dialogue.playCalls;
+const reloaded = engine.recoverDialogue(120);
+check(
+  '読み込み待ちはキャッシュを避けて読み直す',
+  reloaded === true && engine.dialogue.src === `${URL_STALL2}?r=1`,
+  engine.dialogue.src
+);
+engine.dialogue.dispatchEvent(new Event('loadedmetadata'));
+check(
+  '立て直しは期待位置から鳴らし直す',
+  Math.abs(engine.dialogue.currentTime - 120) < 0.01 && engine.dialogue.playCalls === playsBeforeReload + 1,
+  `t=${engine.dialogue.currentTime} playCalls=${engine.dialogue.playCalls}`
+);
+
+// 2b) 期待位置が音源の終端を越えていたら鳴らし直さない（先頭へ戻るループ防止）
+engine.dialogue.readyState = 4;
+engine.dialogue.error = null;
+engine.dialogue.ended = false;
+engine.dialogue.duration = 600;
+engine.dialogue.paused = true;
+engine.dialogue.currentTime = 590;
+const playsBeforeOverrun = engine.dialogue.playCalls;
+check(
+  '終端を越える期待位置では立て直さない',
+  engine.recoverDialogue(600) === false && engine.dialogue.playCalls === playsBeforeOverrun,
+  `playCalls=${engine.dialogue.playCalls}`
+);
+engine.dialogue.duration = NaN;
+
+// 3) 終端では鳴らし直さない（先頭へ戻るループ防止）
+engine.dialogue.ended = true;
+const playsBeforeEnd = engine.dialogue.playCalls;
+check(
+  '終端では立て直さない',
+  engine.recoverDialogue(0) === false && engine.dialogue.playCalls === playsBeforeEnd,
+  `playCalls=${engine.dialogue.playCalls}`
+);
+engine.dialogue.ended = false;
+
+// 4) 席を立っている・音声OFFなら触らない
+engine.state.seated = false;
+check('席を立っていたら立て直さない', engine.recoverDialogue(120) === false);
+engine.state.seated = true;
+engine.state.voiceEnabled = false;
+check('音声OFFなら立て直さない', engine.recoverDialogue(120) === false);
+engine.state.voiceEnabled = true;
+
 console.warn = realWarn;
 console.log(failed === 0 ? '\nALL OK' : `\nFAILED ${failed}`);
 process.exit(failed === 0 ? 0 : 1);

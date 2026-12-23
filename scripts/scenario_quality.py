@@ -1504,8 +1504,15 @@ _TERMINAL_PUNCT = "、，,"
 # 語の選び方の崩れ（2026-12-07 の聞き取り）。「一番楽みたい」は「楽しい」の語幹を
 # 使った形で、VOICEVOX は「たのしみたい」と読み、意味が「楽しみたい」に化ける
 # （読み辞書でも ラクミタイ に固定するが、字幕も「楽しいみたい／楽しそう」に直す）。
+# 2026-12-23 のアーカイブで、モデルが語を壊した行が 2 つ残った（どちらも意味が
+# 通らず、TTS が読むと別の言葉になる）。実測の型なので、そのまま置き換え先を持つ:
+#   - 「いいんばあ配」…「いい塩梅」の誤変換（2026-12-23T14:47）
+#   - 「ホームペジ」…「ホームセンター」の誤変換（2026-12-23T11:54）
+# 本文はログに出さないので、`sample` にもならないよう登録語だけを持つ。
 _WORDING_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"楽みたい"), "楽みたい"),
+    (re.compile(r"いいんばあ配"), "いいんばあ配"),
+    (re.compile(r"ホームペジ"), "ホームペジ"),
 )
 
 
@@ -1591,6 +1598,8 @@ def proofread_slot(
 # （`validate_meta.py` の警告と、外部の誤読の指摘で扱う）。
 AUTOFIX_WORDING: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"楽みたい"), "楽しいみたい"),
+    (re.compile(r"いいんばあ配"), "いい塩梅"),
+    (re.compile(r"ホームペジ"), "ホームセンター"),
 )
 # `_GRAMMAR_PATTERNS` と同じ語を直す（片方だけ増やさない。CI が対応を検査する）。
 # `_GRAMMAR_PATTERNS` は「疑い」の検出用で、こちらは「置き換え後」を持つ。
@@ -1655,6 +1664,28 @@ def _fix_dup_phrase(body: str) -> str:
         return match.group(0)
 
     return _DUP_UNIT_RE.sub(replace, body)
+
+
+def fix_wording_text(text: object) -> tuple[str, list[str]]:
+    """語の選び方の崩れ（`AUTOFIX_WORDING`）だけを機械的に直す（raw 経路用）。
+
+    実験モード（`SCENARIO_RAW_MODE`）は校正（`autofix_text`）を回さないが、
+    「いいんばあ配」「ホームペジ」のような**語の誤変換**は残すと意味が通らず
+    TTS も別の言葉として読むため、`normalize_meta_raw()` の行ループから
+    ここだけ呼ぶ（句読点・助詞・括弧など、直し方が複数あり得る型は触らない）。
+
+    戻り値は `(直した文, 置き換えた語の並び)`。
+    """
+    body = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not body:
+        return "", []
+    replaced: list[str] = []
+    for pattern, replacement in AUTOFIX_WORDING:
+        fixed = pattern.sub(replacement, body)
+        if fixed != body:
+            replaced.append(replacement)
+            body = fixed
+    return body, replaced
 
 
 def autofix_text(text: object) -> tuple[str, list[str]]:
@@ -3586,6 +3617,180 @@ def bgm_topic_findings(
     return found
 
 
+# 台詞に混ざった「日本語として読めない文字」を検出する（2026-12-23 の実測）。
+# ・「外の街灯に照らされて、舞っている flakes がはっきり見えますもんね」
+#   … 英単語がそのまま残った（TTS が読めず、字幕も浮く）
+# ・「普段のざわざواした時間帯とは」… アラビア文字が混入（文字化け・誤変換）
+# 日本語の台詞に混ざる「小文字を含む 2 文字以上のラテン語」と、日本語で使わない
+# 文字種（アラビア文字・キリル文字・ハングル等）を拾う。`LED` / `OK` のような
+# 大文字だけの略語は通す（英単語と区別が付かないため）。本文はログに出さず、
+# 種類の名前だけを返す。
+FOREIGN_SCRIPT_RANGES: tuple[tuple[str, str], ...] = (
+    ("アラビア文字", "\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff"),
+    ("ヘブライ文字", "\u0590-\u05ff"),
+    ("キリル文字", "\u0400-\u04ff"),
+    ("ハングル", "\u1100-\u11ff\u3130-\u318f\uac00-\ud7af"),
+    ("デーヴァナーガリー文字", "\u0900-\u097f"),
+    ("タイ文字", "\u0e00-\u0e7f"),
+    ("ギリシャ文字", "\u0370-\u03ff"),
+)
+FOREIGN_SCRIPT_RES: tuple[tuple[str, re.Pattern], ...] = tuple(
+    (name, re.compile(f"[{ranges}]")) for name, ranges in FOREIGN_SCRIPT_RANGES
+)
+LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+
+
+def text_anomaly_terms(text: object) -> list[str]:
+    """台詞に混ざった異物（英単語・日本語で使わない文字種）の種類を返す。
+
+    NFKC で全角英字も拾う。戻り値は種類の名前だけで、本文は含めない。
+    """
+    normalized = unicodedata.normalize("NFKC", str(text or ""))
+    found: list[str] = []
+    for match in LATIN_WORD_RE.finditer(normalized):
+        if any(char.islower() for char in match.group(0)):
+            found.append("英単語")
+            break
+    for name, pattern in FOREIGN_SCRIPT_RES:
+        if pattern.search(normalized):
+            found.append(name)
+    return found
+
+
+def text_anomaly_findings(lines: list[dict], limit: int = 3) -> list[dict]:
+    """台詞に英単語・他言語の文字が混ざっている行を返す（`[{"t", "terms"}]`）。
+
+    本文はログに出さない方針のため、時刻と種類だけを返す。
+    """
+    found: list[dict] = []
+    for line in lines or []:
+        if not isinstance(line, dict):
+            continue
+        terms = text_anomaly_terms(line.get("text"))
+        if not terms:
+            continue
+        found.append({"t": round(to_sec(line.get("t")), 1), "terms": terms})
+        if len(found) >= limit:
+            break
+    return found
+
+
+# ---------------------------------------------------------------
+# 口調（丁寧さ）の検査（2026-12-23 の指摘）
+# ---------------------------------------------------------------
+# 127 枠のアーカイブ（2026-12-23T17:08 時点）を数えると、全員が丁寧語 46 枠・
+# 全員が常体 34 枠・混在 42 枠だった。属性が「落ち着いた」「渋い声の年配」でも
+# 常体で話す枠は 43 枠あり、「常体＝崩れ」ではない（プロンプトも関係に合わせて
+# 敬語かタメ口かを決めさせている）。ここで拾うのは**枠の中で崩れている**ものだけ:
+#   - `drift`      同じ人が前半と後半で丁寧さを変えている（0.5 以上、実測 7 枠）
+#   - `rough`      ぶっきらぼうな語尾（「〜じゃん」「〜だぜ」「〜だろ？」「〜しなさい」。
+#                  実測 6 行）— 「〜じゃんけん」のような語は拾わない
+#   - `attribute`  属性が「丁寧」「上品」と明示しているのに常体で話す（実測 5 人）
+# 本文はログに出さず、時刻・話者・語尾だけを返す。
+TONE_POLITE_RE = re.compile(
+    r"(?:です|ます|ました|ません|ましょう|でしょう|でしょうか|ですか|ますか|ですね|ますね|"
+    r"ですよ|ますよ|ございます|いたします|ください|くださる|おります|参ります|いらっしゃいます)"
+)
+# 「〜じゃん」は「じゃんけん」を拾わない（け が続くときは対象外）。
+TONE_ROUGH_RE = re.compile(
+    r"(?:じゃねえ|じゃねー|じゃね|だぜ|だぞ|じゃん(?!け)|だろ[？?]|かい[？?]|"
+    r"しなさい|するなよ|やめろ|ねえよ|わけねえ|だっての)"
+)
+TONE_DRIFT_MIN_LINES = 12  # これ未満の話者は比率が暴れるので見ない
+TONE_DRIFT_DELTA = 0.5  # 前半と後半の丁寧率の差がこれ以上なら「途中で変わった」
+TONE_ATTRIBUTE_MIN_LINES = 6  # 属性の食い違いを見る最低行数
+TONE_ATTRIBUTE_MAX_RATIO = 0.2  # これ以下の丁寧率なら属性と食い違う
+TONE_POLITE_ATTR_TERMS: tuple[str, ...] = ("丁寧", "上品")
+
+
+def tone_polite_ratio(texts: list[str] | tuple[str, ...]) -> float:
+    """台詞のうち丁寧語（です・ます）を含む行の割合を返す（0.0〜1.0）。"""
+    items = [str(text or "") for text in (texts or ())]
+    if not items:
+        return 0.0
+    return sum(1 for text in items if TONE_POLITE_RE.search(text)) / len(items)
+
+
+def rough_tone_term(text: object) -> str:
+    """ぶっきらぼうな語尾を返す（無ければ空文字）。"""
+    match = TONE_ROUGH_RE.search(str(text or ""))
+    return match.group(0) if match else ""
+
+
+def tone_speaker_texts(lines: list[dict]) -> dict[str, list[tuple[float, str]]]:
+    """話者ごとに `(t, 台詞)` を並べる（並び順は台本のまま）。"""
+    per: dict[str, list[tuple[float, str]]] = {}
+    for line in lines or []:
+        if not isinstance(line, dict):
+            continue
+        speaker = str(line.get("speaker_id") or "")
+        text = str(line.get("text") or "")
+        if not speaker or not text.strip():
+            continue
+        per.setdefault(speaker, []).append((round(to_sec(line.get("t")), 1), text))
+    return per
+
+
+def tone_findings(
+    lines: list[dict],
+    attributes: dict | None = None,
+    limit: int = 3,
+) -> list[dict[str, object]]:
+    """枠の中で口調（丁寧さ）が崩れている箇所を返す（`[{"t", "kind", ...}]`）。
+
+    常体そのものは拾わない（属性が「落ち着いた」でも常体の枠は 43 枠ある）。
+    拾うのは `drift`（同じ人が途中で丁寧さを変える）・`rough`（ぶっきらぼうな
+    語尾）・`attribute`（属性が「丁寧」「上品」なのに常体）の 3 つ。
+    `attributes` は `speaker_id -> 属性名`（無い台本では speaker_id を属性とみなす）。
+    """
+    found: list[dict[str, object]] = []
+    per = tone_speaker_texts(lines)
+    if not per:
+        return found
+    labels = attributes if isinstance(attributes, dict) else {}
+
+    drifts: list[dict[str, object]] = []
+    roughs: list[dict[str, object]] = []
+    mismatches: list[dict[str, object]] = []
+    for speaker, items in per.items():
+        if len(items) >= TONE_DRIFT_MIN_LINES:
+            half = len(items) // 2
+            before = tone_polite_ratio([text for _t, text in items[:half]])
+            after = tone_polite_ratio([text for _t, text in items[half:]])
+            if abs(before - after) >= TONE_DRIFT_DELTA:
+                drifts.append(
+                    {
+                        "t": items[half][0],
+                        "kind": "drift",
+                        "speaker": speaker,
+                        "before": round(before, 2),
+                        "after": round(after, 2),
+                    }
+                )
+        for t, text in items:
+            term = rough_tone_term(text)
+            if term:
+                roughs.append({"t": t, "kind": "rough", "speaker": speaker, "term": term})
+        label = str(labels.get(speaker) or speaker)
+        if len(items) >= TONE_ATTRIBUTE_MIN_LINES and any(
+            word in label for word in TONE_POLITE_ATTR_TERMS
+        ):
+            ratio = tone_polite_ratio([text for _t, text in items])
+            if ratio <= TONE_ATTRIBUTE_MAX_RATIO:
+                mismatches.append(
+                    {
+                        "t": items[0][0],
+                        "kind": "attribute",
+                        "speaker": speaker,
+                        "ratio": round(ratio, 2),
+                    }
+                )
+    for group in (drifts, roughs, mismatches):
+        found.extend(group[:limit])
+    found.sort(key=lambda item: to_sec(item.get("t")))
+    return found
+
+
 # sceneNote の人数表現。生成は範囲ごとに分かれるため、`merge_chunks()` が
 # sceneNote を最初の範囲からだけ採ると「二人」のまま cast が 3 人になる
 # （実測 2026-12-13T09:30）。実際に喋った人数に合わせて語だけ差し替える。
@@ -4171,55 +4376,245 @@ def repeated_line_findings(
 
 
 # ---------------------------------------------------------------
-# 実在の企業・店・サービス名（WARN）
+# 実在の企業・店・サービス名（WARN・raw の言い換え）
 # ---------------------------------------------------------------
-# 2026-12-08 の試聴で「クックパッド」という実名が台詞に出た。実名を出すと、
-# 実在企業を会話の題材にしたことになり、商標・誹謗中傷の面で扱いづらい。
-# 生成は止めず WARN で件数と t だけを出し、台本は架空の名前に置き換える
-# （プロンプト側の禁止も併用する。docs/OVERVIEW.md §4.4）。
-REAL_BRAND_NAMES: tuple[str, ...] = (
-    # 日本で日常会話に出やすい実名（レシピ・通販・チェーン・SNS）
-    "クックパッド",
-    "楽天",
-    "メルカリ",
-    "食べログ",
-    "ホットペッパー",
-    "スターバックス",
-    "スタバ",
-    "ドトール",
-    "タリーズ",
-    "コメダ",
-    "サンマルク",
-    "プロント",
-    "マクドナルド",
-    "モスバーガー",
-    "ケンタッキー",
-    "吉野家",
-    "すき家",
-    "サイゼリヤ",
-    "ガスト",
-    "デニーズ",
-    "ファミリーマート",
-    "セブンイレブン",
-    "ローソン",
-    "無印良品",
-    "ユニクロ",
-    "ニトリ",
-    "ドン・キホーテ",
-    "ヨドバシ",
-    "ビックカメラ",
-    # 英字は大文字小文字を区別して照合する（"line" / "amazon" のような普通名詞を避ける）
-    "Amazon",
-    "Google",
-    "YouTube",
-    "Twitter",
-    "Instagram",
-    "Facebook",
-    "Netflix",
-    "Spotify",
-    "Uber",
-    "LINE",
+# 2026-12-08 の試聴で「クックパッド」、2026-12-23 のアーカイブで「Suica」
+# 「無印（良品）」という実名が台詞に出た。実名を出すと、実在企業を会話の題材に
+# したことになり、商標・誹謗中傷の面で扱いづらい。
+#   - 検出: `brand_name_findings()` が WARN 用に `[{"t", "name"}]` を返す。
+#   - 言い換え: `sanitize_brand_text()` が raw の台本を一般名詞へ置き換える
+#     （プロンプト側の禁止も併用する。docs/OVERVIEW.md §4.4.2）。
+# 値は「言い換え先の一般名詞」。台詞の文法を壊さないよう、そのまま名詞として
+# 置ける語にする（例: 「Suicaが」→「交通系ICカードが」）。
+REAL_BRAND_REPLACEMENTS: dict[str, str] = {
+    # カフェ・飲食チェーン
+    "スターバックス": "喫茶店",
+    "スタバ": "喫茶店",
+    "ドトール": "喫茶店",
+    "タリーズ": "喫茶店",
+    "コメダ珈琲": "喫茶店",
+    "コメダ": "喫茶店",
+    "サンマルク": "喫茶店",
+    "プロント": "喫茶店",
+    "ベローチェ": "喫茶店",
+    "ルノアール": "喫茶店",
+    "マクドナルド": "ハンバーガー店",
+    "マクド": "ハンバーガー店",
+    "モスバーガー": "ハンバーガー店",
+    "ケンタッキー": "フライドチキンの店",
+    "KFC": "フライドチキンの店",
+    "吉野家": "牛丼の店",
+    "すき家": "牛丼の店",
+    "松屋": "牛丼の店",
+    "サイゼリヤ": "ファミレス",
+    "サイゼ": "ファミレス",
+    "ガスト": "ファミレス",
+    "デニーズ": "ファミレス",
+    "ジョナサン": "ファミレス",
+    "びっくりドンキー": "ファミレス",
+    "スシロー": "回転寿司",
+    "くら寿司": "回転寿司",
+    "はま寿司": "回転寿司",
+    "餃子の王将": "中華料理店",
+    "王将": "中華料理店",
+    "日高屋": "中華料理店",
+    "サーティワン": "アイスクリーム店",
+    "ハーゲンダッツ": "アイスクリーム",
+    "ゴディバ": "チョコレート店",
+    "カルディ": "輸入食品の店",
+    # コンビニ・スーパー・小売
+    "セブンイレブン": "コンビニ",
+    "セブン-イレブン": "コンビニ",
+    "セブン‐イレブン": "コンビニ",
+    "ファミリーマート": "コンビニ",
+    "ファミマ": "コンビニ",
+    "ローソン": "コンビニ",
+    "ミニストップ": "コンビニ",
+    "デイリーヤマザキ": "コンビニ",
+    "セイコーマート": "コンビニ",
+    "イオンモール": "ショッピングモール",
+    "無印良品": "雑貨店",
+    "無印": "雑貨店",
+    "ユニクロ": "衣料品店",
+    "GU": "衣料品店",
+    "ニトリ": "家具店",
+    "IKEA": "家具店",
+    "イケア": "家具店",
+    "ドン・キホーテ": "ディスカウント店",
+    "ドンキ": "ディスカウント店",
+    "ヨドバシカメラ": "家電量販店",
+    "ヨドバシ": "家電量販店",
+    "ビックカメラ": "家電量販店",
+    "ダイソー": "百円均一の店",
+    "セリア": "百円均一の店",
+    "キャンドゥ": "百円均一の店",
+    "コストコ": "会員制の倉庫店",
+    "業務スーパー": "スーパー",
+    "成城石井": "スーパー",
+    "紀伊國屋書店": "書店",
+    "紀伊國屋": "書店",
+    "ジュンク堂書店": "書店",
+    "ジュンク堂": "書店",
+    "蔦屋書店": "書店",
+    "蔦屋": "書店",
+    "TSUTAYA": "書店",
+    # 通販・フリマ・口コミ・予約
+    "Amazonプライム": "動画配信",
+    "アマゾンプライム": "動画配信",
+    "Amazon": "通販",
+    "アマゾン": "通販",
+    "楽天市場": "通販",
+    "楽天トラベル": "旅行予約サイト",
+    "楽天": "通販",
+    "メルカリ": "フリマアプリ",
+    "ラクマ": "フリマアプリ",
+    "ヤフオク": "ネットオークション",
+    "Yahoo": "検索サイト",
+    "ヤフー": "検索サイト",
+    "クックパッド": "レシピアプリ",
+    "食べログ": "お店の口コミサイト",
+    "ホットペッパー": "お店の予約サイト",
+    "ぐるなび": "お店の予約サイト",
+    "出前館": "宅配",
+    "Uber Eats": "宅配",
+    "Uber": "配車アプリ",
+    "ウーバー": "配車アプリ",
+    # SNS・メッセージ・動画・音楽
+    "YouTube": "動画サイト",
+    "ユーチューブ": "動画サイト",
+    "ニコニコ動画": "動画サイト",
+    "ニコ動": "動画サイト",
+    "Instagram": "写真の投稿アプリ",
+    "インスタグラム": "写真の投稿アプリ",
+    "インスタ": "写真の投稿アプリ",
+    "Twitter": "短文の投稿サイト",
+    "ツイッター": "短文の投稿サイト",
+    "TikTok": "短い動画のアプリ",
+    "ティックトック": "短い動画のアプリ",
+    "Facebook": "交流サイト",
+    "フェイスブック": "交流サイト",
+    "LINE": "メッセージアプリ",
+    "Netflix": "動画配信",
+    "ネットフリックス": "動画配信",
+    "Hulu": "動画配信",
+    "Disney+": "動画配信",
+    "ディズニープラス": "動画配信",
+    "U-NEXT": "動画配信",
+    "Abema": "動画配信",
+    "アベマ": "動画配信",
+    "TVer": "動画配信",
+    "Spotify": "音楽配信",
+    "スポティファイ": "音楽配信",
+    "Apple Music": "音楽配信",
+    "radiko": "ラジオ配信",
+    "ラジコ": "ラジオ配信",
+    # 検索・地図
+    "Googleマップ": "地図アプリ",
+    "Google": "検索サイト",
+    "グーグルマップ": "地図アプリ",
+    "グーグル": "検索サイト",
+    # 決済・交通系IC・携帯・銀行・交通
+    "PayPay": "スマホの決済",
+    "ペイペイ": "スマホの決済",
+    "d払い": "スマホの決済",
+    "楽天ペイ": "スマホの決済",
+    "メルペイ": "スマホの決済",
+    "au PAY": "スマホの決済",
+    "Suica": "交通系ICカード",
+    "PASMO": "交通系ICカード",
+    "ICOCA": "交通系ICカード",
+    "TOICA": "交通系ICカード",
+    "SUGOCA": "交通系ICカード",
+    "Kitaca": "交通系ICカード",
+    "manaca": "交通系ICカード",
+    "nimoca": "交通系ICカード",
+    "はやかけん": "交通系ICカード",
+    "WAON": "電子マネー",
+    "nanaco": "電子マネー",
+    "楽天Edy": "電子マネー",
+    "Edy": "電子マネー",
+    "docomo": "携帯会社",
+    "ドコモ": "携帯会社",
+    "ソフトバンク": "携帯会社",
+    "楽天モバイル": "携帯会社",
+    "三菱UFJ銀行": "銀行",
+    "三菱UFJ": "銀行",
+    "三井住友銀行": "銀行",
+    "みずほ銀行": "銀行",
+    "ゆうちょ銀行": "郵便局",
+    "ゆうちょ": "郵便局",
+    "楽天銀行": "銀行",
+    "セブン銀行": "銀行",
+    "イオン銀行": "銀行",
+    "JR": "鉄道",
+    "ANA": "航空会社",
+    "JAL": "航空会社",
+    # テーマパーク
+    "ディズニーランド": "テーマパーク",
+    "ディズニーシー": "テーマパーク",
+    "ディズニーリゾート": "テーマパーク",
+    "ディズニー": "テーマパーク",
+    "USJ": "テーマパーク",
+    "ユニバーサル・スタジオ・ジャパン": "テーマパーク",
+    "ユニバーサルスタジオジャパン": "テーマパーク",
+}
+
+
+REAL_BRAND_NAMES: tuple[str, ...] = tuple(REAL_BRAND_REPLACEMENTS)
+
+# 実名の一部が普通の日本語の一部になっている語。この中に埋もれた一致は拾わない
+# （「インスタント」の中の「インスタ」、「楽天的」の中の「楽天」）。
+BRAND_FALSE_FRIENDS: dict[str, tuple[str, ...]] = {
+    "楽天": ("楽天的", "楽天家", "楽天主義", "楽天観"),
+    "インスタ": ("インスタント",),
+    "ガスト": ("ガストロ", "ガストリン"),
+    "松屋": ("松屋町", "松屋さん", "松屋くん", "松屋氏"),
+    "王将": ("王将戦",),
+    "アマゾン": ("アマゾン川",),
+}
+
+
+def _brand_name_pattern(name: str) -> re.Pattern[str]:
+    """実名を探す正規表現。英字を含む名前は前後が英字でないときだけ一致させる。"""
+    escaped = re.escape(name)
+    if re.search(r"[A-Za-z]", name):
+        return re.compile(rf"(?<![A-Za-z]){escaped}(?![A-Za-z])")
+    return re.compile(escaped)
+
+
+# 長い名前を先に照合する（「Amazonプライム」→「Amazon」の二重取りを避ける）。
+_BRAND_NAME_ORDER: tuple[str, ...] = tuple(
+    sorted(REAL_BRAND_REPLACEMENTS, key=len, reverse=True)
 )
+_BRAND_NAME_PATTERNS: dict[str, re.Pattern[str]] = {
+    name: _brand_name_pattern(name) for name in REAL_BRAND_NAMES
+}
+
+
+def brand_name_spans(text: str, name: str) -> list[tuple[int, int]]:
+    """台詞の中の実名の位置（`[(start, end)]`）を返す。
+
+    英字を含む名前は前後が英字でないときだけ一致させる（`LINE` ⊂ `ONLINE` を
+    拾わない）。`BRAND_FALSE_FRIENDS` の一般語に埋もれた一致も外す。
+    """
+    if not text or name not in _BRAND_NAME_PATTERNS:
+        return []
+    spans = [
+        (match.start(), match.end())
+        for match in _BRAND_NAME_PATTERNS[name].finditer(text)
+    ]
+    friends = [
+        (match.start(), match.end())
+        for word in BRAND_FALSE_FRIENDS.get(name, ())
+        for match in re.finditer(re.escape(word), text)
+    ]
+    if not friends:
+        return spans
+    return [
+        (start, end)
+        for start, end in spans
+        if not any(f_start <= start and end <= f_end for f_start, f_end in friends)
+    ]
 
 
 def brand_name_findings(
@@ -4229,7 +4624,9 @@ def brand_name_findings(
 
     戻り値は `[{"t", "name"}]`（早い順・`limit` 件）。台詞本文は返さない
     （ログに会話を出さない方針）。英字の名前は**大文字小文字を区別**して探し、
-    `line` / `amazon` のような普通の英単語を巻き込まない。
+    `line` / `amazon` のような普通の英単語を巻き込まない。英字を含む名前は
+    語の境界だけを見る（`ONLINE` の中の `LINE` を拾わない）。長い名前を先に
+    見て、`Amazonプライム` の中の `Amazon` を二重に数えない。
     """
     found: list[dict[str, object]] = []
     seen: set[str] = set()
@@ -4241,16 +4638,48 @@ def brand_name_findings(
         text = str(line.get("text") or "")
         if not text:
             continue
-        for name in REAL_BRAND_NAMES:
+        covered: list[tuple[int, int]] = []
+        for name in _BRAND_NAME_ORDER:
             if name in seen:
                 continue
-            if name not in text:
+            spans = [
+                span
+                for span in brand_name_spans(text, name)
+                if not any(
+                    c_start <= span[0] and span[1] <= c_end
+                    for c_start, c_end in covered
+                )
+            ]
+            if not spans:
                 continue
             seen.add(name)
+            covered.extend(spans)
             found.append({"t": round(to_sec(line.get("t")), 1), "name": name})
             if len(found) >= limit:
                 return found
     return found
+
+
+def sanitize_brand_text(text: str) -> tuple[str, list[str]]:
+    """台詞の実在ブランド名を一般名詞へ置き換える（raw の掃除）。
+
+    戻り値は (置き換え後の本文, 置き換えた実名の一覧)。長い名前から先に置き換える
+    （`Amazonプライム` を `動画配信` にしたあと、`Amazon` を `通販` にしない）。
+    本文はログに出さず、呼び出し側が実名だけを記録する。
+    """
+    if not text:
+        return text, []
+    result = text
+    replaced: list[str] = []
+    for name in _BRAND_NAME_ORDER:
+        spans = brand_name_spans(result, name)
+        if not spans:
+            continue
+        replacement = REAL_BRAND_REPLACEMENTS[name]
+        for start, end in reversed(spans):
+            result = result[:start] + replacement + result[end:]
+        replaced.append(name)
+    return result, replaced
 
 
 def farewell_greeting_findings(

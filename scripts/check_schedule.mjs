@@ -195,5 +195,88 @@ const D = { type: 'dialogue' };
   }
 }
 
+// 9. 音声が止まったまま字幕だけ進む状態の立て直し（2026-12-23 の試聴）
+//    `<audio>` は error を出さずに止まることがあり、その間も字幕は壁時計で進む。
+//    dialogueStallMs() が 10 秒を超えたら期待位置（音声の基準 + 字幕の位置）へ
+//    立て直し、10 秒おきに最大 3 回。効かなければ告知へ戻す。
+{
+  const consts = source.match(/const AUDIO_STALL_RECOVER_MS = \d+;\n {2}const AUDIO_STALL_MAX_TRIES = \d+;/);
+  const fnMatch = source.match(/function recoverStalledDialogue\(now, posMs\) \{[\s\S]*?\n {2}\}/);
+  const wiresTick =
+    /const audioPosMs = now < state\.holdUntil \? null : audioSchedulePosMs\(\);/.test(source) &&
+    /if \(now >= state\.holdUntil\) recoverStalledDialogue\(now, posMs\);/.test(source);
+  if (!consts || !fnMatch) {
+    ng('音声停止の立て直し', 'app.js に AUDIO_STALL_RECOVER_MS / recoverStalledDialogue が必要');
+  } else {
+    const calls = [];
+    let stall = 0;
+    const state = { audioStallTries: 0, audioStallRecoverAt: 0, audioBaseSec: 100 };
+    const audio = {
+      dialogueStallMs: () => stall,
+      recoverDialogue: (at) => calls.push(['recover', Math.round(at)]),
+      onDialogueUnavailable: () => calls.push(['unavailable']),
+    };
+    const recover = new Function(
+      'state',
+      'audio',
+      'debugLog',
+      `${consts[0]}\n${fnMatch[0]}\nreturn recoverStalledDialogue;`
+    )(state, audio, () => {});
+
+    recover(100000, 4000); // 進んでいる間は何もしない
+    if (calls.length === 0 && state.audioStallTries === 0) ok('音声が進んでいる間は立て直さない');
+    else ng('通常時の立て直し', JSON.stringify(calls));
+
+    stall = 11000; // 10 秒を超えて止まった
+    recover(100000, 4000);
+    if (calls.length === 1 && calls[0][0] === 'recover' && calls[0][1] === 104 && state.audioStallTries === 1) {
+      ok('止まって 10 秒を超えたら期待位置（基準 + 字幕位置）へ立て直す');
+    } else {
+      ng('1 回目の立て直し', JSON.stringify(calls));
+    }
+
+    recover(105000, 9000); // 立て直しの直後は猶予をもう一度待つ
+    if (calls.length === 1 && state.audioStallTries === 1) ok('立て直しの直後はすぐには再試行しない');
+    else ng('再試行の猶予', JSON.stringify(calls));
+
+    recover(110000, 14000);
+    recover(120000, 24000);
+    if (
+      calls.length === 4 &&
+      calls[1][0] === 'recover' &&
+      calls[2][0] === 'recover' &&
+      calls[3][0] === 'unavailable'
+    ) {
+      ok('立て直しが 3 回続けて効かなければ告知へ戻す');
+    } else {
+      ng('立て直しの上限', JSON.stringify(calls));
+    }
+
+    stall = 0; // 進行が戻れば回数を戻す
+    recover(130000, 24000);
+    if (state.audioStallTries === 0 && state.audioStallRecoverAt === 0) ok('音声が進めば立て直しの回数を戻す');
+    else ng('回数の復帰', `${state.audioStallTries}/${state.audioStallRecoverAt}`);
+
+    if (wiresTick) ok('tick は音声の停止を recoverStalledDialogue へ渡す');
+    else ng('tick の停止検知', 'recoverStalledDialogue(now, posMs) の呼び出しがない');
+  }
+}
+
+// 10. 取得失敗のフォールバック（モック）で、いま流している本番の枠を上書きしない
+//    （一瞬の通信断で字幕・効果音がモックへ切り替わり、音声と食い違う）。
+{
+  const guard = source.match(
+    /if \(payload && payload\.status === 'mock' && currentPayload && currentPayload\.status !== 'mock'\) \{\s*return;\s*\}/
+  );
+  const startAt = source.indexOf('function startStream(payload) {');
+  const guardAt = startAt < 0 ? -1 : source.indexOf("payload.status === 'mock'", startAt);
+  const switchedAt = startAt < 0 ? -1 : source.indexOf('const switchedSlot = isSlotSwitch', startAt);
+  if (guard && guardAt > startAt && guardAt < switchedAt) {
+    ok('startStream はモックで本番の枠を上書きしない');
+  } else {
+    ng('モック上書きの防止', 'startStream の先頭にモックのガードがない');
+  }
+}
+
 console.log(failed === 0 ? '\nALL OK' : `\nFAILED ${failed}`);
 process.exit(failed === 0 ? 0 : 1);

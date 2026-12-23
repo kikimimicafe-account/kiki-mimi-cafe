@@ -441,7 +441,17 @@
       this._dialogueGaveUp = false;
       /** 同じ URL での再試行の上限（無線が切れた等で無限に読み直さないため） */
       this._dialogueMaxRetry = 2;
+      /**
+       * 会話トラックが最後に「実際に進んだ」時刻（ms）。`timeupdate` で更新する。
+       * `<audio>` は `error` を出さずに読み込み待ちのまま止まることがあり、
+       * その間も字幕は壁時計で進むため、止まったままの時間をこれで測る
+       * （`dialogueStallMs()` / `recoverDialogue()`）。
+       */
+      this._dialogueProgressAt = 0;
       this.dialogue.addEventListener('error', () => this._recoverDialogue());
+      this.dialogue.addEventListener('timeupdate', () => {
+        this._dialogueProgressAt = Date.now();
+      });
 
       /**
        * こちらから止めた `pause` を見分けるための印（音源ごとの回数）。
@@ -652,6 +662,8 @@
       this._dialogueOffset = offset;
       this._dialogueRetry = 0;
       this._dialogueGaveUp = false;
+      // 差し替えた直後は「止まったまま」とみなさない猶予を置く（`dialogueStallMs()`）
+      this._dialogueProgressAt = Date.now();
 
       if (sameUrl && !retryAfterGiveUp) {
         // 準備済みの音声。基準が進んでいる（＝途中入店・休止明け・再入店）ときだけ合わせ直す
@@ -702,7 +714,7 @@
      *  デプロイ前の ETag を掴んだブラウザはキャッシュが切れるまで再現する）。
      * ここではクエリを変えてキャッシュを避け、直前の位置から鳴らし直す。
      */
-    _recoverDialogue() {
+    _recoverDialogue(resumeAtOverride) {
       if (!this._dialogueUrl) return;
 
       if (this._dialogueRetry >= this._dialogueMaxRetry) {
@@ -716,7 +728,9 @@
       }
 
       this._dialogueRetry += 1;
-      const resumeAt = this._dialoguePosition();
+      const override = Number(resumeAtOverride);
+      const resumeAt =
+        Number.isFinite(override) && override >= 0 ? override : this._dialoguePosition();
       const base = this._dialogueUrl;
       const sep = base.indexOf('?') === -1 ? '?' : '&';
       const busted = base + sep + 'r=' + this._dialogueRetry;
@@ -755,6 +769,93 @@
       const current = this.dialogue.currentTime;
       if (Number.isFinite(current) && current > 0.5) return current;
       return this._dialogueOffset || 0;
+    }
+
+    /**
+     * 会話トラックが最後に進んでからの経過（ミリ秒）。
+     *
+     * `<audio>` は `error` を出さずに読み込み待ちのまま止まることがあり、
+     * その間も字幕は壁時計で進む（2026-12-23 の試聴「再生を維持していたら
+     * 音声が再生されなくなった。リロードすると戻る」）。呼び出し側（app.js）は
+     * この値が `AUDIO_STALL_RECOVER_MS` を超えたら `recoverDialogue()` を呼ぶ。
+     *
+     * 鳴っている必要が無いとき（席を立っている・一時停止・音声OFF・終端）は 0。
+     *
+     * @param {number} [now] 現在時刻（ms。テスト用。省略時は `Date.now()`）
+     * @returns {number}
+     */
+    dialogueStallMs(now) {
+      if (!this.state.seated || this.state.paused || !this.state.voiceEnabled) return 0;
+      if (!this._entranceDone || !this._dialogueUrl || !this.dialogue) return 0;
+      if (this._dialogueAtEnd()) return 0;
+      const at = Number.isFinite(Number(now)) && Number(now) > 0 ? Number(now) : Date.now();
+      const since = Number(this._dialogueProgressAt) || 0;
+      return since > 0 ? Math.max(0, at - since) : 0;
+    }
+
+    /**
+     * 会話トラックの残り（ミリ秒。音源の長さ − いまの再生位置）。
+     *
+     * 会話は「枠内の経過秒へシークしてから鳴らし始める」ので、**壁時計の枠の終わり
+     * より遅れて終わる**（サーバの経過秒は秒未満を切り捨て＋読み込みとシーク待ち＋
+     * `resumeTracks(600)`＋入店演出の 2.8 秒）。字幕は音声に追従するためズレて見えないが、
+     * 壁時計だけで枠の終わりのフェードアウトを掛けると、その遅れのぶん**最後のセリフの
+     * 途中から絞って**しまう（2026-12-23 の試聴: 16:54 枠の最後のセリフが
+     * 「グレーやネイビーなら、」で消えた）。app.js はこの残り時間に合わせて絞り始める。
+     *
+     * @returns {number|null} 残りが分からないとき（読み込み前で `duration` が未確定など）は
+     *        null。すでに終端なら 0。
+     */
+    dialogueRemainingMs() {
+      const el = this.dialogue;
+      if (!el) return null;
+      const total = Number(el.duration);
+      if (!Number.isFinite(total) || total <= 0) return null;
+      const at = Number(el.currentTime);
+      if (!Number.isFinite(at) || at < 0) return null;
+      return Math.max(0, (total - at) * 1000);
+    }
+
+    /**
+     * 会話の再生が止まったまま進まないときの立て直し。
+     *
+     * ・一時停止しているだけ（読み込み済み・エラー無し）なら、本来の位置へ
+     *   合わせて鳴らし直す
+     * ・読み込み待ちのまま・`error` 済みなら、キャッシュを避けて読み直す
+     *   （`_recoverDialogue()`。上限を超えると `onDialogueUnavailable` を呼ぶ）
+     *
+     * 終端（`ended`）では鳴らし直さない（先頭へ戻って同じ会話がループするため）。
+     *
+     * @param {number} [expectedOffset] 本来鳴っているはずの位置（枠内の秒）。
+     *        省略時は現在の再生位置（`_dialoguePosition()`）。
+     * @returns {boolean} 立て直しを試したか
+     */
+    recoverDialogue(expectedOffset) {
+      if (!this._dialogueUrl) return false;
+      if (!this.state.seated || this.state.paused || !this.state.voiceEnabled) return false;
+      if (!this._entranceDone) return false;
+      const el = this.dialogue;
+      if (!el || this._dialogueAtEnd()) return false;
+      const wanted = Number(expectedOffset);
+      let at = Number.isFinite(wanted) && wanted >= 0 ? wanted : this._dialoguePosition();
+      // 期待位置が音源の終端を越えていたら、そこで鳴らし直さない（先頭へ戻るループ防止）
+      const total = Number(el.duration);
+      if (Number.isFinite(total) && total > 0) {
+        if (at >= total - 0.35) return false;
+        at = Math.min(at, total - 0.5);
+      }
+      // 読み込めていて一時停止しているだけ: 位置を合わせて鳴らし直す
+      if (!el.error && Number(el.readyState) >= 2 && el.paused) {
+        this._seekDialogue(at);
+        this.dialogue.volume = 0;
+        const started = this.dialogue.play();
+        this._notePlay(started);
+        this._fade(this.dialogue, this._slotFadeTarget(this.voiceGain), 400);
+        return true;
+      }
+      // 読み込み待ちのまま・エラー済み: キャッシュを避けて期待位置から読み直す
+      this._recoverDialogue(at);
+      return true;
     }
 
     /**

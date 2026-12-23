@@ -46,6 +46,7 @@ from scenario_quality import (  # noqa: E402
     SEASON_TERMS_PER_HOUR_MAX,
     SHORT_EPISODE_GAP_SEC,
     TAIL_PAUSE_GUARD_SEC,
+    brand_name_findings,
     contact_findings,
     cycle_findings,
     door_pair_findings,
@@ -87,6 +88,7 @@ from scenario_quality import (  # noqa: E402
     speaker_not_in_present_findings,
     switch_pause_findings,
     tail_pause_findings,
+    text_anomaly_findings,
     topic_concentration,
     topic_slot_findings,
     topic_switch_findings,
@@ -706,6 +708,31 @@ def main() -> int:
             "店内 BGM・有料音楽を話題にしています（"
             + ", ".join(bgm_lines[:4])
             + "）。実際に鳴る環境音の話にする"
+        )
+
+    # 台詞に英単語・日本語以外の文字が混ざっていないか（2026-12-23 の実測。
+    # 「舞っている flakes が」「ざわざواした」は TTS が読めず字幕も壊れて見える）
+    anomaly_lines = [
+        f"t={as_number(line.get('t'), 0):.0f}"
+        for line in lines
+        if isinstance(line, dict) and text_anomaly_findings([line], limit=1)
+    ]
+    if anomaly_lines:
+        warnings.append(
+            "台詞に英単語・日本語以外の文字が混ざっています（"
+            + ", ".join(anomaly_lines[:4])
+            + "）。台詞は日本語だけで書く"
+        )
+
+    # 実在の企業・サービス名が残っていないか（raw 経路は生成時に一般名詞へ
+    # 言い換えるが、一覧に無い実名は残る。2026-12-23 のアーカイブで Suica・無印）
+    brand_hits = brand_name_findings([line for line in lines if isinstance(line, dict)])
+    if brand_hits:
+        brand_names = ", ".join(str(item.get("name") or "") for item in brand_hits[:4])
+        warnings.append(
+            "実在の企業・サービス名が台詞に出ています（"
+            + brand_names
+            + "）。一般名詞に言い換える（例: 近所の喫茶店・動画サイト・交通系ICカード）"
         )
 
     # 1人（電話）の枠も店内の席から話す。歩きながらの通話（足音）だけを警告する

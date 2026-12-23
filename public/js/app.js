@@ -338,6 +338,14 @@
   // （入店演出・シーク待ち・読み込み待ちで生じたズレを放置すると、以降ずっとずれる）
   const AUDIO_DRIFT_TOLERANCE_MS = 900;
 
+  // 音声が止まったまま字幕だけ進む状態の立て直し（2026-12-23 の試聴）。
+  // `<audio>` は `error` を出さずに読み込み待ちのまま止まることがあり、その間も
+  // 字幕は壁時計で進む（音だけが消え、リロードで戻る）。`dialogueStallMs()` が
+  // これを超えたら本来の位置へ立て直し、`AUDIO_STALL_MAX_TRIES` 回続けて効かなければ
+  // 告知（準備中）へ戻して `/api/current` から取り直す。
+  const AUDIO_STALL_RECOVER_MS = 10000;
+  const AUDIO_STALL_MAX_TRIES = 3;
+
   // 大きく遅れたイベントを飛ばす猶予（効果音の連打を避けつつ、同時刻の行は落とさない）
   const CATCHUP_GRACE_MS = 600;
 
@@ -477,6 +485,9 @@
     holdUntil: 0,
     // 直前の tick 時刻。間隔が長い＝背面タブで間引かれた（効果音を遅れて鳴らしてよい）判定に使う
     lastTickAt: 0,
+    // 会話音声が止まったまま進まないときの立て直し（回数と最終試行時刻）
+    audioStallTries: 0,
+    audioStallRecoverAt: 0,
     tickId: null,
     refreshId: null,
     recheckId: null,
@@ -1939,6 +1950,41 @@
     return posMs >= -250 ? posMs : null;
   }
 
+  /**
+   * 会話音声が止まったまま進まないときの立て直し。
+   *
+   * 見るのは `audio.dialogueStallMs()`（会話トラックが最後に `timeupdate` で
+   * 進んでからの経過）。進行が戻れば回数と時刻を戻す。立て直しは
+   * `AUDIO_STALL_RECOVER_MS` おきに最大 `AUDIO_STALL_MAX_TRIES` 回試し、
+   * 効かなければ告知（準備中）へ戻して `/api/current` から取り直す。
+   *
+   * @param {number} now 現在時刻（ms）
+   * @param {number} posMs 字幕の予定位置（ms。音声が止まっていても壁時計で進む）
+   */
+  function recoverStalledDialogue(now, posMs) {
+    const stallMs = typeof audio.dialogueStallMs === 'function' ? audio.dialogueStallMs(now) : 0;
+    if (stallMs < AUDIO_STALL_RECOVER_MS) {
+      state.audioStallTries = 0;
+      state.audioStallRecoverAt = 0;
+      return;
+    }
+    // 立て直しの直後は猶予をもう一度待つ（読み込みに時間がかかる）
+    if (state.audioStallRecoverAt && now - state.audioStallRecoverAt < AUDIO_STALL_RECOVER_MS) return;
+    state.audioStallRecoverAt = now;
+    state.audioStallTries += 1;
+    const expected = Math.max(0, Number(state.audioBaseSec || 0) + Math.max(0, posMs) / 1000);
+    if (typeof audio.recoverDialogue === 'function') audio.recoverDialogue(expected);
+    debugLog(
+      '同期',
+      `音声が止まったため立て直します（${Math.round(expected)} 秒地点・${state.audioStallTries}/${AUDIO_STALL_MAX_TRIES}）`
+    );
+    if (state.audioStallTries >= AUDIO_STALL_MAX_TRIES) {
+      state.audioStallTries = 0;
+      state.audioStallRecoverAt = 0;
+      if (typeof audio.onDialogueUnavailable === 'function') audio.onDialogueUnavailable();
+    }
+  }
+
   function tick() {
     if (!state.seated || state.suspended) return;
     if (!state.events || !state.events.length) return;
@@ -1976,6 +2022,8 @@
       state.posMs = audioPosMs;
       state.posMarkAt = now;
     }
+    // 音声が止まったまま進んでいないなら立て直す（2026-12-23 の試聴）
+    if (now >= state.holdUntil) recoverStalledDialogue(now, posMs);
 
     // 枠のイベントを使い切った: 同じ会話を繰り返さず、枠が変わるのを静かに待つ
     if (state.currentIndex >= state.events.length) {
@@ -2026,6 +2074,8 @@
     state.posMarkAt = Date.now();
     state.holdUntil = holdMs > 0 ? Date.now() + holdMs : 0;
     state.lastTickAt = 0; // 最初の tick は「間引きなし」として扱う
+    state.audioStallTries = 0;
+    state.audioStallRecoverAt = 0;
     startTicker();
   }
 
@@ -2039,6 +2089,8 @@
     state.posMarkAt = 0;
     state.holdUntil = 0;
     state.lastTickAt = 0;
+    state.audioStallTries = 0;
+    state.audioStallRecoverAt = 0;
     state.scheduleSlot = null;
   }
 
@@ -2124,6 +2176,11 @@
   // 最後のセリフに被らないよう短くする（以前は末尾が 12〜25 秒空いていたので
   // 5000ms かけていた）。
   const SLOT_END_FADE_MS = 1500;
+  // 会話トラックの残り時間とフェードの長さを見比べる余裕（ミリ秒）。
+  // 会話は枠内の経過秒へシークして鳴らし始めるため壁時計より遅れて終わる
+  // （秒未満の切り捨て・読み込みとシーク待ち・入店演出）。残りが SLOT_END_FADE_MS を
+  // これ以上上回っていたら「最後のセリフはまだ先」とみなし、絞り始めを遅らせる。
+  const SLOT_END_FADE_SLACK_MS = 250;
 
   /**
    * いま流している回が終わる時刻（epoch ms・サーバ基準）。
@@ -2174,6 +2231,14 @@
    * 30 分に丸めず `slotEndMs`（サーバ基準の epoch ms）を使う。端末時計とのズレは
    * `nowMs()` が吸収する。途中入店で残りが短いときは残り時間いっぱいで絞る。
    *
+   * **絞り始めは壁時計ではなく会話トラックの残り時間に合わせる**（`dialogueRemainingMs()`）。
+   * 会話は枠内の経過秒へシークして鳴らし始めるため、壁時計の枠の終わりより
+   * 遅れて終わる。壁時計だけで絞ると、その遅れのぶん最後のセリフの途中から
+   * 消えてしまう（2026-12-23 の試聴: 16:54 枠の最後のセリフが
+   * 「グレーやネイビーなら、」で切れた）。残りがまだ多いときは残りが
+   * SLOT_END_FADE_MS になる時刻へ張り直し、掛ける長さも残りの会話で頭打ちにする。
+   * 残りが分からない（読み込み前など）ときは従来どおり壁時計に従う。
+   *
    * 予約は枠ごとに 1 本。同じ枠を取り直したときは張り直す（残り時間が減るため）。
    */
   function scheduleSlotFadeOut(payload) {
@@ -2184,17 +2249,34 @@
     const remainingMs = endMs - nowMs();
     if (remainingMs <= 0) return; // すでに枠を越えている（次の取り直しを待つ）
 
-    const delayMs = Math.max(0, remainingMs - SLOT_END_FADE_MS);
-    state.slotFadeId = setTimeout(() => {
-      state.slotFadeId = null;
-      if (!state.seated || state.suspended) return;
-      // 背面タブで間引かれて遅れて来たときは、残り時間に合わせて短く絞る
-      const leftMs = endMs - nowMs();
-      const duration = Math.min(SLOT_END_FADE_MS, leftMs);
-      if (duration <= 0) return;
-      if (typeof audio.fadeOutSlotEnd === 'function') audio.fadeOutSlotEnd(duration);
-      debugLog('枠', `終わりのフェードアウト（会話を ${Math.round(duration / 100) / 10} 秒かけて絞る）`);
-    }, delayMs);
+    const arm = (delayMs) => {
+      state.slotFadeId = setTimeout(() => {
+        state.slotFadeId = null;
+        if (!state.seated || state.suspended) return;
+        // 会話トラックの残り（音源の長さ − 再生位置）。分からないときは null
+        const rest = typeof audio.dialogueRemainingMs === 'function' ? audio.dialogueRemainingMs() : null;
+        const audioLeftMs = Number.isFinite(rest) ? Math.max(0, rest) : null;
+
+        // 会話がまだ先まで残っている＝壁時計より遅れて鳴っている。絞り始めを
+        // 「残りが SLOT_END_FADE_MS になる時点」へ張り直す（鳴り続けていれば
+        // 残りも減るので、次はそのまま絞れる）。止まったままなら残りも減らないので
+        // 絞らずに終わる（枠の切り替え・退席は stopSlotFadeOut で消える）
+        if (audioLeftMs !== null && audioLeftMs > SLOT_END_FADE_MS + SLOT_END_FADE_SLACK_MS) {
+          arm(audioLeftMs - SLOT_END_FADE_MS);
+          return;
+        }
+
+        // 掛ける長さは「残りの会話」と「枠の終わりまでの残り」の短いほう
+        // （背面タブで間引かれて遅れて来たときは残りが減っているので短く絞る）
+        const leftMs = endMs - nowMs();
+        const duration = Math.min(SLOT_END_FADE_MS, audioLeftMs === null ? leftMs : audioLeftMs);
+        if (duration <= 0) return;
+        if (typeof audio.fadeOutSlotEnd === 'function') audio.fadeOutSlotEnd(duration);
+        debugLog('枠', `終わりのフェードアウト（会話を ${Math.round(duration / 100) / 10} 秒かけて絞る）`);
+      }, delayMs);
+    };
+
+    arm(Math.max(0, remainingMs - SLOT_END_FADE_MS));
   }
 
   /**
@@ -2226,6 +2308,12 @@
   }
 
   function startStream(payload) {
+    // 取得失敗のフォールバック（モック）で、いま流している本番の枠を上書きしない。
+    // 一瞬の通信断で字幕と効果音がモックへ切り替わり、音声と食い違う（入店前・
+    // すでにモックのときは従来どおり通す）。
+    if (payload && payload.status === 'mock' && currentPayload && currentPayload.status !== 'mock') {
+      return;
+    }
     // 枠の巻き戻り（境界で古い枠の応答が後から届いた）は無視する。古い枠を掴み直すと
     // 終わり際の会話をもう一度出し直して「ループ」に見える（slot は `YYYY-MM-DDTHH:00`
     // の固定長なので、文字列比較がそのまま時刻順になる）。

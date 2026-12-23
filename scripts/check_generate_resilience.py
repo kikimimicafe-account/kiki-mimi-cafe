@@ -4789,10 +4789,12 @@ def main() -> int:
         invalid_raised = err.code
     check("parse_json_object still rejects broken json", invalid_raised, "gemini_invalid_json")
     check(
-        "raw prompt treats the script as one block in a chain",
-        ("1 ブロックです" in raw_prompt)
-        and ("尺は次のブロックへ繋いで足します" in raw_prompt)
-        and ("前のブロックの会話の続きから始まり" in raw_prompt),
+        "raw prompt treats the script as one self-contained slot",
+        ("その枠だけで聞いて完結する 1 本の会話です" in raw_prompt)
+        and ("前後の枠とは別の会話として配信されます" in raw_prompt)
+        and ("1 回分の配信枠です" in raw_prompt)
+        and ("この 1 本だけで着地させます" in raw_prompt)
+        and ("前のブロックの会話の続きから始まり" not in raw_prompt),
         True,
     )
     check(
@@ -4842,10 +4844,55 @@ def main() -> int:
     # 日付の数え方/干支・キャスト属性の重複。どれもプロンプトの規則で抑える。
     check(
         "raw prompt bans ending the script on a question",
-        ("最後の台詞は、話の途中の具体的な一言" in raw_prompt)
+        ("最後の台詞は、小さな結論や気づいた事実・つぶやきの具体的な一言" in raw_prompt)
         and ("質問・確認・同意を求める形" in raw_prompt)
         and ("具体的な一言か質問" not in raw_prompt)
         and ("一言・質問・言いかけ" not in raw_prompt),
+        True,
+    )
+    # 2026-12-23: 「会話の途中で終える」設計は、枠ごとに別の会話として配信される
+    # 完全キュー型と食い違い、試聴で「会話が途中で切れた」と聞こえていた。
+    # 最後の 3〜5 行で今の話題に区切りをつけて着地させる（挨拶・総括は書かない）。
+    check(
+        "raw prompt lands the conversation instead of stopping mid-thought",
+        ("会話が途中で切れたように聞こえる終わり方もしません" in raw_prompt)
+        and ("最後の 3〜5 行で" in raw_prompt)
+        and ("小さな区切り" in raw_prompt)
+        and ("着地させます" in raw_prompt)
+        and ("台本は会話の途中で終えます" not in raw_prompt)
+        and ("会話は途中のまま終わります" not in raw_prompt)
+        and ("言いかけたまま・直前の台詞への相槌だけ・新しい話題の振り出しで終わらせません" in raw_prompt),
+        True,
+    )
+    check(
+        "raw prompt keeps dialogue in Japanese only",
+        ("台詞は日本語だけで書きます" in raw_prompt)
+        and ("英単語・ローマ字の単語・日本語以外の文字" in raw_prompt),
+        True,
+    )
+    check(
+        "raw prompt limits same-speaker runs to two lines",
+        ("同じ話者が続けられるのは 2 行まで（3 行以上は続けません）" in raw_prompt),
+        True,
+    )
+    # 2026-12-23: 1 人（「軽やかな口調の若い男性」）が「〜っすね」を 30 行使った枠があった。
+    check(
+        "raw prompt keeps colloquial tics from dominating",
+        ("語尾の癖（「〜っす」「〜じゃん」など）を連発しません" in raw_prompt)
+        and ("台本全体の 1 割程度までにします" in raw_prompt),
+        True,
+    )
+    # 2026-12-23: アーカイブに実名（Suica・無印）が残っていた。禁止の対象を広げ、
+    # 一般名詞への言い換え先をプロンプトに持たせる（raw では機械的にも置き換える）。
+    check(
+        "raw prompt bans real company and service names with generic rewrites",
+        (
+            "実在の企業・店・チェーン・サービス・アプリ・SNS・動画配信・決済・交通系ICカード・商品の名前は出しません"
+            in raw_prompt
+        )
+        and ("一般名詞で言い換えます" in raw_prompt)
+        and ("近所の喫茶店" in raw_prompt)
+        and ("交通系ICカード" in raw_prompt),
         True,
     )
     check(
@@ -4962,6 +5009,174 @@ def main() -> int:
         "raw normalize keeps a farewell in the middle (quality repairs are off)",
         "失礼します、少し席を外します。" in raw_texts,
         True,
+    )
+
+    # 2026-12-23 の実測: 「舞っている flakes が」「ざわざواした」の異物混入と、
+    # 「店内のBGM」の話題が raw 経路（検証なし）を素通りして配信されていた。
+    foreign_lines = [f"手元のカップを見る {index}。" for index in range(1, 13)]
+    foreign_input = (
+        foreign_lines[:4]
+        + ["外の街灯に照らされて、舞っている flakes がはっきり見えますもんね。"]
+        + foreign_lines[4:8]
+        + ["普段のざわざواした時間帯とは全く違う響きがしますね。"]
+        + foreign_lines[8:]
+        + ["このカフェに流れているBGMとはまた違った、自分だけのリズムができあがりそうです。"]
+    )
+    foreign_meta = generate.normalize_meta_raw(
+        {
+            "sceneNote": "朝の窓際で話す二人",
+            "cast": ["a", "b"],
+            "attributes": {"a": "穏やかな女性", "b": "軽やかな男性"},
+            "lines": [
+                {
+                    "t": float(index + 1),
+                    "speaker_id": "a" if index % 2 == 0 else "b",
+                    "text": text,
+                }
+                for index, text in enumerate(foreign_input)
+            ],
+            "se": [],
+        },
+        raw_config,
+        600.0,
+    )
+    foreign_texts = [line["text"] for line in foreign_meta["lines"]]
+    check(
+        "raw normalize drops lines with English words or foreign scripts",
+        ("flakes" not in "".join(foreign_texts))
+        and ("وا" not in "".join(foreign_texts))
+        and (len(foreign_texts) == len(foreign_lines)),
+        True,
+    )
+    check(
+        "raw normalize drops in-cafe BGM topics",
+        all("BGM" not in text for text in foreign_texts),
+        True,
+    )
+    check(
+        "raw trim keeps short scripts untouched when dropping anomalies",
+        generate.trim_raw_anomaly_lines(
+            [{"t": 1.0, "text": "舞っている flakes がきれいですね。"}]
+        ),
+        ([{"t": 1.0, "text": "舞っている flakes がきれいですね。"}], 0),
+    )
+
+    # 2026-12-23 の実測: 語の誤変換（「いいんばあ配」「ホームペジ」）が raw 経路を
+    # 素通りして配信されていた。校正は回さないが、語だけは置き換えて残す。
+    garbled_lines = [f"手元のカップを見る {index}。" for index in range(1, 13)]
+    garbled_input = list(garbled_lines)
+    garbled_input[2] = "照明の明るさも、強すぎず弱すぎずでちょうどいいんばあ配ですね。"
+    garbled_input[7] = "歩道の雪かき用のスコップも、ホームペジで早めに探しておきましょう。"
+    garbled_meta = generate.normalize_meta_raw(
+        {
+            "sceneNote": "朝の窓際で話す二人",
+            "cast": ["a", "b"],
+            "attributes": {"a": "穏やかな女性", "b": "軽やかな男性"},
+            "lines": [
+                {
+                    "t": float(index + 1),
+                    "speaker_id": "a" if index % 2 == 0 else "b",
+                    "text": text,
+                }
+                for index, text in enumerate(garbled_input)
+            ],
+            "se": [],
+        },
+        raw_config,
+        600.0,
+    )
+    garbled_texts = [line["text"] for line in garbled_meta["lines"]]
+    garbled_joined = "".join(garbled_texts)
+    check(
+        "raw normalize fixes garbled words instead of dropping the line",
+        ("いいんばあ配" not in garbled_joined)
+        and ("ホームペジ" not in garbled_joined)
+        and ("いい塩梅" in garbled_joined)
+        and ("ホームセンター" in garbled_joined)
+        and (len(garbled_texts) == len(garbled_lines)),
+        True,
+    )
+
+    # 2026-12-23 の指摘: 末尾が「…」で途切れた台本。モデルが言いかけたまま返した
+    # ときのために、末尾の途切れ行だけを落とす（アーカイブ 127 枠では実測 0 件）。
+    dangled = [
+        {"t": float(index * 6), "speaker_id": "a", "text": f"手元のカップを見る {index}。"}
+        for index in range(1, 13)
+    ] + [{"t": 80.0, "speaker_id": "b", "text": "生姜のあともさっと洗えばすぐ..."}]
+    dangling_kept, dangling_removed = generate.trim_raw_tail_lines(dangled)
+    check("raw tail trim drops a dangling ellipsis line", dangling_removed, 1)
+    check(
+        "raw tail trim leaves the rest of the script",
+        [line["text"] for line in dangling_kept],
+        [line["text"] for line in dangled[:12]],
+    )
+
+    # 2026-12-23: 実名（Suica・無印）が raw 経路を素通りしていた。行ごと落とさず、
+    # 一般名詞へ置き換えて会話を残す（PASMO は大文字だけなので異物判定を通る）。
+    brand_lines = [f"手元のカップを見る {index}。" for index in range(1, 13)]
+    brand_input = list(brand_lines)
+    brand_input[2] = "駅の改札でPASMOが反応しない時くらい焦ります。"
+    brand_input[5] = "細身のものは特にそうよね。無印の小さなブラシがあると便利ですよ。"
+    brand_meta = generate.normalize_meta_raw(
+        {
+            "sceneNote": "スタバの窓際で話す二人",
+            "cast": ["a", "b"],
+            "attributes": {"a": "穏やかな女性", "b": "軽やかな男性"},
+            "lines": [
+                {
+                    "t": float(index + 1),
+                    "speaker_id": "a" if index % 2 == 0 else "b",
+                    "text": text,
+                }
+                for index, text in enumerate(brand_input)
+            ],
+            "se": [],
+        },
+        raw_config,
+        600.0,
+    )
+    brand_texts = [line["text"] for line in brand_meta["lines"]]
+    brand_joined = "".join(brand_texts)
+    check(
+        "raw normalize rewrites real brand names with generic words",
+        (
+            all(name not in brand_joined for name in ("PASMO", "無印", "スタバ")),
+            "駅の改札で交通系ICカードが反応しない時くらい焦ります。" in brand_texts,
+            "細身のものは特にそうよね。雑貨店の小さなブラシがあると便利ですよ。"
+            in brand_texts,
+            brand_meta.get("sceneNote"),
+            len(brand_texts) == len(brand_lines),
+        ),
+        (
+            True,
+            True,
+            True,
+            "喫茶店の窓際で話す二人",
+            True,
+        ),
+    )
+    # 非 raw 経路の最後の掃除（`sanitize_meta_brands()`）も同じ置き換えをする。
+    cleaned_meta = generate.sanitize_meta_brands(
+        {
+            "sceneNote": "Suicaの話で盛り上がる二人",
+            "lines": [
+                {"t": 1.0, "text": "駅の改札でSuicaが反応しない時くらい焦ります。"},
+                {"t": 5.0, "text": "手元のカップを見る。"},
+            ],
+        }
+    )
+    check(
+        "sanitize_meta_brands rewrites lines and the scene note",
+        (
+            cleaned_meta["lines"][0]["text"],
+            cleaned_meta["lines"][1]["text"],
+            cleaned_meta["sceneNote"],
+        ),
+        (
+            "駅の改札で交通系ICカードが反応しない時くらい焦ります。",
+            "手元のカップを見る。",
+            "交通系ICカードの話で盛り上がる二人",
+        ),
     )
 
     # 最後の台詞が問いかけ・同意を求める形で終わったときは、末尾から最大 2 行だけ落とす
