@@ -42,6 +42,7 @@ kikimimi/
 │   ├── check_audio_recovery.mjs  # メディアエラーからの復旧（位置復元・リトライ上限）＝npm run check:audio
 │   ├── check_clock.mjs           # 画面の時計が JST 固定か（端末 TZ 非依存か）を検証＝npm run check:clock
 │   ├── check_layout.mjs          # 字幕と「隣のテーブル」の位置・点灯の CSS＝npm run check:layout
+│   ├── check_progress.mjs        # この回の進み具合（ヘッダーの下線・ON AIR の外周・残り時間）＝npm run check:progress
 │   ├── check_media_headers.mjs   # /api/media のヘッダ契約（音声に 304 を返さない）＝npm run check:media
 │   ├── check_pwa.mjs             # PWA（manifest・アイコンの実在・SW の登録とキャッシュ範囲・_headers）＝npm run check:pwa
 │   ├── check_mute.mjs            # ミュート／解除（音量だけ 0・再生は止めない・消音中の見せ方）＝npm run check:mute
@@ -290,6 +291,29 @@ PC のキーボードにある再生／一時停止キーは、ブラウザが `
 - 2026-12-10 の点検で、**この CSS が 1 行も無く**、チップは灰色のまま・点は色が無くて
   見えていない（＝アクティブサインが動いていない）ことが分かったので追加しました。
   `npm run check:layout` が「色・明滅・`data-speaking` の付け替え」を検査します。
+
+### この回の進み具合（ヘッダーの下線と ON AIR の外周）
+
+再生画面では、いま流している回（シナリオ）のどこまで来たか・終わりまであとどれくらいかを、
+**ヘッダーの下線**と **ON AIR バッジの外周**で示します（2026-12）。スクロールも操作も不要で、
+画面を見ているだけで残り時間の感覚がつかめます。
+
+- 進み具合は `/api/current` の `slotStartMs` / `slotEndMs`（その回を実際に流し始めた時刻と、
+  その回の尺のぶん先）を `nowMs()`（`serverSkewMs` で補正したサーバ時刻）で測ります。
+  枠の頭ではなく実尺なので、30 分に丸めない回でも終わり際と一致し、端末の時計がずれても狂いません。
+  境界が無い古い応答・モックでは `durationSec` と `elapsedSec` から組み立てます。
+- `app.js` は `#state-seated` の CSS 変数 `--scenario-progress`（0〜1）と、ヘッダーの下線
+  （`#scenario-progress`、`role="progressbar"`）の `aria-valuenow` / `aria-valuetext` / `title` を
+  1 秒ごとに書き換えるだけで、要素は作り直しません。会話が尽きたあと（次の枠待ち）も進み具合は
+  進むため、字幕の tick（200ms・イベントを使い切ると止まる）とは別のタイマーで描きます。
+- 見せ方は `public/index.html` の `<style>` が持ちます。ヘッダーの下線は既存の
+  `border-b` をそのまま使い、その上に `#scenario-progress-fill` を `scaleX` で伸ばします
+  （絶対配置・`pointer-events-none`・高さ 2px なので、ヘッダーの高さも区切り線の数も変えません）。
+  ON AIR バッジ（`#onair-badge`）は枠の色を左から `primary` に満たします（`background` の
+  `padding-box` / `border-box` の二重指定）。`prefers-reduced-motion` では `transition` を止めます。
+- 席を立ったとき・告知（準備中・停止）へ切り替わったときは `stopSchedule()` が
+  `stopScenarioProgress()` を呼び、タイマーを止めて 0 に戻します（前の回の進み具合を残しません）。
+- セルフテストは `npm run check:progress`（計算・サーバ時刻基準・描画・CSS・配線）です。
 
 ### 字幕と音声のどちらを基準にするか
 
@@ -1434,6 +1458,7 @@ npm run check:media          # 配信ヘッダの契約（音声に 304 を返�
 npm run check:pwa            # PWA（manifest・登録・SW のキャッシュ範囲と _headers）＝CI でも実行
 npm run check:audio          # メディアエラーからの復旧（位置復元・リトライ上限）
 npm run check:layout         # 字幕と「隣のテーブル」の位置・点灯の CSS（発話中だけ明滅）
+npm run check:progress       # この回の進み具合（ヘッダーの下線・ON AIR の外周・残り時間）
 npm run check:mute           # ミュート／解除（音量だけ 0・再生は止めない）
 npm run check:notice         # 準備中・停止中の告知（次に開く時刻・カウントダウン）
 npm run check:autoseat       # 「再開したら自動で入店する」（トグル・自動再生の制限で席を立たせる）

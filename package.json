@@ -29,6 +29,7 @@
     "check:media": "node scripts/check_media_headers.mjs",
     "check:pwa": "node scripts/check_pwa.mjs",
     "check:layout": "node scripts/check_layout.mjs",
+    "check:progress": "node scripts/check_progress.mjs",
     "check:mute": "node scripts/check_mute.mjs",
     "check:fade": "node scripts/check_slot_end_fade.mjs",
     "check:notice": "node scripts/check_notice.mjs",

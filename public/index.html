@@ -213,6 +213,35 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
       animation: softPulse 2.4s ease-in-out infinite;
     }
 
+    /* ---- この回の進み具合（ヘッダーの下線と ON AIR の外周） --------------------
+     * スクロールも操作も要らず「この回（シナリオ）のどこまで来たか・終わりまで
+     * あとどれくらいか」が分かるように、ヘッダーの下線をそのままプログレスバーに
+     * 使い、ON AIR バッジの外周も同じ進み具合で満たす（2026-12）。
+     * app.js は #state-seated の `--scenario-progress`（0〜1）を書き換えるだけで、
+     * 要素は作り直さない。未着席・告知中は 0。
+     * ---------------------------------------------------------------------- */
+    #scenario-progress-fill {
+      transform-origin: left center;
+      transform: scaleX(var(--scenario-progress, 0));
+      transition: transform 1000ms linear;
+    }
+    #onair-badge {
+      /* 枠は 1px のまま、左から primary で満ちていく（残りは従来の outline-variant/50） */
+      border-color: transparent;
+      background:
+        linear-gradient(#302923, #302923) padding-box,
+        linear-gradient(
+          90deg,
+          #FFB778 calc(var(--scenario-progress, 0) * 100%),
+          rgba(82, 68, 57, 0.5) 0
+        ) border-box;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      #scenario-progress-fill {
+        transition: none;
+      }
+    }
+
     input[type="range"]::-webkit-slider-thumb {
       -webkit-appearance: none;
       appearance: none;
@@ -482,7 +511,7 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
       <section id="state-seated" class="hidden flex-1 h-[100svh] sm:h-auto flex flex-col justify-between transition-opacity duration-surface-enter ease-surface-enter">
 
         <!-- Header -->
-        <header class="flex items-center justify-between px-gutter-lg pt-gutter-md pb-gutter-sm border-b border-outline-variant/25">
+        <header class="relative flex items-center justify-between px-gutter-lg pt-gutter-md pb-gutter-sm border-b border-outline-variant/25">
           <div class="relative inline-flex items-center gap-gutter-sm px-gutter-md py-gutter-xs rounded-sm bg-surface-container-low border border-outline-variant/60">
             <span class="absolute inset-0.5 rounded-sm border border-primary/20 pointer-events-none" aria-hidden="true"></span>
             <span class="w-1 h-1 rounded-full bg-primary/45 shrink-0" aria-hidden="true"></span>
@@ -499,11 +528,18 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
               <span id="live-clock" class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">22:14</span>
               <span class="hidden sm:inline font-mono text-[10px] leading-none tracking-wider text-outline" aria-hidden="true">JST</span>
             </span>
-            <span data-component-id="badge-status" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-gutter-sm py-gutter-xs rounded-full bg-surface-container-high border border-outline-variant/50 text-primary">
+            <span id="onair-badge" data-component-id="badge-status" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-gutter-sm py-gutter-xs rounded-full bg-surface-container-high border border-outline-variant/50 text-primary">
               <span class="h-1.5 w-1.5 rounded-full bg-primary animate-live-dot" aria-hidden="true"></span>
               <span data-design-text-token="mono-sm" class="font-mono text-mono-sm tracking-wider">ON AIR</span>
             </span>
           </div>
+          <!-- この回の進み具合。ヘッダーの下線をそのままプログレスバーに使う
+               （絶対配置・pointer-events-none なので高さも操作も変えない）。
+               app.js が --scenario-progress と aria-valuenow / aria-valuetext を更新する -->
+          <div id="scenario-progress" role="progressbar" aria-label="この回の進行" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-active="false" class="absolute inset-x-0 -bottom-px h-[2px] overflow-hidden pointer-events-none">
+            <div id="scenario-progress-fill" class="h-full w-full bg-primary/70"></div>
+          </div>
+
         </header>
 
         <!-- 隣のテーブルの着席メンバー（ヘッダーの直下。最新の会話はこの下へ流す） -->
@@ -653,6 +689,6 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
   <script src="./js/debug-options.js?v=8931fcd5"></script>
   <!-- ホーム画面への追加のご案内を出すかどうかの判定（app.js が読む） -->
   <script src="./js/pwa-hint.js?v=93fa3f56"></script>
-  <script src="./js/app.js?v=82316425"></script>
+  <script src="./js/app.js?v=ec9f7e72"></script>
 
 </body></html>

@@ -329,6 +329,11 @@
   // 疑似ライブ字幕の進行を確認する間隔（setTimeout 連鎖ではなく時刻比較で進める）
   const TICK_INTERVAL_MS = 200;
 
+  // この回の進み具合（ヘッダーの下線・ON AIR の外周）を描き直す間隔。
+  // 会話が尽きたあと（次の枠待ち）も進み具合は進むため、字幕の tick（200ms・
+  // イベントを使い切ると止まる）とは別に、1 秒ごとにサーバ時刻から描き直す。
+  const PROGRESS_PAINT_INTERVAL_MS = 1000;
+
   // 会話トラックの再生位置と字幕のズレがこれを超えたら、字幕の基準を音声へ寄せ直す
   // （入店演出・シーク待ち・読み込み待ちで生じたズレを放置すると、以降ずっとずれる）
   const AUDIO_DRIFT_TOLERANCE_MS = 900;
@@ -477,6 +482,8 @@
     recheckId: null,
     // 枠の終わりに最後の音をフェードアウトさせるタイマー（`slotEndMs` に合わせる）
     slotFadeId: null,
+    // この回の進み具合（ヘッダーの下線・ON AIR の外周）を描き直すタイマー
+    progressTimerId: null,
     // 入店前画面で停止・再開の告知を見直すタイマー
     entranceWatchId: null,
     // 「ただいまはご入店いただけません」のアラートを自動で消すタイマー
@@ -607,6 +614,8 @@
   const VOLUME_CLOSED_LABEL = '音量を調整';
 
   const liveClock = document.getElementById('live-clock');
+  // この回の進み具合（ヘッダーの下線。role=progressbar）
+  const scenarioProgress = document.getElementById('scenario-progress');
   const prBanner = document.getElementById('pr-banner');
   const prBannerText = document.getElementById('pr-banner-text');
   const subtitleHistory = document.getElementById('subtitle-history');
@@ -2023,6 +2032,7 @@
   function stopSchedule() {
     stopTicker();
     stopSlotFadeOut();
+    stopScenarioProgress();
     state.events = [];
     state.baseMs = [];
     state.posMs = 0;
@@ -2262,6 +2272,8 @@
       audio.resumeTracks(600);
       if (state.currentIndex < state.events.length) startTicker();
       confirmDialogueAudio(payload);
+      // 同じ枠でも尺の境界が更新されていれば進み具合を合わせ直す
+      startScenarioProgress();
       // 同じ枠を取り直した: 終わりのフェードアウトは残り時間に合わせて張り直す
       // （すでにフェードアウト済みなら残りが 0 以下なので、何も起きない）
       scheduleSlotFadeOut(payload);
@@ -2304,6 +2316,8 @@
       debugLog('場面転換', 'ドア開閉・ベル（システム）');
     }
     startSchedule(payload.events, holdMs);
+    // この回の進み具合を描き直す（会話が尽きたあと・次の枠待ちでも進むようにする）
+    startScenarioProgress();
     // 枠が変わると音声 URL が差し替わり、<audio> は止まった状態になる。
     // 字幕の進行に合わせて、いまの位置から鳴らし直す。
     audio.resumeTracks(600);
@@ -2602,6 +2616,102 @@
         startStream(currentPayload);
       });
     });
+  }
+
+  // =========================================================
+  // 8.5 この回の進み具合（ヘッダーの下線と ON AIR の外周）
+  //     スクロールも操作も要らず「この回（シナリオ）のどこまで来たか・
+  //     終わりまであとどれくらいか」が分かるように、ヘッダーの下線を
+  //     そのままプログレスバーに使い、ON AIR バッジの外周も同じ進み具合で
+  //     満たす。描くのは #state-seated の CSS 変数 `--scenario-progress`
+  //     （0〜1）と role=progressbar の aria 属性だけで、要素は作り直さない。
+  // =========================================================
+
+  /**
+   * いま流している回の進み具合（0〜1）と残り時間を返す。読めなければ null。
+   *
+   * 基準は `/api/current` の slotStartMs / slotEndMs（枠の頭ではなく
+   * 「その回を実際に流し始めた時刻」と「その回の尺のぶん先」）。端末の時計が
+   * ずれていても進み具合がずれないよう、サーバ時刻に合わせた nowMs() で測る。
+   * 古い応答で境界が無いときは durationSec と elapsedSec から組み立てる。
+   */
+  function scenarioProgressInfo(payload) {
+    const target = payload || currentPayload || {};
+    let startMs = Number(target.slotStartMs);
+    let endMs = Number(target.slotEndMs);
+    if (!(startMs > 0 && endMs > startMs)) {
+      const durationSec = Number(target.durationSec);
+      const elapsedSec = Number(target.elapsedSec);
+      if (!(durationSec > 0) || !(elapsedSec >= 0)) return null;
+      startMs = nowMs() - elapsedSec * 1000;
+      endMs = startMs + durationSec * 1000;
+    }
+    const now = nowMs();
+    return {
+      ratio: clamp((now - startMs) / (endMs - startMs), 0, 1),
+      remainingMs: Math.max(0, endMs - now),
+    };
+  }
+
+  /** 残り時間の読み上げ用ラベル（例: 残り約12分） */
+  function scenarioRemainingLabel(remainingMs) {
+    if (!(remainingMs > 0)) return 'まもなく終わり';
+    return `残り約${Math.max(1, Math.ceil(remainingMs / 60000))}分`;
+  }
+
+  /** 進み具合の表示を 0 に戻す（未着席・告知中・席を立ったとき） */
+  function resetScenarioProgress() {
+    if (elSeated && elSeated.style && typeof elSeated.style.setProperty === 'function') {
+      elSeated.style.setProperty('--scenario-progress', '0');
+    }
+    if (!scenarioProgress) return;
+    scenarioProgress.setAttribute('aria-valuenow', '0');
+    scenarioProgress.setAttribute('aria-valuetext', '');
+    scenarioProgress.removeAttribute('title');
+    scenarioProgress.dataset.active = 'false';
+  }
+
+  /**
+   * 進み具合を描く。ヘッダーの下線（#scenario-progress-fill）と ON AIR の外周
+   * （#onair-badge）は、どちらも #state-seated から継承した `--scenario-progress` を
+   * 読むだけなので、書き換えるのは CSS 変数 1 つと aria 属性だけ。
+   */
+  function paintScenarioProgress() {
+    const seated = Boolean(state.seated) && !state.suspended;
+    const info = seated ? scenarioProgressInfo(currentPayload) : null;
+    if (!info) {
+      resetScenarioProgress();
+      return;
+    }
+    if (elSeated && elSeated.style && typeof elSeated.style.setProperty === 'function') {
+      elSeated.style.setProperty('--scenario-progress', info.ratio.toFixed(4));
+    }
+    if (!scenarioProgress) return;
+    const percent = Math.round(info.ratio * 100);
+    const label = scenarioRemainingLabel(info.remainingMs);
+    scenarioProgress.setAttribute('aria-valuenow', String(percent));
+    scenarioProgress.setAttribute('aria-valuetext', label);
+    scenarioProgress.setAttribute('title', `この回の進行 ${percent}%・${label}`);
+    scenarioProgress.dataset.active = 'true';
+  }
+
+  /** 毎秒の描き直しを始める（同じ枠を取り直したときは張り直すだけでよい） */
+  function startScenarioProgress() {
+    stopScenarioProgressTimer();
+    paintScenarioProgress();
+    state.progressTimerId = setInterval(paintScenarioProgress, PROGRESS_PAINT_INTERVAL_MS);
+  }
+
+  function stopScenarioProgressTimer() {
+    if (state.progressTimerId === null) return;
+    clearInterval(state.progressTimerId);
+    state.progressTimerId = null;
+  }
+
+  /** 進み具合の表示を片付ける（stopSchedule から呼ぶ＝席を立つ・告知・準備中） */
+  function stopScenarioProgress() {
+    stopScenarioProgressTimer();
+    resetScenarioProgress();
   }
 
   // =========================================================

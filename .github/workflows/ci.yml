@@ -67,6 +67,9 @@ jobs:
       - name: 着席画面のレイアウト（字幕と隣のテーブルの距離）のセルフテスト
         run: node scripts/check_layout.mjs
 
+      - name: この回の進み具合（ヘッダーの下線・ON AIR の外周）のセルフテスト
+        run: node scripts/check_progress.mjs
+
       - name: ミュート／解除（音量だけ 0・再生は止めない）のセルフテスト
         run: node scripts/check_mute.mjs
 
