@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /* =========================================================
- * この回の進み具合（ヘッダーの下線・ON AIR の外周）のセルフテスト
+ * この回の進み具合（ヘッダーの下線）のセルフテスト
  * ---------------------------------------------------------
  * 再生画面では、いま流している回（シナリオ）のどこまで来たか・終わりまで
- * あとどれくらいかを、ヘッダーの下線と ON AIR バッジの外周で示す。
+ * あとどれくらいかを、ヘッダーの下線で示す（バーは 1 本だけ・ON AIR バッジには出さない）。
  * スクロールも操作も要らず、画面を見ているだけで残り時間の感覚が分かる。
  *
  * ここでは次を固定する。
@@ -34,7 +34,7 @@ function check(label, ok, detail) {
 }
 
 // ---------------------------------------------------------
-// 1. 画面（index.html）: 既存の下線と ON AIR バッジに相乗りする
+// 1. 画面（index.html）: 既存の下線に相乗りする（バーは 1 本だけ）
 // ---------------------------------------------------------
 const headerOpen = html.indexOf('<header ');
 const headerClose = html.indexOf('</header>', headerOpen);
@@ -63,8 +63,8 @@ check(
   (html.match(/border-b border-outline-variant\/25/g) || []).length === 1 && !/Subtle Divider/.test(html)
 );
 check(
-  'ON AIR バッジに id="onair-badge"（外周を進み具合で満たす）',
-  /id="onair-badge"[^>]*data-component-id="badge-status"/.test(html)
+  '進み具合のバーは下線の 1 本だけ（ON AIR バッジには出さない）',
+  !/onair-badge/.test(html) && (html.match(/role="progressbar"/g) || []).length === 1
 );
 
 const styleBlock = html.slice(html.indexOf('<style>'), html.indexOf('</style>'));
@@ -73,12 +73,6 @@ check(
   '下線は --scenario-progress で左から伸びる',
   /scaleX\(\s*var\(--scenario-progress,\s*0\)\s*\)/.test(fillRule) && /transform-origin:\s*left/.test(fillRule),
   fillRule
-);
-const badgeRule = styleBlock.match(/#onair-badge\s*\{([^}]*)\}/)?.[1] || '';
-check(
-  'ON AIR の外周も同じ --scenario-progress で満ちる',
-  /var\(--scenario-progress,\s*0\)/.test(badgeRule) && /border-box/.test(badgeRule),
-  badgeRule
 );
 check(
   '動きを減らす設定では下線のアニメーションを止める',

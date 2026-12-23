@@ -329,7 +329,7 @@
   // 疑似ライブ字幕の進行を確認する間隔（setTimeout 連鎖ではなく時刻比較で進める）
   const TICK_INTERVAL_MS = 200;
 
-  // この回の進み具合（ヘッダーの下線・ON AIR の外周）を描き直す間隔。
+  // この回の進み具合（ヘッダーの下線）を描き直す間隔。
   // 会話が尽きたあと（次の枠待ち）も進み具合は進むため、字幕の tick（200ms・
   // イベントを使い切ると止まる）とは別に、1 秒ごとにサーバ時刻から描き直す。
   const PROGRESS_PAINT_INTERVAL_MS = 1000;
@@ -482,7 +482,7 @@
     recheckId: null,
     // 枠の終わりに最後の音をフェードアウトさせるタイマー（`slotEndMs` に合わせる）
     slotFadeId: null,
-    // この回の進み具合（ヘッダーの下線・ON AIR の外周）を描き直すタイマー
+    // この回の進み具合（ヘッダーの下線）を描き直すタイマー
     progressTimerId: null,
     // 入店前画面で停止・再開の告知を見直すタイマー
     entranceWatchId: null,
@@ -2619,12 +2619,12 @@
   }
 
   // =========================================================
-  // 8.5 この回の進み具合（ヘッダーの下線と ON AIR の外周）
+  // 8.5 この回の進み具合（ヘッダーの下線）
   //     スクロールも操作も要らず「この回（シナリオ）のどこまで来たか・
   //     終わりまであとどれくらいか」が分かるように、ヘッダーの下線を
-  //     そのままプログレスバーに使い、ON AIR バッジの外周も同じ進み具合で
-  //     満たす。描くのは #state-seated の CSS 変数 `--scenario-progress`
-  //     （0〜1）と role=progressbar の aria 属性だけで、要素は作り直さない。
+  //     そのままプログレスバーにする。描くのは #state-seated の CSS 変数
+  //     `--scenario-progress`（0〜1）と role=progressbar の aria 属性だけで、
+  //     要素は作り直さない。
   // =========================================================
 
   /**
@@ -2672,9 +2672,9 @@
   }
 
   /**
-   * 進み具合を描く。ヘッダーの下線（#scenario-progress-fill）と ON AIR の外周
-   * （#onair-badge）は、どちらも #state-seated から継承した `--scenario-progress` を
-   * 読むだけなので、書き換えるのは CSS 変数 1 つと aria 属性だけ。
+   * 進み具合を描く。ヘッダーの下線（#scenario-progress-fill）は #state-seated から
+   * 継承した `--scenario-progress` を読むだけなので、書き換えるのは CSS 変数 1 つと
+   * aria 属性だけ。
    */
   function paintScenarioProgress() {
     const seated = Boolean(state.seated) && !state.suspended;

@@ -213,10 +213,10 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
       animation: softPulse 2.4s ease-in-out infinite;
     }
 
-    /* ---- この回の進み具合（ヘッダーの下線と ON AIR の外周） --------------------
+    /* ---- この回の進み具合（ヘッダーの下線） --------------------------------------
      * スクロールも操作も要らず「この回（シナリオ）のどこまで来たか・終わりまで
      * あとどれくらいか」が分かるように、ヘッダーの下線をそのままプログレスバーに
-     * 使い、ON AIR バッジの外周も同じ進み具合で満たす（2026-12）。
+     * 使う（2026-12）。バーはこの 1 本だけで、ON AIR バッジには出さない。
      * app.js は #state-seated の `--scenario-progress`（0〜1）を書き換えるだけで、
      * 要素は作り直さない。未着席・告知中は 0。
      * ---------------------------------------------------------------------- */
@@ -225,17 +225,7 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
       transform: scaleX(var(--scenario-progress, 0));
       transition: transform 1000ms linear;
     }
-    #onair-badge {
-      /* 枠は 1px のまま、左から primary で満ちていく（残りは従来の outline-variant/50） */
-      border-color: transparent;
-      background:
-        linear-gradient(#302923, #302923) padding-box,
-        linear-gradient(
-          90deg,
-          #FFB778 calc(var(--scenario-progress, 0) * 100%),
-          rgba(82, 68, 57, 0.5) 0
-        ) border-box;
-    }
+
     @media (prefers-reduced-motion: reduce) {
       #scenario-progress-fill {
         transition: none;
@@ -528,7 +518,7 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
               <span id="live-clock" class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">22:14</span>
               <span class="hidden sm:inline font-mono text-[10px] leading-none tracking-wider text-outline" aria-hidden="true">JST</span>
             </span>
-            <span id="onair-badge" data-component-id="badge-status" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-gutter-sm py-gutter-xs rounded-full bg-surface-container-high border border-outline-variant/50 text-primary">
+            <span data-component-id="badge-status" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-gutter-sm py-gutter-xs rounded-full bg-surface-container-high border border-outline-variant/50 text-primary">
               <span class="h-1.5 w-1.5 rounded-full bg-primary animate-live-dot" aria-hidden="true"></span>
               <span data-design-text-token="mono-sm" class="font-mono text-mono-sm tracking-wider">ON AIR</span>
             </span>
@@ -689,6 +679,6 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
   <script src="./js/debug-options.js?v=8931fcd5"></script>
   <!-- ホーム画面への追加のご案内を出すかどうかの判定（app.js が読む） -->
   <script src="./js/pwa-hint.js?v=93fa3f56"></script>
-  <script src="./js/app.js?v=ec9f7e72"></script>
+  <script src="./js/app.js?v=befdf76b"></script>
 
 </body></html>
