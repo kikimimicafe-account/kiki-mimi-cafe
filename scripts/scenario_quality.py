@@ -1476,6 +1476,10 @@ PROOFREAD_MAX_FINDINGS = 8
 _KANJI_RE = re.compile(r"[一-龠々〆ヶ]")
 _DUP_UNIT_RE = re.compile(r"(.+?)\1")
 _DUP_PUNCT_RE = re.compile(r"[、，,]{2,}|[。．.]{2,}|[、，,][。．.]")
+# 日本語の文に混ざる半角ピリオド（実測 2026-12-24T03:02「少なくなりました.」）。
+# 直前が日本語の文字のときだけ拾う（数字の小数点「1.5」・英字の略語「Ver.2」・
+# URL の「.com」は触らない）。TTS が「ドット」と読むうえ、字幕だけ半角で浮く。
+_ASCII_PERIOD_RE = re.compile(r"(?<=[ぁ-んァ-ヶー一-龠々〆])\.(?![0-9A-Za-z])")
 # 助詞の重複。日本語として成立しない組み合わせだけ（「のの字」「ととのう」のような
 # 実在する語を巻き込まないよう、の・と・は・も・や・か は見ない）。
 _PARTICLE_DUP_RE = re.compile(r"(をを|がが|にに|でで|へへ)")
@@ -1513,6 +1517,14 @@ _WORDING_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"楽みたい"), "楽みたい"),
     (re.compile(r"いいんばあ配"), "いいんばあ配"),
     (re.compile(r"ホームペジ"), "ホームペジ"),
+    # 2026-12-24 のアーカイブ（114 枠）で実測した誤変換。どれも意味が通らず
+    # TTS が別の言葉として読む型なので、置き換え先をそのまま持つ:
+    #   - 「香りのつちついたペン」…「香りのついたペン」（2026-12-24T00:02）
+    #   - 「勇気はいりるけれど」…「勇気はいるけれど」（2026-12-24T03:15）
+    #   - 「ちょっといびきが効いた形」…「ちょっといびつな形」（2026-12-24T05:16）
+    (re.compile(r"つちついた"), "つちついた"),
+    (re.compile(r"はいりる"), "はいりる"),
+    (re.compile(r"いびきが効いた"), "いびきが効いた"),
 )
 
 
@@ -1522,6 +1534,7 @@ def proofread_issues(text: object) -> list[dict[str, str]]:
     - `dup_phrase`: 同じ語の二重（「今日は今日は」）
     - `dup_punct`: 句読点の連続（「、、」「。。」「、。」）
     - `trailing_comma`: 文末が読点（「〜です、」）
+    - `ascii_period`: 日本語の文に混ざる半角ピリオド（「少なくなりました.」）
     - `brackets`: 括弧の開閉が合っていない
     - `particle`: 助詞の重複（「をを」「がが」「にに」「でで」「へへ」）
     - `grammar`: 接続の重なり（「ないだけど」）・無生物の「が忘れ」
@@ -1544,6 +1557,8 @@ def proofread_issues(text: object) -> list[dict[str, str]]:
         findings.append({"kind": "dup_punct", "sample": match.group(0)[:8]})
     if body.rstrip()[-1:] in _TERMINAL_PUNCT:
         findings.append({"kind": "trailing_comma", "sample": body[-12:]})
+    if _ASCII_PERIOD_RE.search(body):
+        findings.append({"kind": "ascii_period", "sample": "."})
     for opener, closer in _BRACKET_PAIRS:
         if body.count(opener) != body.count(closer):
             findings.append({"kind": "brackets", "sample": body[:24]})
@@ -1589,6 +1604,7 @@ def proofread_slot(
 #   - `brackets`       閉じ忘れは文末で閉じる／対応しない閉じ括弧は落とす
 #   - `dup_phrase`     「今日は今日は」→ 1 回に寄せる（`proofread_issues` が拾う形だけ）
 #   - `wording`        「楽みたい」→「楽しいみたい」
+#   - `ascii_period`   日本語に混ざる半角ピリオド「少なくなりました.」→「。」
 #   - `grammar`        「ないだけど」→「ないけど」「ペースが忘れ」→「ペースを忘れ」
 #
 # 空白の連続・前後の空白もついでに寄せる（種類としては数えない）。
@@ -1600,6 +1616,9 @@ AUTOFIX_WORDING: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"楽みたい"), "楽しいみたい"),
     (re.compile(r"いいんばあ配"), "いい塩梅"),
     (re.compile(r"ホームペジ"), "ホームセンター"),
+    (re.compile(r"つちついた"), "ついた"),
+    (re.compile(r"はいりる"), "はいる"),
+    (re.compile(r"いびきが効いた"), "いびつな"),
 )
 # `_GRAMMAR_PATTERNS` と同じ語を直す（片方だけ増やさない。CI が対応を検査する）。
 # `_GRAMMAR_PATTERNS` は「疑い」の検出用で、こちらは「置き換え後」を持つ。
@@ -1688,6 +1707,23 @@ def fix_wording_text(text: object) -> tuple[str, list[str]]:
     return body, replaced
 
 
+def fix_ascii_period_text(text: object) -> tuple[str, int]:
+    """日本語の文に混ざる半角ピリオドだけを「。」へ直す（raw 経路用）。
+
+    実験モード（`SCENARIO_RAW_MODE`）は校正（`autofix_text`）を回さないため、
+    実測 2026-12-24T03:02 の「少なくなりました.」のような半角ピリオドがそのまま
+    字幕と TTS へ渡っていた（TTS は「ドット」と読む）。数字の小数点（1.5）と
+    英字の略語（Ver.2）は `_ASCII_PERIOD_RE` の対象外なので触らない。
+
+    戻り値は `(直した文, 置き換えた件数)`。
+    """
+    body = str(text or "")
+    if not body:
+        return "", 0
+    fixed, count = _ASCII_PERIOD_RE.subn("。", body)
+    return fixed, count
+
+
 def autofix_text(text: object) -> tuple[str, list[str]]:
     """AI を使わず、直し方が決まっている誤字・表記の乱れを直す。
 
@@ -1704,6 +1740,7 @@ def autofix_text(text: object) -> tuple[str, list[str]]:
         ("particle", lambda value: _PARTICLE_DUP_RE.sub(lambda m: m.group(1)[0], value)),
         ("brackets", _close_brackets),
         ("dup_phrase", _fix_dup_phrase),
+        ("ascii_period", lambda value: _ASCII_PERIOD_RE.sub("。", value)),
     )
     for kind, fix in steps:
         fixed = fix(body)

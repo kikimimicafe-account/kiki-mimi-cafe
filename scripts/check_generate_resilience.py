@@ -5067,6 +5067,11 @@ def main() -> int:
     garbled_input = list(garbled_lines)
     garbled_input[2] = "照明の明るさも、強すぎず弱すぎずでちょうどいいんばあ配ですね。"
     garbled_input[7] = "歩道の雪かき用のスコップも、ホームペジで早めに探しておきましょう。"
+    # 2026-12-24 のアーカイブで実測した誤変換と半角ピリオド（raw は校正を回さない）
+    garbled_input[4] = "オレンジの香りのつちついたペンを選びました。"
+    garbled_input[6] = "勇気はいりるけれど、たまには休むと決めました。"
+    garbled_input[9] = "ちょっといびきが効いた形に見えそうで面白いですね。"
+    garbled_input[10] = "そういう仕組みも、最近は少なくなりました."
     garbled_meta = generate.normalize_meta_raw(
         {
             "sceneNote": "朝の窓際で話す二人",
@@ -5091,8 +5096,16 @@ def main() -> int:
         "raw normalize fixes garbled words instead of dropping the line",
         ("いいんばあ配" not in garbled_joined)
         and ("ホームペジ" not in garbled_joined)
+        and ("つちついた" not in garbled_joined)
+        and ("はいりる" not in garbled_joined)
+        and ("いびきが効いた" not in garbled_joined)
         and ("いい塩梅" in garbled_joined)
         and ("ホームセンター" in garbled_joined)
+        and ("香りのついたペン" in garbled_joined)
+        and ("勇気はいるけれど" in garbled_joined)
+        and ("いびつな形" in garbled_joined)
+        and ("少なくなりました。" in garbled_joined)
+        and ("少なくなりました." not in garbled_joined)
         and (len(garbled_texts) == len(garbled_lines)),
         True,
     )
@@ -5589,6 +5602,158 @@ def main() -> int:
             "raw queue mode appends a continuation below the floor",
             bool(cont_calls) and len(appended_out.get("lines") or []) >= 70,
             True,
+        )
+
+        # --- raw の保存前ハードゲート（`raw_quality_blockers()`） ---
+        # raw は validate_meta.py も script_quality_blockers() も回さないため、
+        # 機械で確実に分かる 3 型（同じ話者 3 行以上・ト書き 2 行以上・末尾の
+        # 途切れ）だけを 1 枠 1 回の作り直しに回す（2026-12-24 の 114 枠で較正）。
+        gate_base = {
+            "sceneNote": "窓際で話す二人",
+            "cast": ["a", "b"],
+            "attributes": {},
+            "lines": [
+                {"t": 5.0, "speaker_id": "a", "text": "窓の外は雨ですね。"},
+                {"t": 12.0, "speaker_id": "b", "text": "午後は晴れるそうです。"},
+            ],
+            "se": [],
+        }
+        check(
+            "raw gate passes a clean script",
+            generate.raw_quality_blockers(gate_base),
+            [],
+        )
+        check(
+            "raw gate allows a two-line same-speaker run",
+            generate.raw_quality_blockers(
+                {
+                    **gate_base,
+                    "lines": [
+                        {"t": 5.0, "speaker_id": "a", "text": "窓の外は雨ですね。"},
+                        {"t": 12.0, "speaker_id": "a", "text": "傘を持ってきましたよ。"},
+                        {"t": 20.0, "speaker_id": "b", "text": "午後は晴れるそうです。"},
+                    ],
+                }
+            ),
+            [],
+        )
+        gate_three = generate.raw_quality_blockers(
+            {
+                **gate_base,
+                "lines": [
+                    {"t": 5.0, "speaker_id": "a", "text": "窓の外は雨ですね。"},
+                    {"t": 12.0, "speaker_id": "a", "text": "傘を持ってきましたよ。"},
+                    {"t": 20.0, "speaker_id": "a", "text": "足元に気をつけて。"},
+                    {"t": 30.0, "speaker_id": "b", "text": "午後は晴れるそうです。"},
+                ],
+            }
+        )
+        check(
+            "raw gate flags a three-line same-speaker run",
+            len(gate_three) == 1 and "同じ役が 3 行" in gate_three[0],
+            True,
+        )
+        check(
+            "raw gate allows a single tokugaki line",
+            generate.raw_quality_blockers(
+                {
+                    **gate_base,
+                    "lines": [
+                        {"t": 5.0, "speaker_id": "a", "text": "カップを丁寧に受け皿へ戻す。"},
+                        {"t": 12.0, "speaker_id": "b", "text": "午後は晴れるそうです。"},
+                    ],
+                }
+            ),
+            [],
+        )
+        gate_tokugaki = generate.raw_quality_blockers(
+            {
+                **gate_base,
+                "lines": [
+                    {"t": 5.0, "speaker_id": "a", "text": "カップを丁寧に受け皿へ戻す。"},
+                    {"t": 12.0, "speaker_id": "b", "text": "伝票を端に寄せる。"},
+                ],
+            }
+        )
+        check(
+            "raw gate flags two tokugaki lines",
+            len(gate_tokugaki) == 1 and "ト書き" in gate_tokugaki[0],
+            True,
+        )
+        gate_dangle = generate.raw_quality_blockers(
+            {
+                **gate_base,
+                "lines": [
+                    {"t": 5.0, "speaker_id": "a", "text": "窓の外は雨ですね。"},
+                    {"t": 12.0, "speaker_id": "b", "text": "午後は晴れるそうで…"},
+                ],
+            }
+        )
+        check(
+            "raw gate flags a dangling last line",
+            len(gate_dangle) == 1 and "途中で途切れ" in gate_dangle[0],
+            True,
+        )
+        check(
+            "raw gate omits the dialogue text from the retry hint",
+            ("窓の外は雨" not in generate.raw_quality_retry_hint(gate_three))
+            and ("【再指示" in generate.raw_quality_retry_hint(gate_three)),
+            True,
+        )
+
+        # ゲートに当たったら 1 回だけ作り直す（2 回目は通る台本を返す）。
+        gate_calls: list[str] = []
+        gate_bad = {
+            "sceneNote": "窓際で話す二人",
+            "cast": ["a", "b"],
+            "attributes": {},
+            "lines": [
+                {"speaker_id": "a", "text": "窓の外は雨ですね。"},
+                {"speaker_id": "a", "text": "傘を持ってきましたよ。"},
+                {"speaker_id": "a", "text": "足元に気をつけて。"},
+                {"speaker_id": "b", "text": "午後は晴れるそうです。"},
+            ],
+            "se": [],
+        }
+        gate_good = {
+            "sceneNote": "窓際で話す二人",
+            "cast": ["a", "b"],
+            "attributes": {},
+            "lines": [
+                {"speaker_id": "a", "text": "窓の外は雨ですね。"},
+                {"speaker_id": "b", "text": "午後は晴れるそうです。"},
+                {"speaker_id": "a", "text": "折りたたみ傘がありますよ。"},
+                {"speaker_id": "b", "text": "それなら安心ですね。"},
+            ],
+            "se": [],
+        }
+
+        def fake_gate_any(_prompt, _model, _api_key):
+            gate_calls.append(_prompt)
+            return (gate_bad if len(gate_calls) == 1 else gate_good), "fake-model"
+
+        original_sleep = generate.time.sleep
+        generate.time.sleep = lambda *_a, **_k: None  # type: ignore[assignment]
+        try:
+            generate.call_gemini_any = fake_gate_any  # type: ignore[assignment]
+            raw_args.prompt = "CUSTOM_PROMPT_MARKER {cast_blocks}"
+            raw_args.prompt_timeline = False
+            raw_args.queue_lines = 0
+            raw_args.llm_attempts = 2
+            gate_out, _gate_source, _gate_window = generate.resolve_meta(
+                raw_args, fixed_config, Path(tempfile.mkdtemp()), api_key="k"
+            )
+        finally:
+            generate.time.sleep = original_sleep  # type: ignore[assignment]
+        check(
+            "raw gate retries once with a re-instruction",
+            (len(gate_calls), "【再指示" in gate_calls[-1]),
+            (2, True),
+        )
+        check(
+            "raw gate returns the regenerated script",
+            [item.get("speaker_id") for item in gate_out.get("lines") or []],
+            ["a", "b", "a", "b"],
         )
     finally:
         generate.call_gemini_any = original_any  # type: ignore[assignment]

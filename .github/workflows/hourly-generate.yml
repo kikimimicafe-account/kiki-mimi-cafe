@@ -252,8 +252,13 @@ jobs:
           # 廃止した値（suspect / full）が残っていても rules で続行し、警告を 1 回出す。
           PROOFREAD_MODE: ${{ vars.PROOFREAD_MODE }}
           # 読みの先読み（TTS の直前に Gemini へ漢字の読みを聞き、D1 へ記録する）。
-          # 既定 off。段階 1 は record（記録のみ・台詞を書き換えない）。apply は未実装で record 扱い。
-          READING_PREPASS: ${{ vars.READING_PREPASS || 'off' }}
+          # 既定 record（段階 1＝記録のみ・台詞は書き換えない）。2026-12-24 に
+          # off → record へ切り替え、効き具合（accepted / context_dependent /
+          # rejected と消費トークン）を日次レポートの「先読み（Gemini）」で測る。
+          # 候補が無い枠・クォータ不足・予算切れのときは呼ばずに飛ばす
+          # （`reading_prepass_mode()` / `run_reading_prepass()`）。止めるときは
+          # Variables で READING_PREPASS=off。apply は未実装で record 扱い。
+          READING_PREPASS: ${{ vars.READING_PREPASS || 'record' }}
           # プロンプト実験モード（既定 1＝ON）。台本の質を scripts/prompt_raw.txt だけで狙う。
           # 検証（validate_meta.py / script_quality_blockers）と修復（normalize_meta）を止め、
           # D1 の base_prompt・話題の種・お題・直近履歴・場面転換の型は使わない

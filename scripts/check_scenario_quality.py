@@ -45,6 +45,7 @@ from scenario_quality import (
     farewell_tail_term,
     farewell_term,
     first_appearance_cue_findings,
+    fix_ascii_period_text,
     fix_wording_text,
     group_blocks,
     group_segment_findings,
@@ -908,6 +909,10 @@ for raw_text, expected in (
     ("気のせいかもしれないだけど。", "気のせいかもしれないけど。"),
     ("ペースが忘れたって。", "ペースを忘れたって。"),
     ("はい、ごちそうさましたかったですね。", "はい、ごちそうさまでしたかったですね。"),
+    ("オレンジの香りのつちついたペンだった。", "オレンジの香りのついたペンだった。"),
+    ("勇気はいりるけれど、やってみようと思う。", "勇気はいるけれど、やってみようと思う。"),
+    ("ちょっといびきが効いた形に見えそう。", "ちょっといびつな形に見えそう。"),
+    ("最近は少なくなりました.", "最近は少なくなりました。"),
 ):
     fixed_text, kinds = autofix_text(raw_text)
     check(
@@ -2879,6 +2884,51 @@ check(
     "wording 誤変換は proofread でも拾う",
     [item["kind"] for item in proofread_issues("ちょうどいいんばあ配ですね。")],
     ["wording"],
+)
+# 2026-12-24 のアーカイブ（114 枠）で実測した誤変換
+check(
+    "wording つちついたを直す",
+    fix_wording_text("オレンジの香りのつちついたペンだった。"),
+    ("オレンジの香りのついたペンだった。", ["ついた"]),
+)
+check(
+    "wording はいりるを直す",
+    fix_wording_text("勇気はいりるけれど、やってみようと思う。"),
+    ("勇気はいるけれど、やってみようと思う。", ["はいる"]),
+)
+check(
+    "wording いびきが効いたを直す",
+    fix_wording_text("ちょっといびきが効いた形に見えそう。"),
+    ("ちょっといびつな形に見えそう。", ["いびつな"]),
+)
+check(
+    "wording 直す必要が無い語は触らない",
+    (
+        fix_wording_text("素敵な形に見えそう。")[0],
+        fix_wording_text("勇気がいるけれど大丈夫。")[0],
+    ),
+    ("素敵な形に見えそう。", "勇気がいるけれど大丈夫。"),
+)
+# 半角ピリオド（2026-12-24T03:02「少なくなりました.」）
+check(
+    "period 半角ピリオドを拾う",
+    [item["kind"] for item in proofread_issues("少なくなりました.")],
+    ["ascii_period"],
+)
+check(
+    "period 半角ピリオドを直す",
+    fix_ascii_period_text("最近は少なくなりました."),
+    ("最近は少なくなりました。", 1),
+)
+check(
+    "period 小数点と略語は触らない",
+    fix_ascii_period_text("1.5 キロと Ver.2 の両方を見る。"),
+    ("1.5 キロと Ver.2 の両方を見る。", 0),
+)
+check(
+    "period 半角ピリオドは autofix でも直る",
+    autofix_text("最近は少なくなりました."),
+    ("最近は少なくなりました。", ["ascii_period"]),
 )
 
 # 14d. sceneNote の人数を、実際に喋った人数へ合わせる（範囲ごとの生成でずれる）

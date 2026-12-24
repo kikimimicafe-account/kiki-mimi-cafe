@@ -67,6 +67,7 @@ from scenario_quality import (  # noqa: E402
     merge_readings,
     parse_readings,
     repeated_line_findings,
+    same_speaker_run_findings,
     solo_address_findings,
     tokugaki_findings,
     topic_switch_findings,
@@ -238,6 +239,9 @@ def build_structure_block(
         greetings = farewell_greeting_findings(lines, duration, limit=1)
         switches = topic_switch_findings(lines, duration, limit=1)
         tokugakis = tokugaki_findings(lines, limit=99)
+        # 同じ話者が 3 行以上続く（プロンプトは 2 行まで。実測 2026-12-24T05:28 は
+        # 柔らかい言葉遣いの女性が 4 行続いた）。2 行は自然なので 3 行から拾う。
+        same_runs = same_speaker_run_findings(lines, min_lines=3, limit=1)
         cast_ids = [str(cid) for cid in (script.get("castIds") or []) if cid]
         # 出演が 1 人と分かっている枠だけ（castIds が無い台本は判定しない）
         solos = solo_address_findings(lines, limit=99) if len(cast_ids) == 1 else []
@@ -262,6 +266,9 @@ def build_structure_block(
         if solos:
             # 1 人枠なのに居ない相手へ呼びかけている（「先輩」「君」など）。
             flags.append(f"呼びかけ×{len(solos)}（{solos[0]['term']}）")
+        if same_runs:
+            # 同じ役の連続。長い方の行数だけを添える（発言の中身は出さない）。
+            flags.append(f"同一話者×{int(same_runs[0]['lines'])}行")
         if not flags:
             continue
         rows.append({"slot": slot, "pauses": pauses, "flags": flags})
@@ -1017,6 +1024,42 @@ def self_test() -> int:
     )
     check("構成の見張り: 呼びかけを拾う", "呼びかけ×2" in solo_text, True)
     check("構成の見張り: 呼びかけの枠を数える", solo_summary["flagged"], 1)
+    # 同じ話者が 3 行以上続く枠（プロンプトは 2 行まで。2026-12-24T05:28 で 4 行）
+    run_script = {
+        "slot": "2026-12-06T05:28",
+        "durationSec": 3600.0,
+        "lines": [
+            {"t": 10.0, "speaker_id": "a", "text": "朝から冷えますね。"},
+            {"t": 16.0, "speaker_id": "b", "text": "本当に冷えますね。"},
+            {"t": 22.0, "speaker_id": "a", "text": "指先がかじかみますね。"},
+            {"t": 28.0, "speaker_id": "a", "text": "手袋を忘れてしまいました。"},
+            {"t": 34.0, "speaker_id": "a", "text": "ポケットに入れておけばよかった。"},
+            {"t": 40.0, "speaker_id": "b", "text": "次からは気をつけてくださいね。"},
+        ],
+    }
+    run_text, run_summary = build_structure_block(
+        ["2026-12-06T05:28"], {"2026-12-06T05:28": run_script}
+    )
+    check("構成の見張り: 同じ話者の連続を拾う", "同一話者×3行" in run_text, True)
+    check("構成の見張り: 同じ話者の連続の枠を数える", run_summary["flagged"], 1)
+    # 2 行の連続は自然なので拾わない
+    pair_script = {
+        "slot": "2026-12-06T05:30",
+        "durationSec": 3600.0,
+        "lines": [
+            {"t": 10.0, "speaker_id": "a", "text": "朝から冷えますね。"},
+            {"t": 16.0, "speaker_id": "a", "text": "手袋を忘れてしまいました。"},
+            {"t": 22.0, "speaker_id": "b", "text": "次からは気をつけてくださいね。"},
+        ],
+    }
+    pair_text, pair_summary = build_structure_block(
+        ["2026-12-06T05:30"], {"2026-12-06T05:30": pair_script}
+    )
+    check(
+        "構成の見張り: 2 行の連続は拾わない",
+        (pair_summary["flagged"], "同一話者" in pair_text),
+        (0, False),
+    )
     clean_text, clean_summary = build_structure_block(
         ["2026-12-06T23:00"], {"2026-12-06T23:00": sample}
     )

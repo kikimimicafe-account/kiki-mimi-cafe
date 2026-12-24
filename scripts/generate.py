@@ -154,6 +154,7 @@ from scenario_quality import (  # noqa: E402  (REPO_ROOT の定義後に読み�
     farewell_resume_findings,
     farewell_tail_term,
     farewell_term,
+    fix_ascii_period_text,
     fix_wording_text,
     group_segment_findings,
     group_swap_findings,
@@ -629,7 +630,10 @@ def queue_gates_relaxed() -> bool:
 #     例外はブロック結合の前処理としての最小トリム（行頭の「……」・記号だけの行・
 #     ナレーション調の塊・末尾の締めの一言）と、台本の境界に置く入店ベル・退店シーケンスだけ。
 #   - 検査: `validate_meta.py` と `script_quality_blockers()` を回さない
-#     （`quality_blocked` / `validate_failed` で止まらない）。
+#     （`quality_blocked` / `validate_failed` で止まらない）。例外は保存前の
+#     ハードゲート `raw_quality_blockers()` だけで、機械で確実に分かる 3 型
+#     （同じ話者 3 行以上・ト書き 2 行以上・末尾の途切れ）に当たったときは
+#     1 枠 1 回だけ作り直す（2026-12-24 の 114 枠では 2 枠・約 2%）。
 # 配信に必要な機械処理（尺の逆算 `queue_layout_duration()`・時刻割当
 # `assign_queue_times()` / `lay_out_timeline()`・TTS の `retime_timeline()`）は残す。
 RAW_MODE_ENV = "SCENARIO_RAW_MODE"
@@ -10174,6 +10178,18 @@ RAW_TAIL_DANGLE_RE = re.compile(r"(?:…|‥|\.{2,}|．{2,})\s*$")
 RAW_NARRATION_RUN_MIN = 3
 # 落とした結果、これ未満の行数になる短い台本は触らない（空同然にしない）。
 RAW_NARRATION_KEEP_MIN = 10
+# raw の保存前ハードゲート（`raw_quality_blockers()`）。raw は `validate_meta.py` も
+# `script_quality_blockers()` も回さないので、プロンプトで禁じている型のうち
+# **機械で確実に分かるものだけ**を見て、1 枠 1 回だけ作り直す。
+# 2026-12-24 の 114 枠（`scenario-2026-12-24T0002-2026-12-24T2346.txt`）で較正:
+#   同じ話者 3 行以上 = 2 枠 / ト書き 2 行以上 = 0 枠（1 行は 6 枠）/ 末尾の途切れ = 0 枠
+#   → 作り直しになるのは 2/114 枠（約 2%）。Gemini の無料枠への影響はほぼ無い。
+# 「そういえば」4 回以上は 7 枠（6%）あり、作り直しには重いので WARN のまま
+# （`topic_switch_findings()` / `validate_meta.py`）。
+# 1 行のト書きを入れない・同じ話者 2 行を入れないのは、raw の実測で自然な形が
+# 混ざるため（`RAW_TAIL_DANGLE_MAX` / `tokugaki_findings()` の較正と同じ理由）。
+RAW_GATE_SAME_SPEAKER_LINES = 3
+RAW_GATE_TOKUGAKI_LINES = 2
 
 
 def trim_raw_line_text(text: object) -> str:
@@ -10344,6 +10360,63 @@ def sanitize_meta_brands(meta: dict) -> dict:
     return out
 
 
+def raw_quality_blockers(meta: dict) -> list[str]:
+    """raw 台本の保存前に見る「作り直す価値のある崩れ」（本文を含めない）。
+
+    `resolve_meta_raw()` の試行ループで **1 枠 1 回だけ**作り直す判断に使う。
+    raw は `validate_meta.py` と `script_quality_blockers()` を回さないため、
+    プロンプト（`scripts/prompt_raw.txt`）で禁じている型のうち、機械で確実に
+    分かるものだけを見る:
+
+      1. 同じ話者が `RAW_GATE_SAME_SPEAKER_LINES` 行以上続く（プロンプトは 2 行まで）
+      2. 動作の説明（ト書き）が `RAW_GATE_TOKUGAKI_LINES` 行以上混ざる
+      3. 最後の行が「…」「、」で途切れている（`trim_raw_tail_lines()` で落とせなかった残り）
+
+    行数・発話量・繰り返し・「そういえば」の多用は**入れない**（raw の実測で
+    正常な台本にも出る・作り直しのコストに見合わない）。本文はログに出さない。
+    """
+    lines = [line for line in (meta.get("lines") or []) if isinstance(line, dict)]
+    if not lines:
+        return []
+    blockers: list[str] = []
+    runs = same_speaker_run_findings(
+        lines, min_lines=RAW_GATE_SAME_SPEAKER_LINES, limit=1
+    )
+    if runs:
+        first = runs[0]
+        blockers.append(
+            f"t={to_float(first['t'], 0.0):.0f} から同じ役が {int(first['lines'])} 行"
+            "続けて話している（1 行ごとに話者を交代する。1 人枠は除く）"
+        )
+    tokugakis = tokugaki_findings(lines, limit=RAW_GATE_TOKUGAKI_LINES)
+    if len(tokugakis) >= RAW_GATE_TOKUGAKI_LINES:
+        blockers.append(
+            f"動作の説明（ト書き）がセリフに {len(tokugakis)} 行混ざっている"
+            "（動作は効果音と間隔で伝え、セリフにしない）"
+        )
+    last_text = str(lines[-1].get("text") or "").strip()
+    dangling = bool(RAW_TAIL_DANGLE_RE.search(last_text)) or last_text.endswith(
+        ("、", "，")
+    )
+    if last_text and dangling:
+        blockers.append("最後の行が途中で途切れている（言い切って終える）")
+    return blockers
+
+
+def raw_quality_retry_hint(blockers: list[str]) -> str:
+    """raw の作り直しでプロンプトに足す再指示（セリフ本文を含まない）。"""
+    listed = "".join(f"- {item}\n" for item in blockers)
+    return (
+        "\n\n【再指示（前回の出力で形の崩れがありました。同じ内容で書き直してください）】\n"
+        f"{listed}"
+        "- 2 人以上の枠では同じ話者を 2 行続けない（1 行ごとに話者を交代し、"
+        "直前の行を受けて自分の言葉で返す。1 人枠は除く）。\n"
+        "- 動作の説明（「〜を整える。」「〜へ歩き出す。」など）はセリフにしない。"
+        "動作は効果音と `t` の間隔で伝える。\n"
+        "- 最後の行は言い切る（「…」や読点で終わらせない）。\n"
+    )
+
+
 def normalize_meta_raw(raw: dict, config: dict, duration_sec: float | None = None) -> dict:
     """実験モード（`SCENARIO_RAW_MODE`）の最小整形。修復・整形・校正はしない。
 
@@ -10396,6 +10469,7 @@ def normalize_meta_raw(raw: dict, config: dict, duration_sec: float | None = Non
     trimmed = 0
     replaced_brands: list[str] = []
     fixed_wordings: list[str] = []
+    fixed_periods = 0
     lines_raw = raw.get("lines")
     if isinstance(lines_raw, list):
         for item in lines_raw:
@@ -10419,6 +10493,10 @@ def normalize_meta_raw(raw: dict, config: dict, duration_sec: float | None = Non
             # 残さない（TTS が別の言葉として読む）。
             text_clean, wording_fixes = fix_wording_text(text_clean)
             fixed_wordings.extend(wording_fixes)
+            # 半角ピリオド（「少なくなりました.」＝ 2026-12-24 の実測）も raw では
+            # 校正を回さないため残る。日本語の文に混ざるものだけ「。」へ直す。
+            text_clean, period_fixes = fix_ascii_period_text(text_clean)
+            fixed_periods += period_fixes
             entry = {
                 "t": round(max(0.0, min(to_float(item.get("t"), 0.0), duration)), 2),
                 "speaker_id": speaker_id,
@@ -10498,6 +10576,8 @@ def normalize_meta_raw(raw: dict, config: dict, duration_sec: float | None = Non
             f"[INFO] raw 語の誤変換を修正: {len(fixed_wordings)} 件"
             f"（{', '.join(list(dict.fromkeys(fixed_wordings))[:6])}）"
         )
+    if fixed_periods:
+        print(f"[INFO] raw 半角ピリオドを「。」へ: {fixed_periods} 件")
 
     return {
         "sceneNote": scene_note,
@@ -12426,6 +12506,11 @@ def resolve_meta_raw(
     は回さない。1 回の呼び出しで最後まで書かせ、尺は台本から逆算（完全キュー型）
     または枠の尺のまま（固定尺）にする。
 
+    例外は保存前のハードゲート `raw_quality_blockers()` だけで、機械で確実に
+    分かる 3 型（同じ話者 3 行以上・ト書き 2 行以上・末尾の途切れ）に当たった
+    ときは **1 枠 1 回だけ** 再指示を足して作り直す（2026-12-24 の 114 枠では
+    2 枠＝約 2% が該当）。作り直せないときは WARN を残してそのまま返す。
+
     デバッグの指定はプロンプトへ渡す: `--minutes` の尺（行数の目安）、
     `--members` の人数（cast 全員が発言）、`--theme` のお題、
     `--queue-lines` の行目標、直置きプロンプトと `--prompt-timeline` の補足。
@@ -12483,6 +12568,8 @@ def resolve_meta_raw(
 
     attempts = max(1, args.llm_attempts)
     last_error: GenerateError | None = None
+    # raw のハードゲートで作り直したか（1 枠 1 回だけ。`raw_quality_blockers()`）。
+    gate_retried = False
     for attempt in range(1, attempts + 1):
         try:
             raw = generate_raw_meta(
@@ -12572,6 +12659,29 @@ def resolve_meta_raw(
         meta = normalize_meta_raw(raw, config, duration)
         meta = raw_lay_out(meta, duration, voices=voices, phone=phone_slot)
         meta = raw_block_boundaries(meta, duration)
+        # 保存前のハードゲート（`raw_quality_blockers()`）。`validate_meta.py` と
+        # `script_quality_blockers()` は回さないが、プロンプトで禁じている型の
+        # うち機械で確実に分かるもの（同じ話者 3 行以上・ト書き 2 行以上・末尾の
+        # 途切れ）だけは、1 枠 1 回に限って作り直す。作り直せないとき
+        # （試行回数の残りが無い・クォータが苦しい）は WARN を残して配信する
+        # （raw は「枠を落とさない」方針。ログと日次レポートの見張りで追う）。
+        blockers = [] if gate_retried else raw_quality_blockers(meta)
+        if blockers and attempt < attempts and (
+            llm_backend_is_ollama() or not gemini_quota_tight()
+        ):
+            gate_retried = True
+            print(
+                f"[WARN] raw 品質ゲート: {' / '.join(blockers)}。"
+                f"作り直します（{attempt}/{attempts} 回目）"
+            )
+            extra_hint = extra_hint + raw_quality_retry_hint(blockers)
+            time.sleep(3 * attempt)
+            continue
+        if blockers:
+            print(
+                f"[WARN] raw 品質ゲート: {' / '.join(blockers)}"
+                "（作り直しません: 試行回数の残りが無い／クォータが苦しい）"
+            )
         meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         print(
             f"[INFO] raw 台本 lines={len(meta.get('lines') or [])}"
