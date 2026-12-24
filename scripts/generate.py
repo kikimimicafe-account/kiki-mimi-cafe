@@ -11516,6 +11516,29 @@ def reading_prepass_usage_delta(
     }
 
 
+def reading_prepass_response(data: object) -> dict:
+    """先読みの Gemini 応答から `readings` の JSON を取り出す。
+
+    `call_gemini_any()` は**解析済みの JSON（dict）**を返す（`call_gemini()` が
+    `parse_json_object()` を通してから返す）。2026-12-18 の実装は生の API 応答
+    （`candidates[].content.parts[].text`）前提で `extract_gemini_text()` を
+    通していたため、`READING_PREPASS=record` を本番で有効にした 2026-12-24 に
+    毎回 `gemini_invalid_json`（本文が空）になっていた。ここで両方の形を受ける。
+
+    生の API 応答（`candidates` を持つ dict）が来たときだけ本文を取り出して読む。
+    どちらの形でも `readings` を持たない dict は `gemini_invalid_json` にする。
+    """
+    if isinstance(data, dict) and isinstance(data.get("candidates"), list):
+        parsed = parse_json_object(extract_gemini_text(data))
+    elif isinstance(data, dict):
+        parsed = data
+    else:
+        raise GenerateError("gemini_invalid_json", "応答が JSON オブジェクトではありません")
+    if "readings" not in parsed:
+        raise GenerateError("gemini_invalid_json", "readings がありません")
+    return parsed
+
+
 def run_reading_prepass(
     *,
     slot: str,
@@ -11575,7 +11598,7 @@ def run_reading_prepass(
         try:
             data, used_model = call_gemini_any(prompt, model, llm_api_key(), retries=1)
             record["model"] = used_model
-            response = parse_json_object(extract_gemini_text(data))
+            response = reading_prepass_response(data)
         except GenerateError as err:
             record["skipReason"] = "quota_day" if err.code == "gemini_quota_day" else "failed"
             print(f"[WARN] slot={slot} stage=readings mode={mode} error={err.code}")

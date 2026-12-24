@@ -1170,6 +1170,14 @@ TTS の直前で未固定の読みを Gemini に 1 回だけ聞き、候補・�
   候補の絞り込みは `READING_PREPASS_MAX_WORDS`（既定 40 語）と `READING_PREPASS_MIN_COUNT`（既定 1 回）。
 - 呼ぶ場所: `scripts/generate.py` の `run_reading_prepass()` を `prepare_audio()` の直前に 1 回。
   台本を保存したあと・TTS の前なので、`--rebuild` と `--dry-run` では呼びません（Gemini を 0 回に保つ）。
+- **応答の取り出し（`reading_prepass_response()`・2026-12-24 修正）:** `call_gemini_any()` は
+  **解析済みの JSON（dict）**を返す（`call_gemini()` が `parse_json_object()` を通す）のに、
+  2026-12-18 の実装は生の API 応答（`candidates[].content.parts[].text`）前提で
+  `extract_gemini_text()` を通していた。`off` の間は動かない経路だったため気付かず、
+  `record` を本番で有効にした 2026-12-24 の 1 枠目（`08:44`）で
+  `[WARN] stage=readings error=gemini_invalid_json`（`returned=0`）になった。
+  いまは解析済み dict をそのまま読み、生の API 応答が来たときだけ本文を取り出す
+  （`readings` を持たない dict は従来どおり `gemini_invalid_json`＝`skipReason=failed`）。
 - 候補: `audit_readings.unpinned_forms()`（読みの割れる漢字だけ）から、2 文字以上・
   `SKIP_UNKNOWN_WORDS` 以外を出現回数の多い順に。**台詞の本文は Gemini にも D1 にも送りません**
   （プロンプトは語の一覧だけ）。

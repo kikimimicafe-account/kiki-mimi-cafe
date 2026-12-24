@@ -159,6 +159,34 @@ def main() -> int:
     check("壊れた応答は missing", broken["words"][0]["decision"], "missing")
     check("壊れた応答は失敗にしない（accepted=0）", broken["accepted"], 0)
 
+    # --- 3.5 応答の取り出し（解析済み dict と生の API 応答の両方を受ける） ---
+    answer = {"readings": [{"word": "焙煎", "reading": "バイセン", "confidence": 1.0}]}
+    check(
+        "解析済み dict はそのまま読む",
+        generate.reading_prepass_response(answer)["readings"][0]["reading"],
+        "バイセン",
+    )
+    envelope = {
+        "candidates": [
+            {"content": {"parts": [{"text": json.dumps(answer, ensure_ascii=False)}]}}
+        ]
+    }
+    check(
+        "生の API 応答（candidates）も読む",
+        generate.reading_prepass_response(envelope)["readings"][0]["reading"],
+        "バイセン",
+    )
+    try:
+        generate.reading_prepass_response({"words": []})
+        check("readings が無い応答は失敗", "no error", "gemini_invalid_json")
+    except generate.GenerateError as err:
+        check("readings が無い応答は失敗", err.code, "gemini_invalid_json")
+    try:
+        generate.reading_prepass_response(["a", "b"])
+        check("dict でない応答は失敗", "no error", "gemini_invalid_json")
+    except generate.GenerateError as err:
+        check("dict でない応答は失敗", err.code, "gemini_invalid_json")
+
     # --- 4. 消費の差分（先読みで使った呼び出し・トークン） ---
     before = {"a": {"calls": 3, "prompt": 100, "output": 20}}
     after = {
@@ -200,12 +228,10 @@ def main() -> int:
                 {"word": "行ってきます", "reading": "イッテキマス", "confidence": 0.9}
             ]
         }
-        data = {
-            "candidates": [
-                {"content": {"parts": [{"text": json.dumps(answer, ensure_ascii=False)}]}}
-            ]
-        }
-        return data, "gemini-x"
+        # `call_gemini_any()` は**解析済みの JSON（dict）**を返す（生の API 応答ではない）。
+        # 2026-12-24 の実測では、生応答の形を前提にしていたせいで毎回 gemini_invalid_json
+        # になっていた（`reading_prepass_response()` で両方の形を受ける）。
+        return answer, "gemini-x"
 
     originals = {
         "call_gemini_any": generate.call_gemini_any,
