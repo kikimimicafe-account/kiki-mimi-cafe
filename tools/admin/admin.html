@@ -269,6 +269,22 @@
       overflow: auto;
     }
     #debug-prompt-count { font-variant-numeric: tabular-nums; }
+    /* デバッグのキャスト（チェックボックスを横に並べる。1 人が長い名前でも折り返す） */
+    #debug-cast-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 16px;
+      margin: 8px 0;
+    }
+    #debug-cast-list:empty { display: none; }
+    #debug-cast-list .field {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin: 0;
+    }
+    #debug-cast-status[data-kind="error"] { color: var(--error, #B3261E); }
+    #debug-cast-count { font-variant-numeric: tabular-nums; }
     /* 生成の宛先（Gemini / Ollama）: Gemini のときはモデル欄を触れなくする（値は残す） */
     #llm-model:disabled { opacity: .5; cursor: not-allowed; }
     #llm-status[data-kind="error"] { color: var(--error); }
@@ -829,13 +845,34 @@
           </div>
           <p class="hint" id="llm-status">admin.bat から開くと、いまの宛先と Ollama のモデル一覧を読みます。</p>
         </div>
+        <!-- キャストの指定（D1 の有効なキャストから選ぶ。人数より優先） -->
+        <div class="subsection">
+          <h3>キャスト（誰を登場させるか）</h3>
+          <details class="fold">
+            <summary>概要</summary>
+            <p class="lead">
+              台本に出す人物を <strong>D1 の有効なキャストから選びます</strong>。
+              選んだ人だけが出演し、下の「登場させる人数」より優先します（抽選しません）。
+              未選択なら「登場させる人数」に従います。声（VOICEVOX）は本番と同じ人物設定です。
+            </p>
+          </details>
+          <div class="actions">
+            <button type="button" id="debug-cast-load">キャストを読み込む</button>
+            <button type="button" id="debug-cast-clear">選択を外す</button>
+            <span class="hint">選んだ人: <code id="debug-cast-count">0</code> 人</span>
+          </div>
+          <div id="debug-cast-list" class="cast-list" role="group" aria-label="キャスト"></div>
+          <p class="hint" id="debug-cast-status" aria-live="polite">
+            admin.bat から開くと、D1 の有効なキャストを読みます。
+          </p>
+        </div>
         <div class="grid two">
           <label class="field">
             <span>尺（分・1〜180。既定 15 = 試聴用）</span>
             <input type="number" id="debug-scenario-minutes" min="1" max="180" step="1" value="15">
           </label>
           <label class="field">
-            <span>登場させる人数</span>
+            <span>登場させる人数（キャスト未選択のときだけ使う）</span>
             <select id="debug-scenario-members">
               <option value="all" selected>全員（キャスト全員）</option>
               <option value="2">2 人</option>
@@ -890,12 +927,24 @@
         </div>
         <input type="file" id="debug-prompt-file" accept=".txt,.md,text/plain" hidden>
         <label class="field">
+          <span>
+            <input type="checkbox" id="debug-custom-scenario">
+            自作シナリオを許容（台本欄の内容を<strong>下敷き</strong>にして作る）
+          </span>
+        </label>
+        <p class="hint">
+          チェックして「シナリオを生成」を押すと、台本欄に書いた（貼った）台本を
+          <strong>下敷き</strong>にして書き直します（話者・場面・流れはそのまま、出力形式に整える）。
+          台本に <code>cast: 名前(plain_woman)</code> のように話者 ID が書いてあれば、その人をキャストに使います
+          （上の「キャスト」で選んでいるときは、そちらが優先）。
+        </p>
+        <label class="field">
           <span>台本（1 行 = 1 セリフ。<code>[秒] 話者ID: セリフ</code>）</span>
           <textarea
             id="debug-scenario"
             rows="14"
             spellcheck="false"
-            placeholder="「シナリオを生成」を押すか、保存した .txt を読み込む／貼り付けてください"
+            placeholder="「シナリオを生成」を押すか、保存した .txt を読み込む／自作シナリオを貼り付けてください"
           ></textarea>
         </label>
         <div class="actions">

@@ -5616,6 +5616,37 @@ def raw_span_guide(
     return length_guide, f"{topics_low}〜{topics_high}"
 
 
+def draft_script_section(config: dict) -> str:
+    """自作シナリオ（デバッグの「下敷きの台本」）を、プロンプトの 1 節にする。
+
+    デバッグの台本づくりでは、手で書いた台本を下敷きに書き直せる（運用コンソールの
+    「自作シナリオを許容」）。本番の `config.scriptText`（`slot_plans.kind='script'`）は
+    「一字一句そのまま」だが、こちらは**手書きの台本を整える**ための材料なので、
+    話者・場面・流れを保ったまま出力契約の JSON に合わせるよう指示する。
+
+    下敷きが無ければ空文字を返す（プロンプトに何も足さない）。
+    """
+    prompt_config = config.get("config")
+    if not isinstance(prompt_config, dict):
+        return ""
+    draft = str(prompt_config.get("draftScript") or "").strip()
+    if not draft:
+        return ""
+    return (
+        "【下敷きの台本（自作シナリオ。この内容を尊重して書き直す）】\n"
+        + draft
+        + "\n- 話者・場面・出来事・話の順序は下敷きのままにします。"
+        "下敷きに無い大きな展開や別の話題を足しません。"
+        "\n- speaker_id は必ず上の【出演者】の id に置き換えます"
+        "（下敷きの名前や `名前(id)` の書き方はそのまま使わず、id だけにします）。"
+        "\n- セリフは原則そのまま使います（出力形式の JSON に合わせるための直しだけ可）。"
+        "\n- 下敷きの `SE:` は se の sound / label に置き換えます（sound は下の一覧のキーだけ）。"
+        "\n- 下敷きの台詞が上の規則（別れの挨拶・締めの言葉・禁止語・ナレーション）に"
+        "当たる行は、同じ意味を保ったまま言い換えるか落とします。"
+        "\n- 行数・尺が足りないときは、下敷きの話題のまま具体的な会話を足して埋めます。"
+    )
+
+
 def build_raw_prompt(config: dict, span_sec: float = 0.0, queue_lines: int = 0) -> str:
     """実験モードのプロンプトを組む（cast・人数・時間帯・季節・日付・明るさ・天気・
     お題（枠プラン）・尺／行数の目安を使う）。
@@ -5667,6 +5698,8 @@ def build_raw_prompt(config: dict, span_sec: float = 0.0, queue_lines: int = 0) 
         "{daylight_hint}": daylight_text(config, span_sec),
         "{weather_hint}": weather_text(config, span_sec),
         "{theme_block}": theme_block,
+        # 自作シナリオ（デバッグの「下敷きの台本」）。無ければ空（何も足さない）。
+        "{draft_block}": draft_script_section(config),
         "{length_guide}": length_guide,
         "{topic_count}": topic_count,
     }
@@ -5837,6 +5870,10 @@ def build_prompt(
         # テンプレート側が【お題】の扱い（本題にする・8 分以上など）を持っている。
         # 二重に足すとルールが食い違うので、補足だけを渡す。
         sections.append(f"【お題の補足】\n{brief}")
+    # 自作シナリオ（デバッグの「下敷きの台本」）。本番の `scriptText` とは別扱い。
+    draft_block = draft_script_section(config)
+    if draft_block:
+        sections.append(draft_block)
     if ng_words:
         sections.append(f"【禁止（セリフ・sceneNote に含めない）】\n{ng_words}")
     # 効果音のルールはキー一覧の直前に置く（どの音を・どこに・鳴ったら何をする）。

@@ -1419,6 +1419,12 @@
     debugScenarioFile: byId('debug-scenario-file'),
     debugScenarioStatus: byId('debug-scenario-status'),
     debugConfigSite: byId('debug-config-site'),
+    debugCastList: byId('debug-cast-list'),
+    debugCastLoad: byId('debug-cast-load'),
+    debugCastClear: byId('debug-cast-clear'),
+    debugCastCount: byId('debug-cast-count'),
+    debugCastStatus: byId('debug-cast-status'),
+    debugCustomScenario: byId('debug-custom-scenario'),
     debugVoiceover: byId('debug-voiceover'),
     debugTrackClear: byId('debug-track-clear'),
     llmBackend: byId('llm-backend'),
@@ -1456,6 +1462,8 @@
     tab: 'live',
     /** デバッグモードの設定（画面の入力。保存した値を戻したもの） */
     debug: null,
+    /** デバッグのキャスト（D1 の有効なキャスト。`/internal/next-slot-config` の dryRun で読む） */
+    debugCast: null,
     /** アーカイブ（過去の台本）: { days, slots, selected, loadedAt } */
     archive: null,
     /** 生成の宛先（`/local/llm` の応答。Gemini / Ollama） */
@@ -3056,6 +3064,8 @@
     if (target === 'debug') {
       fillDebugOrigin();
       updateDebugPreview();
+      // キャストの一覧（D1 の有効なキャスト）は、開いたときにまだ読んでいなければ読む
+      queueDebugCastLoad();
     }
     return target;
   }
@@ -3350,6 +3360,128 @@
       : '0（D1 の base_prompt）';
   }
 
+  /* ---------------------------------------------------------
+   * デバッグのキャスト（誰を登場させるか）
+   * ---------------------------------------------------------
+   * 台本に出す人物を D1 の有効なキャストから選ぶ。選んだ人だけが出演し、
+   * 「登場させる人数」より優先する（API 側も `cast` を `members` より優先する）。
+   * 一覧は `/internal/next-slot-config` の `dryRun: true` で読む（台帳は書かない）。
+   * ------------------------------------------------------- */
+
+  /** キャストの状態を 1 行で出す */
+  function setDebugCastStatus(message, options = {}) {
+    if (!ui.debugCastStatus) return;
+    const text = String(message || '').trim();
+    ui.debugCastStatus.textContent = text;
+    ui.debugCastStatus.dataset.kind = options.kind === 'error' ? 'error' : 'info';
+  }
+
+  /** 選んでいるキャスト（チェックボックスの値）の並び */
+  function selectedDebugCast() {
+    if (!ui.debugCastList) return [];
+    const ids = [];
+    for (const input of ui.debugCastList.querySelectorAll('input[type="checkbox"]')) {
+      if (input && input.checked && input.value) ids.push(String(input.value));
+    }
+    return ids;
+  }
+
+  /** 「選んだ人: N 人」を合わせる */
+  function updateDebugCastCount() {
+    if (!ui.debugCastCount) return;
+    ui.debugCastCount.textContent = String(selectedDebugCast().length);
+  }
+
+  /**
+   * キャストの一覧をチェックボックスで描く。
+   * 台本欄に話者 ID（`plain_woman` など）が書いてあれば、その人を先に選んでおく
+   * （手書きの台本を下敷きにするとき、そのままの顔ぶれで作り直せる）。
+   * @returns {number} 台本欄から選んだ人数
+   */
+  function renderDebugCast(cast) {
+    if (!ui.debugCastList) return 0;
+    const list = Array.isArray(cast) ? cast.filter((member) => member && member.id) : [];
+    state.debugCast = list;
+    const draft = scenarioText();
+    ui.debugCastList.replaceChildren();
+    let prechecked = 0;
+    for (const member of list) {
+      const id = String(member.id);
+      const label = document.createElement('label');
+      label.className = 'field';
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.value = id;
+      input.dataset.castId = id;
+      input.checked = Boolean(draft) && draft.includes(id);
+      if (input.checked) prechecked += 1;
+      input.addEventListener('change', updateDebugCastCount);
+      label.appendChild(input);
+      const name = String(member.name || id);
+      const attribute = String(member.attributeHint || '').trim();
+      label.appendChild(
+        document.createTextNode(attribute ? `${name}（${id}・${attribute}）` : `${name}（${id}）`)
+      );
+      ui.debugCastList.appendChild(label);
+    }
+    updateDebugCastCount();
+    return prechecked;
+  }
+
+  /** D1 の有効なキャストを読む（dryRun なので本番の台帳を書かない） */
+  async function loadDebugCast() {
+    if (!ui.debugCastList) return null;
+    setDebugCastStatus('キャストを読み込んでいます…');
+    try {
+      const response = await fetch('/internal/next-slot-config', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...authHeaders(state.token) },
+        body: JSON.stringify({ dryRun: true, durationSec: 60 }),
+      });
+      const data = await response.json().catch(() => null);
+      if (!data || data.ok !== true || !Array.isArray(data.cast)) {
+        const code = data && data.error ? String(data.error) : `http_${response.status}`;
+        setDebugCastStatus(`キャストを読めませんでした（${code}）`, { kind: 'error' });
+        return null;
+      }
+      const prechecked = renderDebugCast(data.cast);
+      const total = data.cast.length;
+      setDebugCastStatus(
+        total
+          ? `${total} 人を読みました。` +
+              (prechecked ? `台本欄の話者 ID から ${prechecked} 人を選びました。` : '')
+          : 'D1 に有効なキャストがありません（未選択のまま作ります）。'
+      );
+      return data.cast;
+    } catch (error) {
+      setDebugCastStatus(
+        'キャストを読めませんでした（admin.bat が動いているか確認してください）',
+        { kind: 'error' }
+      );
+      return null;
+    }
+  }
+
+  /** キャストの選択を外す（一覧は残す） */
+  function clearDebugCast() {
+    if (!ui.debugCastList) return;
+    for (const input of ui.debugCastList.querySelectorAll('input[type="checkbox"]')) {
+      if (input) input.checked = false;
+    }
+    updateDebugCastCount();
+    setDebugCastStatus('キャストの選択を外しました（「登場させる人数」に従います）');
+  }
+
+  /** デバッグのタブを開いたときに、まだ読んでいなければキャストを読む */
+  function queueDebugCastLoad(attempt = 0) {
+    if (state.debugCast || !ui.debugCastList || attempt > 20) return;
+    if (state.busy) {
+      global.setTimeout(() => queueDebugCastLoad(attempt + 1), 250);
+      return;
+    }
+    void loadDebugCast();
+  }
+
   /**
    * 「再生するシナリオ」の切り替えを状態に合わせる。
    * 台本 id（`dbg_…`）があればデバッグの台本、無ければ本番の流用。
@@ -3452,6 +3584,15 @@
     if (code === 'unauthorized') {
       return '\n直し方: .env の INTERNAL_TOKEN が接続先の INTERNAL_TOKEN と一致しているか確認してください。';
     }
+    if (code === 'invalid_cast') {
+      return (
+        '\n直し方: キャストは「キャストを読み込む」で出た人（英小文字・数字・_ の ID）から' +
+        ' 4 人まで選んでください。'
+      );
+    }
+    if (code === 'scenario_missing') {
+      return '\n直し方: 「自作シナリオを許容」にチェックしたときは、台本欄に台本を書いて（貼って）ください。';
+    }
     return '';
   }
 
@@ -3479,16 +3620,30 @@
       40,
       500
     );
+    // キャストの指定（画面で選んだ人だけが出演。未選択なら人数に従う）
+    const castIds = selectedDebugCast();
+    // 自作シナリオを許容: 台本欄の内容を下敷きにして書き直す（上書きしない）
+    const customMode = Boolean(ui.debugCustomScenario && ui.debugCustomScenario.checked);
+    const customScenario = customMode ? scenarioText() : '';
+    if (customMode && !customScenario.trim()) {
+      setScenarioStatus(
+        '「自作シナリオを許容」にチェックが入っています。台本欄に下敷きにする台本を書いて（貼って）から押してください',
+        { kind: 'error' }
+      );
+      return;
+    }
     const data = await runLocalDebug(
       '/local/debug/scenario',
       {
         minutes: debugNumber(minutes, 15, 1, 180),
-        members: members === 'all' ? 0 : debugNumber(members, 0, 2, 4),
+        members: castIds.length ? 0 : members === 'all' ? 0 : debugNumber(members, 0, 2, 4),
+        cast: castIds,
         theme: theme,
         prompt: prompt,
         withTimeline: withTimeline,
         queue: queueMode,
         queueLines: queueMode ? queueLines : 0,
+        customScenario: customScenario,
       },
       prompt.trim() ? '直置きのプロンプトで台本を生成しています' : '台本を生成しています'
     );
@@ -3510,9 +3665,13 @@
           ? `開発用キー ${data.geminiKey}`
           : '開発用キー';
     const queueLabel = data.queue ? `・完全キュー型（目標 ${data.queueLines} 行前後）` : '';
+    const castLabel = castIds.length ? `・キャスト指定 ${castIds.join(', ')}` : '';
+    const draftLabel = customScenario.trim()
+      ? `・自作シナリオ ${customScenario.trim().length} 文字を下敷き`
+      : '';
     setScenarioStatus(
       `台本を生成しました（${data.lineCount} 行${queueLabel} / ${minutesDone} 分 / 効果音 ${data.sfxCount} 個・` +
-        `${promptLabel} / ${llmLabel}${data.model ? ` / ${data.model}` : ''}）。` +
+        `${promptLabel} / ${llmLabel}${data.model ? ` / ${data.model}` : ''}${castLabel}${draftLabel}）。` +
         '直してから「ボイスオーバー出力」を押してください。'
     );
   }
@@ -3574,6 +3733,9 @@
 
   setScenarioBusy(false);
   updatePromptCount();
+  updateDebugCastCount();
+  if (ui.debugCastLoad) ui.debugCastLoad.addEventListener('click', () => void loadDebugCast());
+  if (ui.debugCastClear) ui.debugCastClear.addEventListener('click', clearDebugCast);
   syncDebugSource();
   syncLlmFields();
   // 宛先（.env の LLM_BACKEND）を読む。ローカル中継でなければ案内だけ出す

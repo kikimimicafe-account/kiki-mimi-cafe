@@ -406,7 +406,7 @@ def main() -> int:
         def post(self, name, payload, timeout=0.0):
             captured["endpoint"] = name
             captured["payload"] = payload
-            return {
+            result = {
                 "ok": True,
                 "dryRun": True,
                 "slot": "2026-12-11T13:00",
@@ -415,6 +415,9 @@ def main() -> int:
                 "config": {"basePrompt": "D1 の本文", "tts": {}, "readings": None},
                 "recent": [],
             }
+            # `run_scenario` が下敷きの台本を差し込むので、返した辞書そのものを残す
+            captured["config"] = result
+            return result
 
     fake_meta = {
         "durationSec": 1800,
@@ -490,6 +493,78 @@ def main() -> int:
             (queue_result.get("queue"), queue_result.get("queueLines")),
             (True, 240),
         )
+        # キャストの指定: 人数より優先し、API へ `cast` で渡す（抽選しない）。
+        with tempfile.TemporaryDirectory() as tmp:
+            debug_track.WORK_ROOT = Path(tmp)
+            cast_result = debug_track.run_scenario(
+                debug_track.parse_args(["scenario", "--cast", "plain_woman,calm_woman"])
+            )
+        check(
+            "--cast は API へ cast で渡す",
+            captured["payload"].get("cast"),
+            ["plain_woman", "calm_woman"],
+        )
+        check("--cast のときは人数を送らない", "members" in captured["payload"], False)
+        check(
+            "--cast は結果に残す",
+            cast_result.get("castRequested"),
+            ["plain_woman", "calm_woman"],
+        )
+        # 自作シナリオ: 台本は下敷きとして config へ渡す（プロンプトは generate 側が組む）。
+        draft_text = "cast: 親しみやすい女性(plain_woman)\n親しみやすい女性: ねぇねぇ"
+        with tempfile.TemporaryDirectory() as tmp:
+            debug_track.WORK_ROOT = Path(tmp)
+            draft_path = Path(tmp) / "mine.txt"
+            draft_path.write_text(draft_text, encoding="utf-8")
+            draft_result = debug_track.run_scenario(
+                debug_track.parse_args(["scenario", "--scenario-file", str(draft_path)])
+            )
+        check(
+            "--scenario-file は下敷きを config へ渡す",
+            captured["config"]["config"].get("draftScript"),
+            draft_text,
+        )
+        check("自作シナリオの文字数を結果に残す", draft_result.get("draftChars"), len(draft_text))
+        # キャストの指定が無いときは、台本に書かれた話者 ID を拾う
+        auto_pool = [
+            {"id": "plain_woman"},
+            {"id": "calm_woman"},
+            {"id": "young_man"},
+        ][:3]
+
+        class CastApi(FakeApi):
+            def post(self, name, payload, timeout=0.0):
+                result = super().post(name, payload, timeout)
+                result["cast"] = (
+                    [auto_pool[1], auto_pool[0]]
+                    if payload.get("cast") == ["calm_woman", "plain_woman"]
+                    else list(auto_pool)
+                )
+                return result
+
+        saved_open = debug_track.open_api
+        try:
+            debug_track.open_api = (  # type: ignore[assignment]
+                lambda args: (CastApi(), "https://prod.example", "tok")
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                debug_track.WORK_ROOT = Path(tmp)
+                draft_path = Path(tmp) / "mine.txt"
+                draft_path.write_text(
+                    "cast: 落ち着いた大人の女性(calm_woman), 親しみやすい女性(plain_woman)\n"
+                    "親しみやすい女性: ねぇねぇ",
+                    encoding="utf-8",
+                )
+                auto_result = debug_track.run_scenario(
+                    debug_track.parse_args(["scenario", "--scenario-file", str(draft_path)])
+                )
+        finally:
+            debug_track.open_api = saved_open
+        check(
+            "台本の cast から話者 ID を拾って指定する",
+            auto_result.get("castRequested"),
+            ["calm_woman", "plain_woman"],
+        )
     finally:
         (
             debug_track.open_api,
@@ -499,6 +574,115 @@ def main() -> int:
         ) = saved
         if dev_key is None:
             os.environ.pop("GEMINI_API_KEY_DEV", None)
+
+    # ---------------------------------------------------------
+    # 3b. キャストの指定（--cast）と自作シナリオ（--scenario-file）
+    # ---------------------------------------------------------
+    check(
+        "キャストはカンマ区切りで受ける",
+        debug_track.parse_cast_arg("plain_woman, calm_woman"),
+        ["plain_woman", "calm_woman"],
+    )
+    check("キャストの指定が無ければ空", debug_track.parse_cast_arg(""), [])
+    check(
+        "台本の cast から話者 ID を拾う",
+        debug_track.draft_cast_ids(
+            "cast: 親しみやすい女性(plain_woman), 落ち着いた大人の女性(calm_woman)\n"
+            "親しみやすい女性: ねぇねぇ",
+            ["young_man", "plain_woman", "calm_woman", "office_man"],
+        ),
+        ["plain_woman", "calm_woman"],
+    )
+    check(
+        "台本に ID が無ければ何も拾わない",
+        debug_track.draft_cast_ids("日本語だけの台本です", ["plain_woman"]),
+        [],
+    )
+    check(
+        "拾う順番は台本に書かれた順",
+        debug_track.draft_cast_ids("calm_woman と plain_woman", ["plain_woman", "calm_woman"]),
+        ["calm_woman", "plain_woman"],
+    )
+    for label, raw in (("形の違うキャストは断る", "Plain Woman"), ("5 人は断る", "a1,a2,a3,a4,a5")):
+        try:
+            debug_track.parse_cast_arg(raw)
+            check(label, "通ってしまった", "invalid_cast")
+        except debug_track.DebugTrackError as err:
+            check(label, err.code, "invalid_cast")
+
+    # 古い配信（`cast` を知らない API）でも選んだ顔ぶれで作れるよう、手元で絞る
+    filtered = {
+        "cast": [{"id": "young_man"}, {"id": "office_man"}, {"id": "plain_woman"}, {"id": "calm_woman"}]
+    }
+    check(
+        "選んだキャストに絞る（古い配信の保険）",
+        debug_track.filter_debug_cast(filtered, ["calm_woman", "plain_woman"]),
+        True,
+    )
+    check(
+        "絞った並びは指定の順",
+        [member["id"] for member in filtered["cast"]],
+        ["calm_woman", "plain_woman"],
+    )
+    check(
+        "既に選んだ人だけなら何もしない",
+        debug_track.filter_debug_cast({"cast": [{"id": "plain_woman"}]}, ["plain_woman"]),
+        False,
+    )
+    try:
+        debug_track.filter_debug_cast({"cast": [{"id": "plain_woman"}]}, ["nobody"])
+        check("有効なキャストに無い id は断る", "通ってしまった", "invalid_cast")
+    except debug_track.DebugTrackError as err:
+        check("有効なキャストに無い id は断る", err.code, "invalid_cast")
+
+    # 下敷きの台本はプロンプトの 1 節になる（raw モードと従来モードの両方）。
+    draft_config = {
+        "slot": "2026-12-24T15:49",
+        "durationSec": 900,
+        "timeOfDay": "afternoon",
+        "season": {"label": "冬", "month": 12},
+        "cast": [
+            {
+                "id": "plain_woman",
+                "gender": "female",
+                "ageGroup": "twenties",
+                "attributeHint": "親しみやすい女性",
+                "persona": "p",
+            },
+            {
+                "id": "calm_woman",
+                "gender": "female",
+                "ageGroup": "thirties",
+                "attributeHint": "落ち着いた大人の女性",
+                "persona": "q",
+            },
+        ],
+        "config": {
+            "basePrompt": "D1 の本文 {cast_blocks}",
+            "draftScript": "cast: 親しみやすい女性(plain_woman)\n親しみやすい女性: ねぇねぇ",
+        },
+        "recent": [],
+    }
+    raw_draft = gen.build_raw_prompt(draft_config, 900.0)
+    check_true(
+        "raw プロンプトに下敷きの台本が入る",
+        "【下敷きの台本（自作シナリオ" in raw_draft and "親しみやすい女性: ねぇねぇ" in raw_draft,
+    )
+    check_true(
+        "raw プロンプトに下敷きの約束がある",
+        "speaker_id は必ず上の【出演者】の id に置き換えます" in raw_draft,
+    )
+    check_true("下敷きのプレースホルダは残らない", "{draft_block}" not in raw_draft)
+    plain_raw = gen.build_raw_prompt(
+        {**draft_config, "config": {"basePrompt": "D1 の本文 {cast_blocks}"}}, 900.0
+    )
+    check_true("下敷きが無ければ節を足さない", "【下敷きの台本" not in plain_raw)
+    legacy_draft = gen.build_prompt(draft_config, include_timeline=False, duration=900)
+    check_true("従来プロンプトにも下敷きが入る", "【下敷きの台本（自作シナリオ" in legacy_draft)
+    check_true(
+        "下敷きは本番の scriptText（一字一句）とは別扱い",
+        "一字一句この内容で" not in legacy_draft,
+    )
 
     # ---------------------------------------------------------
     # 4. 直置きのプロンプトと開発用キー（.env）
@@ -726,6 +910,44 @@ def main() -> int:
     check_true(
         "ローカル中継は --queue / --queue-lines を渡す",
         "'--queue'" in local and "'--queue-lines'" in local,
+    )
+    check_true(
+        "コンソールにキャストの指定がある",
+        'id="debug-cast-list"' in admin_html
+        and 'id="debug-cast-load"' in admin_html
+        and 'id="debug-cast-count"' in admin_html,
+    )
+    check_true(
+        "コンソールはキャストを /internal/next-slot-config の dryRun で読む",
+        "function loadDebugCast()" in admin_js
+        and "dryRun: true, durationSec: 60" in admin_js
+        and "function selectedDebugCast()" in admin_js,
+    )
+    check_true(
+        "コンソールはキャストと自作シナリオを生成へ渡す",
+        "cast: castIds," in admin_js and "customScenario: customScenario," in admin_js,
+    )
+    check_true(
+        "コンソールに自作シナリオを許容する切り替えがある",
+        'id="debug-custom-scenario"' in admin_html
+        and "自作シナリオを許容" in admin_html
+        and "ui.debugCustomScenario" in admin_js,
+    )
+    check_true(
+        "ローカル中継は --cast / --scenario-file を渡す",
+        "'--cast'" in local
+        and "'--scenario-file'" in local
+        and "normalizeDebugCast" in local,
+    )
+    check_true(
+        "デバッグの設定読み出しは cast（話者 ID）を人数より優先する",
+        "debugCast(pool, body.members, body.cast)" in config
+        and "invalid_cast" in config
+        and "CAST_ID_PATTERN" in config,
+    )
+    check_true(
+        "台本の cast から話者 ID を拾う（--cast が無いときだけ）",
+        "draft_cast_ids" in debug_source and "if draft_text and not cast_ids:" in debug_source,
     )
 
     # 古い配信（dryRun 未対応）で止まったときの逃げ道

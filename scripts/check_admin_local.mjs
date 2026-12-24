@@ -31,11 +31,13 @@ import {
   LLM_OLLAMA_DEFAULT_MODEL,
   LLM_OLLAMA_DEFAULT_URL,
   applyLlmBlock,
+  buildDebugArgs,
   buildGithubDispatch,
   hostnameOf,
   injectProxyFlag,
   isLoopbackAddress,
   isLoopbackHostname,
+  normalizeDebugCast,
   normalizeLlmBackend,
   ollamaBaseUrl,
   readLlmSettings,
@@ -995,6 +997,82 @@ function postGenerate(port, payload, headers = {}) {
   );
   await llmServer.close();
   fs.rmSync(routeRoot, { recursive: true, force: true });
+}
+
+/* --- 4j. デバッグのキャスト指定と自作シナリオ（引数の組み立て） --- */
+{
+  const args = (payload, extra = {}) =>
+    buildDebugArgs({
+      mode: 'scenario',
+      payload,
+      promptPath: extra.promptPath || 'C:/tmp/prompt.txt',
+      draftPath: extra.draftPath || 'C:/tmp/draft.txt',
+      scriptPath: 'scripts/debug_track.py',
+    });
+  const valueAfter = (list, flag) => {
+    const index = list.indexOf(flag);
+    return index >= 0 ? list[index + 1] : '';
+  };
+  const same = (label, actual, expected) =>
+    check(
+      label,
+      JSON.stringify(actual) === JSON.stringify(expected),
+      `actual=${JSON.stringify(actual)} expected=${JSON.stringify(expected)}`
+    );
+
+  same('キャストの配列はそのまま', normalizeDebugCast(['plain_woman', 'calm_woman']), [
+    'plain_woman',
+    'calm_woman',
+  ]);
+  same('キャストはカンマ区切りでも受ける', normalizeDebugCast('plain_woman, calm_woman'), [
+    'plain_woman',
+    'calm_woman',
+  ]);
+  same('キャストの重複は 1 人にまとめる', normalizeDebugCast(['a_a', 'a_a']), ['a_a']);
+  same('キャストが空なら空', normalizeDebugCast(''), []);
+  same('キャストが未指定なら空', normalizeDebugCast(undefined), []);
+  eq('形の違うキャストは null', normalizeDebugCast(['Plain Woman']), null);
+  eq('5 人以上のキャストは null', normalizeDebugCast(['a1', 'a2', 'a3', 'a4', 'a5']), null);
+
+  const withCast = args({ minutes: 15, cast: ['plain_woman', 'calm_woman'] });
+  eq('キャスト指定は --cast で渡す', valueAfter(withCast.args, '--cast'), 'plain_woman,calm_woman');
+  eq(
+    'キャスト指定のときも --minutes は渡す',
+    valueAfter(withCast.args, '--minutes'),
+    '15'
+  );
+  const noCast = args({ minutes: 15, members: 2 });
+  check('キャスト未指定なら --cast は付けない', !noCast.args.includes('--cast'), noCast.args.join(' '));
+  eq('人数は従来どおり --members で渡す', valueAfter(noCast.args, '--members'), '2');
+
+  const badCast = args({ cast: ['plain woman'] });
+  eq('壊れたキャストは invalid_cast（400 にする）', badCast.ok, false);
+  check('壊れたキャストの理由は invalid_cast', badCast.error === 'invalid_cast', badCast.error);
+
+  const withDraft = args({ minutes: 15, customScenario: '  cast: 親しみやすい女性(plain_woman)\nねぇねぇ  ' });
+  eq('自作シナリオは --scenario-file で渡す', valueAfter(withDraft.args, '--scenario-file'), 'C:/tmp/draft.txt');
+  const draftFile = withDraft.files.find((file) => file.path === 'C:/tmp/draft.txt');
+  check('自作シナリオはファイルに書く（先頭の空白は落とす）', Boolean(draftFile) && draftFile.text.startsWith('cast:'), draftFile ? draftFile.text : '');
+  const noDraft = args({ minutes: 15, customScenario: '   ' });
+  check('空の自作シナリオは渡さない', !noDraft.args.includes('--scenario-file'), noDraft.args.join(' '));
+  const noDraftPath = buildDebugArgs({
+    mode: 'scenario',
+    payload: { customScenario: '台本' },
+    scriptPath: 'scripts/debug_track.py',
+  });
+  check(
+    '書き出し先が無い自作シナリオは断る',
+    noDraftPath.ok === false && noDraftPath.error === 'draft_path_missing',
+    JSON.stringify(noDraftPath)
+  );
+
+  // 画面から来た本文はそのまま（プロンプトと自作シナリオは別のファイル）
+  const both = args({ prompt: '本文', customScenario: '台本' });
+  same(
+    '直置きプロンプトと自作シナリオは別々に渡す',
+    [valueAfter(both.args, '--prompt-file'), valueAfter(both.args, '--scenario-file')],
+    ['C:/tmp/prompt.txt', 'C:/tmp/draft.txt']
+  );
 }
 
 /* --- 5. 後片付け --- */

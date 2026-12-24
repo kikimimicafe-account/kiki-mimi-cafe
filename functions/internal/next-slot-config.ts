@@ -83,6 +83,12 @@ interface NextSlotRequest {
   durationSec?: unknown;
   /** dryRun のときの人数（1〜4）。省略時は有効なキャスト全員 */
   members?: unknown;
+  /**
+   * dryRun のときのキャスト（話者 id の配列・1〜4 人）。
+   * 指定した人だけを、この並び順で使う（`members` より優先）。
+   * 知らない id・形の違う id が混ざっていたら 400 `invalid_cast`（黙って別人にしない）。
+   */
+  cast?: unknown;
   /** dryRun のときのお題（本番の slot_plans は読むだけ） */
   theme?: unknown;
   brief?: unknown;
@@ -95,6 +101,8 @@ interface NextSlotRequest {
 const DEBUG_MAX_DURATION_SEC = MAX_SCENARIO_DURATION_SEC;
 /** デバッグの人数の上限（プレイヤーの 2 行 2 列に合わせる） */
 const DEBUG_MAX_MEMBERS = 4;
+/** デバッグのキャスト指定（話者 id）の形。`characters.id` と同じ規則 */
+const CAST_ID_PATTERN = /^[a-z0-9_]{1,40}$/;
 /** dryRun のお題・補足の文字数上限 */
 const DEBUG_MAX_THEME = 120;
 const DEBUG_MAX_BRIEF = 400;
@@ -351,10 +359,14 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
     const allowSolo = soloMode !== 'off';
 
     const pool = characters.results ?? [];
+    // デバッグ（dryRun）のキャスト: `cast`（話者 id の指定）> `members`（人数）> 全員。
+    // 指定が壊れているときは黙って別のキャストにせず 400 で止める。
+    const dryRunCast = dryRun ? debugCast(pool, body.members, body.cast) : null;
+    if (dryRunCast === null) return errorResponse(400, 'invalid_cast');
     const selection: CastSelection = sponsor
       ? { cast: [], reusedIds: [] }
       : dryRun
-        ? { cast: debugCast(pool, body.members), reusedIds: [] }
+        ? { cast: dryRunCast ?? [], reusedIds: [] }
         : selectCast(pool, pickCastSize(Math.random, allowSolo), parseIdList(previous?.cast_ids));
 
     const tts = parseTts(configMap.get('tts_settings'));
@@ -481,10 +493,35 @@ function debugDurationSec(value: unknown): number {
 }
 
 /**
- * dryRun のキャスト。人数の指定があれば先頭から N 人（抽選しない＝同じ入力で
- * 同じ台本）、無ければ有効なキャスト全員を返す（誰を話させるかは台本側が決める）。
+ * dryRun のキャスト。
+ *
+ *   1. `cast`（話者 id の配列）があれば、**その人だけ**をその並び順で返す
+ *      （デバッグ画面の「キャスト」で選んだ顔ぶれ。抽選しない）
+ *   2. 無ければ `members`（人数）の先頭から N 人
+ *   3. どちらも無ければ有効なキャスト全員（誰を話させるかは台本側が決める）
+ *
+ * `cast` が壊れている（配列でない・知らない id・5 人以上）ときは null を返し、
+ * 呼び出し側が 400 `invalid_cast` にする（黙って別のキャストへ差し替えない）。
  */
-function debugCast(pool: CharacterRow[], members: unknown): CharacterRow[] {
+export function debugCast(
+  pool: CharacterRow[],
+  members: unknown,
+  cast?: unknown
+): CharacterRow[] | null {
+  if (Array.isArray(cast) && cast.length > 0) {
+    if (cast.length > DEBUG_MAX_MEMBERS) return null;
+    const byId = new Map(pool.map((character) => [character.id, character]));
+    const picked: CharacterRow[] = [];
+    for (const item of cast) {
+      if (typeof item !== 'string') return null;
+      const id = item.trim();
+      if (!CAST_ID_PATTERN.test(id)) return null;
+      const found = byId.get(id);
+      if (!found) return null;
+      if (!picked.includes(found)) picked.push(found);
+    }
+    return picked.length > 0 ? picked : null;
+  }
   const num = Number(members);
   if (!Number.isFinite(num) || num < 1) return pool;
   return pool.slice(0, Math.min(DEBUG_MAX_MEMBERS, Math.round(num)));

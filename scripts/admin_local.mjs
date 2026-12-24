@@ -60,6 +60,12 @@ const MAX_PROXY_BYTES = 1024 * 1024;
 const MAX_DEBUG_BODY_BYTES = 2 * 1024 * 1024;
 /** 直置きプロンプトの上限（文字）。D1 の base_prompt（約 3,000 字）の 10 倍以上あれば足りる */
 const MAX_DEBUG_PROMPT_CHARS = 40_000;
+/** 自作シナリオ（下敷きの台本）の上限（文字）。直置きプロンプトと同じ */
+const MAX_DEBUG_DRAFT_CHARS = 40_000;
+/** キャストの指定（話者 id）の形。`characters.id` と同じ規則 */
+const CAST_ID_PATTERN = /^[a-z0-9_]{1,40}$/;
+/** キャストの上限（プレイヤーの 2 行 2 列に合わせる） */
+const MAX_DEBUG_CAST = 4;
 /** 台本生成・ボイスオーバーの待ち時間（Gemini + VOICEVOX で数分かかる） */
 const DEBUG_RUN_TIMEOUT_MS = 15 * 60 * 1000;
 /** 画面に返すログの末尾（失敗したときの手がかり） */
@@ -466,10 +472,32 @@ export function tailText(text, limit) {
 }
 
 /**
+ * 画面から来たキャストの指定（`cast`）を話者 id の並びにする。
+ *
+ * 配列（チェックボックス）でもカンマ区切り（手入力）でも受ける。空なら `[]`、
+ * 形が違う id・4 人を超えるときは `null`（呼び出し側が 400 `invalid_cast` にする）。
+ */
+export function normalizeDebugCast(value) {
+  const raw = Array.isArray(value)
+    ? value.map((item) => String(item ?? '').trim())
+    : typeof value === 'string'
+      ? value.split(/[,、\s]+/).map((item) => item.trim())
+      : [];
+  const ids = [];
+  for (const id of raw) {
+    if (!id) continue;
+    if (!CAST_ID_PATTERN.test(id)) return null;
+    if (!ids.includes(id)) ids.push(id);
+  }
+  if (ids.length > MAX_DEBUG_CAST) return null;
+  return ids;
+}
+
+/**
  * デバッグの実行（`scripts/debug_track.py`）の引数を組み立てる。
  *
- * 画面からは `{minutes, members, theme, prompt, withTimeline, queue, queueLines}`（台本の生成）か
- * `{text}`（ボイスオーバー）を受け取る。**直置きのプロンプトと台本テキストは
+ * 画面からは `{minutes, members, cast, theme, prompt, withTimeline, queue, queueLines, customScenario}`（台本の生成）か
+ * `{text}`（ボイスオーバー）を受け取る。**直置きのプロンプト・台本テキスト・自作シナリオは
  * ファイルで渡す**（コマンドライン長の上限を踏まない）。書き出しは呼び出し側が行う。
  *
  * 戻り値: `{ ok, mode, args, files }`（`files` は `{ path, text }` の並び）。
@@ -506,6 +534,10 @@ export function buildDebugArgs(options = {}) {
   if (Number.isInteger(members) && members >= 2 && members <= 4) {
     args.push('--members', String(members));
   }
+  // キャストの指定（画面のチェックボックス）。人数より優先する（API 側も同じ）。
+  const cast = normalizeDebugCast(payload.cast);
+  if (cast === null) return { ok: false, error: 'invalid_cast', mode, args: [], files: [] };
+  if (cast.length) args.push('--cast', cast.join(','));
   if (typeof payload.theme === 'string' && payload.theme.trim()) {
     args.push('--theme', payload.theme.trim().slice(0, 120));
   }
@@ -527,6 +559,16 @@ export function buildDebugArgs(options = {}) {
     // 本番と同じ補足（行数・タイムコード）は**既定で足す**（`--prompt-timeline` が既定）。
     // 画面でチェックを外したときだけ `--no-prompt-timeline` を渡す。
     if (payload.withTimeline !== true) args.push('--no-prompt-timeline');
+  }
+
+  // 自作シナリオ（台本欄の内容を下敷きにして書き直す）。プロンプトと同じくファイルで渡す。
+  const customScenario =
+    typeof payload.customScenario === 'string' ? payload.customScenario.trim() : '';
+  if (customScenario) {
+    const draftPath = String(options.draftPath || '');
+    if (!draftPath) return { ok: false, error: 'draft_path_missing', mode, args: [], files: [] };
+    files.push({ path: draftPath, text: customScenario.slice(0, MAX_DEBUG_DRAFT_CHARS) });
+    args.push('--scenario-file', draftPath);
   }
   return { ok: true, mode, args, files };
 }
@@ -931,6 +973,7 @@ export async function startAdminServer(options = {}) {
       scriptPath: path.join(root, 'scripts', 'debug_track.py'),
       textPath: path.join(outDir, `${stamp}-scenario.txt`),
       promptPath: path.join(outDir, `${stamp}-prompt.txt`),
+      draftPath: path.join(outDir, `${stamp}-draft.txt`),
     });
     if (!built.ok) {
       return sendJson(res, 400, { ok: false, error: built.error });
@@ -946,9 +989,13 @@ export async function startAdminServer(options = {}) {
     const promptChars = built.files
       .filter((file) => file.path.endsWith('-prompt.txt'))
       .reduce((total, file) => total + file.text.length, 0);
+    const draftChars = built.files
+      .filter((file) => file.path.endsWith('-draft.txt'))
+      .reduce((total, file) => total + file.text.length, 0);
     log(
       `[admin-local] 実行: debug_track.py ${mode}` +
-        (promptChars ? `（直置きのプロンプト ${promptChars} 文字）` : '')
+        (promptChars ? `（直置きのプロンプト ${promptChars} 文字）` : '') +
+        (draftChars ? `（自作シナリオ ${draftChars} 文字）` : '')
     );
     const run = await runPython(root, built.args, DEBUG_RUN_TIMEOUT_MS);
     const logTail = tailText(run.output, DEBUG_LOG_TAIL);

@@ -30,6 +30,7 @@ const TOKEN = 'test-token';
 
 execSync(
   'npx tsc functions/internal/debug-track.ts functions/api/debug-track.ts ' +
+    'functions/internal/next-slot-config.ts ' +
     `--outDir "${OUT}" --target es2022 --module commonjs --moduleResolution node10 ` +
     '--skipLibCheck --strict --types @cloudflare/workers-types',
   { cwd: ROOT, stdio: 'inherit' }
@@ -39,6 +40,8 @@ fs.writeFileSync(path.join(OUT, 'package.json'), JSON.stringify({ type: 'commonj
 const require = createRequire(import.meta.url);
 const { onRequest } = require(path.join(OUT, 'internal', 'debug-track.js'));
 const { onRequestGet } = require(path.join(OUT, 'api', 'debug-track.js'));
+// dryRun（デバッグの台本づくり）のキャスト選択。API は呼ばず、純粋関数だけ確かめる
+const { debugCast } = require(path.join(OUT, 'internal', 'next-slot-config.js'));
 
 let failed = 0;
 function check(label, ok, detail) {
@@ -299,6 +302,25 @@ let trackId = '';
   eq('1 行目は動かさない（1.0 秒）', closePayload.events[0].delayMs, 1000);
   eq('1 つ目の効果音はそのまま（5.0 秒）', closePayload.events[1].delayMs, 4000);
   eq('2 つ目の効果音は 0.8 秒後へずらす', closePayload.events[2].delayMs, 800);
+}
+
+/* ---------------------------------------------------------
+ * dryRun のキャスト指定（デバッグの台本づくり）
+ * ------------------------------------------------------- */
+{
+  const pool = ['young_man', 'office_man', 'plain_woman', 'calm_woman', 'elder_man'].map((id) => ({
+    id,
+  }));
+  const ids = (rows) => (rows === null ? 'null' : rows.map((row) => row.id).join(','));
+  eq('キャスト指定はその人だけ（並び順も指定どおり）', ids(debugCast(pool, undefined, ['calm_woman', 'plain_woman'])), 'calm_woman,plain_woman');
+  eq('キャスト指定は人数より優先', ids(debugCast(pool, 2, ['plain_woman'])), 'plain_woman');
+  eq('キャストの重複は 1 人にまとめる', ids(debugCast(pool, undefined, ['plain_woman', 'plain_woman'])), 'plain_woman');
+  eq('人数だけの指定は先頭から N 人', ids(debugCast(pool, 2)), 'young_man,office_man');
+  eq('どちらも無ければ全員', ids(debugCast(pool, undefined)), 'young_man,office_man,plain_woman,calm_woman,elder_man');
+  eq('知らない id は null（400 にする）', ids(debugCast(pool, undefined, ['nobody'])), 'null');
+  eq('形の違う id は null', ids(debugCast(pool, undefined, ['Plain Woman'])), 'null');
+  eq('5 人は null', ids(debugCast(pool, undefined, ['young_man', 'office_man', 'plain_woman', 'calm_woman', 'elder_man'])), 'null');
+  eq('空の配列は人数の指定に戻す', ids(debugCast(pool, 3, [])), 'young_man,office_man,plain_woman');
 }
 
 if (failed) {

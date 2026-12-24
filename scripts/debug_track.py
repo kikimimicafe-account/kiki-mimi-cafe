@@ -14,6 +14,12 @@
     python scripts/debug_track.py scenario --queue [--queue-lines 100]
         … 完全キュー型。秒数・タイムコードを書かせず、1 ブロック（既定 100 行・
           約 11 分）を書く（時間分割・ショート・追記なし。話し手は 2 人）
+    python scripts/debug_track.py scenario --cast plain_woman,calm_woman
+        … 登場させる人を話者 ID で指定する（その人だけが出演。`--members` より優先）
+    python scripts/debug_track.py scenario --scenario-file .tmp/debug/mine.txt
+        … 自作シナリオを下敷きにして書き直す（プロンプトの【下敷きの台本】へ渡す）。
+          台本に `cast: 名前(plain_woman)` のように id が書いてあれば、その id を
+          キャストに使う（`--cast` を指定したときはそちらが優先）
 
 台本の生成は必ず **`.env` の開発用キー**で走る（`GEMINI_API_KEY_DEV` → 無ければ
 `GEMINI_API_KEY`）。本番の GitHub Secret とは別のキーにしておくと、試行錯誤で
@@ -109,6 +115,10 @@ MAX_DURATION_SEC = MAX_MINUTES * 60
 MAX_LINES = 900
 MAX_SFX = 300
 CAST_PATTERN = re.compile(r"^[a-z0-9_]{1,40}$")
+# キャストの指定（`--cast`）の上限。プレイヤーの 2 行 2 列に合わせる（API 側と同じ）。
+MAX_CAST = 4
+# 自作シナリオ（下敷きの台本）の上限（文字）。直置きプロンプトと同じ 4 万字。
+MAX_DRAFT_CHARS = 40_000
 LINE_RE = re.compile(r"^\[(\d+(?:\.\d+)?)\]\s*([^:：]+?)\s*[:：]\s*(.+)$")
 SE_RE = re.compile(r"^\[(\d+(?:\.\d+)?)\]\s*se\s*[:：]\s*([A-Za-z0-9_]+)\s*(.*)$")
 
@@ -206,6 +216,100 @@ def read_prompt(args: argparse.Namespace) -> str:
     if not text:
         raise DebugTrackError("prompt_missing", f"プロンプトが空です: {path}")
     return text
+
+
+def parse_cast_arg(raw: object) -> list[str]:
+    """`--cast`（`plain_woman,calm_woman`）を話者 id の並びにする（空なら []）。"""
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    ids: list[str] = []
+    for part in re.split(r"[,、\s]+", text):
+        cid = part.strip()
+        if not cid:
+            continue
+        if not CAST_PATTERN.match(cid):
+            raise DebugTrackError(
+                "invalid_cast",
+                f"話者 ID は英小文字・数字・_ の 1〜40 文字です（{cid}）",
+            )
+        if cid not in ids:
+            ids.append(cid)
+    if len(ids) > MAX_CAST:
+        raise DebugTrackError(
+            "invalid_cast", f"キャストは {MAX_CAST} 人までです（{len(ids)} 人）"
+        )
+    return ids
+
+
+def draft_cast_ids(text: str, pool_ids: list[str]) -> list[str]:
+    """自作シナリオに書かれた話者 id を、その台本のキャストとして拾う。
+
+    手で書いた台本は `cast: 親しみやすい女性(plain_woman), 落ち着いた大人の女性(calm_woman)`
+    のように id を書くことが多い。書かれた id が D1 の有効なキャストに居るときだけを
+    台本の並び順で返す（1 つも無ければ []）。id を書いていない台本・日本語だけの
+    台本では何もしない（`--cast` も `--members` も指定が無ければ全員のまま）。
+    """
+    body = str(text or "")
+    if not body.strip():
+        return []
+    found: list[tuple[int, str]] = []
+    for raw in pool_ids or []:
+        cid = str(raw or "").strip()
+        if len(cid) < 3:
+            continue
+        matched = re.search(rf"(?<![a-z0-9_]){re.escape(cid)}(?![a-z0-9_])", body)
+        if matched:
+            found.append((matched.start(), cid))
+    found.sort()
+    ids: list[str] = []
+    for _position, cid in found:
+        if cid not in ids:
+            ids.append(cid)
+    return ids[:MAX_CAST]
+
+
+def read_scenario_draft(args: argparse.Namespace) -> str:
+    """`--scenario-file`（自作シナリオ＝下敷きの台本）を読む（無ければ ''）。"""
+    path = str(getattr(args, "scenario_file", "") or "").strip()
+    if not path:
+        return ""
+    try:
+        text = Path(path).read_text(encoding="utf-8").strip()
+    except OSError as err:
+        raise DebugTrackError(
+            "scenario_missing", f"自作シナリオを読めません: {path}（{err}）"
+        ) from None
+    return text[:MAX_DRAFT_CHARS]
+
+
+def filter_debug_cast(config: dict, cast_ids: list[str]) -> bool:
+    """選んだキャストだけに候補を絞る（API が `cast` を無視した古い配信の保険）。
+
+    `/internal/next-slot-config` の `cast` は 2026-12-24 に足したので、配信が古いと
+    知らないキーとして捨てられ、全員が返る。そのときは手元で候補を絞り、
+    本番と同じ結果（選んだ人だけが出演）にする。絞ったら True を返す。
+    有効なキャストに居ない id は `invalid_cast` で止める（黙って別人にしない）。
+    """
+    members = [
+        member
+        for member in (config.get("cast") or [])
+        if isinstance(member, dict) and member.get("id")
+    ]
+    if not cast_ids or not members:
+        return False
+    current = [str(member.get("id")) for member in members]
+    if current == list(cast_ids):
+        return False
+    by_id = {str(member.get("id")): member for member in members}
+    missing = [cid for cid in cast_ids if cid not in by_id]
+    if missing:
+        raise DebugTrackError(
+            "invalid_cast",
+            f"その話者 ID は有効なキャストに居ません: {', '.join(missing)}",
+        )
+    config["cast"] = [by_id[cid] for cid in cast_ids]
+    return True
 
 
 # =========================================================
@@ -422,14 +526,21 @@ def fetch_debug_config(
     duration_sec: int,
     members: int | None = None,
     theme: str = "",
+    cast_ids: list[str] | None = None,
 ) -> dict:
     """デバッグ用の設定（プロンプト・人格・声）を読む。
 
     `dryRun: true` なので `broadcast_logs` の attempts も status も動かない
-    （＝何度作り直しても本番の枠を消費しない）。尺・人数・お題だけ差し替える。
+    （＝何度作り直しても本番の枠を消費しない）。尺・人数・お題・キャストだけ差し替える。
+
+    `cast_ids`（話者 id の並び）を渡したときは**その人だけ**を候補にする
+    （API 側も `cast` を `members` より優先するので、人数は送らない）。
     """
     payload: dict[str, object] = {"dryRun": True, "durationSec": int(duration_sec)}
-    if members:
+    ids = [str(cid).strip() for cid in (cast_ids or []) if str(cid).strip()]
+    if ids:
+        payload["cast"] = ids
+    elif members:
         payload["members"] = int(members)
     if theme.strip():
         payload["theme"] = theme.strip()
@@ -467,6 +578,12 @@ def run_scenario(args: argparse.Namespace) -> dict:
     )
     # 完全キュー型は 2 人だけの会話にする（人数が多いほど会話が混乱しやすい）。
     members = args.members or (2 if queue_lines else None)
+    # キャストの指定（`--cast`）。指定があれば人数より優先する（その人だけが出演）。
+    cast_ids = parse_cast_arg(getattr(args, "cast", ""))
+    if cast_ids:
+        members = None
+    # 自作シナリオ（`--scenario-file`）。台本を下敷きにして書き直させる。
+    draft_text = read_scenario_draft(args)
 
     # 直置きのプロンプト（貼り付けた本文）。空なら D1 の base_prompt で作る。
     prompt_text = read_prompt(args)
@@ -483,7 +600,11 @@ def run_scenario(args: argparse.Namespace) -> dict:
 
     api, _site, _token = open_api(args)
     queue_note = f" queue=1 lines~{queue_lines}" if queue_lines else ""
-    print(f"[INFO] mode=scenario minutes={minutes} members={members or 'all'}{queue_note}")
+    cast_note = f" cast={','.join(cast_ids)}" if cast_ids else ""
+    print(
+        f"[INFO] mode=scenario minutes={minutes} members={members or 'all'}"
+        f"{cast_note}{queue_note}"
+    )
     if queue_lines:
         print(
             f"[INFO] 完全キュー型: 時間指定なし・時間分割なし・ショート差し込みなし・"
@@ -499,11 +620,44 @@ def run_scenario(args: argparse.Namespace) -> dict:
     if prompt_text:
         print(f"[INFO] prompt=直置き（{len(prompt_text)} 文字・D1 の base_prompt は使わない）")
     config = fetch_debug_config(
-        api, duration_sec=duration_sec, members=members, theme=args.theme or ""
+        api,
+        duration_sec=duration_sec,
+        members=members,
+        theme=args.theme or "",
+        cast_ids=cast_ids,
     )
+    if cast_ids and filter_debug_cast(config, cast_ids):
+        # 接続先の配信が古く `cast` を知らないとき（全員が返る）は、手元で絞る
+        print(f"[INFO] 接続先が古いため、選んだキャストに絞りました: {', '.join(cast_ids)}")
+    # 自作シナリオに話者 id が書いてあって、こちらからは指定していないときは、
+    # その id をキャストにする（手書きの `cast: 親しみやすい女性(plain_woman)` を生かす）。
+    if draft_text and not cast_ids:
+        pool_ids = [
+            str(member.get("id"))
+            for member in (config.get("cast") or [])
+            if isinstance(member, dict) and member.get("id")
+        ]
+        auto_cast = draft_cast_ids(draft_text, pool_ids)
+        if auto_cast:
+            cast_ids = auto_cast
+            config = fetch_debug_config(
+                api,
+                duration_sec=duration_sec,
+                theme=args.theme or "",
+                cast_ids=cast_ids,
+            )
+            filter_debug_cast(config, cast_ids)
+            print(f"[INFO] 台本の cast から話者を選びました: {', '.join(cast_ids)}")
+    if draft_text:
+        prompt_config = config.get("config")
+        if isinstance(prompt_config, dict):
+            # `generate.draft_script_section()` がプロンプトへ 1 節として足す
+            prompt_config["draftScript"] = draft_text
+        print(f"[INFO] 自作シナリオ（下敷きの台本）: {len(draft_text)} 文字")
     print(
         f"[INFO] cast={len(config.get('cast') or [])} duration={config.get('durationSec')}s"
         f" slot={config.get('slot')}"
+        + (f" 指定={','.join(cast_ids)}" if cast_ids else "")
     )
 
     # 生成の引数は本番と同じ既定（`python scripts/generate.py` と同じ）から作り、
@@ -632,6 +786,9 @@ def run_scenario(args: argparse.Namespace) -> dict:
         # 完全キュー型（時間指定なし）で作ったかどうかと、その行目標
         "queue": bool(queue_lines),
         "queueLines": queue_lines,
+        # キャストの指定（`--cast` / 台本の `cast:` から拾ったもの）と、下敷きの文字数
+        "castRequested": cast_ids,
+        "draftChars": len(draft_text),
     }
 
 
@@ -806,6 +963,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"尺（分・1〜{MAX_MINUTES}・既定 {DEFAULT_MINUTES}）",
     )
     scenario.add_argument("--members", type=int, choices=(2, 3, 4), help="登場させる人数（既定: 全員）")
+    scenario.add_argument(
+        "--cast",
+        help=(
+            "登場させる話者 ID（カンマ区切り・最大 4 人。例: plain_woman,calm_woman）。"
+            "指定した人だけが出演する（--members より優先）"
+        ),
+    )
+    scenario.add_argument(
+        "--scenario-file",
+        help=(
+            "自作シナリオ（下敷きの台本）をこのファイルから読む。"
+            "台本の話者・場面・流れを保ったまま書き直させる"
+        ),
+    )
     scenario.add_argument("--theme", help="お題（本番の slot_plans は触らない）")
     scenario.add_argument("--label", help="台本の名前（既定: デバッグ <日時>）")
     scenario.add_argument(

@@ -818,6 +818,66 @@ check(
 );
 
 
+/* --- 8. キャストの指定と自作シナリオ（デバッグの台本づくり） --- */
+
+check(
+  'コンソールにキャストの指定がある（D1 から読む・人数より優先）',
+  [
+    'debug-cast-list',
+    'debug-cast-load',
+    'debug-cast-clear',
+    'debug-cast-count',
+    'debug-cast-status',
+  ].every((id) => adminHtml.includes(`id="${id}"`)) &&
+    /function loadDebugCast\(\)/.test(adminJs) &&
+    /'\/internal\/next-slot-config'/.test(adminJs) &&
+    /cast: castIds,/.test(adminJs),
+  'HTML / admin.js にキャストの指定が揃っていない'
+);
+check(
+  'キャストを選んだときは人数を送らない（人数より優先）',
+  /members: castIds\.length \? 0 :/.test(adminJs) &&
+    /debugCast\(pool, body\.members, body\.cast\)/.test(
+      read('functions/internal/next-slot-config.ts')
+    ) &&
+    /invalid_cast/.test(read('functions/internal/next-slot-config.ts')),
+  '人数とキャストの優先順が配線されていない'
+);
+check(
+  'コンソールに自作シナリオを許容する切り替えがある',
+  /id="debug-custom-scenario"/.test(adminHtml) &&
+    /自作シナリオを許容/.test(adminHtml) &&
+    /ui\.debugCustomScenario/.test(adminJs) &&
+    /customScenario: customScenario,/.test(adminJs),
+  '自作シナリオの切り替えが無い'
+);
+check(
+  '台本欄が空のまま自作シナリオを許容にしていれば断る',
+  /customMode && !customScenario\.trim\(\)/.test(adminJs),
+  '空の台本で生成してしまう'
+);
+check(
+  'ローカル中継はキャストと自作シナリオを Python へ渡す',
+  /normalizeDebugCast/.test(local) &&
+    /'--cast'/.test(local) &&
+    /'--scenario-file'/.test(local) &&
+    /draftPath/.test(local),
+  'admin_local.mjs が --cast / --scenario-file を渡していない'
+);
+check(
+  '台本の cast に書かれた話者 ID をキャストに使う（指定が無いとき）',
+  /draft_cast_ids/.test(read('scripts/debug_track.py')) &&
+    /if draft_text and not cast_ids:/.test(read('scripts/debug_track.py')),
+  'debug_track.py が台本の cast を拾っていない'
+);
+check(
+  '自作シナリオはプロンプトの【下敷きの台本】になる',
+  /def draft_script_section/.test(read('scripts/generate.py')) &&
+    /\{draft_block\}/.test(read('scripts/prompt_raw.txt')),
+  'generate.py / prompt_raw.txt に下敷きの節が無い'
+);
+check('README にキャストの指定と自作シナリオの説明がある', /自作シナリオ/.test(readme) && /--cast/.test(readme));
+
 if (failed) {
   console.error(`\n${failed} 件の NG`);
   process.exit(1);
