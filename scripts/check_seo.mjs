@@ -21,6 +21,11 @@ const OUT = path.join(ROOT, '.tmp', 'seo');
 const PROD = 'kikimimi.lifewarelab.com';
 const PREVIEW = 'closed-test.kiki-mimi-cafe.pages.dev';
 const SITE = `https://${PROD}`;
+// 運営の公式アカウント（Organization.sameAs に入れる 2 本）
+const SAME_AS = [
+  'https://x.com/it_lifewarelab',
+  'https://www.youtube.com/channel/UCiNpjSbr0bdwOJaBM-UXFYg',
+];
 
 execSync(
   `npx tsc functions/robots.txt.ts functions/_middleware.ts --outDir "${OUT}" --target es2022 ` +
@@ -159,6 +164,10 @@ async function page(host, pathname, env) {
     ['/about', '/guide', '/terms', '/privacy', '/disclaimer'].every((p) => llms.includes(`${SITE}${p}`))
   );
   check('llms.txt に引用時の注意がある', llms.includes('引用時の注意'));
+  check(
+    'llms.txt に公式アカウント（X / YouTube）がある',
+    llms.includes('公式アカウント') && SAME_AS.every((u) => llms.includes(u))
+  );
   /* GEO: 生成AIが答えを組み立てるのに使う事実（枠・音量・利用シーン）を地の文で持つ */
   check(
     'llms.txt に配信枠・音量・利用シーンの事実がある',
@@ -199,6 +208,12 @@ async function page(host, pathname, env) {
     if (name !== 'index.html') {
       check(`${name} に BreadcrumbList`, html.includes('"@type":"BreadcrumbList"'));
     }
+    /* 運営の公式アカウント（X / YouTube）。同じ実体であることを裏付ける（GEO）。 */
+    check(
+      `${name} の Organization に同じ公式アカウント（X / YouTube）`,
+      SAME_AS.every((u) => html.includes(`"sameAs":`) && html.includes(`"${u}"`))
+    );
+    check(`${name} に twitter:site（@it_lifewarelab）`, html.includes(`<meta name="twitter:site" content="@it_lifewarelab">`));
   }
 
   const index = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
@@ -216,10 +231,18 @@ async function page(host, pathname, env) {
     'トップの WebApplication に無料（offers price=0）',
     index.includes('"offers":{"@type":"Offer","price":"0","priceCurrency":"JPY"}')
   );
+  check(
+    'トップの Organization に同じ公式アカウント（X / YouTube）',
+    index.includes('"sameAs":[') && SAME_AS.every((u) => index.includes(`"${u}"`))
+  );
 
   const about = fs.readFileSync(path.join(ROOT, 'public', 'about.html'), 'utf8');
   check('about.html に FAQPage の構造化データ', about.includes('"@type":"FAQPage"'));
   check('about.html から guide.html へのリンク', about.includes('href="./guide"'));
+  check(
+    'about.html に公式アカウント（X / YouTube）へのリンク',
+    SAME_AS.every((u) => about.includes(`href="${u}"`))
+  );
 
   const guide = fs.readFileSync(path.join(ROOT, 'public', 'guide.html'), 'utf8');
   check('guide.html に Article（headline / datePublished / author）',

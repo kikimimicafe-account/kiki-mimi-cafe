@@ -3,7 +3,7 @@
 隣の席の他愛ない会話を 24 時間聴ける、作業用 BGM 型の Web プレイヤー。
 Cloudflare（Pages / D1 / R2）＋ GitHub Actions ＋ Gemini API ＋ VOICEVOX で、**無料枠のみ**で 24/7 稼働する構成です。
 
-- 公開 URL: `https://kikimimi.lifewarelab.com`（準備中）
+- 公開 URL: `https://kikimimi.lifewarelab.com`（公開中）
 - 完全無料・サーバーレス（自宅 PC を使わない）
 
 ## 仕組み
@@ -2696,6 +2696,7 @@ DEBUG_SITE_BASE_URL=http://127.0.0.1:8788 python scripts/debug_track.py scenario
   - 画面表記: `VOICEVOX:青山龍星 / 雀松朱司 / 玄野武宏 / 白上虎太郎 / 九州そら / もち子さん / 春日部つむぎ / 雨晴はう`
 - 効果音: [Pixabay](https://pixabay.com/)（詳細は `public/sounds/CREDITS.md`）
 - ホスティング: Cloudflare Pages / D1 / R2, GitHub Actions, Google Gemini API
+- 公式アカウント: X [@it_lifewarelab](https://x.com/it_lifewarelab) / YouTube [チャンネル](https://www.youtube.com/channel/UCiNpjSbr0bdwOJaBM-UXFYg)（`gen_pages.py` の `X_URL` / `YOUTUBE_URL`。`Organization.sameAs` と about の「運営」欄、llms.txt に載せている）
 - 運営: [LifeWareLab](https://lifewarelab.com/)（プレイヤーのフッターはロゴ `public/img/lifewarelab-logo.svg`。**入店前画面のロゴは `lifewarelab.com` へのリンク**、再生画面のロゴは 2026-12 にリンクを外して画像だけ。ご案内 5 ページのロゴもリンク。URL のテキスト表記は置かない）
 
 ## ご案内ページ
@@ -2726,7 +2727,7 @@ canonical・`og:url`・JSON-LD の `url`/`@id`・sitemap・llms.txt・ページ�
 | 出力 | 内容 |
 | --- | --- |
 | `public/sitemap.xml` | トップ＋ご案内 5 ページ（about / guide / terms / privacy / disclaimer）の URL（本番ドメインの canonical） |
-| `public/llms.txt` | サービス概要・基本情報（配信枠・音量の初期値）・利用シーン・主なページ・引用時の注意（AI クローラ向けの案内） |
+| `public/llms.txt` | サービス概要・基本情報（配信枠・音量の初期値・公式アカウント）・利用シーン・主なページ・引用時の注意（AI クローラ向けの案内） |
 | 各 HTML の `<head>` | `canonical`・`og:url`・OG/Twitter カード・JSON-LD（`WebSite` / `WebApplication` / `Organization` / `AboutPage` / `Article` / `WebPage` / `BreadcrumbList` / `FAQPage`） |
 | `functions/robots.txt.ts` | 本番ホストかつ `ALLOW_INDEXING=1` のときだけ `Allow: /` と `Sitemap:` を返す。それ以外は `Disallow: /` |
 
@@ -2735,7 +2736,7 @@ canonical・`og:url`・JSON-LD の `url`/`@id`・sitemap・llms.txt・ページ�
 - `WebSite` には運営（`Organization` `#organization`）を `publisher` で紐づけ、`/` の `WebApplication` には `offers`（`price: 0` / `JPY`）を付ける（「無料・運営は LifeWareLab」を機械可読にする）。
 - トップ以外のページには `BreadcrumbList` を自動で付ける（表示しているのはヘッダーの「お店に戻る」＝ホームへのリンク）。パンくず名は `<title>` の接尾辞（`｜KIKI-MIMI…`）を落としたもの。
 - `guide.html` は `page_type="Article"`。`headline` / `datePublished` / `author` / `mainEntityOfPage` が自動で付き、本文と同じ文面の `FAQPage` を併記する（Q&A は `faq_blocks()` と `faq_schema()` で同じリストから作る）。
-- `Organization` の `sameAs`（X / YouTube のアカウント URL）は**URL が決まってから**足す（推測で書かない）。
+- `Organization` の `sameAs` は X（`https://x.com/it_lifewarelab`）と YouTube（`https://www.youtube.com/channel/UCiNpjSbr0bdwOJaBM-UXFYg`）。URL は `gen_pages.py` の `X_URL` / `YOUTUBE_URL` に集約し、`sameAs`・`twitter:site`（`@it_lifewarelab`）・about の「運営」欄・llms.txt が同じ値を使う（推測で書かない）。note の記事 URL が決まったら `SAME_AS` に足す。
 
 **公開スイッチ（現在は公開中）:** `ALLOW_INDEXING` は `wrangler.toml.example`（＝`wrangler.toml` の生成元）で管理します。
 Pages Functions では Wrangler 設定ファイルが source of truth で、ダッシュボードの変数は閲覧のみ（`wrangler pages deploy` の値で上書き）。

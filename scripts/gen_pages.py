@@ -148,6 +148,12 @@ INLINE_LINK = ('underline decoration-outline/40 underline-offset-2 '
 LOGO_SRC = "./img/lifewarelab-logo.svg"
 SITE_URL = "https://kikimimi.lifewarelab.com"
 LAB_URL = "https://lifewarelab.com/"
+# 運営の公式アカウント（X / YouTube）。Organization.sameAs に入れて、
+# 「このサイト」と「この運営」が同じ実体であることを検索・AI に裏付ける（GEO）。
+X_URL = "https://x.com/it_lifewarelab"
+X_HANDLE = "@it_lifewarelab"
+YOUTUBE_URL = "https://www.youtube.com/channel/UCiNpjSbr0bdwOJaBM-UXFYg"
+SAME_AS = [X_URL, YOUTUBE_URL]
 SITE_NAME = "KIKI-MIMI｜聞き耳カフェ メアリー"
 OG_IMAGE = SITE_URL + "/img/icon-512.png"
 # 利用規約に載せる連絡先（+ 付きアドレスでフィルタリングできるようにする）
@@ -328,6 +334,7 @@ def page_schema(title, description, path, page_type="WebPage", schema_extra=None
             "name": "LifeWareLab",
             "url": LAB_URL,
             "logo": SITE_URL + "/img/lifewarelab-logo.svg",
+            "sameAs": SAME_AS,
         },
         {
             "@type": page_type,
@@ -398,6 +405,7 @@ def page_head(
   <meta property="og:image:height" content="512">
   <meta property="og:locale" content="ja_JP">
   <meta name="twitter:card" content="summary">
+  <meta name="twitter:site" content="{X_HANDLE}">
   <meta name="twitter:title" content="{title_html}">
   <meta name="twitter:description" content="{desc_html}">
   <meta name="twitter:image" content="{OG_IMAGE}">
@@ -623,6 +631,13 @@ about_sections = [
             '<img src="' + LOGO_SRC + '" alt="LifeWareLab" width="1440" height="405" class="h-9 w-auto" loading="lazy" decoding="async">'
             '</a>',
             p_sm(a(LAB_URL, "https://lifewarelab.com/", external=True)),
+        ),
+        p_sm(
+            "公式アカウント: "
+            + a(X_URL, "X（" + X_HANDLE + "）", external=True)
+            + " / "
+            + a(YOUTUBE_URL, "YouTube", external=True)
+            + "（お知らせ・更新情報）"
         ),
     ),
     section(
@@ -1017,6 +1032,7 @@ def write_crawler_files():
 
 - 名称: KIKI-MIMI（聞き耳カフェ メアリー） / Cafe Mary
 - 運営: LifeWareLab（{LAB_URL}）
+- 公式アカウント: X（{X_URL}） / YouTube（{YOUTUBE_URL}）
 - 公式URL: {SITE_URL}/
 - 言語: 日本語
 - 料金: 無料（会員登録・ログイン不要）
