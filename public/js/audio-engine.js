@@ -355,6 +355,16 @@
   /** 会話音声の読み込み確認の polling 間隔（ミリ秒） */
   const DIALOGUE_PROBE_POLL_MS = 200;
 
+  /**
+   * メディアの心拍（`timeupdate`）を app.js へ渡す最小間隔（ミリ秒）。
+   *
+   * 画面オフ（スマホのロック中）では `setTimeout` / `setInterval` が凍結され、
+   * 枠の切り替えを取りに行けない。一方で**鳴っている音源の `timeupdate` は届く**ので、
+   * これを心拍にして「枠を越えたか」を確かめる。`timeupdate` 自体は 1 秒に 4 回ほど
+   * 来るため、ここで 1 秒に 1 回へ間引く。
+   */
+  const MEDIA_TICK_MIN_MS = 1000;
+
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 
   /** 環境音の指定を URL へ解決する（`rain-ambience.mp3` のようなファイル名も許容） */
@@ -451,6 +461,26 @@
       this.dialogue.addEventListener('error', () => this._recoverDialogue());
       this.dialogue.addEventListener('timeupdate', () => {
         this._dialogueProgressAt = Date.now();
+        this._emitMediaTick();
+      });
+      /**
+       * 会話トラックが最後まで鳴り切った（`ended`）ときに呼ばれる。
+       * 画面オフ（スマホのロック中）では `setTimeout` / `setInterval` が凍結されて
+       * 枠の切り替えを取りに行けないが、**鳴っている音源のメディアイベントは届く**。
+       * app.js はこれを起点に次の枠を取りに行く（枠の変わり目で音が止まらない）。
+       * @type {null | (() => void)}
+       */
+      this.onDialogueEnded = null;
+      /**
+       * 鳴っている音源の心拍（`timeupdate` を 1 秒に 1 回へ間引いたもの）。
+       * 画面オフでも届くので、app.js はこれで「枠を越えたか」を確かめる。
+       * @type {null | ((atMs: number) => void)}
+       */
+      this.onMediaTick = null;
+      this._mediaTickAt = 0;
+      this._mediaTickMinMs = MEDIA_TICK_MIN_MS;
+      this.dialogue.addEventListener('ended', () => {
+        if (typeof this.onDialogueEnded === 'function') this.onDialogueEnded();
       });
 
       /**
@@ -483,6 +513,9 @@
         audio.addEventListener('play', () => this._pauseMarks.delete(audio));
         audio.addEventListener('pause', () => this._handlePauseEvent(audio));
       });
+      // 環境音はループで鳴り続けるので、会話が尽きたあとの心拍もここから届く
+      // （画面オフでも `timeupdate` は来る。`_emitMediaTick` が 1 秒に 1 回へ間引く）
+      this.ambience.addEventListener('timeupdate', () => this._emitMediaTick());
     }
 
     /* ---------------------------------------------------------
@@ -1286,8 +1319,39 @@
 
 
     /**
+     * 画面が隠れている（背面タブ・画面オフ）か。
+     *
+     * 隠れている間は `requestAnimationFrame` が止まり、`setTimeout` も間引かれる。
+     * 音量のフェードを待たずに目標値へ合わせるための判定（`_fade`）。
+     * 判定できない環境（テストのスタブなど）は「見えている」として扱う。
+     */
+    _isPageHidden() {
+      const doc = global.document;
+      return Boolean(doc && doc.hidden);
+    }
+
+    /**
+     * 鳴っている音源の `timeupdate` を間引いて app.js へ渡す（メディアの心拍）。
+     *
+     * 画面オフではタイマーが凍結されるが、音源が鳴っている限りこのイベントは届く。
+     * app.js はこれで「枠の変わり目を越えたか」を確かめ、次の枠へ繋ぐ。
+     */
+    _emitMediaTick() {
+      if (typeof this.onMediaTick !== 'function') return;
+      const now = Date.now();
+      const minMs = Number(this._mediaTickMinMs) > 0 ? Number(this._mediaTickMinMs) : 0;
+      if (now - this._mediaTickAt < minMs) return;
+      this._mediaTickAt = now;
+      this.onMediaTick(now);
+    }
+
+    /**
      * requestAnimationFrame で滑らかに音量を変化させる。
      * 同一音源に新しいフェードが入った場合は古いフェードを中断する。
+     *
+     * 画面が隠れている（画面オフ・背面タブ）ときは rAF もタイマーも動かないため、
+     * アニメーションせずに目標音量へ合わせる。前の枠の終わりに会話を 0 まで絞った
+     * あと、次の枠の会話が 0 のまま鳴る（＝画面オフで次の枠が聞こえない）のを防ぐ。
      */
     _fade(audio, targetVolume, durationMs, options) {
       const opts = options || {};
@@ -1298,7 +1362,7 @@
       const startVolume = audio.volume;
       const duration = Math.max(0, durationMs);
 
-      if (duration === 0 || Math.abs(target - startVolume) < 0.001) {
+      if (duration === 0 || this._isPageHidden() || Math.abs(target - startVolume) < 0.001) {
         audio.volume = target;
         if (opts.pauseOnEnd && target === 0) this._resetTrack(audio);
         return;

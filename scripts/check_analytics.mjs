@@ -156,6 +156,7 @@ function runAnalytics(source, hostname) {
     'cafe_mute_toggle',
     'cafe_voice_toggle',
     'cafe_ambience_toggle',
+    'cafe_background_toggle',
     'cafe_stream_fallback',
     'cafe_pwa_hint_dismiss',
     'cafe_pwa_install_click',

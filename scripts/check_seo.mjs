@@ -21,11 +21,14 @@ const OUT = path.join(ROOT, '.tmp', 'seo');
 const PROD = 'kikimimi.lifewarelab.com';
 const PREVIEW = 'closed-test.kiki-mimi-cafe.pages.dev';
 const SITE = `https://${PROD}`;
-// 運営の公式アカウント（Organization.sameAs に入れる 2 本）
+// 運営の公式アカウント（Organization.sameAs に入れる 3 本: X / YouTube / note の紹介記事）
 const SAME_AS = [
   'https://x.com/it_lifewarelab',
   'https://www.youtube.com/channel/UCiNpjSbr0bdwOJaBM-UXFYg',
+  'https://note.com/it_lifewarelab/n/n517b8f6fb64f',
 ];
+// OGP / Twitter カードの画像（1200×630・summary_large_image）。512px のアイコンで代用しない
+const OG_IMAGE = `${SITE}/img/og-image.png`;
 
 execSync(
   `npx tsc functions/robots.txt.ts functions/_middleware.ts --outDir "${OUT}" --target es2022 ` +
@@ -165,7 +168,7 @@ async function page(host, pathname, env) {
   );
   check('llms.txt に引用時の注意がある', llms.includes('引用時の注意'));
   check(
-    'llms.txt に公式アカウント（X / YouTube）がある',
+    'llms.txt に公式アカウント（X / YouTube）と紹介記事（note）がある',
     llms.includes('公式アカウント') && SAME_AS.every((u) => llms.includes(u))
   );
   /* GEO: 生成AIが答えを組み立てるのに使う事実（枠・音量・利用シーン）を地の文で持つ */
@@ -208,12 +211,17 @@ async function page(host, pathname, env) {
     if (name !== 'index.html') {
       check(`${name} に BreadcrumbList`, html.includes('"@type":"BreadcrumbList"'));
     }
-    /* 運営の公式アカウント（X / YouTube）。同じ実体であることを裏付ける（GEO）。 */
+    /* 運営の公式アカウント（X / YouTube / note）。同じ実体であることを裏付ける（GEO）。 */
     check(
-      `${name} の Organization に同じ公式アカウント（X / YouTube）`,
+      `${name} の Organization に同じ公式アカウント（X / YouTube / note）`,
       SAME_AS.every((u) => html.includes(`"sameAs":`) && html.includes(`"${u}"`))
     );
     check(`${name} に twitter:site（@it_lifewarelab）`, html.includes(`<meta name="twitter:site" content="@it_lifewarelab">`));
+    /* OGP / Twitter カード: 1200×630 の専用画像を summary_large_image で出す */
+    check(`${name} の og:image が 1200×630 の専用画像`, html.includes(`<meta property="og:image" content="${OG_IMAGE}">`)
+      && html.includes('<meta property="og:image:width" content="1200">')
+      && html.includes('<meta property="og:image:height" content="630">'));
+    check(`${name} に twitter:card=summary_large_image`, html.includes('<meta name="twitter:card" content="summary_large_image">'));
   }
 
   const index = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
@@ -232,7 +240,7 @@ async function page(host, pathname, env) {
     index.includes('"offers":{"@type":"Offer","price":"0","priceCurrency":"JPY"}')
   );
   check(
-    'トップの Organization に同じ公式アカウント（X / YouTube）',
+    'トップの Organization に同じ公式アカウント（X / YouTube / note）',
     index.includes('"sameAs":[') && SAME_AS.every((u) => index.includes(`"${u}"`))
   );
 
@@ -240,7 +248,7 @@ async function page(host, pathname, env) {
   check('about.html に FAQPage の構造化データ', about.includes('"@type":"FAQPage"'));
   check('about.html から guide.html へのリンク', about.includes('href="./guide"'));
   check(
-    'about.html に公式アカウント（X / YouTube）へのリンク',
+    'about.html に公式アカウント（X / YouTube / note）へのリンク',
     SAME_AS.every((u) => about.includes(`href="${u}"`))
   );
 

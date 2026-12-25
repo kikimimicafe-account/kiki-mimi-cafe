@@ -7,6 +7,7 @@
 - 名称: KIKI-MIMI（聞き耳カフェ メアリー） / Cafe Mary
 - 運営: LifeWareLab（https://lifewarelab.com/）
 - 公式アカウント: X（https://x.com/it_lifewarelab） / YouTube（https://www.youtube.com/channel/UCiNpjSbr0bdwOJaBM-UXFYg）
+- 紹介記事: note（https://note.com/it_lifewarelab/n/n517b8f6fb64f）
 - 公式URL: https://kikimimi.lifewarelab.com/
 - 言語: 日本語
 - 料金: 無料（会員登録・ログイン不要）
@@ -19,7 +20,7 @@
 ## 利用シーン
 
 - 作業用BGM・ながら聴き（会話を小さく、店内の環境音を主役に）
-- 寝る前の聞き流し（音量を落として耳だけ）
+- 寝る前の聞き流し（音量を落として耳だけ。「画面オフでも続ける」でロック中も枠の変わり目を越えて再生）
 - AIが生成する会話劇・24時間ラジオとして
 
 ## 主なページ

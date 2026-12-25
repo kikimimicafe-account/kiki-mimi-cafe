@@ -54,6 +54,7 @@ kikimimi/
 │   ├── check_sfx_map.mjs         # 効果音のキー・音源・生成契約・プロンプトの一致＝npm run check:sfxmap
 │   ├── check_sfx_playback.mjs    # 合成キー（coffee_brew）・旧キー・アンロック競合・途中入店のシーク＝npm run check:sfx
 │   ├── check_schedule.mjs        # 字幕・効果音の進行（背面タブでの取りこぼし）＝npm run check:schedule
+│   ├── check_background.mjs      # 画面オフでも枠を越えて続ける（心拍・フェード・スイッチ）＝npm run check:background
 │   ├── check_stock.mjs           # 先読み（ストック）枠の選び方＝npm run check:stock
 │   ├── check_playhead.mjs        # 再生位置（プレイヘッド・完全キュー型）の積み上げ＝npm run check:playhead
 │   ├── check_cron_dispatch.mjs   # Cloudflare Cron → Actions 発火の判定＝npm run check:cron
@@ -351,6 +352,27 @@ PC のキーボードにある再生／一時停止キーは、ブラウザが `
 - 会話が尽きたあとは最後の字幕と環境音をそのまま残し、枠が変わり次第 **枠頭から** 再開します
   （`sceneNote` → 最初のセリフの順）。
 - セルフテストは `npm run check:schedule` と `npm run check:sfx`（`check_audio_recovery.mjs`）。
+
+### 画面オフ（スマホのロック中）でも枠を越えて続ける
+
+スマホの画面を消している間（ロック中・背面タブ）も、枠の変わり目で止まらずに次の枠へ進みます。
+音量パネルのスイッチ「画面オフでも続ける」で切り替えられます（既定オン・端末に保存）。
+
+| 症状 | 原因 | 対策 |
+|---|---|---|
+| 枠の変わり目で止まる | 次の枠を取りに行く `setTimeout` が画面オフで凍結される（iOS は JS の実行ごと止まる） | 鳴っている音源の**メディアのイベントは届く**ので、それを心拍にする。会話の `ended`（`audio.onDialogueEnded`）と、`timeupdate` を 1 秒に 1 回へ間引いた心拍（`audio.onMediaTick` / `MEDIA_TICK_MIN_MS`）から `advanceSlotToCurrent()` を呼び、`/api/current` の枠が変わっていれば `startStream()` で繋ぐ |
+| 次の枠の会話が聞こえない（無音で進む） | 会話の音量フェードが `requestAnimationFrame` 駆動。画面オフで rAF が止まると、前の枠の終わりに 0 まで絞った音量が戻らない | `_fade()` は `document.hidden` のとき目標音量へ即座に合わせる（フェードしない）。次の枠の `resumeTracks()` で元の音量に戻る |
+
+- 見張りは**画面が隠れているときだけ**動きます（見えている間は従来どおり `slotWaitDelayMs()` のタイマー）。
+  枠の変わり目から `BG_CHECK_GRACE_MS`（2 秒）待ってから取りに行き、次の枠がまだ無い（生成待ち）ときは
+  `BG_RETRY_MS`（8 秒）空けて叩き直します（心拍ごとに通信しない）。同時実行は `state.slotAdvanceBusy` で防ぎます。
+- 取得できなかった（`status: 'mock'`）ときは本番の状態を上書きせず、告知にもしません。枠は変わったが音声が無い
+  （`pending` 等）ときは通常の経路と同じく告知へ戻します。
+- スイッチが**オフ**のときは画面オフ中の切り替えを止め（枠の変わり目で止まる）、画面を戻したとき
+  （`visibilitychange`）に `recheckNow()` でいまの枠へ追いつきます。オンでも画面を戻したときに追いつきます。
+- 計測は `cafe_background_toggle`（`enabled` / `seated`）。セルフテストは `npm run check:background`
+  （隠れている間のフェード確定・`ended` / 心拍の受け渡し・オフでの停止・生成待ちの間隔・告知の扱い・
+  スイッチと設定保存の配線・ガイドの案内文）。
 
 ## シナリオ JSON の検証
 
@@ -1503,6 +1525,8 @@ npm run check:progress       # この回の進み具合（ヘッダーの下線�
 npm run check:mute           # ミュート／解除（音量だけ 0・再生は止めない）
 npm run check:notice         # 準備中・停止中の告知（次に開く時刻・カウントダウン）
 npm run check:autoseat       # 「再開したら自動で入店する」（トグル・自動再生の制限で席を立たせる）
+npm run check:background     # 画面オフでも枠を越えて続ける（心拍・隠れている間のフェード・スイッチ）
+npm run check:fade           # 枠の終わりのフェードアウト（会話の残り時間に合わせる）
 npm run check:quality        # VOICEVOX の読み辞書・季節語・sceneNote の重複
 npm run check:stock          # 先読み（ストック）枠の選び方（既定 12 枠＝再生中の枠＋11 枠先・休止枠は飛ばす・枠の明示時は動かさない）
 npm run check:playhead       # 再生位置（完全キュー型。尺の積み上げ・遅れて届いた回は届いた時刻から・待機）
@@ -2837,6 +2861,7 @@ const GA_MEASUREMENT_ID = 'G-XXXXXXXXXX';   // ← GA4 を直貼りする場合�
   | `cafe_audio_unavailable` | `reason`（`probe_failed` / `playback_error`）, `slot_id` ほか | 音声を再生できないと判定したとき |
   | `cafe_mute_toggle` | `muted`, `source`, `seated` | ミュートを切り替えたとき |
   | `cafe_voice_toggle` / `cafe_ambience_toggle` | `enabled`, `seated` | 会話音声・環境音の ON/OFF を切り替えたとき |
+  | `cafe_background_toggle` | `enabled`, `seated` | 「画面オフでも続ける」を切り替えたとき |
   | `cafe_notice_view` | `context`, `status`, `slot_id`, `is_sponsor` | 停止・準備中の告知を表示したとき（同じ内容は 1 回） |
   | `cafe_stream_fallback` | `reason` | `/api/current` 不通でモック表示へ落ちたとき |
   | `cafe_pwa_hint_dismiss` | `seated` | 「ホーム画面に追加」の案内を閉じたとき |

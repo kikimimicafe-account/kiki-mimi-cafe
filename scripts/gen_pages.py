@@ -22,8 +22,8 @@ from asset_versions import stamp_dir
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "public"
 
-UPDATED = "2026-12-24"
-UPDATED_LABEL = "2026.12.24 改定"
+UPDATED = "2026-12-25"
+UPDATED_LABEL = "2026.12.25 改定"
 
 # ページ内ナビの並び。`guide.html`（シーン別ガイド）は about の次＝入口に近い位置に置く。
 NAV_ITEMS = [
@@ -148,14 +148,22 @@ INLINE_LINK = ('underline decoration-outline/40 underline-offset-2 '
 LOGO_SRC = "./img/lifewarelab-logo.svg"
 SITE_URL = "https://kikimimi.lifewarelab.com"
 LAB_URL = "https://lifewarelab.com/"
-# 運営の公式アカウント（X / YouTube）。Organization.sameAs に入れて、
+# 運営の公式アカウント（X / YouTube / note）。Organization.sameAs に入れて、
 # 「このサイト」と「この運営」が同じ実体であることを検索・AI に裏付ける（GEO）。
 X_URL = "https://x.com/it_lifewarelab"
 X_HANDLE = "@it_lifewarelab"
 YOUTUBE_URL = "https://www.youtube.com/channel/UCiNpjSbr0bdwOJaBM-UXFYg"
-SAME_AS = [X_URL, YOUTUBE_URL]
+# note の記事（プロジェクトの紹介）。プロフィールではなく記事 URL を sameAs に置く
+# （運営のアカウントではなく「この取り組みについて書いた記事」を指すため）。
+NOTE_URL = "https://note.com/it_lifewarelab/n/n517b8f6fb64f"
+SAME_AS = [X_URL, YOUTUBE_URL, NOTE_URL]
 SITE_NAME = "KIKI-MIMI｜聞き耳カフェ メアリー"
-OG_IMAGE = SITE_URL + "/img/icon-512.png"
+# OGP / Twitter カードの画像。1200×630（X の summary_large_image と各 SNS の共通サイズ）。
+# 画像は public/img/og-image.png（看板の意匠・ロゴ）。512px のアイコンを代用しない。
+OG_IMAGE = SITE_URL + "/img/og-image.png"
+OG_IMAGE_WIDTH = 1200
+OG_IMAGE_HEIGHT = 630
+OG_IMAGE_ALT = "KIKI-MIMI（聞き耳カフェ メアリー）の看板"
 # 利用規約に載せる連絡先（+ 付きアドレスでフィルタリングできるようにする）
 CONTACT_EMAIL = "info+kikimimi@lifewarelab.com"
 # Cloudflare の Email Address Obfuscation（Scrape Shield）は素のアドレスを
@@ -401,14 +409,16 @@ def page_head(
   <meta property="og:description" content="{desc_html}">
   <meta property="og:url" content="{url_html}">
   <meta property="og:image" content="{OG_IMAGE}">
-  <meta property="og:image:width" content="512">
-  <meta property="og:image:height" content="512">
+  <meta property="og:image:width" content="{OG_IMAGE_WIDTH}">
+  <meta property="og:image:height" content="{OG_IMAGE_HEIGHT}">
+  <meta property="og:image:alt" content="{OG_IMAGE_ALT}">
   <meta property="og:locale" content="ja_JP">
-  <meta name="twitter:card" content="summary">
+  <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:site" content="{X_HANDLE}">
   <meta name="twitter:title" content="{title_html}">
   <meta name="twitter:description" content="{desc_html}">
   <meta name="twitter:image" content="{OG_IMAGE}">
+  <meta name="twitter:image:alt" content="{OG_IMAGE_ALT}">
   {schema_html}
   <!-- アイコン / ファビコン（生成: npm run icons:build） -->
   <link rel="icon" href="/favicon.ico" sizes="any">
@@ -637,6 +647,8 @@ about_sections = [
             + a(X_URL, "X（" + X_HANDLE + "）", external=True)
             + " / "
             + a(YOUTUBE_URL, "YouTube", external=True)
+            + " / "
+            + a(NOTE_URL, "note（紹介記事）", external=True)
             + "（お知らせ・更新情報）"
         ),
     ),
@@ -902,7 +914,9 @@ guide_sections = [
     section(
         "寝る前の聞き流しに",
         p("音量を落として、画面を見ずに耳だけで聞くのもおすすめです。会話は毎時切り替わりますが、配信は止まらないので、途中で意識を手放しても構いません。"),
-        p("端末やブラウザによっては、画面を消したり別のアプリに切り替えたりすると再生が止まることがあります。その場合は、もう一度ページを開いて「席に着く」を押してください。"),
+        p("再生画面の音量パネルにある「画面オフでも続ける」は既定でオンです。画面を消したりロックしたりしても、鳴っている音源の側から枠の切り替わりを拾って次の枠へ進むので、シーンの変わり目で止まりにくくなります。"),
+        p("オフにすると、画面が消えている間は次の枠へ進まず、画面を戻したときにいまの枠へ追いつきます（ロック中に枠が変わったところで静かになる、もとの動きです）。"),
+        p("端末やブラウザによっては、画面を消したり別のアプリに切り替えたりすると再生そのものが止まることがあります。その場合は、もう一度ページを開いて「席に着く」を押してください。"),
         p_sm("過去の枠を聴き直す機能はありません。いま流れている枠だけが対象です。"),
     ),
     section(
@@ -926,6 +940,7 @@ guide_sections = [
             "音が出ない：ミュートになっていないか、端末の音量・消音スイッチを確認してください。",
             "「店内は準備中」と出る：メンテナンスや次の枠の生成待ちです。少し待ってから、もう一度「席に着く」を押してください。",
             "途中で音が止まった：ページを読み込み直すか、一度「席を立つ」を押して入り直してください。",
+            "枠の変わり目（毎時00分ごろ）で止まる：音量パネルの「画面オフでも続ける」がオンか確認してください。オフのときは、画面を消している間は次の枠へ進みません。",
         ]),
         p("詳しい仕組みは " + a(href_for("about.html"), "KIKI-MIMIについて", cls=LINK)
           + "、音声・効果音の権利は " + a(href_for("terms.html") + "#credits", "利用規約（第3条）", cls=LINK)
@@ -1033,6 +1048,7 @@ def write_crawler_files():
 - 名称: KIKI-MIMI（聞き耳カフェ メアリー） / Cafe Mary
 - 運営: LifeWareLab（{LAB_URL}）
 - 公式アカウント: X（{X_URL}） / YouTube（{YOUTUBE_URL}）
+- 紹介記事: note（{NOTE_URL}）
 - 公式URL: {SITE_URL}/
 - 言語: 日本語
 - 料金: 無料（会員登録・ログイン不要）
@@ -1045,7 +1061,7 @@ def write_crawler_files():
 ## 利用シーン
 
 - 作業用BGM・ながら聴き（会話を小さく、店内の環境音を主役に）
-- 寝る前の聞き流し（音量を落として耳だけ）
+- 寝る前の聞き流し（音量を落として耳だけ。「画面オフでも続ける」でロック中も枠の変わり目を越えて再生）
 - AIが生成する会話劇・24時間ラジオとして
 
 ## 主なページ

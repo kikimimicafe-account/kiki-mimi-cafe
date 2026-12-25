@@ -358,6 +358,27 @@
     suspendForNotice(currentPayload);
   };
 
+  /**
+   * 会話トラックが最後まで鳴り切った（枠の終わりに来た）。
+   *
+   * 画面を消している（スマホのロック中・背面タブ）と `setTimeout` が凍結されて
+   * 枠の切り替えを取りに行けないが、**鳴っている音源の `ended` は届く**。
+   * これを起点に次の枠を取りに行く（「画面オフでも続ける」がオフなら進まない）。
+   */
+  audio.onDialogueEnded = () => {
+    if (!state.seated || state.suspended) return;
+    if (document.hidden && !state.backgroundPlay) return;
+    void advanceSlotToCurrent('dialogue_ended');
+  };
+
+  /**
+   * 鳴っている音源の心拍（`timeupdate` を 1 秒に 1 回へ間引いたもの）。
+   * 画面が隠れている間、枠を越えたかをここで確かめる（`backgroundSlotTick`）。
+   */
+  audio.onMediaTick = () => {
+    backgroundSlotTick();
+  };
+
   const PREFS_KEY = 'kikimimi.prefs.v1';
   // 端末内設定の形式。音量の既定値を変えたときに、古い既定値だけを移行するために使う。
   const PREFS_VERSION = 2;
@@ -520,6 +541,15 @@
     volumePanelOpen: false,
     // 「再開したら自動で入店する」を選んだか（停止中の入店前画面のトグル。既定オフ）
     autoSeat: false,
+    // 画面オフでも続ける（スマホのロック中・背面タブでも枠の切り替わりに追いつく）。
+    // 既定オン。オフにすると、画面が消えている間は次の枠へ進まず、画面を戻したときに
+    // 追いつく（＝ロック中は枠が変わったところで止まる、という従来の動作）。
+    backgroundPlay: true,
+    // 画面オフ中の「次の枠」取りに行きの状態（同時実行の防止と、生成待ちの間隔）
+    slotAdvanceBusy: false,
+    bgSlotNextAt: 0,
+    // 画面オフ中に枠の変わり目を見つけた回数（デバッグ表示・自己テスト用）
+    bgSlotSwitches: 0,
     // 全音声のミュート。字幕・会話の進行は止めない（ライブ配信とズレない）
     muted: false,
     currentIndex: 0,
@@ -668,6 +698,9 @@
   const entranceAutoSeatHint = document.getElementById('entrance-autoseat-hint');
   const seatedToggleVoice = document.getElementById('seated-toggle-voice');
   const seatedToggleAmbience = document.getElementById('seated-toggle-ambience');
+  // 「画面オフでも続ける」（スマホのロック中に枠の変わり目で止まらないようにする）
+  const seatedToggleBackground = document.getElementById('seated-toggle-background');
+  const seatedBackgroundHint = document.getElementById('seated-background-hint');
 
   const sliderVoice = document.getElementById('slider-voice');
   const sliderAmbience = document.getElementById('slider-ambience');
@@ -736,6 +769,8 @@
         state.ambienceVolume = AMBIENCE_VOLUME_DEFAULT;
       }
       if (typeof saved.volumePanelOpen === 'boolean') state.volumePanelOpen = saved.volumePanelOpen;
+      // 「画面オフでも続ける」は追加時から既定オン（未保存の端末はそのままオン）
+      if (typeof saved.backgroundPlay === 'boolean') state.backgroundPlay = saved.backgroundPlay;
     } catch (err) {
       /* プライベートブラウズ等で localStorage が使えなくても動作を継続する */
     }
@@ -755,6 +790,7 @@
           voiceVolume: state.voiceVolume,
           ambienceVolume: state.ambienceVolume,
           volumePanelOpen: state.volumePanelOpen,
+          backgroundPlay: state.backgroundPlay,
         })
       );
     } catch (err) {
@@ -834,6 +870,8 @@
     applyToggleVisual(seatedToggleAmbience, state.ambienceEnabled);
     applyToggleVisual(entranceToggleAutoSeat, state.autoSeat);
     updateAutoSeatHint();
+    applyToggleVisual(seatedToggleBackground, state.backgroundPlay);
+    updateBackgroundHint();
 
     if (sliderVoice) {
       sliderVoice.value = String(state.voiceVolume);
@@ -909,6 +947,32 @@
   if (seatedToggleVoice) seatedToggleVoice.addEventListener('click', toggleVoice);
   if (entranceToggleAmbience) entranceToggleAmbience.addEventListener('click', toggleAmbience);
   if (seatedToggleAmbience) seatedToggleAmbience.addEventListener('click', toggleAmbience);
+  if (seatedToggleBackground) seatedToggleBackground.addEventListener('click', toggleBackgroundPlay);
+
+  /** 「画面オフでも続ける」の 1 行（オン／オフで何が起きるかを書き換える） */
+  function updateBackgroundHint() {
+    if (!seatedBackgroundHint) return;
+    seatedBackgroundHint.textContent = state.backgroundPlay
+      ? '画面を消しても次の枠へ進みます'
+      : '画面を消している間は次の枠へ進みません';
+  }
+
+  /**
+   * 「画面オフでも続ける」の切り替え。
+   *
+   * オン: 画面が消えている間（スマホのロック中・背面タブ）も、枠の変わり目を
+   *      メディアの心拍（`ended` / `timeupdate`）で見つけて次の枠へ繋ぐ。
+   * オフ: 画面が消えている間は次の枠へ進まない（ロック中は枠の変わり目で止まる）。
+   *      画面を戻すと `recheckNow` でいまの枠へ追いつく。
+   */
+  function toggleBackgroundPlay() {
+    state.backgroundPlay = !state.backgroundPlay;
+    state.bgSlotNextAt = 0;
+    syncAllControls();
+    savePrefs();
+    trackEvent('cafe_background_toggle', { enabled: state.backgroundPlay, seated: state.seated });
+    debugLog('枠', `画面オフでも続ける: ${state.backgroundPlay ? 'オン' : 'オフ'}`);
+  }
 
   /**
    * 「再開したら自動で入店する」の行を出す／隠す（停止中のときだけ出す）。
@@ -2453,6 +2517,8 @@
     // 入店・枠切替時は「脚注 → その枠の空気感（sceneNote）→ 会話」の順に見せる
     const holdMs = renderSceneNote(payload.sceneNote) ? SCENE_NOTE_HOLD_MS : 0;
     state.scheduleSlot = payload.slot || null;
+    // 新しい枠では画面オフ中の見張りの待ちを解除する（すぐ次の変わり目を拾えるように）
+    state.bgSlotNextAt = 0;
     trackListenStart(payload);
     // 場面転換の音（ドアの開閉・ベル）は台本（meta.se）に依存させず、システムが枠の切り替わりで必ず鳴らす。
     // 枠の終わりにドアを閉める音を置くと「閉まる → 環境音だけ → ベル単体」と分断されるため、
@@ -2524,6 +2590,82 @@
       }
       startStream(payload);
     }, wait);
+  }
+
+  // =========================================================
+  // 8.5b 画面オフ（スマホのロック中）でも枠の切り替わりに追いつく
+  // ---------------------------------------------------------
+  // 画面が消えている間は `setTimeout` / `setInterval` が凍結され（iOS は実行ごと
+  // 止まる）、枠の変わり目に次の枠を取りに行けない。会話が終わったところで音が
+  // 止まり、「シーンの変わり目で再生が切れる」ように聞こえる。
+  //
+  // 一方、**鳴っている音源のメディアイベント（`ended` / `timeupdate`）は届く**ので、
+  // それを心拍にして `/api/current` を取り直し、次の枠へ繋ぐ（`audio.onDialogueEnded`
+  // / `audio.onMediaTick`）。音量パネルの「画面オフでも続ける」がオフのときは
+  // 次の枠へ進まず、画面を戻したときに `recheckNow` で追いつく。
+  // =========================================================
+  const BG_CHECK_GRACE_MS = 2000; // 枠の変わり目からこれだけ過ぎてから取りに行く
+  const BG_RETRY_MS = 8000; // 次の枠がまだ無い（生成待ち）ときの間隔
+
+  /**
+   * いま流している回を越えているはずのとき、次の枠を取りに行く。
+   *
+   * 画面オフでは `scheduleSlotWait` のタイマーが凍結されるため、その代わりに
+   * メディアの心拍（`onDialogueEnded` / `onMediaTick`）から呼ぶ。
+   * 枠が変わっていれば `startStream`（字幕・音声の差し替えと場面転換の音）へ繋ぎ、
+   * 同じ枠のまま（生成待ち）なら何もしない（次の心拍でまた確かめる）。
+   *
+   * @param reason 起点（'dialogue_ended' | 'media_tick'）。デバッグ表示用
+   */
+  async function advanceSlotToCurrent(reason) {
+    if (state.slotAdvanceBusy) return;
+    if (!state.seated || state.suspended) return;
+    state.slotAdvanceBusy = true;
+    try {
+      const payload = await fetchCurrentStream();
+      if (!state.seated || state.suspended) return;
+      // 取得できなかった（フォールバック）: 本番の状態を上書きせず、次の心拍で再挑戦
+      if (!payload || payload.status === 'mock') return;
+      const previousSlot = currentPayload ? currentPayload.slot : null;
+      if (!payload.slot || payload.slot === previousSlot) return;
+      if (!isPlayable(payload)) {
+        // 枠は変わったが音声がまだ無い・停止した: 告知へ戻す（通常の経路と同じ）
+        suspendForNotice(payload);
+        return;
+      }
+      const wasHidden = document.hidden;
+      startStream(payload);
+      if (wasHidden) {
+        state.bgSlotSwitches += 1;
+        debugLog('枠', `画面オフのまま次の枠へ（${reason}）: ${payload.slot}`);
+      }
+    } catch (err) {
+      debugLog('枠', `次の枠の取得に失敗（${err && err.message ? err.message : err}）`);
+    } finally {
+      state.slotAdvanceBusy = false;
+    }
+  }
+
+  /**
+   * 画面が隠れている間（スマホのロック中・背面タブ）の枠の見張り。
+   *
+   * メディアの心拍から呼ばれ、枠の変わり目を越えていたら次の枠を取りに行く。
+   * オフ（`state.backgroundPlay === false`）のときは何もしない＝ロック中は
+   * 枠の変わり目で止まり、画面を戻したときに `recheckNow` で追いつく。
+   */
+  function backgroundSlotTick() {
+    if (!state.backgroundPlay) return;
+    if (!state.seated || state.suspended) return;
+    if (!document.hidden) return; // 見えている間はタイマー側（scheduleSlotWait）が追う
+    if (!state.scheduleSlot) return; // まだ枠を始めていない
+    if (state.slotAdvanceBusy) return;
+    const at = nowMs();
+    if (at < state.bgSlotNextAt) return;
+    const boundary = nextSlotStartMs();
+    if (!boundary || at < boundary + BG_CHECK_GRACE_MS) return;
+    // 生成待ちの間は心拍ごとに叩かない（通信を増やさない）
+    state.bgSlotNextAt = at + BG_RETRY_MS;
+    void advanceSlotToCurrent('media_tick');
   }
 
   // =========================================================
@@ -3259,6 +3401,21 @@
     if (document.visibilityState && document.visibilityState !== 'visible') return;
     if (!state.autoSeat || state.seated) return;
     void Promise.resolve(refreshEntranceNoticeNow()).then(() => autoSeatIfOpen(currentPayload));
+  });
+
+  /**
+   * 画面を戻したとき（ロック解除・タブ復帰）に、いまの枠へ追いつく。
+   *
+   * 「画面オフでも続ける」がオフなら、画面が消えている間は次の枠へ進んでいない
+   * （ロック中は枠の変わり目で止まる）。ここで取り直せば、戻った瞬間に次の枠へ
+   * 切り替わる。オンのときも、ロック中に JS ごと止まっていた端末（iOS など）を
+   * 拾い直せる（同じ枠なら何もしない）。
+   */
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState && document.visibilityState !== 'visible') return;
+    state.bgSlotNextAt = 0;
+    if (!state.seated) return;
+    void recheckNow();
   });
 
   // =========================================================
