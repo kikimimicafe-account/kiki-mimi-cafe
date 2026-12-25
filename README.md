@@ -2712,6 +2712,13 @@ DEBUG_SITE_BASE_URL=http://127.0.0.1:8788 python scripts/debug_track.py scenario
 
 `guide.html` は「作業用BGM」「寝る前の聞き流し」といった**利用シーンの言葉**で検索・AI 回答に届くためのページ（`Article` ＋ `FAQPage`）。書くのは実装で確認できる事実だけ（枠は日本時間の毎時00分・1時間ほど、音量の初期値は会話 80% / 環境音 30%、字幕は最新行＋履歴、PWA の案内は2回目以降の来店）にします。
 
+**配信 URL は拡張子なし（`/about`・`/guide`・`/terms`・`/privacy`・`/disclaimer`）。**
+Cloudflare Pages は `/about.html` を **308 で `/about` へ転送**する（HTML の拡張子を落とす既定の挙動。2026-12 に本番で実測）。
+canonical・`og:url`・JSON-LD の `url`/`@id`・sitemap・llms.txt・ページ内の内部リンクは、**200 で返る拡張子なしの URL に統一**します
+（`.html` のままにすると「canonical が転送 URL を指す」「sitemap が転送 URL を並べる」状態になる）。
+`gen_pages.py` の `page_slug()` / `href_for()` がその変換を持ち、`npm run check:seo` が `.html` の混入を検査します。
+ファイル名は `public/*.html` のままでよい（Pages が `/about` → `about.html` を配信する）。
+
 ## 検索エンジン公開（SEO / GEO）
 
 検索エンジンと AI クローラ向けに、次を生成・配信します（HTML は `scripts/gen_pages.py` が生成）。

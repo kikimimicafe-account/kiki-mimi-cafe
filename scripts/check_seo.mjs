@@ -142,20 +142,21 @@ async function page(host, pathname, env) {
   const urls = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
   const expected = [
     `${SITE}/`,
-    `${SITE}/about.html`,
-    `${SITE}/guide.html`,
-    `${SITE}/terms.html`,
-    `${SITE}/privacy.html`,
-    `${SITE}/disclaimer.html`,
+    `${SITE}/about`,
+    `${SITE}/guide`,
+    `${SITE}/terms`,
+    `${SITE}/privacy`,
+    `${SITE}/disclaimer`,
   ];
   check('sitemap に 6 URL が本番ドメインで載る', expected.every((url) => urls.includes(url)), urls.join(', '));
   check('sitemap に lastmod がある', /<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>/.test(sitemap));
+  check('sitemap の URL は拡張子なし（Pages の 308 と一致）', urls.every((url) => !url.endsWith('.html')));
 
   const llms = fs.existsSync(llmsPath) ? fs.readFileSync(llmsPath, 'utf8') : '';
   check('llms.txt に公式 URL と sitemap がある', llms.includes(SITE + '/') && llms.includes(`${SITE}/sitemap.xml`));
   check(
     'llms.txt にご案内ページのリンクがある',
-    ['about.html', 'guide.html', 'terms.html', 'privacy.html', 'disclaimer.html'].every((p) => llms.includes(p))
+    ['/about', '/guide', '/terms', '/privacy', '/disclaimer'].every((p) => llms.includes(`${SITE}${p}`))
   );
   check('llms.txt に引用時の注意がある', llms.includes('引用時の注意'));
   /* GEO: 生成AIが答えを組み立てるのに使う事実（枠・音量・利用シーン）を地の文で持つ */
@@ -170,15 +171,25 @@ async function page(host, pathname, env) {
 {
   const pages = [
     ['index.html', `${SITE}/`],
-    ['about.html', `${SITE}/about.html`],
-    ['guide.html', `${SITE}/guide.html`],
-    ['terms.html', `${SITE}/terms.html`],
-    ['privacy.html', `${SITE}/privacy.html`],
-    ['disclaimer.html', `${SITE}/disclaimer.html`],
+    ['about.html', `${SITE}/about`],
+    ['guide.html', `${SITE}/guide`],
+    ['terms.html', `${SITE}/terms`],
+    ['privacy.html', `${SITE}/privacy`],
+    ['disclaimer.html', `${SITE}/disclaimer`],
   ];
   for (const [name, url] of pages) {
     const html = fs.readFileSync(path.join(ROOT, 'public', name), 'utf8');
     check(`${name} に canonical`, html.includes(`<link rel="canonical" href="${url}">`));
+    /* Cloudflare Pages は `/about.html` を `/about` へ 308 で転送する。canonical が
+       転送 URL を指さないこと、内部リンクが 308 を挟まないことを固定する。 */
+    check(
+      `${name} の canonical は拡張子なし（Pages の 308 と一致）`,
+      !/rel="canonical" href="[^"]*\.html"/.test(html)
+    );
+    check(
+      `${name} に .html への内部リンクが無い`,
+      !/href="\.\/[^"]*\.html/.test(html)
+    );
     check(`${name} に og:url`, html.includes(`<meta property="og:url" content="${url}">`));
     check(`${name} に JSON-LD`, html.includes('application/ld+json'));
     check(
@@ -193,7 +204,7 @@ async function page(host, pathname, env) {
   const index = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
   check(
     'トップのフッターにご案内ページへのリンク',
-    ['about.html', 'guide.html', 'terms.html', 'privacy.html', 'disclaimer.html'].every((p) =>
+    ['about', 'guide', 'terms', 'privacy', 'disclaimer'].every((p) =>
       index.includes(`href="./${p}"`)
     )
   );
@@ -208,7 +219,7 @@ async function page(host, pathname, env) {
 
   const about = fs.readFileSync(path.join(ROOT, 'public', 'about.html'), 'utf8');
   check('about.html に FAQPage の構造化データ', about.includes('"@type":"FAQPage"'));
-  check('about.html から guide.html へのリンク', about.includes('href="./guide.html"'));
+  check('about.html から guide.html へのリンク', about.includes('href="./guide"'));
 
   const guide = fs.readFileSync(path.join(ROOT, 'public', 'guide.html'), 'utf8');
   check('guide.html に Article（headline / datePublished / author）',
@@ -216,7 +227,7 @@ async function page(host, pathname, env) {
       guide.includes(s)
     ));
   check('guide.html に FAQPage の構造化データ', guide.includes('"@type":"FAQPage"'));
-  check('guide.html に FAQPage の @id（#faq）', guide.includes(`"@id":"${SITE}/guide.html#faq"`));
+  check('guide.html に FAQPage の @id（#faq）', guide.includes(`"@id":"${SITE}/guide#faq"`));
   check('guide.html にシーンの見出し（作業用BGM / 寝る前の聞き流し）',
     ['作業用BGM', '寝る前の聞き流し'].every((word) => guide.includes(word)));
   check('guide.html にパンくずの親（トップ）', guide.includes(`"item":"${SITE}/"`));

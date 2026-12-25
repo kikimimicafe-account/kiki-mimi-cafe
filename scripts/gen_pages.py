@@ -252,10 +252,10 @@ def doc_nav(active):
     chips = []
     for href, label in NAV_ITEMS:
         if href == active:
-            chips.append(f'  <a href="./{href}" class="{CHIP_BASE} border-primary/70 '
+            chips.append(f'  <a href="{href_for(href)}" class="{CHIP_BASE} border-primary/70 '
                          f'bg-primary/10 text-primary" aria-current="page">{label}</a>')
         else:
-            chips.append(f'  <a href="./{href}" class="{CHIP_BASE} border-outline-variant/50 '
+            chips.append(f'  <a href="{href_for(href)}" class="{CHIP_BASE} border-outline-variant/50 '
                          f'bg-surface-container-high text-on-surface-variant '
                          f'hover:border-primary/50 hover:text-primary">{label}</a>')
     return ('<nav aria-label="ご案内ページ" class="flex flex-wrap gap-gutter-xs">\n'
@@ -264,7 +264,7 @@ def doc_nav(active):
 
 def footer_nav():
     links = "\n".join(
-        f'  <a href="./{href}" class="{LINK}">{label}</a>' for href, label in NAV_ITEMS
+        f'  <a href="{href_for(href)}" class="{LINK}">{label}</a>' for href, label in NAV_ITEMS
     )
     return ('<nav aria-label="ご案内" class="flex flex-wrap items-center justify-center '
             'gap-x-gutter-sm gap-y-1 font-body text-label-sm text-outline">\n'
@@ -277,6 +277,23 @@ def page_url(path):
     if not clean.startswith("/"):
         clean = "/" + clean
     return SITE_URL + clean
+
+
+def page_slug(filename):
+    """ファイル名 → URL のパス（拡張子なし）。
+
+    Cloudflare Pages は `/about.html` を `/about` へ **308 で転送**する
+    （HTML の拡張子を落とす既定の挙動）。canonical / sitemap / 内部リンクが
+    `.html` のままだと「canonical が転送 URL を指す」状態になるため、
+    最初から 200 で返る拡張子なしの URL を使う。
+    """
+    name = filename[:-5] if filename.endswith(".html") else filename
+    return "/" + name
+
+
+def href_for(filename):
+    """ページ内リンクの href（`./about` など。拡張子なし）。"""
+    return "." + page_slug(filename)
 
 
 def json_ld(data):
@@ -359,12 +376,12 @@ def page_head(
     page_type="WebPage",
     schema_extra=None,
 ):
-    canonical = page_url(path or ("/" + active))
+    canonical = page_url(path or page_slug(active))
     desc = description or f"{eyebrow}｜KIKI-MIMI（聞き耳カフェ メアリー）のご案内ページ。"
     title_html = html_escape(title, quote=True)
     desc_html = html_escape(desc, quote=True)
     url_html = html_escape(canonical, quote=True)
-    schema_html = json_ld(page_schema(title, desc, path or ("/" + active), page_type, schema_extra))
+    schema_html = json_ld(page_schema(title, desc, path or page_slug(active), page_type, schema_extra))
     return f"""<!DOCTYPE html><html lang="ja"><head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -481,7 +498,7 @@ __FOOTER_NAV__
           AIによる24時間自動生成プロジェクト — KIKI-MIMI
         </p>
         <p class="font-body text-label-sm text-outline text-balance text-center" data-design-text-token="label-sm">
-          音声・効果音のクレジットは {a("./terms.html#credits", "利用規約（第3条）", cls=LINK)} に記載しています。
+          音声・効果音のクレジットは {a(href_for("terms.html") + "#credits", "利用規約（第3条）", cls=LINK)} に記載しています。
         </p>
       </footer>
 
@@ -504,7 +521,8 @@ def page(
     page_type="WebPage",
     schema_extra=None,
 ):
-    path = "/" + filename
+    # canonical / JSON-LD は拡張子なしの URL（Cloudflare Pages が 200 で返す形）。
+    path = page_slug(filename)
     html = page_head(
         title,
         eyebrow,
@@ -579,7 +597,7 @@ about_sections = [
             "途中で「ミュート」にすると音だけが消えます（店内の会話は進んだままなので、解除すると今の会話に戻れます）。「席を立つ」で入店前に戻ります。",
         ]),
         p_sm("作業用BGM・寝る前の聞き流しなど、シーン別の使い方は "
-             + a("./guide.html", "楽しみ方ガイド", cls=LINK) + " にまとめています。"),
+             + a(href_for("guide.html"), "楽しみ方ガイド", cls=LINK) + " にまとめています。"),
     ),
     section(
         "仕組み",
@@ -615,10 +633,10 @@ about_sections = [
     section(
         "ご案内",
         ul([
-            a("./guide.html", "楽しみ方ガイド（シーン別）", cls=LINK),
-            a("./terms.html", "利用規約", cls=LINK),
-            a("./privacy.html", "プライバシーポリシー", cls=LINK),
-            a("./disclaimer.html", "免責事項", cls=LINK),
+            a(href_for("guide.html"), "楽しみ方ガイド（シーン別）", cls=LINK),
+            a(href_for("terms.html"), "利用規約", cls=LINK),
+            a(href_for("privacy.html"), "プライバシーポリシー", cls=LINK),
+            a(href_for("disclaimer.html"), "免責事項", cls=LINK),
         ]),
     ),
 ]
@@ -677,7 +695,7 @@ terms_sections = [
     ),
     section(
         "第7条（免責）",
-        p("本サービスの利用により生じた損害、および配信内容の正確性・完全性・有用性については、運営は責任を負いません。詳細は " + a("./disclaimer.html", "免責事項", cls=LINK) + " をご確認ください。"),
+        p("本サービスの利用により生じた損害、および配信内容の正確性・完全性・有用性については、運営は責任を負いません。詳細は " + a(href_for("disclaimer.html"), "免責事項", cls=LINK) + " をご確認ください。"),
     ),
     section(
         "第8条（本規約の変更）",
@@ -818,7 +836,7 @@ page(
     active="about.html",
     description="KIKI-MIMI（聞き耳カフェ メアリー）のコンセプト・楽しみ方・仕組み・クレジット・よくある質問。AIが24時間つくる架空の喫茶店の会話劇を、字幕と音声で楽しめる無料のWebプレイヤーです。",
     page_type="AboutPage",
-    schema_extra=[faq_schema(ABOUT_FAQ, "/about.html")],
+    schema_extra=[faq_schema(ABOUT_FAQ, page_slug("about.html"))],
 )
 
 # ============================================================
@@ -894,8 +912,8 @@ guide_sections = [
             "「店内は準備中」と出る：メンテナンスや次の枠の生成待ちです。少し待ってから、もう一度「席に着く」を押してください。",
             "途中で音が止まった：ページを読み込み直すか、一度「席を立つ」を押して入り直してください。",
         ]),
-        p("詳しい仕組みは " + a("./about.html", "KIKI-MIMIについて", cls=LINK)
-          + "、音声・効果音の権利は " + a("./terms.html#credits", "利用規約（第3条）", cls=LINK)
+        p("詳しい仕組みは " + a(href_for("about.html"), "KIKI-MIMIについて", cls=LINK)
+          + "、音声・効果音の権利は " + a(href_for("terms.html") + "#credits", "利用規約（第3条）", cls=LINK)
           + " をご確認ください。"),
     ),
     section(
@@ -906,10 +924,10 @@ guide_sections = [
     section(
         "ご案内",
         ul([
-            a("./about.html", "KIKI-MIMIについて", cls=LINK),
-            a("./terms.html", "利用規約", cls=LINK),
-            a("./privacy.html", "プライバシーポリシー", cls=LINK),
-            a("./disclaimer.html", "免責事項", cls=LINK),
+            a(href_for("about.html"), "KIKI-MIMIについて", cls=LINK),
+            a(href_for("terms.html"), "利用規約", cls=LINK),
+            a(href_for("privacy.html"), "プライバシーポリシー", cls=LINK),
+            a(href_for("disclaimer.html"), "免責事項", cls=LINK),
         ]),
     ),
 ]
@@ -924,7 +942,7 @@ page(
     active="guide.html",
     description="24時間配信のAIラジオ「KIKI-MIMI（聞き耳カフェ メアリー）」を、作業用BGM・寝る前の聞き流し・AIの会話劇として楽しむためのシーン別ガイド。音量と環境音の分け方、字幕の見方、スマホでの使い方、うまく鳴らないときの確認をまとめています。",
     page_type="Article",
-    schema_extra=[faq_schema(GUIDE_FAQ, "/guide.html")],
+    schema_extra=[faq_schema(GUIDE_FAQ, page_slug("guide.html"))],
 )
 
 page(
@@ -967,11 +985,11 @@ page(
 def write_crawler_files():
     entries = [
         ("/", "daily", "1.0"),
-        ("/about.html", "monthly", "0.8"),
-        ("/guide.html", "monthly", "0.7"),
-        ("/terms.html", "monthly", "0.4"),
-        ("/privacy.html", "monthly", "0.4"),
-        ("/disclaimer.html", "monthly", "0.4"),
+        ("/about", "monthly", "0.8"),
+        ("/guide", "monthly", "0.7"),
+        ("/terms", "monthly", "0.4"),
+        ("/privacy", "monthly", "0.4"),
+        ("/disclaimer", "monthly", "0.4"),
     ]
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -1017,11 +1035,11 @@ def write_crawler_files():
 ## 主なページ
 
 - [トップ（プレイヤー）]({SITE_URL}/): 「席に着く」で会話と環境音を再生
-- [KIKI-MIMIについて]({SITE_URL}/about.html): コンセプト・楽しみ方・仕組み・よくある質問
-- [楽しみ方ガイド]({SITE_URL}/guide.html): シーン別の使い方・音量と字幕・よくある質問
-- [利用規約]({SITE_URL}/terms.html): 利用条件・クレジット
-- [プライバシーポリシー]({SITE_URL}/privacy.html): 情報の取り扱い・GA4 計測
-- [免責事項]({SITE_URL}/disclaimer.html): AI生成コンテンツと可用性について
+- [KIKI-MIMIについて]({SITE_URL}/about): コンセプト・楽しみ方・仕組み・よくある質問
+- [楽しみ方ガイド]({SITE_URL}/guide): シーン別の使い方・音量と字幕・よくある質問
+- [利用規約]({SITE_URL}/terms): 利用条件・クレジット
+- [プライバシーポリシー]({SITE_URL}/privacy): 情報の取り扱い・GA4 計測
+- [免責事項]({SITE_URL}/disclaimer): AI生成コンテンツと可用性について
 - [Sitemap]({SITE_URL}/sitemap.xml)
 
 ## 引用時の注意

@@ -24,11 +24,11 @@
 ## 主なページ
 
 - [トップ（プレイヤー）](https://kikimimi.lifewarelab.com/): 「席に着く」で会話と環境音を再生
-- [KIKI-MIMIについて](https://kikimimi.lifewarelab.com/about.html): コンセプト・楽しみ方・仕組み・よくある質問
-- [楽しみ方ガイド](https://kikimimi.lifewarelab.com/guide.html): シーン別の使い方・音量と字幕・よくある質問
-- [利用規約](https://kikimimi.lifewarelab.com/terms.html): 利用条件・クレジット
-- [プライバシーポリシー](https://kikimimi.lifewarelab.com/privacy.html): 情報の取り扱い・GA4 計測
-- [免責事項](https://kikimimi.lifewarelab.com/disclaimer.html): AI生成コンテンツと可用性について
+- [KIKI-MIMIについて](https://kikimimi.lifewarelab.com/about): コンセプト・楽しみ方・仕組み・よくある質問
+- [楽しみ方ガイド](https://kikimimi.lifewarelab.com/guide): シーン別の使い方・音量と字幕・よくある質問
+- [利用規約](https://kikimimi.lifewarelab.com/terms): 利用条件・クレジット
+- [プライバシーポリシー](https://kikimimi.lifewarelab.com/privacy): 情報の取り扱い・GA4 計測
+- [免責事項](https://kikimimi.lifewarelab.com/disclaimer): AI生成コンテンツと可用性について
 - [Sitemap](https://kikimimi.lifewarelab.com/sitemap.xml)
 
 ## 引用時の注意
