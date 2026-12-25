@@ -11867,7 +11867,21 @@ def encode_mp3(
     run_external(cmd, "ffmpeg_failed")
 
 
+# R2 へのアップロードは Cloudflare REST API の一時的な 429（Too Many Requests）で
+# 落ちることがある（2026-12-24 06:52 UTC の `upload_failed exit=1`）。台本と TTS を
+# 作り直さずに済むよう、同じファイルを少し待って送り直す。
+R2_UPLOAD_ATTEMPTS = 3
+R2_UPLOAD_RETRY_SEC = 15.0
+
+
 def upload_mp3(mp3_path: Path, key: str, bucket: str, local: bool) -> None:
+    """mp3 を R2 へ置く。一時的な失敗（429 等）は少し待ってやり直す。
+
+    wrangler は Cloudflare の REST API を使うため、他の wrangler 実行と重なると
+    `429: Too Many Requests` で exit=1 になる（2026-12-24 06:52 UTC の実測）。
+    ここで諦めると台本と TTS を作り直すことになるので、REST API の一時的な
+    失敗だけは同じファイルを送り直す（`R2_UPLOAD_ATTEMPTS` / `R2_UPLOAD_RETRY_SEC`）。
+    """
     npx = shutil.which("npx") or shutil.which("npx.cmd") or "npx"
     cmd = [
         npx,
@@ -11881,7 +11895,24 @@ def upload_mp3(mp3_path: Path, key: str, bucket: str, local: bool) -> None:
         "--content-type=audio/mpeg",
         "--local" if local else "--remote",
     ]
-    run_external(cmd, "upload_failed", timeout=300.0)
+    attempts = max(1, int(env("R2_UPLOAD_ATTEMPTS", str(R2_UPLOAD_ATTEMPTS))))
+    wait_sec = max(0.0, float(env("R2_UPLOAD_RETRY_SEC", str(R2_UPLOAD_RETRY_SEC))))
+    for attempt in range(1, attempts + 1):
+        try:
+            run_external(cmd, "upload_failed", timeout=300.0)
+            return
+        except GenerateError as err:
+            if err.code != "upload_failed":
+                raise
+            if attempt >= attempts:
+                # 何回送り直したかが管理画面の詳細（errorDetail）に残るようにしておく
+                raise GenerateError(err.code, f"{err.detail}（{attempts}回試行）") from None
+            wait = wait_sec * attempt
+            print(
+                f"[WARN] アップロードに失敗（{err.detail or err.code}）。"
+                f"{wait:.0f} 秒後にやり直します（{attempt}/{attempts} 回目）"
+            )
+            time.sleep(wait)
 
 
 def audio_manifest_payload(

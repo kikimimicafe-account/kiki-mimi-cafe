@@ -5764,6 +5764,59 @@ def main() -> int:
         else:
             os.environ[generate.RAW_MODE_ENV] = saved_raw
 
+    # R2 へのアップロードが一時的な 429 などで落ちたときは、少し待ってやり直す
+    # （2026-12-24 06:52 UTC の `upload_failed exit=1` は `wrangler r2 object put` の
+    # 429 Too Many Requests。台本と TTS を作り直さずに済ませる）。
+    upload_calls: list[str] = []
+    upload_sleeps: list[float] = []
+    original_run_external = generate.run_external  # type: ignore[assignment]
+    original_upload_sleep = generate.time.sleep
+    try:
+        generate.time.sleep = lambda seconds: upload_sleeps.append(float(seconds))  # type: ignore[assignment]
+
+        def flaky_upload(cmd, error_code, timeout=900.0):
+            upload_calls.append(error_code)
+            if len(upload_calls) < 3:
+                raise generate.GenerateError(error_code, "exit=1")
+
+        generate.run_external = flaky_upload  # type: ignore[assignment]
+        generate.upload_mp3(Path("dummy.mp3"), "audio/2026-12-24T16:42.mp3", "bucket", False)
+        check("upload retries until it succeeds", len(upload_calls), 3)
+        check("upload waits between retries", upload_sleeps, [15.0, 30.0])
+
+        upload_calls.clear()
+        upload_sleeps.clear()
+
+        def always_fail_upload(cmd, error_code, timeout=900.0):
+            upload_calls.append(error_code)
+            raise generate.GenerateError(error_code, "exit=1")
+
+        generate.run_external = always_fail_upload  # type: ignore[assignment]
+        upload_error = ""
+        try:
+            generate.upload_mp3(Path("dummy.mp3"), "audio/2026-12-24T16:42.mp3", "bucket", False)
+        except generate.GenerateError as err:
+            upload_error = f"{err.code}:{err.detail}"
+        check("upload gives up as upload_failed", upload_error, "upload_failed:exit=1（3回試行）")
+        check("upload attempts (default 3)", len(upload_calls), 3)
+
+        upload_calls.clear()
+        upload_sleeps.clear()
+        os.environ["R2_UPLOAD_ATTEMPTS"] = "2"
+        os.environ["R2_UPLOAD_RETRY_SEC"] = "5"
+        try:
+            try:
+                generate.upload_mp3(Path("dummy.mp3"), "audio/2026-12-24T16:42.mp3", "bucket", False)
+            except generate.GenerateError:
+                pass
+        finally:
+            os.environ.pop("R2_UPLOAD_ATTEMPTS", None)
+            os.environ.pop("R2_UPLOAD_RETRY_SEC", None)
+        check("upload attempts from env", (len(upload_calls), upload_sleeps), (2, [5.0]))
+    finally:
+        generate.run_external = original_run_external  # type: ignore[assignment]
+        generate.time.sleep = original_upload_sleep  # type: ignore[assignment]
+
     if failed:
         print(f"結果: NG（{failed} 件）")
         return 1

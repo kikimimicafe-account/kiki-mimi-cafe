@@ -20,6 +20,11 @@
         … 自作シナリオを下敷きにして書き直す（プロンプトの【下敷きの台本】へ渡す）。
           台本に `cast: 名前(plain_woman)` のように id が書いてあれば、その id を
           キャストに使う（`--cast` を指定したときはそちらが優先）
+    python scripts/debug_track.py scenario --scenario-file mine.txt --scenario-mode verbatim
+        … 自作シナリオを**一字一句そのまま**本番用の台本にする（AI を使わない）。
+          行の追加・削除・言い換えはしない（時刻だけ本番と同じ割り当てにする）。
+          書き出し形式（`cast: 名前(id)` ＋ `名前: セリフ` ＋ `SE: 説明（key）`）と、
+          デバッグ形式（`---` ＋ `[秒] 話者ID: セリフ`）のどちらも受ける
 
 台本の生成は必ず **`.env` の開発用キー**で走る（`GEMINI_API_KEY_DEV` → 無ければ
 `GEMINI_API_KEY`）。本番の GitHub Secret とは別のキーにしておくと、試行錯誤で
@@ -499,6 +504,620 @@ def _clamp_time(value: object, duration: int) -> float:
 
 
 # =========================================================
+# 自作シナリオを「一字一句そのまま」本番用の台本にする
+# =========================================================
+
+# `--scenario-mode` に書ける値:
+#   draft    … 台本欄の内容を下敷きにして書き直す（プロンプトの【下敷きの台本】）
+#   verbatim … 台本欄の内容を一字一句そのまま本番用の台本（meta）にする（AI を使わない）
+SCENARIO_MODES = ("draft", "verbatim")
+# 書き出し形式（`# KIKI-MIMI 台本 …`）のヘッダに使うキー（小文字で比べる）。
+EXPORT_HEADER_KEYS = {
+    "slot",
+    "配信時間",
+    "source",
+    "lines",
+    "cast",
+    "scenenote",
+    "scene",
+    "duration",
+    "label",
+}
+# `[12.5]` / `[01:05]` の時刻（任意。書いてあればその時刻をそのまま使う）
+STAMP_RE = re.compile(r"^\[(?:(\d{1,3}):)?(\d{1,4}(?:\.\d+)?)\]\s*(.*)$")
+# `話者: セリフ`（最初のコロンで切る。セリフ側にはコロンが入ってよい）
+SPEECH_RE = re.compile(r"^([^:：]{1,40}?)\s*[:：]\s*(.+)$")
+SE_ROW_RE = re.compile(r"^se\s*[:：]\s*(.+)$", re.IGNORECASE)
+# `ラベル（key）`（書き出し形式の効果音）
+PAREN_KEY_RE = re.compile(r"^(.*?)[（(]\s*([A-Za-z0-9_]+)\s*[)）]\s*$")
+# `名前(id)`（書き出し形式のキャスト）
+CAST_ITEM_RE = re.compile(r"^(.+?)[（(]\s*([a-z0-9_]+)\s*[)）]$")
+# デバッグ形式の本文（`[12.5] 話者ID: セリフ` / `[12.5] se: キー 説明`）。
+# `[01:05]` のように分:秒 で書かれていても受ける（`clock` に分が入る）。
+LINE_STAMP_RE = re.compile(
+    r"^\[(?:(?P<clock>\d{1,3}):)?(?P<sec>\d{1,4}(?:\.\d+)?)\]\s*"
+    r"(?P<speaker>[^:：]{1,40}?)\s*[:：]\s*(?P<text>.+)$"
+)
+LINE_STAMP_SE_RE = re.compile(
+    r"^\[(?:(?P<clock>\d{1,3}):)?(?P<sec>\d{1,4}(?:\.\d+)?)\]\s*"
+    r"se\s*[:：]\s*(?P<sound>[A-Za-z0-9_]+)\s*(?P<label>.*)$",
+    re.IGNORECASE,
+)
+
+
+def _clock_stamp(clock: str | None, seconds: str) -> float:
+    """`[12.5]` / `[01:05]` の時刻を秒にする（`clock` は分）。"""
+    value = float(seconds)
+    return int(clock) * 60 + value if clock else value
+
+
+def parse_scenario_mode(raw: object) -> str:
+    """`--scenario-mode` を `draft` / `verbatim` に寄せる（未指定は `draft`）。"""
+    value = str(raw or "").strip().lower()
+    if not value:
+        return "draft"
+    if value in ("draft", "rewrite", "下敷き"):
+        return "draft"
+    if value in ("verbatim", "as-is", "asis", "keep", "そのまま"):
+        return "verbatim"
+    raise DebugTrackError(
+        "invalid_scenario_mode",
+        f"`--scenario-mode` は {' / '.join(SCENARIO_MODES)} のどちらかです（{value}）",
+    )
+
+
+def parse_custom_scenario(text: str, pool: list[dict] | None = None) -> dict:
+    """自作シナリオ（手書き／書き出し）を、話者 ID・セリフ・効果音の並びにする。
+
+    2 つの書き方を受ける:
+
+      - 書き出し形式（時刻なし）::
+
+            cast: 親しみやすい女性(plain_woman), 落ち着いた大人の女性(calm_woman)
+            sceneNote: 冬の午後のカフェ。…
+            SE: カップを置く音（cup_put）
+            親しみやすい女性: ねぇねぇ
+
+      - デバッグ形式（時刻つき・`---` でヘッダと本文を分ける）::
+
+            ---
+            [12.5] plain_woman: ねぇねぇ
+
+    内容は変えない（行の順序・セリフ・話者はそのまま）。読めない行は行番号つきで
+    `DebugTrackError` を投げる（黙って落とさない）。時刻が書かれていれば
+    `mode="timed"`（その時刻をそのまま使う）、無ければ `mode="untimed"`
+    （`verbatim_scenario_meta()` が `lay_out_timeline()` で割り当てる）。
+    """
+    raw_text = str(text or "").replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    if not raw_text.strip():
+        raise DebugTrackError("missing_lines", "自作シナリオが空です")
+    pool_names: dict[str, str] = {}
+    name_to_id: dict[str, str] = {}
+    for member in pool or []:
+        if not isinstance(member, dict) or not member.get("id"):
+            continue
+        cid = str(member["id"])
+        pool_names[cid] = str(member.get("name") or cid)
+        for candidate in (member.get("attributeHint"), member.get("name"), cid):
+            label = str(candidate or "").strip()
+            if label and label not in name_to_id:
+                name_to_id[label] = cid
+    header_lines, _body_lines = _split_scenario_body(raw_text)
+    if header_lines is not None and (
+        TEXT_VERSION in raw_text
+        or any(
+            re.match(r"^cast\s*[:：]\s*\S*=", line.lstrip("#").strip()) for line in header_lines
+        )
+    ):
+        return _parse_timed_scenario(raw_text, pool)
+    return _parse_export_scenario(raw_text, pool_names, name_to_id)
+
+
+def _split_scenario_body(text: str) -> tuple[list[str] | None, list[str]]:
+    """`---` でヘッダと本文に分ける（`---` が無ければ (None, 全行)）。"""
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        if line.strip() == "---":
+            return lines[:index], lines[index + 1 :]
+    return None, lines
+
+
+def _parse_timed_scenario(text: str, pool: list[dict] | None = None) -> dict:
+    """デバッグ形式（`---` ＋ `[秒] 話者ID: セリフ`）を、**その時刻のまま**読む。
+
+    `parse_scenario()` と違って、セリフを 400 文字で切らない（一字一句そのまま）。
+    `cast:` は `id=属性名`（`parse_scenario` と同じ）も `名前(id)` も受ける。
+    """
+    header_lines, body_lines = _split_scenario_body(text)
+    header: dict[str, str] = {}
+    pool_names = {
+        str(member["id"]): str(member.get("name") or member["id"])
+        for member in (pool or [])
+        if isinstance(member, dict) and member.get("id")
+    }
+    for raw in header_lines or []:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, separator, value = _header_pair(line)
+        if not separator:
+            continue
+        lowered = key.lower()
+        if lowered in ("cast", "scene", "scenenote", "label", "duration"):
+            header[lowered] = value
+    raw_cast = header.get("cast", "")
+    if CAST_ITEM_RE.search(raw_cast) or "=" not in raw_cast:
+        cast, attributes, cast_names = _parse_export_cast(raw_cast, pool_names)
+    else:
+        cast, attributes = parse_cast_line(raw_cast)
+        cast_names = {attributes[cid]: cid for cid in cast if attributes.get(cid)}
+
+    sound_keys = load_sound_keys()
+    lines: list[dict] = []
+    se: list[dict] = []
+    for number, raw in enumerate(body_lines, start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        matched_se = LINE_STAMP_SE_RE.match(line)
+        if matched_se:
+            sound = matched_se.group("sound")
+            if sound_keys and sound not in sound_keys:
+                raise DebugTrackError(
+                    "unknown_sound",
+                    f"{number} 行目: `{sound}` は効果音のキーではありません"
+                    "（一覧は public/js/audio-engine.js の SFX_FILES）",
+                )
+            se.append(
+                {
+                    "t": round(
+                        _clock_stamp(matched_se.group("clock"), matched_se.group("sec")), 2
+                    ),
+                    "sound": sound,
+                    "label": matched_se.group("label").strip()[:60],
+                    "after": 0,
+                }
+            )
+            continue
+        matched_line = LINE_STAMP_RE.match(line)
+        if not matched_line:
+            raise DebugTrackError(
+                "invalid_line",
+                f"{number} 行目: `[12.5] 話者ID: セリフ` の形にしてください（{line[:40]}）",
+            )
+        speaker, outside_cast = _resolve_speaker(
+            matched_line.group("speaker").strip(),
+            cast,
+            cast_names,
+            {attributes[cid]: cid for cid in cast},
+        )
+        if not speaker:
+            reason = "cast: にありません" if outside_cast else "が誰か分かりません"
+            raise DebugTrackError(
+                "unknown_speaker",
+                f"{number} 行目: 「{matched_line.group('speaker').strip()}」{reason}"
+                f"（cast: {', '.join(cast) or 'なし'}）",
+            )
+        lines.append(
+            {
+                "t": round(_clock_stamp(matched_line.group("clock"), matched_line.group("sec")), 2),
+                "speaker_id": speaker,
+                "text": matched_line.group("text").strip(),
+            }
+        )
+        if len(lines) > MAX_LINES:
+            raise DebugTrackError("too_many_lines", f"セリフが多すぎます（{MAX_LINES} 行まで）")
+    if not lines:
+        raise DebugTrackError("missing_lines", "セリフが 1 行もありません")
+
+    raw_duration = str(header.get("duration", "")).strip()
+    duration = _clock_seconds(raw_duration) if raw_duration else 0
+    if duration <= 0:
+        duration = int(max((line["t"] for line in lines), default=0.0) + 20)
+    return {
+        "mode": "timed",
+        "label": str(header.get("label") or "").strip()[:60],
+        "durationSec": max(MIN_DURATION_SEC, min(MAX_DURATION_SEC, duration)),
+        "sceneNote": " ".join(
+            str(header.get("scene", header.get("scenenote", ""))).split()
+        ),
+        "cast": cast,
+        "attributes": attributes,
+        "lines": lines,
+        "se": se,
+    }
+
+
+def _clock_seconds(value: str) -> int:
+    """`08:30` / `510` / `8分30秒` を秒にする（読めなければ 0）。"""
+    text = str(value or "").strip()
+    matched = re.search(r"(\d{1,3}):(\d{2})(?::(\d{2}))?", text)
+    if matched:
+        first, second, third = (int(group) for group in matched.groups("0"))
+        return (first * 3600 + second * 60 + third) if matched.group(3) else (first * 60 + second)
+    matched = re.search(r"(\d+(?:\.\d+)?)\s*分\s*(?:(\d+(?:\.\d+)?)\s*秒)?", text)
+    if matched:
+        return int(round(float(matched.group(1)) * 60 + float(matched.group(2) or 0)))
+    matched = re.search(r"\d+(?:\.\d+)?", text)
+    return int(round(float(matched.group(0)))) if matched else 0
+
+
+def _header_pair(line: str) -> tuple[str, bool, str]:
+    """`key: value` を (key, 区切りがあるか, value) にする（見出しの行は空キー）。"""
+    for separator in (":", "："):
+        if separator not in line:
+            continue
+        key, _sep, value = line.partition(separator)
+        key = key.strip()
+        if not key or " " in key:
+            # `KIKI-MIMI 台本 2026-12-24T15:49` のような見出しはキーにしない
+            return "", False, ""
+        return key, True, value.strip()
+    return "", False, ""
+
+
+def _stamp_seconds(minutes: str | None, seconds: str) -> float:
+    value = float(seconds)
+    return round(int(minutes) * 60 + value if minutes else value, 2)
+
+
+def _parse_export_cast(
+    value: str, pool_names: dict[str, str]
+) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    """`cast:` の 1 行（`名前(id)` / `id=名前` / `id`）を分ける。"""
+    cast: list[str] = []
+    attributes: dict[str, str] = {}
+    cast_names: dict[str, str] = {}
+    for part in re.split(r"[,、/]|\s{2,}", str(value or "")):
+        item = part.strip()
+        if not item:
+            continue
+        cid, name = "", ""
+        if "=" in item:
+            cid, _eq, name = item.partition("=")
+        else:
+            matched = CAST_ITEM_RE.match(item)
+            if matched:
+                name, cid = matched.group(1), matched.group(2)
+            else:
+                cid = item
+        cid, name = cid.strip(), name.strip()[:40]
+        if not CAST_PATTERN.match(cid):
+            raise DebugTrackError(
+                "invalid_cast",
+                f"cast: の話者 ID は英小文字・数字・_ の 1〜40 文字です（{item}）",
+            )
+        if cid not in cast:
+            cast.append(cid)
+        attributes[cid] = name or pool_names.get(cid) or cid
+        if name:
+            cast_names[name] = cid
+    return cast, attributes, cast_names
+
+
+def _resolve_speaker(
+    token: str,
+    cast: list[str],
+    cast_names: dict[str, str],
+    name_to_id: dict[str, str],
+) -> tuple[str, bool]:
+    """話者の書き方（ID / cast の名前 / D1 の表示名・属性名）を id にする。
+
+    戻り値の 2 つ目は「D1 には居るが `cast:` には居ない」とき True（理由を出し分ける）。
+    """
+    if token in cast:
+        return token, False
+    if token in cast_names and cast_names[token] in cast:
+        return cast_names[token], False
+    cid = name_to_id.get(token) or ""
+    if cid:
+        return (cid, False) if (not cast or cid in cast) else ("", True)
+    return "", False
+
+
+def _parse_export_se(payload: str, number: int) -> tuple[str, str]:
+    """`SE:` の後ろ（`ラベル（key）` / `key ラベル` / `key`）を (sound, label) にする。"""
+    text = str(payload or "").strip()
+    sound_keys = load_sound_keys()
+    matched = PAREN_KEY_RE.match(text)
+    if matched:
+        sound, label = matched.group(2), matched.group(1).strip()
+    elif sound_keys and text in sound_keys:
+        sound, label = text, ""
+    else:
+        parts = text.split(None, 1)
+        sound = parts[0].strip() if parts else ""
+        label = parts[1].strip() if len(parts) > 1 else ""
+    if sound_keys and sound not in sound_keys:
+        raise DebugTrackError(
+            "unknown_sound",
+            f"{number} 行目: `{sound}` は効果音のキーではありません"
+            "（`SE: カップを置く音（cup_put）` のようにキーを書く。"
+            "一覧は public/js/audio-engine.js の SFX_FILES）",
+        )
+    return sound, label[:60]
+
+
+def _export_duration(duration_value: str, lines_value: str) -> int:
+    """ヘッダの `duration:` と `lines: … / duration: 08:30` から秒を読む（無ければ 0）。"""
+    candidates: list[str] = []
+    for text in (duration_value, lines_value):
+        found = re.search(
+            r"duration\s*[:：]\s*([0-9]+:[0-9]{2}(?::[0-9]{2})?|[0-9.]+)", str(text or "")
+        )
+        candidates.append(found.group(1) if found else "")
+    candidates.append(str(duration_value or ""))
+    for candidate in candidates:
+        seconds = _clock_seconds(candidate)
+        if seconds > 0:
+            return seconds
+    return 0
+
+
+def _parse_export_scenario(
+    text: str, pool_names: dict[str, str], name_to_id: dict[str, str]
+) -> dict:
+    """書き出し形式（`cast: 名前(id)` ＋ `名前: セリフ` ＋ `SE: 説明（key）`）を読む。"""
+    headers: dict[str, str] = {}
+    cast: list[str] = []
+    attributes: dict[str, str] = {}
+    cast_names: dict[str, str] = {}
+    lines: list[dict] = []
+    se: list[dict] = []
+    timed_rows = 0
+    in_body = False
+
+    for number, raw in enumerate(text.split("\n"), start=1):
+        line = raw.strip()
+        if not line:
+            continue
+        key, separator, value = _header_pair(line.lstrip("#").strip())
+        lowered = key.lower()
+        if not in_body and separator and lowered in EXPORT_HEADER_KEYS:
+            headers[lowered] = value
+            if lowered == "cast":
+                cast, attributes, cast_names = _parse_export_cast(value, pool_names)
+            continue
+        if not in_body and not separator:
+            # 書き出しの見出し（`KIKI-MIMI 台本 2026-12-24T15:49`）は読み飛ばす
+            continue
+        in_body = True
+
+        at: float | None = None
+        stamped = STAMP_RE.match(line)
+        if stamped:
+            at = _stamp_seconds(stamped.group(1), stamped.group(2))
+            line = stamped.group(3).strip()
+            if not line:
+                continue
+
+        matched_se = SE_ROW_RE.match(line)
+        if matched_se:
+            sound, label_text = _parse_export_se(matched_se.group(1), number)
+            entry: dict = {"sound": sound, "label": label_text, "after": len(lines)}
+            if at is not None:
+                entry["t"] = at
+                timed_rows += 1
+            se.append(entry)
+            continue
+
+        matched_speech = SPEECH_RE.match(line)
+        if not matched_speech:
+            raise DebugTrackError(
+                "invalid_line",
+                f"{number} 行目: `話者: セリフ` の形にしてください（{line[:40]}）",
+            )
+        token = matched_speech.group(1).strip()
+        body = matched_speech.group(2).strip()
+        speaker, outside_cast = _resolve_speaker(token, cast, cast_names, name_to_id)
+        if not speaker:
+            known = ", ".join(
+                f"{attributes.get(cid, pool_names.get(cid, cid))}({cid})" for cid in cast
+            ) or "なし"
+            reason = "cast: にありません" if outside_cast else "が誰か分かりません"
+            raise DebugTrackError(
+                "unknown_speaker",
+                f"{number} 行目: 「{token}」{reason}（cast: {known}）。"
+                "`cast: 名前(話者ID)` に足すか、D1 の表示名・属性名に合わせてください",
+            )
+        if speaker not in cast:
+            cast.append(speaker)
+            attributes.setdefault(speaker, pool_names.get(speaker) or speaker)
+        entry = {"speaker_id": speaker, "text": body}
+        if at is not None:
+            entry["t"] = at
+            timed_rows += 1
+        lines.append(entry)
+        if len(lines) > MAX_LINES:
+            raise DebugTrackError("too_many_lines", f"セリフが多すぎます（{MAX_LINES} 行まで）")
+
+    if not lines:
+        raise DebugTrackError("missing_lines", "セリフが 1 行もありません")
+    if len(se) > MAX_SFX:
+        raise DebugTrackError("too_many_sfx", f"効果音が多すぎます（{MAX_SFX} 個まで）")
+    if len(cast) > MAX_CAST:
+        raise DebugTrackError("invalid_cast", f"キャストは {MAX_CAST} 人までです（{len(cast)} 人）")
+    total_rows = len(lines) + len(se)
+    return {
+        "mode": "timed" if total_rows and timed_rows == total_rows else "untimed",
+        "label": headers.get("label", "").strip()[:60],
+        "durationSec": _export_duration(headers.get("duration", ""), headers.get("lines", "")),
+        "sceneNote": " ".join(headers.get("scenenote", headers.get("scene", "")).split()),
+        "cast": cast,
+        "attributes": attributes,
+        "lines": lines,
+        "se": se,
+    }
+
+
+def verbatim_scenario_meta(
+    parsed: dict,
+    config: dict,
+    *,
+    minutes: int = DEFAULT_MINUTES,
+    cast_ids: list[str] | None = None,
+) -> dict:
+    """自作シナリオを、本番と同じ形の台本（meta）にする（一字一句そのまま）。
+
+    - 行の順序・セリフ・話者・効果音は変えない（足さない・削らない・言い換えない）
+    - `t`（時刻）は本番と同じ `lay_out_timeline()`（`raw_lay_out()`）で割り当てる。
+      時刻の書かれた台本（デバッグ形式）は、その時刻をそのまま使う（書かれた順に並べ、
+      尺を超えていたら尺を最後の行 + 20 秒まで伸ばす）
+    - 時刻の無い台本は、本番の完全キュー型と同じく行数から尺を逆算する
+      （`queue_layout_duration()`。`--minutes` は使わない。`minutes` は時刻つきの
+      台本で `duration` の指定が無いときだけ使う）
+    - `present` は cast 全員（途中入店・退店はさせない）
+    - 効果音は台本に書かれたものだけ（`door_bell` / `exit_sequence` も足さない）
+    """
+    members = [
+        member
+        for member in (config.get("cast") or [])
+        if isinstance(member, dict) and member.get("id")
+    ]
+    pool_ids = [str(member["id"]) for member in members]
+    pool_attributes = {
+        str(member["id"]): str(member.get("attributeHint") or member.get("name") or member["id"])
+        for member in members
+    }
+    parsed_cast = [str(cid) for cid in (parsed.get("cast") or [])]
+    unknown_cast = [cid for cid in parsed_cast if cid not in pool_ids]
+    if unknown_cast:
+        raise DebugTrackError(
+            "invalid_cast",
+            f"その話者 ID は有効なキャストに居ません: {', '.join(unknown_cast)}",
+        )
+    parsed_lines = [line for line in (parsed.get("lines") or []) if isinstance(line, dict)]
+    if not parsed_lines:
+        raise DebugTrackError("missing_lines", "セリフが 1 行もありません")
+    speakers = [str(line.get("speaker_id") or "") for line in parsed_lines]
+    requested = [cid for cid in (cast_ids or []) if cid in pool_ids]
+    cast = requested or parsed_cast or list(dict.fromkeys(speakers))
+    missing = [cid for cid in dict.fromkeys(speakers) if cid not in cast]
+    if missing:
+        raise DebugTrackError(
+            "scenario_cast_mismatch",
+            f"台本の話者 {', '.join(missing)} がキャストに入っていません"
+            f"（いまのキャスト: {', '.join(cast) or 'なし'}）。"
+            "キャストの選択を外すか、台本の `cast:` に合わせてください",
+        )
+
+    parsed_attributes = (
+        parsed.get("attributes") if isinstance(parsed.get("attributes"), dict) else {}
+    )
+    attributes: dict[str, str] = {}
+    for cid in cast:
+        attributes[cid] = str(parsed_attributes.get(cid) or pool_attributes.get(cid) or cid)[:40]
+
+    scene_note = " ".join(str(parsed.get("sceneNote") or "").split())
+    if not scene_note:
+        names = "と".join(attributes[cid] for cid in cast) or "二人"
+        scene_note = f"{names}がカフェの席で話しています"
+        print("[INFO] そのままモード: sceneNote が無いので既定の 1 文にしました")
+    limit = int(getattr(gen, "SCENE_NOTE_MAX_CHARS", 80))
+    if len(scene_note) > limit:
+        print(
+            f"[WARN] sceneNote が {len(scene_note)} 文字あります（目安 {limit} 文字以内）。"
+            "本文は変えていません"
+        )
+
+    present = list(cast)
+    timed = parsed.get("mode") == "timed"
+    raw_lines: list[dict] = []
+    for line in parsed_lines:
+        text = str(line.get("text") or "").strip()
+        if not text:
+            continue
+        entry: dict = {
+            "speaker_id": str(line.get("speaker_id") or ""),
+            "text": text,
+            "present": present,
+        }
+        if isinstance(line.get("t"), (int, float)):
+            entry["t"] = round(max(0.0, float(line["t"])), 2)
+        raw_lines.append(entry)
+    if not raw_lines:
+        raise DebugTrackError("missing_lines", "セリフが 1 行もありません")
+
+    if timed:
+        # 時刻が書かれている台本は、その時刻をそのまま使う
+        # （尺は台本の `duration:`。足りなければ最後の行 + 20 秒まで伸ばす）
+        duration = int(parsed.get("durationSec") or 0) or int(minutes) * 60
+        duration = max(MIN_DURATION_SEC, min(MAX_DURATION_SEC, duration))
+        order = [line.get("t") for line in raw_lines]
+        raw_lines.sort(key=lambda line: float(line.get("t") or 0.0))
+        if order != [line.get("t") for line in raw_lines]:
+            print("[INFO] そのままモード: 書かれた時刻の順に並べ直しました（同時刻は元の順）")
+        # 書かれた時刻が尺を超えていたら、尺を最後の行 + 20 秒まで伸ばしてから丸める
+        last_written = max(float(line.get("t") or 0.0) for line in raw_lines)
+        if duration < last_written + 20:
+            duration = max(MIN_DURATION_SEC, min(MAX_DURATION_SEC, int(last_written + 20)))
+            print(f"[INFO] そのままモード: 尺を {duration} 秒に伸ばしました（最後の行 + 20 秒）")
+        for line in raw_lines:
+            line["t"] = round(min(float(line.get("t") or 0.0), float(duration)), 2)
+        lines = raw_lines
+    else:
+        # 時刻の無い台本は、尺を本番の完全キュー型と同じく行数から逆算し、
+        # `lay_out_timeline()`（`raw_lay_out()`）で時刻を割り当てる。本文は触らない。
+        duration = int(
+            round(
+                gen.queue_layout_duration(
+                    raw_lines,
+                    gen.voice_map(config),
+                    max_duration=float(gen.scenario_max_duration(config)),
+                )
+            )
+        )
+        duration = max(MIN_DURATION_SEC, min(MAX_DURATION_SEC, duration))
+        print(
+            f"[INFO] そのままモード: 尺は台本の行数から逆算して {duration} 秒"
+            "（本番の完全キュー型と同じ。--minutes は使いません）"
+        )
+        seeded = gen.assign_queue_times({"lines": raw_lines, "se": []}, float(duration))
+        laid = gen.raw_lay_out(seeded, float(duration), voices=gen.voice_map(config))
+        lines = [
+            line
+            for line in (laid.get("lines") or seeded.get("lines") or [])
+            if isinstance(line, dict)
+        ]
+
+    se: list[dict] = []
+    last_t = lines[-1]["t"] if lines else 0.0
+    for item in parsed.get("se") or []:
+        if not isinstance(item, dict):
+            continue
+        sound = str(item.get("sound") or "").strip()
+        if not sound:
+            continue
+        if isinstance(item.get("t"), (int, float)):
+            at = float(item["t"])
+        else:
+            # 時刻が無い効果音は、`after`（何行目の前か）で置く。
+            # 無ければ先頭（0 秒）、行数を超えていれば最後の行 + 2 秒。
+            after = int(item.get("after") or 0)
+            if after <= 0:
+                at = 0.0
+            elif after < len(lines):
+                at = max(0.0, lines[after]["t"] - 1.0)
+            else:
+                at = last_t + 2.0
+        entry = {"t": round(max(0.0, min(at, float(duration))), 2), "sound": sound}
+        label = str(item.get("label") or "").strip()
+        if label:
+            entry["label"] = label[:60]
+        se.append(entry)
+    se.sort(key=lambda item: item["t"])
+
+    return {
+        "sceneNote": scene_note,
+        "durationSec": round(float(duration), 2),
+        "cast": cast,
+        "attributes": attributes,
+        "lines": lines,
+        "se": se,
+    }
+
+
+# =========================================================
 # 設定の読み出し（本番の台帳は書かない: dryRun）
 # =========================================================
 
@@ -567,6 +1186,10 @@ def fetch_debug_config(
 
 
 def run_scenario(args: argparse.Namespace) -> dict:
+    scenario_mode = parse_scenario_mode(getattr(args, "scenario_mode", ""))
+    if scenario_mode == "verbatim":
+        # 自作シナリオを一字一句そのまま本番用の台本にする（AI もキーも使わない）
+        return run_verbatim_scenario(args)
     minutes = int(args.minutes or DEFAULT_MINUTES)
     minutes = max(1, min(MAX_MINUTES, minutes))
     duration_sec = minutes * 60
@@ -789,6 +1412,123 @@ def run_scenario(args: argparse.Namespace) -> dict:
         # キャストの指定（`--cast` / 台本の `cast:` から拾ったもの）と、下敷きの文字数
         "castRequested": cast_ids,
         "draftChars": len(draft_text),
+        # 自作シナリオの使い方（draft=下敷きにして書き直す / verbatim=そのまま）
+        "scenarioMode": scenario_mode,
+        "verbatim": False,
+    }
+
+
+def run_verbatim_scenario(args: argparse.Namespace) -> dict:
+    """`--scenario-mode verbatim`: 自作シナリオを一字一句そのまま本番用の台本にする。
+
+    AI（Gemini / Ollama）もキーも使わない。台本の**本文・話者・効果音は変えず**、
+    時刻だけを本番と同じ割り当て（`generate.raw_lay_out()` → `lay_out_timeline()`）で
+    付ける。キャストと声の設定は本番と同じ `/internal/next-slot-config`（dryRun）から読む。
+
+    本番の raw 経路と違って `normalize_meta_raw()` は**通さない**（「……」だけの行を
+    落とす・語を置き換える・末尾を削るなどの整形は本文を変えてしまうため）。
+    代わりに本番の保存前ハードゲート `raw_quality_blockers()` と同じ検査だけを出し、
+    raw と同じく警告どまりにする（台本は落とさない）。
+    """
+    minutes = max(1, min(MAX_MINUTES, int(args.minutes or DEFAULT_MINUTES)))
+    duration_sec = minutes * 60
+    cast_ids = parse_cast_arg(getattr(args, "cast", ""))
+    draft_text = read_scenario_draft(args)
+    if not draft_text.strip():
+        raise DebugTrackError(
+            "missing_scenario",
+            "そのままモード（--scenario-mode verbatim）は `--scenario-file` の台本が必要です。"
+            "台本欄に自作シナリオを書いてから押してください",
+        )
+    print(
+        f"[INFO] mode=scenario scenarioMode=verbatim minutes={minutes}"
+        + (f" cast={','.join(cast_ids)}" if cast_ids else "")
+        + "（AI は使いません・本文は一字一句そのまま）"
+    )
+    api, _site, _token = open_api(args)
+    config = fetch_debug_config(
+        api,
+        duration_sec=duration_sec,
+        theme=args.theme or "",
+        cast_ids=cast_ids,
+    )
+    if cast_ids and filter_debug_cast(config, cast_ids):
+        print(f"[INFO] 接続先が古いため、選んだキャストに絞りました: {', '.join(cast_ids)}")
+    pool = [
+        member
+        for member in (config.get("cast") or [])
+        if isinstance(member, dict) and member.get("id")
+    ]
+    parsed = parse_custom_scenario(draft_text, pool)
+    meta = verbatim_scenario_meta(parsed, config, minutes=minutes, cast_ids=cast_ids)
+    print(
+        f"[INFO] そのままモード: {parsed.get('mode')} 形式"
+        f" lines={len(meta.get('lines') or [])} se={len(meta.get('se') or [])}"
+        f" cast={','.join(meta.get('cast') or [])}"
+        f" duration={meta.get('durationSec')}s"
+    )
+    longest = max((len(str(line.get("text") or "")) for line in meta.get("lines") or []), default=0)
+    if longest > 400:
+        # `voice` は台本テキストを `parse_scenario()` で読む（1 行 400 文字で切る）
+        print(
+            f"[WARN] いちばん長いセリフが {longest} 文字あります。"
+            "ボイスオーバーでは 1 行 400 文字で切れます（台本を分けてください）"
+        )
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    log_path = WORK_ROOT / stamp / "generate.log"
+    blockers: list[str] = []
+    with tee_stdout(log_path):
+        # 本番の保存前ハードゲートと同じ検査だけ出す（raw と同じく警告どまり）
+        blockers = gen.raw_quality_blockers(meta)
+        if blockers:
+            print(
+                f"[WARN] raw 品質ゲート: {' / '.join(blockers)}"
+                "（そのままモードなので作り直しません・本文も直しません）"
+            )
+        gen.warn_scenario_quality(meta, config)
+
+    label = args.label or f"デバッグ {stamp}"
+    text = format_scenario(meta, label=label)
+    scenario_path = WORK_ROOT / stamp / "scenario.txt"
+    scenario_path.write_text(text, encoding="utf-8")
+    (WORK_ROOT / "latest.txt").write_text(text, encoding="utf-8")
+    (WORK_ROOT / "latest.meta.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+    print(f"[INFO] scenario lines={len(meta.get('lines') or [])} source=verbatim")
+    print(f"[INFO] saved {scenario_path}")
+    with log_path.open("a", encoding="utf-8") as log:
+        log.write(
+            f"[INFO] scenario lines={len(meta.get('lines') or [])} source=verbatim\n"
+            f"[INFO] saved {scenario_path}\n"
+        )
+    return {
+        "ok": True,
+        "mode": "scenario",
+        "text": text,
+        "path": str(scenario_path),
+        "label": label,
+        "durationSec": int(gen.to_float(meta.get("durationSec"), duration_sec)),
+        "lineCount": len(meta.get("lines") or []),
+        "sfxCount": len(meta.get("se") or []),
+        "cast": list(meta.get("cast") or []),
+        "source": "verbatim",
+        # どう作ったか（AI を使っていないこと・本文を変えていないことを画面に出す）
+        "scenarioMode": "verbatim",
+        "verbatim": True,
+        # プロンプトも LLM も使っていない（画面はこの値で表示を分ける）
+        "promptSource": "verbatim",
+        "promptChars": 0,
+        "llm": "none",
+        "geminiKey": "",
+        "model": "",
+        "queue": False,
+        "queueLines": 0,
+        "castRequested": cast_ids,
+        "draftChars": len(draft_text),
+        # 本番の raw 品質ゲートに当たった項目（警告どまり。台本はそのまま）
+        "qualityBlockers": blockers,
     }
 
 
@@ -975,6 +1715,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "自作シナリオ（下敷きの台本）をこのファイルから読む。"
             "台本の話者・場面・流れを保ったまま書き直させる"
+        ),
+    )
+    scenario.add_argument(
+        "--scenario-mode",
+        choices=list(SCENARIO_MODES),
+        default="draft",
+        help=(
+            "自作シナリオの使い方。draft（既定）は下敷きにして書き直す。"
+            "verbatim は一字一句そのまま本番用の台本にする"
+            "（AI を使わない。時刻だけ本番と同じ割り当て。"
+            "`--scenario-file` が必要）"
         ),
     )
     scenario.add_argument("--theme", help="お題（本番の slot_plans は触らない）")

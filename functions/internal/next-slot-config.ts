@@ -361,8 +361,10 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
     const pool = characters.results ?? [];
     // デバッグ（dryRun）のキャスト: `cast`（話者 id の指定）> `members`（人数）> 全員。
     // 指定が壊れているときは黙って別のキャストにせず 400 で止める。
+    // **dryRun のときだけ**止める（本番は `dryRunCast` が必ず null になるので、
+    // ここを `dryRunCast === null` だけで見ると本番の生成が毎回 invalid_cast で落ちる）。
     const dryRunCast = dryRun ? debugCast(pool, body.members, body.cast) : null;
-    if (dryRunCast === null) return errorResponse(400, 'invalid_cast');
+    if (dryRun && dryRunCast === null) return errorResponse(400, 'invalid_cast');
     const selection: CastSelection = sponsor
       ? { cast: [], reusedIds: [] }
       : dryRun

@@ -786,7 +786,8 @@
         <p class="hint" id="debug-note" hidden></p>
         <p class="hint">
           入店は<strong>スペースキー</strong>（録画の合図）で行います。押すまでは入店前の画面で待つので、
-          録画を始めてから席に着けます（「席に着く」ボタンでも入れます）。目標時間に達したときに退店するかは
+          録画を始めてから席に着けます（「席に着く」ボタンでも入れます）。画面下の案内（「スペースキーで入店」）は
+          10 秒で消えますが、消えてもスペースキーは効きます。目標時間に達したときに退店するかは
           上のチェックで選べます。停止中・生成待ちの枠では、押しても断りの文と再開予定が出ます（それが正しい動きです）。
         </p>
       </section>
@@ -926,15 +927,26 @@
           <span class="hint">直置き: <code id="debug-prompt-count">0</code> 文字</span>
         </div>
         <input type="file" id="debug-prompt-file" accept=".txt,.md,text/plain" hidden>
-        <label class="field">
-          <span>
-            <input type="checkbox" id="debug-custom-scenario">
-            自作シナリオを許容（台本欄の内容を<strong>下敷き</strong>にして作る）
-          </span>
-        </label>
+        <div class="grid two">
+          <label class="field">
+            <span>
+              <input type="checkbox" id="debug-custom-scenario">
+              自作シナリオを許容（台本欄の内容を使って作る）
+            </span>
+          </label>
+          <label class="field">
+            <span>自作シナリオの使い方</span>
+            <select id="debug-scenario-mode">
+              <option value="draft" selected>下敷きにして書き直す（AI が本文を整える）</option>
+              <option value="verbatim">そのまま本番用（一字一句そのまま・AI を使わない）</option>
+            </select>
+          </label>
+        </div>
         <p class="hint">
-          チェックして「シナリオを生成」を押すと、台本欄に書いた（貼った）台本を
-          <strong>下敷き</strong>にして書き直します（話者・場面・流れはそのまま、出力形式に整える）。
+          チェックして「シナリオを生成」を押すと、台本欄に書いた（貼った）台本を使います。
+          <strong>下敷き</strong>（既定）は話者・場面・流れを保ったまま AI が書き直します。
+          <strong>そのまま本番用</strong>は本文・話者・効果音を<strong>一字一句変えず</strong>、
+          本番と同じ割り当てで時刻だけを付けます（AI もキーも使いません）。
           台本に <code>cast: 名前(plain_woman)</code> のように話者 ID が書いてあれば、その人をキャストに使います
           （上の「キャスト」で選んでいるときは、そちらが優先）。
         </p>

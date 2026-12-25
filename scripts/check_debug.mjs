@@ -261,6 +261,17 @@ check(
     !/debug\.autoseat/.test(app)
 );
 check(
+  '案内（スペースキーで入店）は一定時間で消す',
+  /const DEBUG_SEAT_HINT_MS = (\d+);/.test(app) &&
+    /function showDebugSeatHint\(show\)/.test(app) &&
+    /function stopDebugSeatHintTimer\(\)/.test(app) &&
+    /debugSeatHintTimer = setTimeout\(/.test(app) &&
+    /}, DEBUG_SEAT_HINT_MS\);/.test(app) &&
+    /debugSeatHintHidden = true;/.test(app) &&
+    /function resetDebugSeatHint\(\)/.test(app) &&
+    /resetDebugSeatHint\(\);/.test(app)
+);
+check(
   'スペースキー入店も停止中・準備中は断る（takeSeat に任せる）',
   /void seatNow\(\); \/\/ 停止中・準備中は takeSeat がアラートで断る/.test(app) &&
     /NOTICE_STATUSES\.includes\(status\)/.test(app)
@@ -620,6 +631,18 @@ if (started) {
   // 入店はスペースキー（押すまでは入店前の画面のまま）
   check('押すまでは入店しない（入店前の画面のまま）', !node('state-entrance').classList.contains('hidden'));
   check('入店前はスペースキーの案内を出す', Boolean(hintEl) && hintEl.style.display === 'block');
+  // 案内は出しっぱなしにしない（一定時間で消す。消えてもスペースキーは効く）
+  const hintTimer = timers.find((timer) => timer.ms === 10000) || null;
+  check('案内は 10 秒で消すタイマーを張る', Boolean(hintTimer));
+  if (hintTimer) {
+    try {
+      hintTimer.fn();
+    } catch (error) {
+      check('案内を消すタイマーが落ちない', false, error && error.message);
+    }
+    check('一定時間で案内は消える', Boolean(hintEl) && hintEl.style.display === 'none');
+    check('消えたことをログに出す', /案内は 10 秒で消しました/.test(logText()), logText().slice(-160));
+  }
   emit('keydown', { key: ' ', code: 'Space', target: null, preventDefault() {} });
   check(
     'スペースキーで入店する（入店前 → 着席中）',
@@ -633,6 +656,7 @@ if (started) {
   const endTimer = timers.find((timer) => timer.ms === 120000) || null;
   check('目標時間ぶんのタイマーを張る（2 分 = 120000ms）', Boolean(endTimer));
   if (endTimer) {
+    const beforeLeave = timers.length;
     try {
       endTimer.fn();
     } catch (error) {
@@ -644,6 +668,14 @@ if (started) {
         node('state-seated').classList.contains('hidden')
     );
     check('退店したことをログに出す', /目標時間: 到達 → 退店します/.test(logText()), logText().slice(-160));
+    // 入店前の画面へ戻ったら、案内をもう一度出す（また一定時間で消える）
+    check('退店したら案内を出し直す', Boolean(hintEl) && hintEl.style.display === 'block');
+    const againHintTimer = timers.slice(beforeLeave).find((timer) => timer.ms === 10000) || null;
+    check('退店後も案内は 10 秒で消すタイマーを張り直す', Boolean(againHintTimer));
+    if (againHintTimer) {
+      againHintTimer.fn();
+      check('出し直した案内も一定時間で消える', Boolean(hintEl) && hintEl.style.display === 'none');
+    }
   }
 }
 
@@ -844,6 +876,13 @@ check(
   '人数とキャストの優先順が配線されていない'
 );
 check(
+  'invalid_cast は dryRun のときだけ（本番の生成を止めない）',
+  /if \(dryRun && dryRunCast === null\) return errorResponse\(400, 'invalid_cast'\)/.test(
+    read('functions/internal/next-slot-config.ts')
+  ) && !/if \(dryRunCast === null\)/.test(read('functions/internal/next-slot-config.ts')),
+  'dryRunCast の判定が本番（dryRun なし）にも効いている'
+);
+check(
   'コンソールに自作シナリオを許容する切り替えがある',
   /id="debug-custom-scenario"/.test(adminHtml) &&
     /自作シナリオを許容/.test(adminHtml) &&
@@ -855,6 +894,37 @@ check(
   '台本欄が空のまま自作シナリオを許容にしていれば断る',
   /customMode && !customScenario\.trim\(\)/.test(adminJs),
   '空の台本で生成してしまう'
+);
+check(
+  'コンソールに自作シナリオの使い方（下敷き / そのまま本番用）がある',
+  /id="debug-scenario-mode"/.test(adminHtml) &&
+    /value="draft" selected/.test(adminHtml) &&
+    /value="verbatim"/.test(adminHtml) &&
+    /そのまま本番用/.test(adminHtml) &&
+    /ui\.debugScenarioMode/.test(adminJs) &&
+    /scenarioMode: scenarioMode,/.test(adminJs),
+  'そのままモードの切り替えが無い'
+);
+check(
+  'そのままモードは AI を使わないことを画面に出す',
+  /data\.verbatim === true \|\| data\.scenarioMode === 'verbatim'/.test(adminJs) &&
+    /AI なし（本文は変えていません）/.test(adminJs) &&
+    /自作シナリオを一字一句そのまま/.test(adminJs),
+  'そのままモードの表示が無い'
+);
+check(
+  'ローカル中継は --scenario-mode verbatim を渡す',
+  /'--scenario-mode'/.test(local) && /'verbatim'/.test(local),
+  'admin_local.mjs が --scenario-mode を渡していない'
+);
+check(
+  'そのままモードの失敗は台本側を直すように案内する（エラーコードを文言に足す）',
+  /unknown_speaker/.test(adminJs) &&
+    /unknown_sound/.test(adminJs) &&
+    /scenario_cast_mismatch/.test(adminJs) &&
+    /missing_scenario/.test(adminJs) &&
+    /invalid_scenario_mode/.test(adminJs),
+  'そのままモードの失敗の案内が無い'
 );
 check(
   'ローカル中継はキャストと自作シナリオを Python へ渡す',
@@ -876,7 +946,11 @@ check(
     /\{draft_block\}/.test(read('scripts/prompt_raw.txt')),
   'generate.py / prompt_raw.txt に下敷きの節が無い'
 );
-check('README にキャストの指定と自作シナリオの説明がある', /自作シナリオ/.test(readme) && /--cast/.test(readme));
+check(
+  'README にキャストの指定と自作シナリオ（下敷き / そのまま本番用）の説明がある',
+  /自作シナリオ/.test(readme) && /--cast/.test(readme) && /--scenario-mode verbatim/.test(readme),
+  'README にそのままモードの説明が無い'
+);
 
 if (failed) {
   console.error(`\n${failed} 件の NG`);

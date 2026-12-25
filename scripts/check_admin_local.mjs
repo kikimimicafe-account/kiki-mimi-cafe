@@ -1066,6 +1066,39 @@ function postGenerate(port, payload, headers = {}) {
     JSON.stringify(noDraftPath)
   );
 
+  // 自作シナリオの使い方（下敷き / そのまま本番用 = 一字一句そのまま）
+  const verbatim = args({ minutes: 15, customScenario: '台本', scenarioMode: 'verbatim' });
+  eq('そのままモードは --scenario-mode verbatim を渡す', valueAfter(verbatim.args, '--scenario-mode'), 'verbatim');
+  eq(
+    'そのままモードも台本は --scenario-file で渡す',
+    valueAfter(verbatim.args, '--scenario-file'),
+    'C:/tmp/draft.txt'
+  );
+  const draftMode = args({ minutes: 15, customScenario: '台本', scenarioMode: 'draft' });
+  check(
+    '下敷き（既定）は --scenario-mode を付けない',
+    !draftMode.args.includes('--scenario-mode'),
+    draftMode.args.join(' ')
+  );
+  const noMode = args({ minutes: 15, customScenario: '台本' });
+  check(
+    '指定が無ければ従来どおり（下敷き）',
+    noMode.ok === true && !noMode.args.includes('--scenario-mode'),
+    noMode.args.join(' ')
+  );
+  const badMode = args({ customScenario: '台本', scenarioMode: 'rewrite' });
+  check(
+    '知らない使い方は invalid_scenario_mode（400 にする）',
+    badMode.ok === false && badMode.error === 'invalid_scenario_mode',
+    JSON.stringify(badMode)
+  );
+  const verbatimNoDraft = args({ minutes: 15, scenarioMode: 'verbatim' });
+  check(
+    '台本の無いそのままモードは missing_scenario',
+    verbatimNoDraft.ok === false && verbatimNoDraft.error === 'missing_scenario',
+    JSON.stringify(verbatimNoDraft)
+  );
+
   // 画面から来た本文はそのまま（プロンプトと自作シナリオは別のファイル）
   const both = args({ prompt: '本文', customScenario: '台本' });
   same(

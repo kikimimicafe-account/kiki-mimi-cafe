@@ -1649,12 +1649,15 @@ npm run dev     # http://localhost:8788
 | `GEMINI_BUDGET_SEC` | `1500` | 生成フェーズ全体の予算（秒・0 以下で無制限）。超えたら `gemini_timeout` で failed にし、次の実行に回す（TTS 35 分と合わせて 75 分のジョブに収める） |
 | `GEMINI_OUTAGE_WAIT_SEC` | `210` | **全モデル**が 5xx（503 高需要など）で落ちたとき、同じ並びをやり直す前に待つ合計秒（既定は 30 / 60 / 120 に配分）。`0` 以下で待ち直さない。待つと `GEMINI_BUDGET_SEC` の残りを超える場合は待たずに failed にする |
 | `R2_BUCKET` | `kikimimi-media` | アップロード先バケット名 |
+| `R2_UPLOAD_ATTEMPTS` | `3` | `wrangler r2 object put` の最大試行回数（1〜）。Cloudflare REST API の一時的な 429（Too Many Requests）で落ちたとき、台本と TTS を作り直さずに同じ mp3 を送り直す |
+| `R2_UPLOAD_RETRY_SEC` | `15` | アップロードの再試行の待ち時間（秒 × 試行回数: 既定は 15 → 30 秒）。`0` で待たない |
 | `SCENARIO_IMMEDIATE_NOTIFY` | `0` | 枠ごとの「生成完了」Discord 通知を即時に送るか。既定は日次レポート（`daily-scenario.yml`）へ集約するため送らず、`1` のときだけ従来どおり枠ごとに送る（失敗・自動停止の `DISCORD_WEBHOOK_ALERT` は常に即時） |
 
 - ローカルで台本を溜めるときは `LLM_BACKEND=ollama` で宛先を手元の Ollama へ回せます（Actions では設定しません。→「[ローカルの Ollama で作り溜めする](#ローカルの-ollama-で作り溜めするllm_backendollama)」）。
 - 生成バッチは `.github/workflows/hourly-generate.yml`（10 分ごと UTC の入口 / `workflow_dispatch` で任意枠も可）と、その発火を補う `.github/workflows/generate-dispatch.yml`（5 分ごと＋生成完了後の `workflow_run`。在庫が欠けているときだけ `hourly-generate.yml` を起こす）で動きます。Cloudflare Cron（`workers/cron-dispatch`、5 分ごと）が主な発火元です。通常実行は **1 回の run の中で在庫が 12 件（`stockDepth`）に達するまで連続生成**し（時間予算 30 分・最大 12 本で打ち切り、次を始める残り時間が 6 分を切ったら止める）、12 件で停止、在庫が減ると自動で再開します。`ffmpeg` はジョブ内で自動インストールし、`--self-check` が VOICEVOX 起動前に ffmpeg・認証・UA・Gemini をまとめて検証します。ローカルでは `python scripts/generate.py`（`--dry-run` / `--from-meta` / `--no-notify` / `--no-auto-stop` / `--force-retry` あり）。
 - Gemini の応答が返らない（読み取りタイムアウト・接続断）ときは、待ち続けずに `gemini_timeout` / `gemini_network` として代替モデルへ回し、それでも駄目なら **`complete-slot(failed)` と Discord 通知を必ず出して** 次の実行に渡します（2026-12-08 の `#67` は生の `TimeoutError` が `main()` をすり抜け、15 分 49 秒待ったうえで failed 記録も通知も残しませんでした）。待ち時間は `GEMINI_TIMEOUT_SEC`、生成フェーズ全体は `GEMINI_BUDGET_SEC` で調整できます。
 - **全モデルが 503（高需要）で落ちたとき**は、モデルを変えても直らない「面の障害」なので、`GEMINI_OUTAGE_WAIT_SEC`（既定 210 秒）の範囲で少し待ってから同じ並びをやり直します（2026-12-22T01:02 は 4 モデルすべて 503 を返し、約 2 分で諦めて枠を failed にしていました）。予算の残りが待ち時間以下のときは待たずに failed に戻すので、`:25` などの再試行に回れます。
+- **R2 へのアップロードが 429 で落ちたとき**は、`R2_UPLOAD_ATTEMPTS`（既定 3 回）まで `R2_UPLOAD_RETRY_SEC`（既定 15 秒 × 回数）だけ待って同じ mp3 を送り直します（2026-12-24 15:52 の `upload_failed` は `wrangler r2 object put` が返した `429: Too Many Requests` で、台本と TTS を全部作り直した挙句に落ちていました）。それでも駄目なときの失敗詳細は `exit=1（3回試行）` のように回数付きで残ります（`scripts/generate.py` の `upload_mp3()`）。
 - 台本のレビュー用に `.github/workflows/daily-scenario.yml`（毎日 00:10 JST / `workflow_dispatch` で任意期間）があります。下記「シナリオの日次レポート」を参照してください。
 - 実行ログには `slot` と `status` のみを出し、プロンプト・人格・案件内容は出力しません。Discord 通知も同じ方針（枠・状態・件数・`sceneNote` まで）。
 - `wrangler.toml` は `.env` から生成します（`npm run config:sync`）。R2 のバケット名を変えるときは `wrangler.toml.example` を編集してください（`database_name` / `database_id` は生成時に `.env` で上書きされます）。
@@ -2514,6 +2517,8 @@ npm run check:deploy           # 配信後の確認（--token "$INTERNAL_TOKEN" 
 - デバッグ中は `app.js` が**端末の設定（localStorage）を読まない・書かない**ので、
   お客さんの音量・字幕の設定を汚しません。
 - 収録向けの `space=1` は「入店を自動で押さない・スペースキーで席へ着く」（旧 `autoseat=1`）。
+  画面下の案内（「スペースキーで入店」）は **10 秒で消え**ます（録画の画面を覆い続けないため。
+  消えてもスペースキーは効き、入店前の画面へ戻るとまた 10 秒だけ出ます）。
   `members=all|1〜4|random` は隣のテーブルの人数、`dur` + `exit=1` は目標時間で退店、
   `footer=0` は再生画面のフッターを簡易表示にします（2026-12 以降、再生画面のご案内リンクは既定で非表示なので、指定しても見た目はロゴだけのまま変わりません。入店前画面のフッターは表記・リンクともそのまま出ます）。
 
@@ -2617,6 +2622,10 @@ cast: young_man=店員, schoolgirl=女子高生
   コンソールの「キャストを読み込む」は `/internal/next-slot-config` を `dryRun: true` で読みます
   （台帳は書きません。台本欄に話者 ID が書いてあれば、その人を先に選びます）。
   知らない id・5 人以上は 400 `invalid_cast` です（黙って別人に差し替えません）。
+  この 400 は **`dryRun: true` のときだけ**で、本番の生成（`dryRun` なし）は通りません
+  （2026-12-24 に、この判定が本番にも効いて `/internal/next-slot-config` が毎回 400 になり、
+  生成が丸ごと止まりました。`scripts/check_debug_api.mjs` が本番の 200 と、
+  `scripts/check_debug.mjs` が `if (dryRun && dryRunCast === null)` の形を固定しています）。
   配信が古く `cast` を知らないとき（全員が返るとき）は、`debug_track.py` が手元で候補を絞ります
   （`filter_debug_cast()`）。未選択なら従来どおり `--members`（先頭から N 人）→ 全員。
 - **自作シナリオ（`--scenario-file` / コンソールの「自作シナリオを許容」）**: 台本欄（またはファイル）に
@@ -2625,6 +2634,23 @@ cast: young_man=店員, schoolgirl=女子高生
   本番の `slot_plans.kind='script'`（一字一句そのまま）とは別扱いです。
   台本に `cast: 親しみやすい女性(plain_woman), 落ち着いた大人の女性(calm_woman)` のように話者 ID が書いてあれば、
   `--cast` を指定していないときにその id をキャストへ使います（D1 の有効なキャストに居る id だけ）。
+- **そのまま本番用（`--scenario-mode verbatim` / コンソールの「自作シナリオの使い方」）**: 台本欄の台本を
+  **一字一句そのまま**本番用の台本（meta）にします。AI もキーも使いません。
+  本文・話者・効果音は変えず（足さない・削らない・言い換えない）、時刻だけを本番と同じ割り当て
+  （`generate.raw_lay_out()` → `lay_out_timeline()`）で付けます。
+
+  - 書き出した台本（`cast: 名前(id)` のヘッダ＋`話者: セリフ`）と、
+    `---` でヘッダを区切るデバッグ形式（`[秒] 話者ID: セリフ`）の両方を読みます。
+    時刻が書かれていればその時刻を使い、無ければ本番の完全キュー型と同じく
+    行数から尺を逆算します（`--minutes` は使いません）。
+  - 効果音は台本に書いたものだけです（`door_bell` / `exit_sequence` は足しません）。
+    `SE: カップを置く音（cup_put）` のキーは `load_sound_keys()` に無いと `unknown_sound` で止まります。
+  - 台本を書き換えられないので、話者 ID や効果音のキーが違えば**エラーで止まります**
+    （`unknown_speaker` / `unknown_sound` / `scenario_cast_mismatch`）。
+  - 本番の raw 経路と違い `normalize_meta_raw()` は通しません（整形が本文を変えてしまうため）。
+    代わりに本番の保存前ハードゲート `raw_quality_blockers()` と同じ検査だけを出し、
+    結果の `qualityBlockers` に残します（警告どまり。台本はそのまま）。
+  - キャストと声の設定は本番と同じ `/internal/next-slot-config`（`dryRun: true`）から読みます。
 - どちらも台本の**生成時**に効きます。声（`voice`）は台本テキストの `cast:` に書いた id を使います。
 
 ### 直置きのプロンプト（D1 を触らずに台本を試す）

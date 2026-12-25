@@ -21,6 +21,7 @@ Gemini も VOICEVOX も呼ばない（ネットワークなしで終わる）。
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -685,6 +686,242 @@ def main() -> int:
     )
 
     # ---------------------------------------------------------
+    # 3c. 自作シナリオをそのまま本番用の台本にする（--scenario-mode verbatim）
+    #     AI を使わない・本文/話者/効果音は一字一句そのまま・時刻だけ本番と同じ割り当て
+    # ---------------------------------------------------------
+    check("既定は下敷き（draft）", debug_track.parse_scenario_mode(""), "draft")
+    check("そのままモード", debug_track.parse_scenario_mode("verbatim"), "verbatim")
+    check("日本語の指定も受ける（下敷き）", debug_track.parse_scenario_mode("下敷き"), "draft")
+    check("日本語の指定も受ける（そのまま）", debug_track.parse_scenario_mode("そのまま"), "verbatim")
+    try:
+        debug_track.parse_scenario_mode("maybe")
+        check("知らない使い方は断る", "通ってしまった", "invalid_scenario_mode")
+    except debug_track.DebugTrackError as err:
+        check("知らない使い方は断る", err.code, "invalid_scenario_mode")
+
+    verbatim_pool = [
+        {"id": "plain_woman", "name": "親しみやすい女性", "attributeHint": "親しみやすい女性"},
+        {"id": "calm_woman", "name": "落ち着いた大人の女性", "attributeHint": "落ち着いた大人の女性"},
+    ]
+    untimed_text = (
+        "# KIKI-MIMI 台本\n"
+        "cast: 親しみやすい女性(plain_woman), 落ち着いた大人の女性(calm_woman)\n"
+        "sceneNote: 冬の午後のカフェ\n"
+        "\n"
+        "親しみやすい女性: ねぇねぇ、今日は静かだね。\n"
+        "calm_woman: そうね。雪のせいかしら。\n"
+        "SE: カップを置く音（cup_put）\n"
+        "plain_woman: それにしても、いい匂い。\n"
+    )
+    parsed_untimed = debug_track.parse_custom_scenario(untimed_text, verbatim_pool)
+    check("書き出し形式は時刻なし（untimed）", parsed_untimed["mode"], "untimed")
+    check("書き出し形式の cast を読む", parsed_untimed["cast"], ["plain_woman", "calm_woman"])
+    check(
+        "書き出し形式の話者（属性名）を ID に解決する",
+        [line["speaker_id"] for line in parsed_untimed["lines"]],
+        ["plain_woman", "calm_woman", "plain_woman"],
+    )
+    check(
+        "書き出し形式の効果音は次の行の直前",
+        (parsed_untimed["se"][0]["sound"], parsed_untimed["se"][0]["after"]),
+        ("cup_put", 2),
+    )
+    untimed_meta = debug_track.verbatim_scenario_meta(parsed_untimed, draft_config, minutes=15)
+    check(
+        "そのまま: 本文は一字一句そのまま",
+        [line["text"] for line in untimed_meta["lines"]],
+        ["ねぇねぇ、今日は静かだね。", "そうね。雪のせいかしら。", "それにしても、いい匂い。"],
+    )
+    check(
+        "そのまま: 話者は書かれたとおり",
+        [line["speaker_id"] for line in untimed_meta["lines"]],
+        ["plain_woman", "calm_woman", "plain_woman"],
+    )
+    check("そのまま: 出演は cast のまま", untimed_meta["cast"], ["plain_woman", "calm_woman"])
+    check(
+        "そのまま: 属性名は台本かプールのもの",
+        untimed_meta["attributes"],
+        {"plain_woman": "親しみやすい女性", "calm_woman": "落ち着いた大人の女性"},
+    )
+    check_true(
+        "そのまま: present は cast 全員（途中入店・退店をさせない）",
+        all(line["present"] == ["plain_woman", "calm_woman"] for line in untimed_meta["lines"]),
+    )
+    check(
+        "そのまま: 効果音は台本に書かれたものだけ（door_bell / exit_sequence を足さない）",
+        [item["sound"] for item in untimed_meta["se"]],
+        ["cup_put"],
+    )
+    check(
+        "そのまま: 効果音は次の行の 1 秒前に置く",
+        untimed_meta["se"][0]["t"],
+        round(untimed_meta["lines"][2]["t"] - 1.0, 2),
+    )
+    check(
+        "そのまま: 時刻は昇順（本番と同じ割り当て）",
+        [line["t"] for line in untimed_meta["lines"]]
+        == sorted(line["t"] for line in untimed_meta["lines"]),
+        True,
+    )
+    check_true(
+        "そのまま: 時刻の無い台本の尺は行数から逆算（--minutes に引きずられない）",
+        60 <= untimed_meta["durationSec"] <= 15 * 60,
+    )
+    check("そのまま: sceneNote は書かれたとおり", untimed_meta["sceneNote"], "冬の午後のカフェ")
+    bare_meta = debug_track.verbatim_scenario_meta(
+        debug_track.parse_custom_scenario(
+            "cast: 親しみやすい女性(plain_woman)\nplain_woman: やあ。\n", verbatim_pool
+        ),
+        draft_config,
+        minutes=15,
+    )
+    check_true("そのまま: sceneNote が無ければ既定の 1 文", bool(bare_meta["sceneNote"].strip()))
+    check("そのまま: 品質ゲートに当たらない台本は空", gen.raw_quality_blockers(untimed_meta), [])
+
+    timed_text = (
+        "# kikimimi-debug-scenario-v1\n"
+        "label: 自作\n"
+        "duration: 120\n"
+        "scene: 夕方の窓際\n"
+        "cast: plain_woman=店員, calm_woman=常連\n"
+        "---\n"
+        "[9.5] calm_woman: こんにちは。\n"
+        "[5.0] plain_woman: いらっしゃいませ。\n"
+        "[12.0] se: cup_put カップを置く音\n"
+    )
+    parsed_timed = debug_track.parse_custom_scenario(timed_text, verbatim_pool)
+    check("デバッグ形式は時刻あり（timed）", parsed_timed["mode"], "timed")
+    timed_meta = debug_track.verbatim_scenario_meta(parsed_timed, draft_config, minutes=15)
+    check(
+        "そのまま: 時刻の書かれた台本は書かれた順に並べ直す",
+        [(line["t"], line["speaker_id"]) for line in timed_meta["lines"]],
+        [(5.0, "plain_woman"), (9.5, "calm_woman")],
+    )
+    check("そのまま: 時刻の書かれた台本の効果音", timed_meta["se"], [{"t": 12.0, "sound": "cup_put", "label": "カップを置く音"}])
+    check("そのまま: 尺は台本の duration:", timed_meta["durationSec"], 120.0)
+    check("そのまま: 台本の cast の属性名を使う", timed_meta["attributes"], {"plain_woman": "店員", "calm_woman": "常連"})
+    solo_config = {"cast": [{"id": "a", "name": "店員", "attributeHint": "店員"}], "config": {"tts": {}, "readings": None}}
+    stretched = debug_track.verbatim_scenario_meta(
+        debug_track.parse_custom_scenario("duration: 60\ncast: a=店員\n---\n[100] a: やあ。\n", [{"id": "a", "attributeHint": "店員"}]),
+        solo_config,
+        minutes=15,
+    )
+    check("そのまま: 尺が足りなければ最後の行 + 20 秒へ伸ばす", stretched["durationSec"], 120.0)
+
+    for label, source, code in (
+        ("そのまま: 誰か分からない話者は断る", "みんな: やあ。\n", "unknown_speaker"),
+        (
+            "そのまま: 知らない効果音のキーは断る",
+            "cast: 親しみやすい女性(plain_woman)\nplain_woman: やあ。\nSE: 謎の音（nope）\n",
+            "unknown_sound",
+        ),
+        ("そのまま: セリフが 1 行も無ければ断る", "cast: 親しみやすい女性(plain_woman)\n", "missing_lines"),
+    ):
+        try:
+            debug_track.parse_custom_scenario(source, verbatim_pool)
+            check(label, "通ってしまった", code)
+        except debug_track.DebugTrackError as err:
+            check(label, err.code, code)
+
+    # 通し: AI もキーも使わずに、台本をそのまま本番用の台本にする（ネットワークに出ない）
+    verbatim_calls: dict = {}
+
+    class VerbatimApi:
+        def post(self, name, payload, timeout=0.0):
+            verbatim_calls["endpoint"] = name
+            verbatim_calls["payload"] = payload
+            return {
+                "ok": True,
+                "dryRun": True,
+                "slot": "2026-12-25T10:00",
+                "durationSec": int(payload.get("durationSec") or 0),
+                "cast": list(verbatim_pool),
+                "config": {"basePrompt": "D1 の本文", "tts": {}, "readings": None},
+                "recent": [],
+            }
+
+    def refuse_resolve(*_args, **_kwargs):
+        verbatim_calls["resolve"] = verbatim_calls.get("resolve", 0) + 1
+        raise AssertionError("そのままモードは LLM を呼ばない")
+
+    saved_verbatim = (
+        debug_track.open_api,
+        gen.resolve_meta,
+        debug_track.WORK_ROOT,
+        [os.environ.pop(name, None) for name in ("GEMINI_API_KEY_DEV", "GEMINI_API_KEY")],
+    )
+    try:
+        debug_track.open_api = lambda args: (VerbatimApi(), "https://prod.example", "tok")  # type: ignore[assignment]
+        gen.resolve_meta = refuse_resolve  # type: ignore[assignment]
+        with tempfile.TemporaryDirectory() as tmp:
+            debug_track.WORK_ROOT = Path(tmp)
+            draft_path = Path(tmp) / "mine.txt"
+            draft_path.write_text(untimed_text, encoding="utf-8")
+            verbatim_result = debug_track.run_scenario(
+                debug_track.parse_args(
+                    [
+                        "scenario",
+                        "--scenario-file",
+                        str(draft_path),
+                        "--scenario-mode",
+                        "verbatim",
+                    ]
+                )
+            )
+            saved_scenario = Path(verbatim_result["path"]).read_text(encoding="utf-8")
+            latest = (Path(tmp) / "latest.txt").read_text(encoding="utf-8")
+            kept_meta = json.loads((Path(tmp) / "latest.meta.json").read_text(encoding="utf-8"))
+        check("そのままモードは AI を呼ばない（キーも要らない）", verbatim_calls.get("resolve", 0), 0)
+        check(
+            "そのままモードは結果で分かるようにする",
+            (verbatim_result.get("verbatim"), verbatim_result.get("scenarioMode"), verbatim_result.get("llm")),
+            (True, "verbatim", "none"),
+        )
+        check(
+            "そのままモードも dryRun で設定を読む（本番の枠を消費しない）",
+            (verbatim_calls.get("endpoint"), verbatim_calls["payload"].get("dryRun")),
+            ("next-slot-config", True),
+        )
+        check_true("そのままモードは台本を保存する", "ねぇねぇ、今日は静かだね。" in saved_scenario)
+        check("そのままモードの latest.txt も同じ", latest, saved_scenario)
+        check(
+            "そのままモードの保存形式を読み直しても本文は変わらない",
+            [line["text"] for line in debug_track.parse_scenario(saved_scenario)["lines"]],
+            ["ねぇねぇ、今日は静かだね。", "そうね。雪のせいかしら。", "それにしても、いい匂い。"],
+        )
+        check(
+            "そのままモードの meta に品質ゲートの結果を残す（警告どまり）",
+            verbatim_result.get("qualityBlockers"),
+            [],
+        )
+        check_true(
+            "そのままモードの meta は cast 全員が present",
+            all(line["present"] == ["plain_woman", "calm_woman"] for line in kept_meta["lines"]),
+        )
+        check(
+            "そのままモードは下敷き（draft）にしていない",
+            ("draftScript" in json.dumps(verbatim_calls["payload"], ensure_ascii=False)),
+            False,
+        )
+        try:
+            debug_track.run_scenario(
+                debug_track.parse_args(["scenario", "--scenario-mode", "verbatim"])
+            )
+            check("台本の無いそのままモードは断る", "通ってしまった", "missing_scenario")
+        except debug_track.DebugTrackError as err:
+            check("台本の無いそのままモードは断る", err.code, "missing_scenario")
+    finally:
+        (
+            debug_track.open_api,
+            gen.resolve_meta,
+            debug_track.WORK_ROOT,
+            dev_keys,
+        ) = saved_verbatim
+        for name, value in zip(("GEMINI_API_KEY_DEV", "GEMINI_API_KEY"), dev_keys):
+            if value is not None:
+                os.environ[name] = value
+
+    # ---------------------------------------------------------
     # 4. 直置きのプロンプトと開発用キー（.env）
     # ---------------------------------------------------------
     import argparse
@@ -932,6 +1169,26 @@ def main() -> int:
         'id="debug-custom-scenario"' in admin_html
         and "自作シナリオを許容" in admin_html
         and "ui.debugCustomScenario" in admin_js,
+    )
+    check_true(
+        "コンソールに自作シナリオの使い方（下敷き / そのまま本番用）がある",
+        'id="debug-scenario-mode"' in admin_html
+        and 'value="draft" selected' in admin_html
+        and 'value="verbatim"' in admin_html
+        and "そのまま本番用" in admin_html
+        and "ui.debugScenarioMode" in admin_js
+        and "scenarioMode: scenarioMode," in admin_js,
+    )
+    check_true(
+        "ローカル中継は --scenario-mode verbatim を渡す",
+        "'--scenario-mode'" in local
+        and "'verbatim'" in local
+        and "invalid_scenario_mode" in local
+        and "missing_scenario" in local,
+    )
+    check_true(
+        "そのままモードの失敗は台本側を直すように案内する",
+        "unknown_speaker" in admin_js and "そのまま本番用は台本を書き換えません" in admin_js,
     )
     check_true(
         "ローカル中継は --cast / --scenario-file を渡す",

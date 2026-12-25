@@ -496,9 +496,11 @@ export function normalizeDebugCast(value) {
 /**
  * デバッグの実行（`scripts/debug_track.py`）の引数を組み立てる。
  *
- * 画面からは `{minutes, members, cast, theme, prompt, withTimeline, queue, queueLines, customScenario}`（台本の生成）か
- * `{text}`（ボイスオーバー）を受け取る。**直置きのプロンプト・台本テキスト・自作シナリオは
- * ファイルで渡す**（コマンドライン長の上限を踏まない）。書き出しは呼び出し側が行う。
+ * 画面からは `{minutes, members, cast, theme, prompt, withTimeline, queue, queueLines, customScenario, scenarioMode}`（台本の生成）か
+ * `{text}`（ボイスオーバー）を受け取る。`scenarioMode` が `verbatim` のときは
+ * 自作シナリオを一字一句そのまま本番用の台本にする（`--scenario-mode verbatim`）。
+ * **直置きのプロンプト・台本テキスト・自作シナリオはファイルで渡す**
+ * （コマンドライン長の上限を踏まない）。書き出しは呼び出し側が行う。
  *
  * 戻り値: `{ ok, mode, args, files }`（`files` は `{ path, text }` の並び）。
  * 入力が足りないときは `{ ok: false, error }`（HTTP の 400 に対応）を返す。
@@ -561,14 +563,28 @@ export function buildDebugArgs(options = {}) {
     if (payload.withTimeline !== true) args.push('--no-prompt-timeline');
   }
 
+  // 自作シナリオの使い方。`draft`（既定）は下敷きにして書き直す。
+  // `verbatim` は一字一句そのまま本番用の台本にする（AI を使わない）。
+  const rawScenarioMode =
+    typeof payload.scenarioMode === 'string' ? payload.scenarioMode.trim().toLowerCase() : '';
+  if (rawScenarioMode && !['draft', 'verbatim'].includes(rawScenarioMode)) {
+    return { ok: false, error: 'invalid_scenario_mode', mode, args: [], files: [] };
+  }
+  const scenarioMode = rawScenarioMode === 'verbatim' ? 'verbatim' : 'draft';
+
   // 自作シナリオ（台本欄の内容を下敷きにして書き直す）。プロンプトと同じくファイルで渡す。
   const customScenario =
     typeof payload.customScenario === 'string' ? payload.customScenario.trim() : '';
+  if (scenarioMode === 'verbatim' && !customScenario) {
+    // そのままモードは台本そのものが要る（下敷きが無ければ作れない）
+    return { ok: false, error: 'missing_scenario', mode, args: [], files: [] };
+  }
   if (customScenario) {
     const draftPath = String(options.draftPath || '');
     if (!draftPath) return { ok: false, error: 'draft_path_missing', mode, args: [], files: [] };
     files.push({ path: draftPath, text: customScenario.slice(0, MAX_DEBUG_DRAFT_CHARS) });
     args.push('--scenario-file', draftPath);
+    if (scenarioMode === 'verbatim') args.push('--scenario-mode', 'verbatim');
   }
   return { ok: true, mode, args, files };
 }

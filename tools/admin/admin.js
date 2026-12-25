@@ -1425,6 +1425,7 @@
     debugCastCount: byId('debug-cast-count'),
     debugCastStatus: byId('debug-cast-status'),
     debugCustomScenario: byId('debug-custom-scenario'),
+    debugScenarioMode: byId('debug-scenario-mode'),
     debugVoiceover: byId('debug-voiceover'),
     debugTrackClear: byId('debug-track-clear'),
     llmBackend: byId('llm-backend'),
@@ -3590,8 +3591,29 @@
         ' 4 人まで選んでください。'
       );
     }
-    if (code === 'scenario_missing') {
+    if (code === 'scenario_missing' || code === 'missing_scenario') {
       return '\n直し方: 「自作シナリオを許容」にチェックしたときは、台本欄に台本を書いて（貼って）ください。';
+    }
+    if (code === 'invalid_scenario_mode') {
+      return '\n直し方: 「自作シナリオの使い方」は「下敷き」か「そのまま本番用」から選んでください。';
+    }
+    if (code === 'unknown_speaker' || code === 'unknown_sound' || code === 'scenario_cast_mismatch') {
+      return (
+        '\n直し方: そのまま本番用は台本を書き換えません。' +
+        '話者 ID（cast: 名前(plain_woman)）と効果音のキー（SE: 説明（cup_put））を' +
+        '台本側で直してください。'
+      );
+    }
+    if (
+      code === 'invalid_header' ||
+      code === 'invalid_line' ||
+      code === 'missing_cast' ||
+      code === 'missing_separator' ||
+      code === 'unknown_cast' ||
+      code === 'too_many_lines' ||
+      code === 'too_many_sfx'
+    ) {
+      return '\n直し方: そのまま本番用は台本を書き換えません。台本の書式（cast: 名前(ID) / --- / [秒] 話者ID: セリフ）を直してください。';
     }
     return '';
   }
@@ -3625,9 +3647,16 @@
     // 自作シナリオを許容: 台本欄の内容を下敷きにして書き直す（上書きしない）
     const customMode = Boolean(ui.debugCustomScenario && ui.debugCustomScenario.checked);
     const customScenario = customMode ? scenarioText() : '';
+    // 自作シナリオの使い方（draft = 下敷き / verbatim = 一字一句そのまま本番用）
+    const scenarioMode =
+      customMode && ui.debugScenarioMode && ui.debugScenarioMode.value === 'verbatim'
+        ? 'verbatim'
+        : 'draft';
     if (customMode && !customScenario.trim()) {
       setScenarioStatus(
-        '「自作シナリオを許容」にチェックが入っています。台本欄に下敷きにする台本を書いて（貼って）から押してください',
+        scenarioMode === 'verbatim'
+          ? '「自作シナリオを許容」＋「そのまま本番用」が選ばれています。台本欄に本番用にする台本を書いて（貼って）から押してください'
+          : '「自作シナリオを許容」にチェックが入っています。台本欄に下敷きにする台本を書いて（貼って）から押してください',
         { kind: 'error' }
       );
       return;
@@ -3644,8 +3673,13 @@
         queue: queueMode,
         queueLines: queueMode ? queueLines : 0,
         customScenario: customScenario,
+        scenarioMode: scenarioMode,
       },
-      prompt.trim() ? '直置きのプロンプトで台本を生成しています' : '台本を生成しています'
+      scenarioMode === 'verbatim'
+        ? '自作シナリオをそのまま本番用の台本にしています（AI は使いません）'
+        : prompt.trim()
+          ? '直置きのプロンプトで台本を生成しています'
+          : '台本を生成しています'
     );
     if (data.ok !== true) {
       setScenarioStatus(describeLocalError(data), { kind: 'error' });
@@ -3653,22 +3687,28 @@
     }
     if (ui.debugScenario) ui.debugScenario.value = String(data.text || '');
     const minutesDone = Math.round(Number(data.durationSec || 0) / 60);
+    // そのままモード（一字一句そのまま・AI なし）は、プロンプトも宛先も無い
+    const verbatim = data.verbatim === true || data.scenarioMode === 'verbatim';
     // どのプロンプト・どの宛先で作ったかを 1 行に残す（キーの値は出さない）
-    const promptLabel =
-      data.promptSource === 'custom'
+    const promptLabel = verbatim
+      ? '自作シナリオをそのまま'
+      : data.promptSource === 'custom'
         ? `直置きのプロンプト ${Number(data.promptChars || 0)} 文字`
         : 'D1 の base_prompt';
-    const llmLabel =
-      data.llm === 'ollama'
+    const llmLabel = verbatim
+      ? 'AI なし（本文は変えていません）'
+      : data.llm === 'ollama'
         ? 'Ollama（キー不要）'
         : data.geminiKey
           ? `開発用キー ${data.geminiKey}`
           : '開発用キー';
     const queueLabel = data.queue ? `・完全キュー型（目標 ${data.queueLines} 行前後）` : '';
     const castLabel = castIds.length ? `・キャスト指定 ${castIds.join(', ')}` : '';
-    const draftLabel = customScenario.trim()
-      ? `・自作シナリオ ${customScenario.trim().length} 文字を下敷き`
-      : '';
+    const draftLabel = verbatim
+      ? '・自作シナリオを一字一句そのまま'
+      : customScenario.trim()
+        ? `・自作シナリオ ${customScenario.trim().length} 文字を下敷き`
+        : '';
     setScenarioStatus(
       `台本を生成しました（${data.lineCount} 行${queueLabel} / ${minutesDone} 分 / 効果音 ${data.sfxCount} 個・` +
         `${promptLabel} / ${llmLabel}${data.model ? ` / ${data.model}` : ''}${castLabel}${draftLabel}）。` +

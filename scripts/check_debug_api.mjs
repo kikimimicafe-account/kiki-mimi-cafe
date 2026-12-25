@@ -40,8 +40,11 @@ fs.writeFileSync(path.join(OUT, 'package.json'), JSON.stringify({ type: 'commonj
 const require = createRequire(import.meta.url);
 const { onRequest } = require(path.join(OUT, 'internal', 'debug-track.js'));
 const { onRequestGet } = require(path.join(OUT, 'api', 'debug-track.js'));
-// dryRun（デバッグの台本づくり）のキャスト選択。API は呼ばず、純粋関数だけ確かめる
-const { debugCast } = require(path.join(OUT, 'internal', 'next-slot-config.js'));
+// dryRun（デバッグの台本づくり）のキャスト選択と、本番（dryRun なし）の読み出し
+const {
+  debugCast,
+  onRequest: onNextSlotConfig,
+} = require(path.join(OUT, 'internal', 'next-slot-config.js'));
 
 let failed = 0;
 function check(label, ok, detail) {
@@ -321,6 +324,98 @@ let trackId = '';
   eq('形の違う id は null', ids(debugCast(pool, undefined, ['Plain Woman'])), 'null');
   eq('5 人は null', ids(debugCast(pool, undefined, ['young_man', 'office_man', 'plain_woman', 'calm_woman', 'elder_man'])), 'null');
   eq('空の配列は人数の指定に戻す', ids(debugCast(pool, 3, [])), 'young_man,office_man,plain_woman');
+}
+
+/* ---------------------------------------------------------
+ * dryRun のキャスト指定が本番（dryRun なし）を巻き込まない
+ * ---------------------------------------------------------
+ * 2026-12-24 の「キャストの指定」で、`dryRun` でない本番の要求も
+ * `dryRunCast` が null になるため 400 `invalid_cast` で返っていた
+ * （本番の生成が丸ごと止まる）。ここでは偽の D1 でエンドポイントを
+ * 実際に呼び、本番は 200 で返ること・400 になるのは dryRun の
+ * 壊れた指定だけであることを固定する。
+ */
+{
+  const character = (id, name) => ({
+    id,
+    display_name: name,
+    gender: 'other',
+    age_group: 'adult',
+    role_hint: null,
+    attribute_hint: null,
+    voicevox_speaker_id: 11,
+    voicevox_style_id: 0,
+    voicevox_credit_name: null,
+    speed_scale: 1,
+    intonation_scale: 1,
+    volume_scale: 1,
+    persona_prompt: null,
+  });
+  const CHARACTERS = [character('young_man', '若い男性'), character('plain_woman', '親しみやすい女性')];
+
+  /** 偽の D1（読みは空・書きは記録だけ。characters だけ返す） */
+  function makeDb() {
+    const writes = [];
+    const prepare = (sql) => {
+      const statement = {
+        bind() {
+          return statement;
+        },
+        async first() {
+          return null;
+        },
+        async all() {
+          if (/FROM characters/i.test(sql)) return { results: CHARACTERS };
+          return { results: [] };
+        },
+        async run() {
+          writes.push(sql.replace(/\s+/g, ' ').trim());
+          return { success: true };
+        },
+      };
+      return statement;
+    };
+    return { db: { prepare }, writes };
+  }
+
+  async function callConfig(body) {
+    const made = makeDb();
+    const response = await onNextSlotConfig({
+      request: new Request('https://example.test/internal/next-slot-config', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+      env: { INTERNAL_TOKEN: TOKEN, DB: made.db },
+    });
+    return { status: response.status, payload: await response.json(), writes: made.writes };
+  }
+
+  const live = await callConfig({ slot: '2026-12-25T10:00' });
+  eq('本番（dryRun なし）は 200（invalid_cast にしない）', live.status, 200);
+  eq('本番の応答は ok', live.payload.ok, true);
+  eq('本番は dryRun: false', live.payload.dryRun, false);
+  eq('本番の durationMode は scenario', live.payload.durationMode, 'scenario');
+  check(
+    '本番は台帳を確保する（broadcast_logs へ書く）',
+    live.writes.some((sql) => /INSERT INTO broadcast_logs/i.test(sql)),
+    JSON.stringify(live.writes)
+  );
+  check(
+    '本番もキャストが返る',
+    Array.isArray(live.payload.cast) && live.payload.cast.length >= 1,
+    JSON.stringify(live.payload.cast)
+  );
+
+  const broken = await callConfig({ dryRun: true, slot: '2026-12-25T10:00', cast: ['nobody'] });
+  eq('dryRun の知らないキャストは 400', broken.status, 400);
+  eq('dryRun の知らないキャストは invalid_cast', broken.payload.error, 'invalid_cast');
+  eq('dryRun は台帳を書かない', broken.writes.length, 0);
+
+  const chosen = await callConfig({ dryRun: true, slot: '2026-12-25T10:00', cast: ['plain_woman'] });
+  eq('dryRun のキャスト指定は 200', chosen.status, 200);
+  eq('dryRun は指定した人だけ', chosen.payload.cast.map((row) => row.id).join(','), 'plain_woman');
+  eq('dryRun は dryRun: true', chosen.payload.dryRun, true);
 }
 
 if (failed) {

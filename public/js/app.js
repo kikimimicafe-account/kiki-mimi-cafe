@@ -180,6 +180,8 @@
   // ---------------------------------------------------------
   // `?debug=1&space=1`: 入店は自動で押さない。**スペースキー**を押したときに
   // 「席に着く」と同じ処理を走らせる（録画の合図を自分で出せる）。
+  // 画面下の案内（「スペースキーで入店」）は一定時間（`DEBUG_SEAT_HINT_MS`）で消す
+  // （消えてもスペースキーは効く。入店前の画面へ戻ったらまた出る）。
   // `?debug=1&dur=15&exit=1`: 着席から 15 分で退店し、入店前の画面へ戻る
   // （目標時間は「撮りたい尺」に合わせる。`0` は無制限）。
   // =========================================================
@@ -187,13 +189,39 @@
   /** 「スペースキーで入店」の案内（`space=1` のときだけ作る） */
   let debugSeatHint = null;
 
+  /**
+   * 案内を出しておく時間（ミリ秒）。録画の画面をずっと覆わないよう、一定時間で消す
+   * （消えてもスペースキーは効く。入店前の画面へ戻ったらまた出る）。
+   */
+  const DEBUG_SEAT_HINT_MS = 10000;
+
+  /** 案内を消すタイマー（出し直すときは張り直す） */
+  let debugSeatHintTimer = null;
+
+  /** 案内を一度消したか（入店前の画面へ戻るまで出し直さない） */
+  let debugSeatHintHidden = false;
+
   /** 枠の情報を読み終えるまでは、スペースキーを受けても入らない */
   let debugSeatReady = false;
 
   /** 目標時間のタイマー（退席・退店で止める） */
   let debugEndTimer = null;
 
-  /** 「スペースキーで入店」の案内を出す／消す */
+  /** 案内の表示だけを切り替える（要素は作り直さない） */
+  function showDebugSeatHint(show) {
+    if (!debugSeatHint) return;
+    debugSeatHint.textContent = show ? 'スペースキーで入店（Space to take a seat）' : '';
+    debugSeatHint.style.display = show ? 'block' : 'none';
+  }
+
+  /** 案内を消すタイマーを止める（着席・退店・出し直しで呼ぶ） */
+  function stopDebugSeatHintTimer() {
+    if (!debugSeatHintTimer) return;
+    clearTimeout(debugSeatHintTimer);
+    debugSeatHintTimer = null;
+  }
+
+  /** 「スペースキーで入店」の案内を出す／消す（出したら一定時間で消す） */
   function updateDebugSeatHint() {
     if (!debug || !debug.space) return;
     try {
@@ -217,12 +245,30 @@
         ].join(';');
         document.body.appendChild(debugSeatHint);
       }
-      const show = !state.seated && debugSeatReady;
-      debugSeatHint.textContent = show ? 'スペースキーで入店（Space to take a seat）' : '';
-      debugSeatHint.style.display = show ? 'block' : 'none';
+      const show = !state.seated && debugSeatReady && !debugSeatHintHidden;
+      showDebugSeatHint(show);
+      stopDebugSeatHintTimer();
+      if (!show) return;
+      // 出しっぱなしにしない（録画の画面に残り続けるのを避ける）
+      debugSeatHintTimer = setTimeout(function () {
+        debugSeatHintTimer = null;
+        debugSeatHintHidden = true;
+        try {
+          showDebugSeatHint(false);
+        } catch (error) {
+          /* 消せなくてもスペースキーは効く */
+        }
+        debugLog('入店', `案内は ${DEBUG_SEAT_HINT_MS / 1000} 秒で消しました（スペースキーは効きます）`);
+      }, DEBUG_SEAT_HINT_MS);
     } catch (error) {
       /* 案内が出せなくてもスペースキーは効く（入店できないより良い） */
     }
+  }
+
+  /** 入店前の画面へ戻ったとき: 案内をもう一度出せるようにして出す */
+  function resetDebugSeatHint() {
+    debugSeatHintHidden = false;
+    updateDebugSeatHint();
   }
 
   /** スペースキーの押下を「席に着く」に読み替える */
@@ -2996,7 +3042,8 @@
     if (elSeated) elSeated.classList.add('hidden');
     if (elEntrance) elEntrance.classList.remove('hidden');
     // 収録モード（`space=1`）: 戻ったらまたスペースキーで入店できる
-    updateDebugSeatHint();
+    // （案内も出し直す。一定時間でまた消える）
+    resetDebugSeatHint();
   }
 
   function leaveSeat() {
