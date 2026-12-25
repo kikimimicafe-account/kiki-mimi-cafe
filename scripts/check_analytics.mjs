@@ -189,7 +189,7 @@ function runAnalytics(source, hostname) {
 
 /* --- 5. HTML / プライバシー表記 --- */
 {
-  const pages = ['index.html', 'about.html', 'terms.html', 'privacy.html', 'disclaimer.html'];
+  const pages = ['index.html', 'about.html', 'guide.html', 'terms.html', 'privacy.html', 'disclaimer.html'];
   for (const name of pages) {
     const html = fs.readFileSync(path.join(ROOT, 'public', name), 'utf8');
     check(`${name} が analytics.js を読み込む`, html.includes('./js/analytics.js?v='));

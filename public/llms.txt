@@ -11,12 +11,21 @@
 - 料金: 無料（会員登録・ログイン不要）
 - 提供時間: 24時間（メンテナンス・生成待ちの時間帯を除く）
 - 内容: AI（LLM）が自動生成した架空の会話劇を、VOICEVOX の音声合成と字幕で配信
+- 配信枠: 日本時間の毎時00分に切り替わり、1枠は1時間ほど（過去の枠の聴き直しは不可）
+- 音量: 会話音声と店内の環境音・効果音を個別に ON/OFF・調整（初期値は会話 80% / 環境音 30%）
 - 登場人物・店名・出来事はすべてフィクション
+
+## 利用シーン
+
+- 作業用BGM・ながら聴き（会話を小さく、店内の環境音を主役に）
+- 寝る前の聞き流し（音量を落として耳だけ）
+- AIが生成する会話劇・24時間ラジオとして
 
 ## 主なページ
 
 - [トップ（プレイヤー）](https://kikimimi.lifewarelab.com/): 「席に着く」で会話と環境音を再生
 - [KIKI-MIMIについて](https://kikimimi.lifewarelab.com/about.html): コンセプト・楽しみ方・仕組み・よくある質問
+- [楽しみ方ガイド](https://kikimimi.lifewarelab.com/guide.html): シーン別の使い方・音量と字幕・よくある質問
 - [利用規約](https://kikimimi.lifewarelab.com/terms.html): 利用条件・クレジット
 - [プライバシーポリシー](https://kikimimi.lifewarelab.com/privacy.html): 情報の取り扱い・GA4 計測
 - [免責事項](https://kikimimi.lifewarelab.com/disclaimer.html): AI生成コンテンツと可用性について

@@ -22,11 +22,13 @@ from asset_versions import stamp_dir
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "public"
 
-UPDATED = "2026-12-19"
-UPDATED_LABEL = "2026.12.19 改定"
+UPDATED = "2026-12-24"
+UPDATED_LABEL = "2026.12.24 改定"
 
+# ページ内ナビの並び。`guide.html`（シーン別ガイド）は about の次＝入口に近い位置に置く。
 NAV_ITEMS = [
     ("about.html", "KIKI-MIMIについて"),
+    ("guide.html", "楽しみ方ガイド"),
     ("terms.html", "利用規約"),
     ("privacy.html", "プライバシーポリシー"),
     ("disclaimer.html", "免責事項"),
@@ -213,6 +215,33 @@ def section(title, *blocks, anchor=None):
             '</section>')
 
 
+def faq_blocks(items):
+    """Q&A の並び（見出し h3 ＋ 回答 p）。FAQPage の JSON-LD と同じ文面を使う。"""
+    return [
+        '<div class="flex flex-col gap-gutter-xs">\n'
+        f'  {h3(question)}\n'
+        f'  {p(answer)}\n'
+        '</div>'
+        for question, answer in items
+    ]
+
+
+def faq_schema(items, page_path, anchor="faq"):
+    """FAQPage の JSON-LD（本文の Q&A と一致させる）。"""
+    return {
+        "@type": "FAQPage",
+        "@id": page_url(page_path) + f"#{anchor}",
+        "mainEntity": [
+            {
+                "@type": "Question",
+                "name": question,
+                "acceptedAnswer": {"@type": "Answer", "text": answer},
+            }
+            for question, answer in items
+        ],
+    }
+
+
 CHIP_BASE = ('px-gutter-sm py-gutter-xs rounded-sm border font-label text-label-sm '
              'transition-colors duration-state-change focus-visible:outline '
              'focus-visible:outline-2 focus-visible:outline-offset-2 '
@@ -257,7 +286,14 @@ def json_ld(data):
 
 
 def page_schema(title, description, path, page_type="WebPage", schema_extra=None):
-    """ページ共通の構造化データ（WebSite / Organization / WebPage + 追加分）。"""
+    """ページ共通の構造化データ（WebSite / Organization / WebPage + 追加分）。
+
+    - WebSite には運営（Organization）を紐づける（サイトと運営者の関係を明示）。
+    - `page_type="Article"` のときは、記事として引用されやすいよう
+      `headline` / `datePublished` / `author` / `mainEntityOfPage` を足す（GEO）。
+    - トップ以外のページには `BreadcrumbList` を自動で付ける
+      （表示しているのはヘッダーの「お店に戻る」＝ホームへのリンク）。
+    """
     url = page_url(path)
     graph = [
         {
@@ -267,6 +303,7 @@ def page_schema(title, description, path, page_type="WebPage", schema_extra=None
             "name": SITE_NAME,
             "alternateName": ["KIKI-MIMI", "聞き耳カフェ メアリー", "Cafe Mary"],
             "inLanguage": "ja",
+            "publisher": {"@id": SITE_URL + "/#organization"},
         },
         {
             "@type": "Organization",
@@ -287,6 +324,25 @@ def page_schema(title, description, path, page_type="WebPage", schema_extra=None
             "dateModified": UPDATED,
         },
     ]
+    if page_type == "Article":
+        graph[2].update({
+            "headline": title.split("｜")[0],
+            "datePublished": UPDATED,
+            "author": {"@id": SITE_URL + "/#organization"},
+            "mainEntityOfPage": {"@id": url},
+        })
+    if url != SITE_URL + "/":
+        # パンくず名は title の接尾辞（｜KIKI-MIMI…）を落としたもの。
+        # 例: "楽しみ方ガイド：…｜KIKI-MIMI（聞き耳カフェ メアリー）" → "楽しみ方ガイド：…"
+        crumb = title.split("｜")[0]
+        graph.append({
+            "@type": "BreadcrumbList",
+            "@id": url + "#breadcrumb",
+            "itemListElement": [
+                {"@type": "ListItem", "position": 1, "name": SITE_NAME, "item": SITE_URL + "/"},
+                {"@type": "ListItem", "position": 2, "name": crumb, "item": url},
+            ],
+        })
     if schema_extra:
         graph.extend(schema_extra)
     return {"@context": "https://schema.org", "@graph": graph}
@@ -493,6 +549,14 @@ ABOUT_FAQ = [
         "音声や音量は調整できますか？",
         "会話音声と店内の環境音・効果音は、それぞれON/OFFと音量を個別に調整できます。設定はお使いのブラウザ内に保存されます。",
     ),
+    (
+        "作業用BGMやながら聴きにも使えますか？",
+        "はい。会話音声と店内の環境音・効果音は別々に調整できるので、会話を小さくして環境音を主役にすれば、喫茶店の空気だけを流せます。シーン別の使い方は「楽しみ方ガイド」にまとめています。",
+    ),
+    (
+        "1回の配信はどれくらいの長さですか？",
+        "配信は日本時間の毎時00分に切り替わり、1枠は1時間ほどです。ページは枠の途中からでも、いま流れている位置に合わせて再生します。過去の枠を聴き直す機能はありません。",
+    ),
 ]
 
 about_sections = [
@@ -514,6 +578,8 @@ about_sections = [
             "字幕は最新の会話の下に、直前の会話が薄くなりながら画面の高さいっぱいまで残ります（段数は画面に合わせて増えます）。行が増えても画面の高さは変わらず、会話の流れを追いかけ直せます。",
             "途中で「ミュート」にすると音だけが消えます（店内の会話は進んだままなので、解除すると今の会話に戻れます）。「席を立つ」で入店前に戻ります。",
         ]),
+        p_sm("作業用BGM・寝る前の聞き流しなど、シーン別の使い方は "
+             + a("./guide.html", "楽しみ方ガイド", cls=LINK) + " にまとめています。"),
     ),
     section(
         "仕組み",
@@ -543,18 +609,13 @@ about_sections = [
     ),
     section(
         "よくある質問",
-        *[
-            '<div class="flex flex-col gap-gutter-xs">\n'
-            f'  {h3(question)}\n'
-            f'  {p(answer)}\n'
-            '</div>'
-            for question, answer in ABOUT_FAQ
-        ],
+        *faq_blocks(ABOUT_FAQ),
         anchor="faq",
     ),
     section(
         "ご案内",
         ul([
+            a("./guide.html", "楽しみ方ガイド（シーン別）", cls=LINK),
             a("./terms.html", "利用規約", cls=LINK),
             a("./privacy.html", "プライバシーポリシー", cls=LINK),
             a("./disclaimer.html", "免責事項", cls=LINK),
@@ -757,20 +818,113 @@ page(
     active="about.html",
     description="KIKI-MIMI（聞き耳カフェ メアリー）のコンセプト・楽しみ方・仕組み・クレジット・よくある質問。AIが24時間つくる架空の喫茶店の会話劇を、字幕と音声で楽しめる無料のWebプレイヤーです。",
     page_type="AboutPage",
-    schema_extra=[
-        {
-            "@type": "FAQPage",
-            "@id": SITE_URL + "/about.html#faq",
-            "mainEntity": [
-                {
-                    "@type": "Question",
-                    "name": question,
-                    "acceptedAnswer": {"@type": "Answer", "text": answer},
-                }
-                for question, answer in ABOUT_FAQ
-            ],
-        }
-    ],
+    schema_extra=[faq_schema(ABOUT_FAQ, "/about.html")],
+)
+
+# ============================================================
+# guide.html — 楽しみ方ガイド（シーン別）
+# ============================================================
+# 「作業用BGM」「寝る前の聞き流し」といった利用シーンの言葉で検索・AI回答に
+# 届くようにするための解説ページ（SEO / GEO）。書くのは実装で確認できる事実だけ
+# （枠は毎時00分・音量の初期値・字幕の残り方・PWA の案内）。
+GUIDE_FAQ = [
+    (
+        "作業用BGMやながら聴きに使えますか？",
+        "はい。会話音声と店内の環境音・効果音は別々に ON/OFF と音量を調整できるので、会話を小さくして環境音を主役にすれば、喫茶店の空気だけを流せます。無料・会員登録不要です。",
+    ),
+    (
+        "途中から開いても大丈夫ですか？",
+        "はい。配信は日本時間の毎時00分に切り替わり、ページを開いて「席に着く」を押すと、いま流れている位置に合わせて再生します。過去の枠を聴き直す機能はありません。",
+    ),
+    (
+        "音量の初期値はどれくらいですか？",
+        "会話音声が 80%、店内の環境音・効果音が 30% です（イヤホンで聞く前提の値）。調整した内容はお使いのブラウザに保存されます。",
+    ),
+    (
+        "字幕は消せますか？",
+        "字幕は常に表示され、オフにする設定はありません。最新のセリフが一番上に出て、その下に直前の会話が薄くなりながら残ります。",
+    ),
+    (
+        "スマホでも使えますか？",
+        "はい。スマホのブラウザで開けます。ホーム画面に追加すると、アプリのように開けます（2回目以降の来店時にフッターで案内が出ます）。",
+    ),
+]
+
+guide_sections = [
+    section(
+        "こんなときに",
+        ul([
+            "作業や勉強のおとも：会話を小さめ、店内の環境音を主役に。",
+            "寝る前の聞き流し：音量を落として、字幕は読まずに耳だけ。",
+            "一人の時間のラジオ：毎時切り替わる会話劇を、最初から最後まで。",
+            "AIの会話劇として：誰が話しているかを「隣のテーブル」欄で追いながら。",
+        ]),
+    ),
+    section(
+        "作業用BGM・ながら聴きに",
+        p("店内の環境音と会話は、別のレイヤーで鳴っています。再生画面の音量パネルで「環境音・効果音」を主役にして「会話音声」を小さめにすると、喫茶店の空気を保ったまま手元の作業に集中できます。"),
+        p("会話を消したいときは「会話音声」のスイッチをオフにします。反対に「環境音・効果音」をオフにすれば、会話だけをラジオのように聞けます。"),
+        p_sm("音は「席に着く」の操作をきっかけに鳴り始めます（ブラウザの自動再生の制限のため）。イヤホンで聞く場合は、端末の音量を確かめてから席に着いてください。"),
+    ),
+    section(
+        "寝る前の聞き流しに",
+        p("音量を落として、画面を見ずに耳だけで聞くのもおすすめです。会話は毎時切り替わりますが、配信は止まらないので、途中で意識を手放しても構いません。"),
+        p("端末やブラウザによっては、画面を消したり別のアプリに切り替えたりすると再生が止まることがあります。その場合は、もう一度ページを開いて「席に着く」を押してください。"),
+        p_sm("過去の枠を聴き直す機能はありません。いま流れている枠だけが対象です。"),
+    ),
+    section(
+        "AIの会話劇として味わう",
+        p("会話は台本ではなく、すべてAI（大規模言語モデル）が生成しています。配信は日本時間の毎時00分に切り替わり、1枠は1時間ほど。ページを開いて「席に着く」を押すと、枠の途中からでも、いま流れている位置に合わせて字幕と音声が始まります。"),
+        p("その回に居合わせる客は1人から4人まで。画面の「隣のテーブル」欄には、いま同じ店にいるメンバーと、話している人のチップが表示されます。"),
+        p("字幕は最新のセリフが一番上、その下に直前の会話が薄くなりながら残ります。聞き逃したところは、字幕をさかのぼって追いかけられます。"),
+    ),
+    section(
+        "店内の音",
+        p("環境音は店内のざわめきが基本で、そこにドアのベル、椅子を引く音、コーヒーを挽く音、足音、紙をめくる音といった効果音が、会話の流れに合わせて重なります。"),
+        p("効果音は会話とは別のレイヤーなので、ON/OFF と音量を個別に決められます。静かに聞きたいときは、環境音・効果音をオフにして会話だけにすることもできます。"),
+    ),
+    section(
+        "スマホ・ホーム画面に追加",
+        p("KIKI-MIMI は PWA（ホーム画面に追加できる Web アプリ）として作っています。2回目以降の来店時にフッターへ「ホーム画面に追加」の案内が出るので、押すと追加の手順が始まります（iPhone / iPad は共有メニューからの手順を表示します）。"),
+    ),
+    section(
+        "うまく鳴らないときは",
+        ul([
+            "音が出ない：ミュートになっていないか、端末の音量・消音スイッチを確認してください。",
+            "「店内は準備中」と出る：メンテナンスや次の枠の生成待ちです。少し待ってから、もう一度「席に着く」を押してください。",
+            "途中で音が止まった：ページを読み込み直すか、一度「席を立つ」を押して入り直してください。",
+        ]),
+        p("詳しい仕組みは " + a("./about.html", "KIKI-MIMIについて", cls=LINK)
+          + "、音声・効果音の権利は " + a("./terms.html#credits", "利用規約（第3条）", cls=LINK)
+          + " をご確認ください。"),
+    ),
+    section(
+        "よくある質問",
+        *faq_blocks(GUIDE_FAQ),
+        anchor="faq",
+    ),
+    section(
+        "ご案内",
+        ul([
+            a("./about.html", "KIKI-MIMIについて", cls=LINK),
+            a("./terms.html", "利用規約", cls=LINK),
+            a("./privacy.html", "プライバシーポリシー", cls=LINK),
+            a("./disclaimer.html", "免責事項", cls=LINK),
+        ]),
+    ),
+]
+
+page(
+    "guide.html",
+    title="楽しみ方ガイド：作業用BGM・寝る前の聞き流しに｜KIKI-MIMI（聞き耳カフェ メアリー）",
+    eyebrow="シーン別ガイド",
+    heading="KIKI-MIMIの楽しみ方",
+    lead="KIKI-MIMI（聞き耳カフェ メアリー）は、開いて「席に着く」だけで24時間の会話劇が流れるWebラジオです。ここでは、作業のおとも・寝る前の聞き流し・AIの会話劇として味わう——といったシーン別の使い方をまとめます。",
+    sections=guide_sections,
+    active="guide.html",
+    description="24時間配信のAIラジオ「KIKI-MIMI（聞き耳カフェ メアリー）」を、作業用BGM・寝る前の聞き流し・AIの会話劇として楽しむためのシーン別ガイド。音量と環境音の分け方、字幕の見方、スマホでの使い方、うまく鳴らないときの確認をまとめています。",
+    page_type="Article",
+    schema_extra=[faq_schema(GUIDE_FAQ, "/guide.html")],
 )
 
 page(
@@ -814,6 +968,7 @@ def write_crawler_files():
     entries = [
         ("/", "daily", "1.0"),
         ("/about.html", "monthly", "0.8"),
+        ("/guide.html", "monthly", "0.7"),
         ("/terms.html", "monthly", "0.4"),
         ("/privacy.html", "monthly", "0.4"),
         ("/disclaimer.html", "monthly", "0.4"),
@@ -849,12 +1004,21 @@ def write_crawler_files():
 - 料金: 無料（会員登録・ログイン不要）
 - 提供時間: 24時間（メンテナンス・生成待ちの時間帯を除く）
 - 内容: AI（LLM）が自動生成した架空の会話劇を、VOICEVOX の音声合成と字幕で配信
+- 配信枠: 日本時間の毎時00分に切り替わり、1枠は1時間ほど（過去の枠の聴き直しは不可）
+- 音量: 会話音声と店内の環境音・効果音を個別に ON/OFF・調整（初期値は会話 80% / 環境音 30%）
 - 登場人物・店名・出来事はすべてフィクション
+
+## 利用シーン
+
+- 作業用BGM・ながら聴き（会話を小さく、店内の環境音を主役に）
+- 寝る前の聞き流し（音量を落として耳だけ）
+- AIが生成する会話劇・24時間ラジオとして
 
 ## 主なページ
 
 - [トップ（プレイヤー）]({SITE_URL}/): 「席に着く」で会話と環境音を再生
 - [KIKI-MIMIについて]({SITE_URL}/about.html): コンセプト・楽しみ方・仕組み・よくある質問
+- [楽しみ方ガイド]({SITE_URL}/guide.html): シーン別の使い方・音量と字幕・よくある質問
 - [利用規約]({SITE_URL}/terms.html): 利用条件・クレジット
 - [プライバシーポリシー]({SITE_URL}/privacy.html): 情報の取り扱い・GA4 計測
 - [免責事項]({SITE_URL}/disclaimer.html): AI生成コンテンツと可用性について

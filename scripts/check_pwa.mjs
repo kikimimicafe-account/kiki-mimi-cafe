@@ -133,8 +133,8 @@ if (manifest) {
 // =========================================================
 // 2. 全ページが manifest を参照する
 // =========================================================
-const htmlPages = ['public/index.html', 'public/about.html', 'public/terms.html', 'public/privacy.html', 'public/disclaimer.html'];
-check('ご案内 4 ページが揃っている', htmlPages.every((rel) => existsSync(path.join(ROOT, rel))));
+const htmlPages = ['public/index.html', 'public/about.html', 'public/guide.html', 'public/terms.html', 'public/privacy.html', 'public/disclaimer.html'];
+check('ご案内ページが揃っている', htmlPages.every((rel) => existsSync(path.join(ROOT, rel))));
 
 for (const rel of htmlPages) {
   if (!existsSync(path.join(ROOT, rel))) continue;

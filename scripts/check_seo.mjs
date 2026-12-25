@@ -140,17 +140,29 @@ async function page(host, pathname, env) {
   const sitemap = fs.existsSync(sitemapPath) ? fs.readFileSync(sitemapPath, 'utf8') : '';
   check('sitemap は xml + urlset', sitemap.startsWith('<?xml version="1.0" encoding="UTF-8"?>') && sitemap.includes('urlset'));
   const urls = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
-  const expected = [`${SITE}/`, `${SITE}/about.html`, `${SITE}/terms.html`, `${SITE}/privacy.html`, `${SITE}/disclaimer.html`];
-  check('sitemap に 5 URL が本番ドメインで載る', expected.every((url) => urls.includes(url)), urls.join(', '));
+  const expected = [
+    `${SITE}/`,
+    `${SITE}/about.html`,
+    `${SITE}/guide.html`,
+    `${SITE}/terms.html`,
+    `${SITE}/privacy.html`,
+    `${SITE}/disclaimer.html`,
+  ];
+  check('sitemap に 6 URL が本番ドメインで載る', expected.every((url) => urls.includes(url)), urls.join(', '));
   check('sitemap に lastmod がある', /<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>/.test(sitemap));
 
   const llms = fs.existsSync(llmsPath) ? fs.readFileSync(llmsPath, 'utf8') : '';
   check('llms.txt に公式 URL と sitemap がある', llms.includes(SITE + '/') && llms.includes(`${SITE}/sitemap.xml`));
   check(
     'llms.txt にご案内ページのリンクがある',
-    ['about.html', 'terms.html', 'privacy.html', 'disclaimer.html'].every((p) => llms.includes(p))
+    ['about.html', 'guide.html', 'terms.html', 'privacy.html', 'disclaimer.html'].every((p) => llms.includes(p))
   );
   check('llms.txt に引用時の注意がある', llms.includes('引用時の注意'));
+  /* GEO: 生成AIが答えを組み立てるのに使う事実（枠・音量・利用シーン）を地の文で持つ */
+  check(
+    'llms.txt に配信枠・音量・利用シーンの事実がある',
+    ['配信枠', '音量', '利用シーン', '作業用BGM'].every((word) => llms.includes(word))
+  );
 }
 
 
@@ -159,6 +171,7 @@ async function page(host, pathname, env) {
   const pages = [
     ['index.html', `${SITE}/`],
     ['about.html', `${SITE}/about.html`],
+    ['guide.html', `${SITE}/guide.html`],
     ['terms.html', `${SITE}/terms.html`],
     ['privacy.html', `${SITE}/privacy.html`],
     ['disclaimer.html', `${SITE}/disclaimer.html`],
@@ -172,15 +185,41 @@ async function page(host, pathname, env) {
       `${name} に analytics.js（defer）`,
       /<script src="\.\/js\/analytics\.js\?v=[0-9a-f]{8}" defer><\/script>/.test(html)
     );
+    if (name !== 'index.html') {
+      check(`${name} に BreadcrumbList`, html.includes('"@type":"BreadcrumbList"'));
+    }
   }
 
   const index = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
   check(
-    'トップのフッターにご案内 4 ページへのリンク',
-    ['about.html', 'terms.html', 'privacy.html', 'disclaimer.html'].every((p) => index.includes(`href="./${p}"`))
+    'トップのフッターにご案内ページへのリンク',
+    ['about.html', 'guide.html', 'terms.html', 'privacy.html', 'disclaimer.html'].every((p) =>
+      index.includes(`href="./${p}"`)
+    )
   );
+  check(
+    'トップの WebSite に運営（Organization）を紐づけ',
+    /"@type":"WebSite"[\s\S]*?"publisher":\{"@id":"[^"]+#organization"\}/.test(index)
+  );
+  check(
+    'トップの WebApplication に無料（offers price=0）',
+    index.includes('"offers":{"@type":"Offer","price":"0","priceCurrency":"JPY"}')
+  );
+
   const about = fs.readFileSync(path.join(ROOT, 'public', 'about.html'), 'utf8');
   check('about.html に FAQPage の構造化データ', about.includes('"@type":"FAQPage"'));
+  check('about.html から guide.html へのリンク', about.includes('href="./guide.html"'));
+
+  const guide = fs.readFileSync(path.join(ROOT, 'public', 'guide.html'), 'utf8');
+  check('guide.html に Article（headline / datePublished / author）',
+    ['"@type":"Article"', '"headline":', '"datePublished":', '"author":{"@id":"' + SITE + '/#organization"}'].every((s) =>
+      guide.includes(s)
+    ));
+  check('guide.html に FAQPage の構造化データ', guide.includes('"@type":"FAQPage"'));
+  check('guide.html に FAQPage の @id（#faq）', guide.includes(`"@id":"${SITE}/guide.html#faq"`));
+  check('guide.html にシーンの見出し（作業用BGM / 寝る前の聞き流し）',
+    ['作業用BGM', '寝る前の聞き流し'].every((word) => guide.includes(word)));
+  check('guide.html にパンくずの親（トップ）', guide.includes(`"item":"${SITE}/"`));
 
   /* 公式サイトの案内: 文字列の部分一致ではなく、URL をパースしてホスト名を完全一致で見る
      （部分一致だと evil-kikimimi.lifewarelab.com や他人のホストのパスに埋め込まれた

@@ -2696,7 +2696,7 @@ DEBUG_SITE_BASE_URL=http://127.0.0.1:8788 python scripts/debug_track.py scenario
   - 画面表記: `VOICEVOX:青山龍星 / 雀松朱司 / 玄野武宏 / 白上虎太郎 / 九州そら / もち子さん / 春日部つむぎ / 雨晴はう`
 - 効果音: [Pixabay](https://pixabay.com/)（詳細は `public/sounds/CREDITS.md`）
 - ホスティング: Cloudflare Pages / D1 / R2, GitHub Actions, Google Gemini API
-- 運営: [LifeWareLab](https://lifewarelab.com/)（プレイヤーのフッターはロゴ `public/img/lifewarelab-logo.svg`。**入店前画面のロゴは `lifewarelab.com` へのリンク**、再生画面のロゴは 2026-12 にリンクを外して画像だけ。ご案内 4 ページのロゴもリンク。URL のテキスト表記は置かない）
+- 運営: [LifeWareLab](https://lifewarelab.com/)（プレイヤーのフッターはロゴ `public/img/lifewarelab-logo.svg`。**入店前画面のロゴは `lifewarelab.com` へのリンク**、再生画面のロゴは 2026-12 にリンクを外して画像だけ。ご案内 5 ページのロゴもリンク。URL のテキスト表記は置かない）
 
 ## ご案内ページ
 
@@ -2704,10 +2704,13 @@ DEBUG_SITE_BASE_URL=http://127.0.0.1:8788 python scripts/debug_track.py scenario
 
 | パス | 内容 |
 | --- | --- |
-| `about.html` | KIKI-MIMIについて（コンセプト・名前の由来・楽しみ方・仕組み・クレジット・公式サイトと類似サイト・運営） |
+| `about.html` | KIKI-MIMIについて（コンセプト・名前の由来・楽しみ方・仕組み・クレジット・運営・よくある質問） |
+| `guide.html` | 楽しみ方ガイド（シーン別：作業用BGM・ながら聴き／寝る前の聞き流し／AIの会話劇として／店内の音／ホーム画面に追加／鳴らないときの確認） |
 | `terms.html` | 利用規約 |
 | `privacy.html` | プライバシーポリシー |
 | `disclaimer.html` | 免責事項 |
+
+`guide.html` は「作業用BGM」「寝る前の聞き流し」といった**利用シーンの言葉**で検索・AI 回答に届くためのページ（`Article` ＋ `FAQPage`）。書くのは実装で確認できる事実だけ（枠は日本時間の毎時00分・1時間ほど、音量の初期値は会話 80% / 環境音 30%、字幕は最新行＋履歴、PWA の案内は2回目以降の来店）にします。
 
 ## 検索エンジン公開（SEO / GEO）
 
@@ -2715,10 +2718,17 @@ DEBUG_SITE_BASE_URL=http://127.0.0.1:8788 python scripts/debug_track.py scenario
 
 | 出力 | 内容 |
 | --- | --- |
-| `public/sitemap.xml` | トップ＋ご案内 4 ページの URL（本番ドメインの canonical） |
-| `public/llms.txt` | サービス概要・主なページ・引用時の注意（AI クローラ向けの案内） |
-| 各 HTML の `<head>` | `canonical`・`og:url`・OG/Twitter カード・JSON-LD（`WebSite` / `WebApplication` / `AboutPage` / `FAQPage` / `Organization`） |
+| `public/sitemap.xml` | トップ＋ご案内 5 ページ（about / guide / terms / privacy / disclaimer）の URL（本番ドメインの canonical） |
+| `public/llms.txt` | サービス概要・基本情報（配信枠・音量の初期値）・利用シーン・主なページ・引用時の注意（AI クローラ向けの案内） |
+| 各 HTML の `<head>` | `canonical`・`og:url`・OG/Twitter カード・JSON-LD（`WebSite` / `WebApplication` / `Organization` / `AboutPage` / `Article` / `WebPage` / `BreadcrumbList` / `FAQPage`） |
 | `functions/robots.txt.ts` | 本番ホストかつ `ALLOW_INDEXING=1` のときだけ `Allow: /` と `Sitemap:` を返す。それ以外は `Disallow: /` |
+
+**GEO 向けの書き方（`gen_pages.py`）:**
+
+- `WebSite` には運営（`Organization` `#organization`）を `publisher` で紐づけ、`/` の `WebApplication` には `offers`（`price: 0` / `JPY`）を付ける（「無料・運営は LifeWareLab」を機械可読にする）。
+- トップ以外のページには `BreadcrumbList` を自動で付ける（表示しているのはヘッダーの「お店に戻る」＝ホームへのリンク）。パンくず名は `<title>` の接尾辞（`｜KIKI-MIMI…`）を落としたもの。
+- `guide.html` は `page_type="Article"`。`headline` / `datePublished` / `author` / `mainEntityOfPage` が自動で付き、本文と同じ文面の `FAQPage` を併記する（Q&A は `faq_blocks()` と `faq_schema()` で同じリストから作る）。
+- `Organization` の `sameAs`（X / YouTube のアカウント URL）は**URL が決まってから**足す（推測で書かない）。
 
 **公開スイッチ（現在は公開中）:** `ALLOW_INDEXING` は `wrangler.toml.example`（＝`wrangler.toml` の生成元）で管理します。
 Pages Functions では Wrangler 設定ファイルが source of truth で、ダッシュボードの変数は閲覧のみ（`wrangler pages deploy` の値で上書き）。
@@ -2787,7 +2797,7 @@ npm run icons:build   # = node scripts/build_icons.mjs（sharp を使用）
 
 ## アクセス解析（Google タグマネージャ / Google Analytics 4）
 
-計測タグの設定は **`public/js/analytics.js` の定数だけ**です。全ページ（`index.html` と生成した 4 ページ）が同じファイルを `defer` で読み込みます。
+計測タグの設定は **`public/js/analytics.js` の定数だけ**です。全ページ（`index.html` と生成した 5 ページ）が同じファイルを `defer` で読み込みます。
 
 ```js
 // public/js/analytics.js
@@ -2799,7 +2809,7 @@ const GA_MEASUREMENT_ID = 'G-XXXXXXXXXX';   // ← GA4 を直貼りする場合�
 - **プレースホルダで無効:** `GTM-XXXXXXX` / `G-XXXXXXXXXX` のまま／空文字なら、その経路は読み込まないだけで 404 も警告も出ません
 - **ローカルは計測しない:** `localhost` / `127.0.0.1` では自動的に無効（開発中のデータ混入を防ぐ）
 - **計測するホストの制御:** `GA_ALLOWED_HOSTS = []`（既定 = localhost 以外すべて）。本番ドメインだけで計測したい場合は `['kikimimi.lifewarelab.com']` を設定
-- **確認方法:** 本番を開いて DevTools の Network に `gtm.js?id=GTM-WCH4XPDW` が出るか、GTM のプレビュー／GA4 のリアルタイムで見る。`analytics.js` / `app.js` を変えたら `npm run assets:stamp`（`?v=` の更新。CI の `check:assets` が検査）と `npm run pages:build`（4 ページの再生成）を実行する
+- **確認方法:** 本番を開いて DevTools の Network に `gtm.js?id=GTM-WCH4XPDW` が出るか、GTM のプレビュー／GA4 のリアルタイムで見る。`analytics.js` / `app.js` を変えたら `npm run assets:stamp`（`?v=` の更新。CI の `check:assets` が検査）と `npm run pages:build`（5 ページの再生成）を実行する
 - **ページを増やすとき:** `<head>` に `<script src="./js/analytics.js" defer></script>` を 1 行足す（`scripts/gen_pages.py` の `page_head()` は対応済み）
 - **表記:** `privacy.html` の「5. 外部サービスの利用」「6. Cookie・アクセス解析・広告について」に GTM・GA4・Cookie・オプトアウトを記載済み（生成元は `scripts/gen_pages.py`）。解析ツールを変えたらこの記載も更新すること
 - **カスタムイベント（ファネル計測）:** `public/js/app.js` が `window.cafeAnalytics.track(name, params)` を呼び、`analytics.js` が dataLayer に積む。GTM 管理画面で GA4 設定タグの「カスタム イベント」トリガー（イベント名 = `cafe_...`）を登録すると GA4 に届く。送るのは操作・再生状態・時間だけで、会話本文・`sceneNote`・話者名は送らない（`?debug=1` とローカルは計測しない）
