@@ -443,7 +443,7 @@ def page_head(
       vertical-align: middle;
     }}
   </style>
-  <!-- アクセス解析（Google タグマネージャ / GA4。設定は public/js/analytics.js） -->
+  <!-- アクセス解析（Google タグ / GA4。設定は public/js/analytics.js） -->
   <script src="./js/analytics.js" defer></script>
 </head>
 <body class="bg-surface text-on-surface font-body antialiased selection:bg-primary/20 selection:text-primary">
@@ -775,13 +775,13 @@ privacy_sections = [
             "Cloudflare（ホスティング・配信基盤）",
             "Google Fonts（フォント配信）",
             "Tailwind CSS CDN（スタイル配信）",
-            "Google タグマネージャ（タグの配信。Google Analytics 4 はこれ経由で読み込みます）",
+            "Google タグ（タグの配信。Google Analytics 4 はこれ経由で読み込みます）",
             "Google Analytics 4（アクセス解析。Cookie を用いた計測。詳細は次項）",
         ]),
     ),
     section(
         "6. Cookie・アクセス解析・広告について",
-        p("本サービスでは、利用状況の把握のために Google タグマネージャ（GTM）経由で Google Analytics 4（GA4）を利用しています。GA4 は Cookie（_ga など）を用いて、閲覧されたページ、参照元、端末・ブラウザの種類、おおよその地域などの統計情報を収集します。個人を特定する情報は含まれず、IPアドレスは Google により匿名化されます。"),
+        p("本サービスでは、利用状況の把握のために Google タグ経由で Google Analytics 4（GA4）を利用しています。GA4 は Cookie（_ga など）を用いて、閲覧されたページ、参照元、端末・ブラウザの種類、おおよその地域などの統計情報を収集します。個人を特定する情報は含まれず、IPアドレスは Google により匿名化されます。"),
         p("品質改善のため、再生開始・再生時間・進捗・ミュートや音量の操作・再生エラー・利用中の枠の識別子（日時）などの操作イベントを計測します。会話の本文・場面の要約・話者名は送信しません。"),
         p("収集された情報は Google のプライバシーポリシーに従って処理され、当サービスでは利用状況の把握（統計分析）と品質改善のみに使用します。行動ターゲティング広告の配信や、情報の第三者への販売は行いません。"),
         p("計測を望まない場合は、ブラウザの設定で Cookie を拒否するか、" + a("https://tools.google.com/dlpage/gaoptout?hl=ja", "Google Analytics オプトアウト アドオン", external=True) + " を利用して無効化できます（計測を停止しても本サービスの利用に支障はありません）。"),

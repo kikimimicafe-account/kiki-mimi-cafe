@@ -2,8 +2,9 @@
 /* =========================================================
  * GA4 計測（analytics.js / app.js のファネルイベント）のセルフテスト
  * ---------------------------------------------------------
- *   - analytics.js が GTM を読み込み、track() を dataLayer に積む
- *   - undefined / NaN / オブジェクトは積まない
+ *   - analytics.js が Google タグ（GT-…）を読み込み、track() を gtag('event') で送る
+ *   - GTM コンテナ（GTM-…）に戻したときは dataLayer に { event: … } を積む
+ *   - undefined / NaN / オブジェクトは送らない
  *   - localhost やプレースホルダ ID では無効（何も読み込まない）
  *   - app.js にファネルイベントが実装されている
  *   - GTM のデータ層変数（slot_label / play_seconds / cast_count）を渡す
@@ -48,12 +49,39 @@ function runAnalytics(source, hostname) {
   return { window, appended };
 }
 
-/* --- 1. analytics.js: GTM 有効・イベントを積む --- */
+/** analytics.js の `TAG_ID` を書き換えたソースを作る（GTM コンテナに戻したときの検査用） */
+function withTagId(source, id) {
+  return source.replace(/const TAG_ID = '[^']*';/, `const TAG_ID = '${id}';`);
+}
+
+/** 最後に送ったイベントを、送り方（gtag('event') / dataLayer の {event}）に関係なく取り出す */
+function lastSent(window) {
+  const item = window.dataLayer[window.dataLayer.length - 1];
+  if (!item) return { mode: 'none', name: null, params: {} };
+  if (item[0] === 'event') return { mode: 'gtag', name: item[1], params: item[2] || {} };
+  return { mode: 'datalayer', name: item.event, params: item };
+}
+
+const tagId = (/const TAG_ID = '([^']*)'/.exec(analyticsSource) || [])[1] || '';
+const isGoogleTag = /^GT-/.test(tagId);
+
+/* --- 1. analytics.js: 読み込みと track()（Google タグ = gtag('event') / GTM = dataLayer） --- */
 {
   const { window, appended } = runAnalytics(analyticsSource, 'kikimimi.lifewarelab.com');
-  check('本番ホストでは GTM を読み込む', appended.length === 1 && /gtm\.js\?id=GTM-/.test(appended[0].src), appended.map((n) => n.src).join(', '));
+  check('TAG_ID が Google タグ（GT-…）か GTM コンテナ（GTM-…）', isGoogleTag || /^GTM-/.test(tagId), tagId);
+  check(
+    `本番ホストでは設定した ID（${tagId}）を gtm.js で読み込む`,
+    appended.length === 1 && appended[0].src === `https://www.googletagmanager.com/gtm.js?id=${encodeURIComponent(tagId)}`,
+    appended.map((n) => n.src).join(', ')
+  );
   check('cafeAnalytics.enabled() が true', Boolean(window.cafeAnalytics && window.cafeAnalytics.enabled()));
-  check('dataLayer に gtm.start が積まれる', window.dataLayer.some((item) => item && item['gtm.start']));
+  check(
+    isGoogleTag ? 'Google タグは gtag(\'js\') だけを積む（gtm.js イベントは積まない）' : 'GTM コンテナは gtm.start と gtm.js を積む',
+    isGoogleTag
+      ? window.dataLayer.some((item) => item && item[0] === 'js') && !window.dataLayer.some((item) => item && item.event === 'gtm.js')
+      : window.dataLayer.some((item) => item && item['gtm.start'] && item.event === 'gtm.js'),
+    JSON.stringify(window.dataLayer)
+  );
 
   const before = window.dataLayer.length;
   const ok = window.cafeAnalytics.track('cafe_seat_enter', {
@@ -67,25 +95,30 @@ function runAnalytics(source, hostname) {
     ignored_nan: Number.NaN,
     ignored_object: { x: 1 },
   });
-  check('track() が true を返し dataLayer に 1 件積む', ok === true && window.dataLayer.length === before + 1);
-  const payload = window.dataLayer[window.dataLayer.length - 1];
-  check('イベント名が入る', payload.event === 'cafe_seat_enter');
+  check('track() が true を返し 1 件積む', ok === true && window.dataLayer.length === before + 1);
+  const sent = lastSent(window);
+  check(
+    isGoogleTag ? 'Google タグは gtag(\'event\', 名前, パラメータ) で送る' : 'GTM は dataLayer に { event: 名前, … } を積む',
+    sent.mode === (isGoogleTag ? 'gtag' : 'datalayer'),
+    sent.mode
+  );
+  check('イベント名が入る', sent.name === 'cafe_seat_enter', JSON.stringify(sent));
   check(
     'スカラー値だけが入る',
-    payload.slot_id === '2026-12-19T10:00' &&
-      payload.cast_size === 2 &&
-      payload.is_sponsor === false &&
-      payload.has_audio === true &&
-      payload.offset_sec === 12.6
+    sent.params.slot_id === '2026-12-19T10:00' &&
+      sent.params.cast_size === 2 &&
+      sent.params.is_sponsor === false &&
+      sent.params.has_audio === true &&
+      sent.params.offset_sec === 12.6
   );
   check(
     'undefined / null / NaN / object は入らない',
-    !('ignored_undefined' in payload) &&
-      !('ignored_null' in payload) &&
-      !('ignored_nan' in payload) &&
-      !('ignored_object' in payload)
+    !('ignored_undefined' in sent.params) &&
+      !('ignored_null' in sent.params) &&
+      !('ignored_nan' in sent.params) &&
+      !('ignored_object' in sent.params)
   );
-  check('空のイベント名は積まない', window.cafeAnalytics.track('   ', { a: 1 }) === false);
+  check('空のイベント名は送らない', window.cafeAnalytics.track('   ', { a: 1 }) === false);
 
   const commonOk = window.cafeAnalytics.track('cafe_listen_progress', {
     slot_label: '2026-12-20T14:16',
@@ -93,16 +126,28 @@ function runAnalytics(source, hostname) {
     play_seconds: 185,
     cast_count: 2,
   });
-  const commonPayload = window.dataLayer[window.dataLayer.length - 1];
+  const common = lastSent(window);
   check(
-    'GA4 共通パラメータ（slot_label / slot_time / play_seconds / cast_count）が積まれる',
+    'GA4 共通パラメータ（slot_label / slot_time / play_seconds / cast_count）が付く',
     commonOk === true &&
-      commonPayload.event === 'cafe_listen_progress' &&
-      commonPayload.slot_label === '2026-12-20T14:16' &&
-      commonPayload.slot_time === '14:16' &&
-      commonPayload.play_seconds === 185 &&
-      commonPayload.cast_count === 2
+      common.name === 'cafe_listen_progress' &&
+      common.params.slot_label === '2026-12-20T14:16' &&
+      common.params.slot_time === '14:16' &&
+      common.params.play_seconds === 185 &&
+      common.params.cast_count === 2
   );
+}
+
+/* --- 1b. GTM コンテナ（GTM-…）に戻したときは dataLayer に積む（差し替え前の形） --- */
+{
+  const gtmSource = withTagId(analyticsSource, 'GTM-WCH4XPDW');
+  check('TAG_ID を GTM コンテナに書き換えられる（テストの前提）', gtmSource.includes("const TAG_ID = 'GTM-WCH4XPDW';"));
+  const { window } = runAnalytics(gtmSource, 'kikimimi.lifewarelab.com');
+  window.cafeAnalytics.track('cafe_background_toggle', { enabled: false, seated: true });
+  const payload = window.dataLayer[window.dataLayer.length - 1] || {};
+  check('GTM コンテナは dataLayer に { event: … } を積む', payload.event === 'cafe_background_toggle', JSON.stringify(payload));
+  check('dataLayer の先頭キーは event（GTM のカスタム イベントが拾う形）', Object.keys(payload)[0] === 'event', Object.keys(payload).join(','));
+  check('パラメータも同じ形で積まれる', payload.enabled === false && payload.seated === true, JSON.stringify(payload));
 }
 
 /* --- 2. localhost では無効 --- */
@@ -116,12 +161,10 @@ function runAnalytics(source, hostname) {
 
 /* --- 3. プレースホルダ ID では無効 / GA4 直貼りは使える --- */
 {
-  const disabledSource = analyticsSource.replace(
-    "const GTM_CONTAINER_ID = 'GTM-WCH4XPDW';",
-    "const GTM_CONTAINER_ID = 'GTM-XXXXXXX';"
-  );
+  const disabledSource = withTagId(analyticsSource, 'GT-XXXXXXXX');
+  check('TAG_ID をプレースホルダに書き換えられる（テストの前提）', disabledSource.includes("const TAG_ID = 'GT-XXXXXXXX';"));
   const disabled = runAnalytics(disabledSource, 'kikimimi.lifewarelab.com');
-  check('GTM/GA ともプレースホルダなら読み込まない', disabled.appended.length === 0);
+  check('Google タグ / GA ともプレースホルダなら読み込まない', disabled.appended.length === 0);
   check('プレースホルダでは enabled() が false', disabled.window.cafeAnalytics.enabled() === false);
 
   const gaSource = disabledSource.replace(
@@ -138,6 +181,9 @@ function runAnalytics(source, hostname) {
     'GA4 直貼りは config を呼ぶ',
     ga.window.dataLayer.some((item) => item && item[0] === 'config' && item[1] === 'G-ABC123XYZ9')
   );
+  ga.window.cafeAnalytics.track('cafe_seat_enter', { slot_label: 'x' });
+  const gaSent = lastSent(ga.window);
+  check('GA4 直貼りも gtag(\'event\') で送る', gaSent.mode === 'gtag' && gaSent.name === 'cafe_seat_enter', JSON.stringify(gaSent));
 }
 
 /* --- 4. app.js のファネルイベント --- */
@@ -247,30 +293,42 @@ function runAnalytics(source, hostname) {
 
   if (pieces.every(Boolean)) {
     // 本物の analytics.js と、本物の toggleBackgroundPlay() を繋いで 1 回押す
-    const { window } = runAnalytics(analyticsSource, 'kikimimi.lifewarelab.com');
-    const state = { backgroundPlay: true, bgSlotNextAt: 0, seated: true, analyticsSeatedAt: Date.now() - 42000 };
-    const press = new Function(
-      'window',
-      'state',
-      'syncAllControls',
-      'savePrefs',
-      'debugLog',
-      'currentPayloadInit',
-      `
+    // （Google タグ = gtag('event') と、GTM コンテナ = dataLayer の両方で確かめる）
+    const scenarios = [
+      { label: 'Google タグ', source: analyticsSource },
+      { label: 'GTM コンテナ', source: withTagId(analyticsSource, 'GTM-WCH4XPDW') },
+    ];
+    for (const scenario of scenarios) {
+      const { window } = runAnalytics(scenario.source, 'kikimimi.lifewarelab.com');
+      const state = { backgroundPlay: true, bgSlotNextAt: 0, seated: true, analyticsSeatedAt: Date.now() - 42000 };
+      const press = new Function(
+        'window',
+        'state',
+        'syncAllControls',
+        'savePrefs',
+        'debugLog',
+        'currentPayloadInit',
+        `
       let debug = null;
       let currentPayload = currentPayloadInit;
       ${pieces.join('\n')}
       toggleBackgroundPlay();
       `
-    );
-    press(window, state, () => {}, () => {}, () => {}, { slot: '2026-12-25T11:00' });
-    const payload = window.dataLayer[window.dataLayer.length - 1] || {};
-    check('スイッチを押すと dataLayer に cafe_background_toggle が積まれる', payload.event === 'cafe_background_toggle', JSON.stringify(payload));
-    check('dataLayer の先頭キーは event（GTM のカスタム イベントが拾う形）', Object.keys(payload)[0] === 'event', Object.keys(payload).join(','));
-    check('切り替えた後の値（enabled）が入る', payload.enabled === false && state.backgroundPlay === false, JSON.stringify(payload));
-    check('席に着いているか（seated）が入る', payload.seated === true, JSON.stringify(payload));
-    check('枠の情報（slot_label / slot_time）が付く', payload.slot_label === '2026-12-25T11:00' && payload.slot_time === '11:00', JSON.stringify(payload));
-    check('再生秒数（play_seconds）が付く', payload.play_seconds === 42, JSON.stringify(payload));
+      );
+      press(window, state, () => {}, () => {}, () => {}, { slot: '2026-12-25T11:00' });
+      const sent = lastSent(window);
+      const detail = JSON.stringify(sent);
+      check(`${scenario.label}: スイッチを押すと cafe_background_toggle が送られる`, sent.name === 'cafe_background_toggle', detail);
+      if (sent.mode === 'datalayer') {
+        check(`${scenario.label}: dataLayer の先頭キーは event（GTM のカスタム イベントが拾う形）`, Object.keys(sent.params)[0] === 'event', Object.keys(sent.params).join(','));
+      } else {
+        check(`${scenario.label}: gtag('event', 'cafe_background_toggle', パラメータ) の形`, sent.mode === 'gtag', sent.mode);
+      }
+      check(`${scenario.label}: 切り替えた後の値（enabled）が入る`, sent.params.enabled === false && state.backgroundPlay === false, detail);
+      check(`${scenario.label}: 席に着いているか（seated）が入る`, sent.params.seated === true, detail);
+      check(`${scenario.label}: 枠の情報（slot_label / slot_time）が付く`, sent.params.slot_label === '2026-12-25T11:00' && sent.params.slot_time === '11:00', detail);
+      check(`${scenario.label}: 再生秒数（play_seconds）が付く`, sent.params.play_seconds === 42, detail);
+    }
   }
 }
 

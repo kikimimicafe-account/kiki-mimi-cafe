@@ -1533,8 +1533,8 @@ npm run check:playhead       # 再生位置（完全キュー型。尺の積み�
 npm run check:usage          # Gemini の日次使用量（加算・90% で別モデルへ・認証と入力検証）＝CI でも実行
 npm run check:security       # 本番 /admin が 404・no-store・レート制限（ハンドラごと）
 npm run check:seo            # robots.txt・noindex・sitemap.xml・llms.txt・canonical / JSON-LD
-npm run check:analytics      # GA4 の dataLayer キュー・ローカル無効化・ファネルイベント
-npm run check:gtm            # 公開中の GTM（Live）が cafe_* を拾う設定か（トリガーと GA4 イベントタグ）— 外部通信あり
+npm run check:analytics      # 計測タグの読み込み・送信（Google タグ = gtag('event') / GTM = dataLayer）・ローカル無効化・ファネルイベント
+npm run check:gtm            # 公開中の計測タグ（GT-… は宛先、GTM-… は受け口）を読んで検査 — 外部通信あり
 npm run check:admin          # 運用コンソールの画面・JS の結線（過去の台本の一覧・書き出し、キューの操作を含む）・ローカル配信の配線
 npm run check:admin:local    # admin.bat のローカル配信と中継（127.0.0.1・トークン注入）
 npm run check:admin:api      # /internal/admin の通し試験
@@ -2828,29 +2828,27 @@ npm run icons:build   # = node scripts/build_icons.mjs（sharp を使用）
 - **案内（`public/js/pwa-hint.js`）**: 入店前フッターに「ホーム画面に追加」の 1 行を出します。主 CTA（席に着く）と競合させないため、ボタンではなく小さなリンクです。出すのは **2 回目以降の来店**（1 タブ＝1 回。同じタブの再読み込みでは増やさない）で、**インストール済み**（`display-mode: standalone` / `minimal-ui`・iOS の `navigator.standalone`）・**×で閉じた**・**デバッグ中**（`?debug=1`）は出しません。押すと Chrome/Android は `beforeinstallprompt` で OS のインストール確認を出し、iOS Safari は「共有 → ホーム画面に追加」の手順を文章で出します。記録は `kikimimi.pwa.v1`（音量の設定 `kikimimi.prefs.v1` とは別キー）。
 - セルフテストは `npm run check:pwa`（manifest の必須項目・アイコンの実在（PNG の実サイズまで）・SW の登録と構文・キャッシュ対象の限定・`_headers`。加えて `vm` で SW を動かし、install の事前キャッシュ／activate の旧版削除／fetch の素通しを確かめる。案内は `pwa-hint.js` を読み込んで、出す条件と来店回数の数え方を実行して確かめる。CI でも実行）。
 
-## アクセス解析（Google タグマネージャ / Google Analytics 4）
+## アクセス解析（Google タグ / Google Analytics 4）
 
 計測タグの設定は **`public/js/analytics.js` の定数だけ**です。全ページ（`index.html` と生成した 5 ページ）が同じファイルを `defer` で読み込みます。
 
 ```js
 // public/js/analytics.js
-const GTM_CONTAINER_ID = 'GTM-WCH4XPDW';    // ← Google タグマネージャのコンテナID
-const GA_MEASUREMENT_ID = 'G-XXXXXXXXXX';   // ← GA4 を直貼りする場合だけ（GTM があれば使わない）
+const TAG_ID = 'GT-57Z6CD58';               // ← 'GT-…' = Google タグ / 'GTM-…' = タグマネージャのコンテナ
+const GA_MEASUREMENT_ID = 'G-XXXXXXXXXX';   // ← GA4 を直貼りする場合だけ（Google タグ / GTM があれば使わない）
 ```
 
-- **GTM を優先:** 両方に値があるときは GTM だけを読み込み、`gtag.js` は読み込まない（GTM 側の GA4 タグと直貼りの gtag が二重に数えるのを防ぐ）。**GA4 の測定タグ・トリガーは GTM の管理画面で設定**する（コンテナ `GTM-WCH4XPDW` に GA4 設定タグが無いと計測は始まらない）
-- **プレースホルダで無効:** `GTM-XXXXXXX` / `G-XXXXXXXXXX` のまま／空文字なら、その経路は読み込まないだけで 404 も警告も出ません
+- **Google タグ（`GT-57Z6CD58`）が本線:** 2026-12-25 に GTM コンテナ（`GTM-WCH4XPDW`）から差し替え。読み込みは `https://www.googletagmanager.com/gtm.js?id=GT-57Z6CD58` で、`gtag('js', new Date())` だけを積む。**カスタムイベントは `gtag('event', 名前, パラメータ)` で送る**ので、コンテナ側にトリガーや GA4 イベントタグを作る必要がない（実測: `dataLayer.push({ event: … })` は反応せず、`gtag('event', …)` は collect の `en=` に出る）
+- **`TAG_ID` を `GTM-…` にすると自動で GTM 方式に切り替わる:** `gtm.start` と `gtm.js` を積み、`track()` は dataLayer に `{ event: … }` を積む形（差し替え前と同じ）。この場合は GTM 側に受け口が要る（下の「GTM コンテナで運用する場合」）
+- **プレースホルダで無効:** `GT-XXXXXXXX` / `GTM-XXXXXXX` / `G-XXXXXXXXXX` のまま／空文字なら、その経路は読み込まないだけで 404 も警告も出ません
 - **ローカルは計測しない:** `localhost` / `127.0.0.1` では自動的に無効（開発中のデータ混入を防ぐ）
 - **計測するホストの制御:** `GA_ALLOWED_HOSTS = []`（既定 = localhost 以外すべて）。本番ドメインだけで計測したい場合は `['kikimimi.lifewarelab.com']` を設定
-- **確認方法:** 本番を開いて DevTools の Network に `gtm.js?id=GTM-WCH4XPDW` が出るか、GTM のプレビュー／GA4 のリアルタイムで見る。`analytics.js` / `app.js` を変えたら `npm run assets:stamp`（`?v=` の更新。CI の `check:assets` が検査）と `npm run pages:build`（5 ページの再生成）を実行する
+- **確認方法:** 本番を開いて DevTools の Network に `gtm.js?id=GT-57Z6CD58` と `google-analytics.com/**/collect`（`en=cafe_…`）が出るか、GA4 のリアルタイムで見る。`analytics.js` / `app.js` を変えたら `npm run assets:stamp`（`?v=` の更新。CI の `check:assets` が検査）と `npm run pages:build`（5 ページの再生成）を実行する
 - **ページを増やすとき:** `<head>` に `<script src="./js/analytics.js" defer></script>` を 1 行足す（`scripts/gen_pages.py` の `page_head()` は対応済み）
-- **表記:** `privacy.html` の「5. 外部サービスの利用」「6. Cookie・アクセス解析・広告について」に GTM・GA4・Cookie・オプトアウトを記載済み（生成元は `scripts/gen_pages.py`）。解析ツールを変えたらこの記載も更新すること
-- **カスタムイベント（ファネル計測）:** `public/js/app.js` が `window.cafeAnalytics.track(name, params)` を呼び、`analytics.js` が dataLayer に積む。GA4 に届くかどうかは **GTM 側の受け口**で決まる（コードは dataLayer に積むところまで）。
-  1. 変数: 組み込みの「イベント」変数（`{{Event}}`）を使う
-  2. トリガー: 「カスタム イベント」→ イベント名 = 対象の `cafe_*`（まとめるなら「正規表現に一致」で `^cafe_`）
-  3. タグ: 「Google アナリティクス: GA4 イベント」→ 測定 ID = `G-PXDTPLG932`、イベント名 = 対象の `cafe_*`（または `{{Event}}`）
-  変更したら **必ず「公開」**する（プレビューだけでは Live 版の `gtm.js` は差し替わらない）。送るのは操作・再生状態・時間だけで、会話本文・`sceneNote`・話者名は送らない（`?debug=1` とローカルは計測しない）
-- **「collect に `en=scroll` しか出ない」とき（2026-12-25 に踏んだ）:** `window.dataLayer` に `cafe_*` が積まれ、GTM も読み込まれ、`gtm.js` に GA4 の測定 ID も入っているのに、GA4 の collect が `en=scroll`（拡張計測）だけなら、**Live コンテナに受け口が無い**。自動で入る GA4 設定タグ（`__gct` / `__dest_ga` / `__ccd_em_*`）は `page_view` と拡張計測しか送らないので、`cafe_*` は上の 2・3 を足さないと 1 件も出ない（Live 版に `cafe_` の文字列が 0 件だった）。`npm run check:gtm` が Live 版の `gtm.js` を読んで、`app.js` の `cafe_*` ごとに「拾うトリガー条件」「GA4 へ送るタグ」の有無を出す（`--only cafe_background_toggle` で 1 件だけ、`--file` で保存済みの JS を検査、ネットワークが無ければ `[skip]`）。コード側は `npm run check:analytics` が「スイッチ押下 → dataLayer」まで実行して確かめる
+- **表記:** `privacy.html` の「5. 外部サービスの利用」「6. Cookie・アクセス解析・広告について」に Google タグ・GA4・Cookie・オプトアウトを記載済み（生成元は `scripts/gen_pages.py`）。解析ツールを変えたらこの記載も更新すること
+- **カスタムイベント（ファネル計測）:** `public/js/app.js` が `window.cafeAnalytics.track(name, params)` を呼び、`analytics.js` が送る。送るのは操作・再生状態・時間だけで、会話本文・`sceneNote`・話者名は送らない（`?debug=1` とローカルは計測しない）
+- **Google タグの宛先に注意（`GT-57Z6CD58`）:** 宛先（GA4 の測定 ID）が **3 つ**入っている — `G-PXDTPLG932`（本サイト）・`G-0D13P8GBPS`・`G-0HQD5QC617`。このページのデータは 3 つ全部に送られるので、不要な宛先は Google タグの管理画面で外す（`npm run check:gtm` が `[注意]` で出す）。また、このタグの中には「イベント名 = `{{Event}}`」の条件（変数ではなく文字列のままなので一致しない）と `cafe_background_toggle` の GA4 イベントタグが残っているが、`gtag('event')` 方式では使われないので消してよい
+- **「collect に `en=scroll` しか出ない」とき（2026-12-25 に踏んだ・GTM コンテナで運用している場合）:** `window.dataLayer` に `cafe_*` が積まれ、GTM も読み込まれ、`gtm.js` に GA4 の測定 ID も入っているのに、GA4 の collect が `en=scroll`（拡張計測）だけなら、**Live コンテナに受け口が無い**。自動で入る GA4 設定タグ（`__gct` / `__dest_ga` / `__ccd_em_*`）は `page_view` と拡張計測しか送らないので、`cafe_*` は上の 2・3 を足さないと 1 件も出ない（Live 版に `cafe_` の文字列が 0 件だった）。`npm run check:gtm` が Live 版の `gtm.js` を読んで、`app.js` の `cafe_*` ごとに「拾うトリガー条件」「GA4 へ送るタグ」の有無を出す（`--only cafe_background_toggle` で 1 件だけ、`--file` で保存済みの JS を検査、ネットワークが無ければ `[skip]`）。コード側は `npm run check:analytics` が「スイッチ押下 → dataLayer」まで実行して確かめる
 - **GTM のデータ層変数（`slot_label` / `play_seconds`）:** `app.js` の `trackEvent()` が `cafe_*` イベントへ GTM のデータ層変数用の共通パラメータを自動で補い、`analytics.js` が同じ `dataLayer.push()` に載せる。GTM 側ではデータ層変数 `DLV - slot_label` / `DLV - play_seconds`（必要なら `DLV - slot_time` / `DLV - cast_count`）を作り、GA4 イベントタグの「イベント パラメータ」に同じキー名で紐付ける。`slot_label` は枠 ID（`2026-12-20T14:16`）、`slot_time` は時刻だけ（`14:16`）、`play_seconds` は再生秒数（`listened_sec` と同じ）、`cast_count` は人数（`cast_size` と同じ）。`slot_label` は枠ごとに値が増えるため、分析の軸には `slot_time` を使うとカーディナリティを抑えやすい（`slot_label` / `play_seconds` はそれぞれスコープ「イベント」のカスタム ディメンション／カスタム指標向き）
 - **イベント共通の追加パラメータ:** `slot_label`（= `slot_id`）・`slot_time`（`HH:MM`）・`cast_count`（= `cast_size`）は枠 ID が分かるイベント（入店中は全イベント）に付き、`play_seconds`（= `listened_sec`）は席に着いている間のイベントに付く。下表は既存の主なパラメータだけを挙げる
 
@@ -2874,12 +2872,17 @@ const GA_MEASUREMENT_ID = 'G-XXXXXXXXXX';   // ← GA4 を直貼りする場合�
   | `cafe_pwa_install_click` | `method`, `platform` | 同案内からインストールを始めたとき |
   | `cafe_pwa_installed` | `platform` | インストール完了イベントを受けたとき |
 
-  セルフテストは `npm run check:analytics`（`analytics.js` の dataLayer キュー・ローカル無効化と、`app.js` のイベント名・HTML 読み込み・スイッチ押下から dataLayer までを実行して検査。CI でも実行）。GTM 側の受け口は `npm run check:gtm`（Live 版の `gtm.js` を読む。ネットワークが要るので CI ではなく手で回す）と `npm run check:gtm -- --self-test`（解析ロジックを合成コンテナで検査。CI でも実行）。
+  セルフテストは `npm run check:analytics`（`analytics.js` の読み込み・送信（Google タグ = `gtag('event')` / GTM = dataLayer）・ローカル無効化と、`app.js` のイベント名・HTML 読み込み・スイッチ押下から送信までを両方式で実行して検査。CI でも実行）。計測タグ側は `npm run check:gtm`（公開中の `gtm.js` を読む。ネットワークが要るので CI ではなく手で回す）と `npm run check:gtm -- --self-test`（解析ロジックを合成コンテナで検査。CI でも実行）。
 - コンテナID・測定IDは計測タグとして HTML に載る公開情報です（秘匿扱い不要）。`G-` ID を知っていれば誰でもイベントを送れる点だけ留意
-- **現在の設定（確認済み）:** コンテナ `GTM-WCH4XPDW` には GA4 測定ID `G-PXDTPLG932` のタグが公開済み。したがってコード側の `GA_MEASUREMENT_ID` は**プレースホルダのまま**にする（設定すると GTM のタグと二重計測になる）
+- **現在の設定（確認済み・2026-12-25）:** `TAG_ID = 'GT-57Z6CD58'`（Google タグ）。宛先に GA4 測定ID `G-PXDTPLG932` が入っている。`GA_MEASUREMENT_ID` は**プレースホルダのまま**にする（設定すると二重計測になる）。GTM コンテナ `GTM-WCH4XPDW` も Live 版に `G-PXDTPLG932` のタグを持つが、`TAG_ID` を `GT-…` にしている間は読み込まない
+- **GTM コンテナで運用する場合（`TAG_ID` を `GTM-…` にしたとき）:** `track()` は dataLayer に `{ event: … }` を積む形に戻るので、GTM 側に受け口を作る。
+  1. 変数: 組み込みの「イベント」変数（`{{Event}}`）を使う（データ層変数 `DLV - slot_label` なども使うなら作る）
+  2. トリガー: 「カスタム イベント」→ イベント名 = 対象の `cafe_*`（まとめるなら「正規表現に一致」で `^cafe_`）。**イベント名の欄に `{{Event}}` と手入力しても一致しない**（変数ではなく文字列として比較される。実際に `GT-57Z6CD58` の中でこの形の条件が一致せず残っていた）
+  3. タグ: 「Google アナリティクス: GA4 イベント」→ 測定 ID = `G-PXDTPLG932`、イベント名 = 対象の `cafe_*`（または変数ピッカーで `{{Event}}`）
+  変更したら **必ず「公開」**する（プレビューだけでは Live 版の `gtm.js` は差し替わらない）
 - **本番の確認方法（外から見る）:**
-  - `curl -s "https://www.googletagmanager.com/gtm.js?id=GTM-WCH4XPDW"` … 200 でコンテナ JS が返る（GA4 の `G-` ID もここに含まれる）
-  - `curl -s "https://kikimimi.lifewarelab.com/js/analytics.js?v=<ハッシュ>"` … GTM ローダ入りの新しい JS が返る。`?v=` は `scripts/asset_versions.py` が付ける内容ハッシュ（改行を LF に揃えた sha256 の先頭 8 文字）なので、`?v=` の値と配信ファイルのハッシュが一致すれば反映済み
+  - `curl -s "https://www.googletagmanager.com/gtm.js?id=GT-57Z6CD58"` … 200 でタグ JS が返る（宛先の `G-` ID もここに含まれる。`npm run check:gtm` はこれを読んで検査する）
+  - `curl -s "https://kikimimi.lifewarelab.com/js/analytics.js?v=<ハッシュ>"` … `GT-57Z6CD58` ローダ入りの新しい JS が返る。`?v=` は `scripts/asset_versions.py` が付ける内容ハッシュ（改行を LF に揃えた sha256 の先頭 8 文字）なので、`?v=` の値と配信ファイルのハッシュが一致すれば反映済み
   - 旧版が残って見えるときは、バージョン無しの `/js/analytics.js`（`Cache-Control: max-age=86400`）を掴んでいるだけ。ページが参照するのは `?v=` 付きなので実害はなく、1 日で消える
   - **注意（2026-12-10 に踏んだ）:** `?v=<ハッシュ>` 付き URL を**デプロイ前**に手で叩くと、その URL に**古い本文**が edge に載る（`/js/*` は `max-age=86400`）。その後デプロイすると新しい HTML がその URL を参照するため、古い JS を読む状態が最大 1 日続く（`?v=` は内容ハッシュなので新 URL を作らない限り直らない）。デプロイ後の確認は **クエリ無しの `/js/xxx.js`** を取り、改行を LF に揃えた sha256 の先頭 8 桁が `scripts/asset_versions.py` の `?v=` と一致するかで行う（curl の `?v=` 叩きは避ける）。誤って載せてしまったら、内容を更新して新しいハッシュにする（`npm run assets:stamp` → 再デプロイ）か、Zone の Cache Purge 権限がある API トークンで当該 URL を消す
 
