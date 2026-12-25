@@ -8,7 +8,7 @@
  *
  *   /?debug=1&seek=120&voice=80&voiceOn=1&ambience=30&ambienceOn=1
  *     &subtitles=1&space=1&mute=0&log=1
- *     &members=2&dur=15&exit=1&footer=0&track=dbg_1a2b3c4d5e6f
+ *     &members=2&dur=15&exit=1&footer=0&clock=1&track=dbg_1a2b3c4d5e6f
  *
  * の形で開かれたときに、その条件を読むだけの小さな部品。app.js は
  * 「デバッグ中は端末の設定（localStorage）を読まない・書かない」ために
@@ -28,6 +28,8 @@
  *   - `footer=0` … 再生画面のフッターを簡易表示（LifeWareLab のロゴだけ）にする。
  *                  2026-12 にご案内リンクを既定で非表示にしたので、今は指定しても
  *                  見た目は変わらない（収録用の指定として受け付け続ける）
+ *   - `clock=0`  … ヘッダーの時計（`#live-clock` と JST の表記）を隠す。
+ *                  収録で現在時刻を映したくないとき用（既定は `1`＝表示）
  *   - `track`    … デバッグの台本（`dbg_…`）。本番の枠ではなく、コンソールで
  *                  作った台本とボイスオーバーを読む（本番とは別系統。取得先は
  *                  `/api/current` ではなく `/api/debug-track?id=…`）
@@ -51,6 +53,8 @@
     targetSec: 0,
     exitAtEnd: false,
     footer: true,
+    // ヘッダーの時計（#live-clock と JST の表記）。false で隠す
+    clock: true,
     // デバッグの台本（別系統）。'' なら本番の枠（/api/current）を読む
     track: '',
   };
@@ -162,7 +166,7 @@
    * @returns {{seekSec:number,voice:number,voiceOn:boolean,ambience:number,
    *   ambienceOn:boolean,subtitles:boolean,space:boolean,mute:boolean,log:boolean,
    *   members:'all'|'random'|number,targetSec:number,exitAtEnd:boolean,footer:boolean,
- *   track:string}|null}
+ *   clock:boolean,track:string}|null}
    *   デバッグモードでなければ null
    */
   function parse(search) {
@@ -188,6 +192,7 @@
       targetSec: targetSecParam(params),
       exitAtEnd: flagParam(params, 'exit', DEFAULTS.exitAtEnd),
       footer: flagParam(params, 'footer', DEFAULTS.footer),
+      clock: flagParam(params, 'clock', DEFAULTS.clock),
       track: trackParam(params),
     };
   }

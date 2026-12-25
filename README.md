@@ -2509,7 +2509,7 @@ npm run check:deploy           # 配信後の確認（--token "$INTERNAL_TOKEN" 
 ```
 /?debug=1&seek=120&voice=80&voiceOn=1&ambience=30&ambienceOn=1
   &subtitles=1&space=1&mute=0&log=1
-  &members=2&dur=15&exit=1&footer=0&track=dbg_1a2b3c4d5e6f
+  &members=2&dur=15&exit=1&footer=0&clock=1&track=dbg_1a2b3c4d5e6f
 ```
 
 - URL を読むのは `public/js/debug-options.js`。`debug` が無い（`0`）ときは今までどおりの画面。
@@ -2521,6 +2521,7 @@ npm run check:deploy           # 配信後の確認（--token "$INTERNAL_TOKEN" 
   消えてもスペースキーは効き、入店前の画面へ戻るとまた 10 秒だけ出ます）。
   `members=all|1〜4|random` は隣のテーブルの人数、`dur` + `exit=1` は目標時間で退店、
   `footer=0` は再生画面のフッターを簡易表示にします（2026-12 以降、再生画面のご案内リンクは既定で非表示なので、指定しても見た目はロゴだけのまま変わりません。入店前画面のフッターは表記・リンクともそのまま出ます）。
+  `clock=0` はヘッダーの時計（`#live-clock` と「JST」の表記）を隠します（収録で現在時刻を映したくないとき。既定は表示）。
 
 ### デバッグの台本（シナリオ）に差し替える（本番とは別系統）
 

@@ -1032,6 +1032,8 @@
     targetSec: 0,
     exitAtEnd: false,
     footer: true,
+    // ヘッダーの時計（#live-clock と JST の表記）。false で隠す
+    clock: true,
     // デバッグの台本（`dbg_…`）。'' なら本番の枠を再生する（本番とは別系統）
     track: '',
   };
@@ -1125,6 +1127,7 @@
       targetSec: debugTargetSec(source.targetSec),
       exitAtEnd: debugFlag(source.exitAtEnd, DEBUG_DEFAULTS.exitAtEnd),
       footer: debugFlag(source.footer, DEBUG_DEFAULTS.footer),
+      clock: debugFlag(source.clock, DEBUG_DEFAULTS.clock),
       track: normalizeDebugTrack(source.track),
     };
   }
@@ -1151,6 +1154,7 @@
     params.set('dur', debugSecToMinutes(settings.targetSec));
     params.set('exit', settings.exitAtEnd ? '1' : '0');
     params.set('footer', settings.footer ? '1' : '0');
+    params.set('clock', settings.clock ? '1' : '0');
     // デバッグの台本（別系統）を選んでいれば、その id を載せる
     if (settings.track) params.set('track', settings.track);
     return `${settings.origin}/?${params.toString()}`;
@@ -1391,6 +1395,7 @@
     debugMembers: byId('debug-members'),
     debugDuration: byId('debug-duration'),
     debugFooter: byId('debug-footer'),
+    debugClock: byId('debug-clock'),
     debugMute: byId('debug-mute'),
     debugLogToggle: byId('debug-log'),
     debugLaunch: byId('debug-launch'),
@@ -2511,6 +2516,7 @@
         : DEBUG_DEFAULTS.targetSec,
       exitAtEnd: ui.debugExit ? ui.debugExit.checked : DEBUG_DEFAULTS.exitAtEnd,
       footer: ui.debugFooter ? ui.debugFooter.value !== 'simple' : DEBUG_DEFAULTS.footer,
+      clock: ui.debugClock ? ui.debugClock.checked : DEBUG_DEFAULTS.clock,
       track: state.debug && state.debug.track ? state.debug.track : '',
     });
   }
@@ -2533,6 +2539,7 @@
     if (ui.debugDuration) ui.debugDuration.value = debugSecToMinutes(value.targetSec);
     if (ui.debugExit) ui.debugExit.checked = value.exitAtEnd;
     if (ui.debugFooter) ui.debugFooter.value = value.footer ? 'full' : 'simple';
+    if (ui.debugClock) ui.debugClock.checked = value.clock;
     // 台本の id は入力欄ではなく状態なので、表示だけ合わせる
     renderDebugTrack(value.track);
     // 「再生するシナリオ」（本番の流用 / デバッグの台本）も状態から決める
@@ -3182,6 +3189,7 @@
     ui.debugDuration,
     ui.debugExit,
     ui.debugFooter,
+    ui.debugClock,
   ].filter(Boolean);
   for (const input of debugInputs) {
     input.addEventListener('input', () => {

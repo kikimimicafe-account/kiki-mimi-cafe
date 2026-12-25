@@ -109,6 +109,8 @@ eq('exit=1 で退店する', P.parse('?debug=1&exit=1').exitAtEnd, true);
 eq('退店の既定は false', P.parse('?debug=1').exitAtEnd, false);
 eq('footer=0 で簡易表示', P.parse('?debug=1&footer=0').footer, false);
 eq('フッターの既定は標準', P.parse('?debug=1').footer, true);
+eq('clock=0 でヘッダーの時計を隠す', P.parse('?debug=1&clock=0').clock, false);
+eq('時計の既定は表示', P.parse('?debug=1').clock, true);
 eq('mute=1 で消音のまま', P.parse('?debug=1&mute=1').mute, true);
 eq('log=0 でログを消す', P.parse('?debug=1&log=0').log, false);
 eq('log の既定は true', P.parse('?debug=1').log, true);
@@ -156,6 +158,7 @@ const rounded = A.normalizeDebugSettings({
   targetSec: 99999,
   exitAtEnd: 'yes',
   footer: null,
+  clock: null,
 });
 eq('開始位置は 0〜10800 に丸める', rounded.seekSec, 10800);
 eq('会話の音量は 0 未満を 0 に', rounded.voice, 0);
@@ -168,6 +171,7 @@ eq('メンバーの読めない値は「全員」', rounded.members, 'all');
 eq('目標時間は 0〜10800 秒（6 秒単位）', rounded.targetSec, 10800);
 eq('退店も boolean だけ（"yes" は既定へ）', rounded.exitAtEnd, false);
 eq('フッターも boolean だけ（null は既定へ）', rounded.footer, true);
+eq('時計も boolean だけ（null は既定へ）', rounded.clock, true);
 eq('消音も既定のまま', rounded.mute, false);
 eq('ログも既定のまま', rounded.log, true);
 same('空の入力は既定', A.normalizeDebugSettings(), { ...A.DEBUG_DEFAULTS });
@@ -196,6 +200,7 @@ const settings = {
   targetSec: 900,
   exitAtEnd: true,
   footer: false,
+  clock: false,
 };
 const url = A.buildDebugUrl(settings.origin, settings);
 check('URL は ?debug=1 で始まる', url.indexOf('https://example.com/?debug=1&') === 0, url);
@@ -213,6 +218,7 @@ same('組み立てた URL を読み直すと元の条件に戻る', P.parse(new 
   targetSec: 900,
   exitAtEnd: true,
   footer: false,
+  clock: false,
   track: '',
 });
 eq('起動先が空なら URL を作らない', A.buildDebugUrl('', settings), '');
@@ -296,6 +302,13 @@ check(
     /debug\.footer === false/.test(app)
 );
 check(
+  'ヘッダーの時計は表示・非表示を切り替えられる（clock）',
+  /id="live-clock"/.test(html) &&
+    /function hideClock\(\)/.test(app) &&
+    /getElementById\('live-clock'\)/.test(app) &&
+    /debug\.clock === false/.test(app)
+);
+check(
   'デバッグのログは画面に出すだけ（送らない・保存しない）',
   /function debugLog\(label, detail\) \{\s*\n\s*if \(!debug \|\| !debug\.log\) return;/.test(app) &&
     /line\.textContent = `\$\{label\}: /.test(app)
@@ -317,6 +330,7 @@ check(
     'debug-voice-on',
     'debug-ambience-on',
     'debug-subtitles',
+    'debug-clock',
     'debug-space',
     'debug-exit',
     'debug-members',
@@ -483,7 +497,7 @@ globalThis.document = {
   visibilityState: 'visible',
 };
 globalThis.location = {
-  search: '?debug=1&seek=120&subtitles=0&log=1&voice=0&space=1&members=2&dur=2&exit=1&footer=0',
+  search: '?debug=1&seek=120&subtitles=0&log=1&voice=0&space=1&members=2&dur=2&exit=1&footer=0&clock=0',
 };
 globalThis.localStorage = {
   getItem() {
@@ -627,6 +641,9 @@ if (started) {
 
   // フッター（`footer=0`）: ご案内リンクだけ消す（ロゴは残す）
   eq('簡易フッターは案内リンクを消す', node('seated-footer-nav').style.display, 'none');
+
+  // 時計（`clock=0`）: ヘッダーの時計を隠す（既定は表示のまま）
+  eq('clock=0 でヘッダーの時計を隠す（インラインで消す）', node('live-clock').style.display, 'none');
 
   // 入店はスペースキー（押すまでは入店前の画面のまま）
   check('押すまでは入店しない（入店前の画面のまま）', !node('state-entrance').classList.contains('hidden'));

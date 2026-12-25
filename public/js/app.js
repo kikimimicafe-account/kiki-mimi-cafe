@@ -20,7 +20,7 @@
   // 起動画面を「決めた条件」で開くためのスイッチ（public/js/debug-options.js）。
   //
   //   /?debug=1&seek=120&voice=40&voiceOn=1&ambience=0&ambienceOn=0
-  //     &subtitles=0&space=1&mute=0&log=1&members=2&dur=15&exit=1&footer=0
+  //     &subtitles=0&space=1&mute=0&log=1&members=2&dur=15&exit=1&footer=0&clock=0
   //
   //   - デバッグ中は**端末の設定（localStorage）を読まない・書かない**
   //     （お客さんの音量・トグルを汚さずに確かめられる。閉じれば元通り）
@@ -29,6 +29,7 @@
   //   - `space=1` は「自動では入店しない」。**スペースキーを押したとき**に席へ着く
   //     （録画の合図を自分で出せる。押すまでは入店前の画面のまま待つ）
   //   - `members` / `dur` / `exit` / `footer` は収録向けの顔ぶれ・尺・フッターの調整
+  //   - `clock=0` はヘッダーの時計（JST の表記ごと）を隠す（現在時刻を映さない）
   //   - `track` はデバッグの台本（`dbg_…`）。本番の枠ではなく、コンソールで作った
   //     台本とボイスオーバーを読む（取得先も `/api/debug-track` に変わる）
   //   - URL を消せばいつもの画面（この分岐が全部 null になるだけ）
@@ -134,6 +135,18 @@
     if (stage) stage.style.display = 'none'; // [hidden] は Tailwind の flex に負けるのでインラインで消す
   }
 
+  /**
+   * デバッグモードの `clock=0`: ヘッダーの時計を隠す（現在時刻を映さない収録用）。
+   * `#live-clock` の親に「JST」の表記と aria-label があるので、親ごと消す
+   * （親が取れないときは時計そのものだけ消す）。
+   */
+  function hideClock() {
+    const clock = document.getElementById('live-clock');
+    if (!clock) return;
+    const target = clock.parentElement || clock;
+    target.style.display = 'none';
+  }
+
   /** デバッグモードの条件を `state` へ入れる（localStorage には触らない） */
   function applyDebugOptions() {
     if (!debug) return;
@@ -149,6 +162,8 @@
       const footerNav = document.getElementById('seated-footer-nav');
       if (footerNav) footerNav.style.display = 'none'; // [hidden] は Tailwind の flex に負ける
     }
+    // ヘッダーの時計（JST の表記ごと）。`clock=0` のときだけ隠す
+    if (debug.clock === false) hideClock();
     if (debug.log) {
       debugLog('デバッグ', Object.keys(debug).map((key) => `${key}=${debug[key]}`).join(' '));
     }
