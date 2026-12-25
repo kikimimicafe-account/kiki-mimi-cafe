@@ -2465,7 +2465,7 @@ curl -s  https://closed-test.kiki-mimi-cafe.pages.dev/robots.txt
 | `functions/_middleware.ts` | `PRODUCTION_HOST` と一致しないホストの全レスポンスに `X-Robots-Tag: noindex, nofollow` を付与 |
 | `functions/robots.txt.ts` | 本番以外・`ALLOW_INDEXING` 未設定/0 は `Disallow: /`、本番ホストかつ `ALLOW_INDEXING=1` のときだけ `Allow: /` と Sitemap を返す |
 | `wrangler.toml.example` の `PRODUCTION_HOST` | `kikimimi.lifewarelab.com`。**カスタムドメインを変えたらここも変えて `npm run config:sync`**（未設定なら全ホスト noindex の安全側） |
-| `wrangler.toml.example` の `ALLOW_INDEXING` | 既定は `0`。本番ホストでも `1` にするまで `X-Robots-Tag: noindex, nofollow` と `robots.txt` の Disallow を維持（試運転中の誤インデックス防止） |
+| `wrangler.toml.example` の `ALLOW_INDEXING` | 公開中は `1`（2026-12 のリリース時に `0` → `1`）。`0` の間は本番ホストでも `X-Robots-Tag: noindex, nofollow` と `robots.txt` の Disallow を維持（試運転中の誤インデックス防止） |
 | `public/_headers` | `nosniff` / `X-Frame-Options: DENY` などの静的配信ヘッダ |
 
 さらに URL 自体を限定したい場合は、Cloudflare Zero Trust の **Access** で
@@ -2493,7 +2493,7 @@ npm run check:deploy           # 配信後の確認（--token "$INTERNAL_TOKEN" 
 
 1. Pages のカスタムドメインに `kikimimi.lifewarelab.com` を追加（DNS は同アカウントの `lifewarelab.com` ゾーン）
 2. `PRODUCTION_HOST` が実際のドメインと一致していることを確認（一致しないと本番でも noindex になる）
-3. 試運転が終わったら Cloudflare Pages の環境変数（または `wrangler.toml`）の `ALLOW_INDEXING` を `1` にして再デプロイ（それまでは本番ホストでも noindex / robots Disallow のまま。→「検索エンジン公開（SEO / GEO）」）
+3. リリース時に `ALLOW_INDEXING` を `1` にして再デプロイ（2026-12 のリリースで実施済み。`wrangler.toml.example` が `1`。検索から外したいときは `0` に戻して再デプロイ。→「検索エンジン公開（SEO / GEO）」）
 4. 余裕があれば Access のポリシーを外す（`*.pages.dev` は noindex のままなので直接アクセスは残る点に注意）
 
 > `INTERNAL_TOKEN` は Pages の Secret と GitHub Secrets に**同じ値**を入れます。未設定の場合 `/internal/*` はすべて拒否（fail-closed）され、生成バッチが台本を保存できません。
@@ -2719,10 +2719,12 @@ DEBUG_SITE_BASE_URL=http://127.0.0.1:8788 python scripts/debug_track.py scenario
 | 各 HTML の `<head>` | `canonical`・`og:url`・OG/Twitter カード・JSON-LD（`WebSite` / `WebApplication` / `AboutPage` / `FAQPage` / `Organization`） |
 | `functions/robots.txt.ts` | 本番ホストかつ `ALLOW_INDEXING=1` のときだけ `Allow: /` と `Sitemap:` を返す。それ以外は `Disallow: /` |
 
-**公開スイッチ（既定は非公開）:** `ALLOW_INDEXING` は未設定/0 の間は本番ホストでも
-`X-Robots-Tag: noindex, nofollow`（`functions/_middleware.ts`）と `robots.txt` の
-`Disallow: /` を維持します。試運転が終わったら Cloudflare Pages の環境変数で
-`ALLOW_INDEXING=1` を設定して再デプロイしてください（`wrangler.toml.example` の既定は `0`）。
+**公開スイッチ（現在は公開中）:** `ALLOW_INDEXING` は `wrangler.toml.example`（＝`wrangler.toml` の生成元）で管理します。
+Pages Functions では Wrangler 設定ファイルが source of truth で、ダッシュボードの変数は閲覧のみ（`wrangler pages deploy` の値で上書き）。
+**リリース時に `1` へ切り替え済み**で、本番ホスト（`kikimimi.lifewarelab.com`）では `X-Robots-Tag: noindex, nofollow` を付けず、
+`robots.txt` は `Allow: /` ＋ `Sitemap:` を返します。検索から外したいときは `ALLOW_INDEXING` を `0`（または未設定）にして
+`npm run pages:deploy:prod` で再デプロイすると、本番ホストでも noindex ＋ `Disallow: /` に戻ります
+（プレビュー `*.pages.dev` は `1` でも noindex のままです）。
 
 ```bash
 # 公開前（既定）: noindex / Disallow を確認

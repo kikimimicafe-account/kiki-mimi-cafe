@@ -211,7 +211,7 @@ async function page(host, pathname, env) {
 
   const example = fs.readFileSync(path.join(ROOT, 'wrangler.toml.example'), 'utf8');
   check('wrangler.toml.example に PRODUCTION_HOST', /PRODUCTION_HOST = "kikimimi\.lifewarelab\.com"/.test(example));
-  check('wrangler.toml.example の ALLOW_INDEXING は既定 0', /ALLOW_INDEXING = "0"/.test(example));
+  check('wrangler.toml.example の ALLOW_INDEXING は 1（公開中）', /ALLOW_INDEXING = "1"/.test(example));
 }
 
 if (failed) {

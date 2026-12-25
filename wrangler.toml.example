@@ -22,9 +22,11 @@ MEDIA_BASE_URL = ""
 # 本番ホスト名。これ以外（*.pages.dev のプレビュー等）はクローズドテスト扱いで
 # noindex（functions/_middleware.ts）＋ robots.txt Disallow になる。
 PRODUCTION_HOST = "kikimimi.lifewarelab.com"
-# 検索エンジンへの公開スイッチ。試運転中は 0 のまま noindex / robots Disallow を維持し、
-# 解除するときに Cloudflare Pages の環境変数（またはこの値）を 1 にする。
-ALLOW_INDEXING = "0"
+# 検索エンジンへの公開スイッチ（1 = 公開中 / 0 = 試運転・非公開）。
+# 0 の間は本番ホストでも noindex / robots.txt Disallow を維持する。
+# Pages Functions ではこの Wrangler 設定ファイルが source of truth（ダッシュボードの変数は閲覧のみ）。
+# 2026-12 のリリースで 1 に切り替えた。検索から外したいときだけ 0 にして再デプロイする。
+ALLOW_INDEXING = "1"
 
 [[d1_databases]]
 binding = "DB"
