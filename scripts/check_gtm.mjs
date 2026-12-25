@@ -2,11 +2,19 @@
 /* =========================================================
  * 計測タグ（Google タグ / GTM コンテナ）が cafe_* のカスタムイベントを届ける設定かどうかの確認
  * ---------------------------------------------------------
- * 2026-12-25 に踏んだこと:
+ * **現在は「参考」扱い**: 2026-12-25 に、GTM コンテナ（GTM-WCH4XPDW）の編集権限が無く、
+ * Google タグ（GT-57Z6CD58）の宛先には別の GA4 も 2 つ入っていたため、analytics.js は
+ * **GA4（G-PXDTPLG932）へ gtag.js で直接送る**形に一本化した（`GA_MEASUREMENT_ID`）。
+ * そのため既定ではこの検査は `[skip]` で終了する（GTM / Google タグは読み込まない）。
+ * GTM の権限が戻って `GTM_ID` を入れたときに、Live 版の受け口を確かめるために使う。
+ * 合否の基準は「実機の collect（`en=cafe_…`）」で見る（README の「本番の確認方法」）。
+ *
+ * 2026-12-25 に踏んだこと（GTM コンテナ時代）:
  *   `window.dataLayer` には `cafe_background_toggle` が正しく積まれ、GTM の
  *   コンテナ（GTM-WCH4XPDW）もページに読み込まれているのに、GA4 の collect には
  *   `en=scroll`（拡張計測）しか出ない。原因は **Live コンテナ側に受け口が無かった**。
- *   そのあと Google タグ（GT-57Z6CD58）へ差し替えた（analytics.js の `TAG_ID`）。
+ *   そのあと Google タグ（GT-57Z6CD58）を経て、GA4（G-PXDTPLG932）へ gtag.js で直接送る形にした
+ *   （analytics.js の `GA_MEASUREMENT_ID`）。
  *
  *   公開中のタグの中身は `gtm.js` に丸ごと入っているので、外から取ってそのまま
  *   検査できる（タグ・トリガー・変数は `var data = { "resource": ... }`）。
@@ -14,15 +22,16 @@
  *   `__ccd_em_*`）だけがあり、`cafe_*` を条件にしたトリガーも GA4 イベントタグも
  *   1 つも無かった（`cafe_` の文字列が 0 件）。
  *
- *   ここで見るもの（analytics.js の `TAG_ID` で判定を変える）:
+ *   ここで見るもの（analytics.js の `GTM_ID` で判定を変える）:
  *     ・Google タグ（GT-…）… 送信は `gtag('event', 名前, パラメータ)` なので
  *       コンテナ側の受け口は不要。代わりに **宛先（GA4 の測定 ID）** が入っているかを見る。
- *       宛先が複数あるときは「全部の宛先に送られる」と注意を出す。
+ *       宛先が複数あるときは「全部の宛先に送られる」と注意を出す
+ *       （Google タグは現在使っていない。`--file` で保存済みの JS を検査するときに使う）。
  *     ・GTM コンテナ（GTM-…）… 送信は dataLayer に `{ event: … }` を積む方式なので、
  *       トリガー側（イベント変数 `__e` との 一致 / 前方一致 / 末尾一致 / 部分一致 / 正規表現）と
  *       タグ側（`vtp_eventName` を持つ GA4 イベントタグ。`{{Event}}` は全イベント対象）を見る。
  *     ・`cafe_*` の一覧は public/js/app.js の `trackEvent('cafe_...')` から拾う
- *     ・ID は public/js/analytics.js の `TAG_ID` を使う
+ *     ・ID は public/js/analytics.js の `GTM_ID` を使う
  *
  *   ネットワークが使えないときは `[skip]` で終了コード 0（CI には入れない。
  *   計測タグの設定を触った後に手で回す確認）。
@@ -50,11 +59,13 @@ function argOf(name) {
 /** このサイトの GA4 測定 ID（Google タグの宛先に入っているかを見る） */
 const EXPECTED_GA_ID = 'G-PXDTPLG932';
 
-/** analytics.js に書かれている ID（GT-… = Google タグ / GTM-… = コンテナ。プレースホルダなら空扱い） */
-const tagId = (/const TAG_ID = '([^']+)'/.exec(analyticsSource) || [])[1] || '';
+/** analytics.js に書かれている ID（GTM-… = コンテナ / GT-… = Google タグ。空・プレースホルダなら未使用） */
+const tagId = (/const GTM_ID = '([^']*)'/.exec(analyticsSource) || [])[1] || '';
+/** analytics.js が GA4 へ直接送っている測定 ID（既定の設定） */
+const directGaId = (/const GA_MEASUREMENT_ID = '([^']*)'/.exec(analyticsSource) || [])[1] || '';
 const placeholder = !/^(GT|GTM)-[A-Z0-9]{4,}$/.test(tagId) || /X{4,}$/.test(tagId);
 const isGoogleTag = /^GT-/.test(tagId);
-/** analytics.js が gtag('event', …) で送る作りになっているか（Google タグ / GA4 直貼り） */
+/** analytics.js が gtag('event', …) で送る作りになっているか（Google タグ / GA4 直送） */
 const sendsViaGtag = /window\.gtag\('event'/.test(analyticsSource);
 
 /** app.js が送る cafe_* イベント（呼び出し元が 1 か所でも一覧はここから作る） */
@@ -80,7 +91,7 @@ function check(label, ok, detail) {
 async function loadContainerSource() {
   const file = argOf('--file');
   if (file) return { source: fs.readFileSync(path.resolve(ROOT, file), 'utf8'), from: file };
-  if (placeholder) return { source: null, from: `${tagId}（プレースホルダ）` };
+  if (placeholder) return { source: null, from: `${tagId || 'GTM_ID なし'}（未使用）` };
   const url = `https://www.googletagmanager.com/gtm.js?id=${encodeURIComponent(tagId)}&cb=${Date.now()}`;
   try {
     const response = await fetch(url, {
@@ -334,7 +345,9 @@ if (argv.includes('--self-test')) {
 
 const { source, from } = await loadContainerSource();
 if (!source) {
-  console.log(`[skip] GTM コンテナを取得できないため検査しません — ${from}`);
+  console.log(`[skip] 検査する計測タグがありません — ${from}`);
+  console.log(`  analytics.js は GTM / Google タグを使わず、GA4（${directGaId || '未設定'}）へ gtag.js で直接送る設定です。`);
+  console.log('  GTM に戻すときは analytics.js の GTM_ID を入れてから回してください（--file で保存済みの JS も検査できます）。');
   process.exit(0);
 }
 

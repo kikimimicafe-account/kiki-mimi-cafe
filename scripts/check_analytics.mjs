@@ -2,12 +2,12 @@
 /* =========================================================
  * GA4 計測（analytics.js / app.js のファネルイベント）のセルフテスト
  * ---------------------------------------------------------
- *   - analytics.js が Google タグ（GT-…）を読み込み、track() を gtag('event') で送る
- *   - GTM コンテナ（GTM-…）に戻したときは dataLayer に { event: … } を積む
+ *   - analytics.js が GA4（G-PXDTPLG932）へ gtag.js で直送し、track() を gtag('event') で送る
+ *   - GTM に戻したとき（GTM_ID を入れたとき）は dataLayer に { event: … } を積む
  *   - undefined / NaN / オブジェクトは送らない
  *   - localhost やプレースホルダ ID では無効（何も読み込まない）
  *   - app.js にファネルイベントが実装されている
- *   - GTM のデータ層変数（slot_label / play_seconds / cast_count）を渡す
+ *   - GA4 の共通パラメータ（slot_label / play_seconds / cast_count）を渡す
  *
  *   npm run check:analytics
  * ========================================================= */
@@ -49,9 +49,14 @@ function runAnalytics(source, hostname) {
   return { window, appended };
 }
 
-/** analytics.js の `TAG_ID` を書き換えたソースを作る（GTM コンテナに戻したときの検査用） */
-function withTagId(source, id) {
-  return source.replace(/const TAG_ID = '[^']*';/, `const TAG_ID = '${id}';`);
+/** analytics.js の定数（`const NAME = '…';`）を書き換えたソースを作る（設定を変えた場合の検査用） */
+function withConst(source, name, value) {
+  return source.replace(new RegExp(`const ${name} = '[^']*';`), `const ${name} = '${value}';`);
+}
+
+/** analytics.js の定数の値 */
+function constOf(source, name) {
+  return (new RegExp(`const ${name} = '([^']*)'`).exec(source) || [])[1] || '';
 }
 
 /** 最後に送ったイベントを、送り方（gtag('event') / dataLayer の {event}）に関係なく取り出す */
@@ -62,25 +67,32 @@ function lastSent(window) {
   return { mode: 'datalayer', name: item.event, params: item };
 }
 
-const tagId = (/const TAG_ID = '([^']*)'/.exec(analyticsSource) || [])[1] || '';
-const isGoogleTag = /^GT-/.test(tagId);
+const gaId = constOf(analyticsSource, 'GA_MEASUREMENT_ID');
+const gtmId = constOf(analyticsSource, 'GTM_ID');
 
-/* --- 1. analytics.js: 読み込みと track()（Google タグ = gtag('event') / GTM = dataLayer） --- */
+/* --- 1. analytics.js: GA4 へ gtag.js で直送（既定） --- */
 {
   const { window, appended } = runAnalytics(analyticsSource, 'kikimimi.lifewarelab.com');
-  check('TAG_ID が Google タグ（GT-…）か GTM コンテナ（GTM-…）', isGoogleTag || /^GTM-/.test(tagId), tagId);
+  check('GA_MEASUREMENT_ID が GA4 の測定 ID（G-…）', /^G-[A-Z0-9]{4,}$/.test(gaId), gaId);
+  check('GA4 の測定 ID は G-PXDTPLG932（本サイトの 1 つだけ）', gaId === 'G-PXDTPLG932', gaId);
+  check('GTM_ID は空（GTM も Google タグも使わない）', gtmId === '', gtmId);
   check(
-    `本番ホストでは設定した ID（${tagId}）を gtm.js で読み込む`,
-    appended.length === 1 && appended[0].src === `https://www.googletagmanager.com/gtm.js?id=${encodeURIComponent(tagId)}`,
+    `本番ホストでは gtag.js（id=${gaId}）を 1 つだけ読み込む`,
+    appended.length === 1 && appended[0].src === `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(gaId)}`,
+    appended.map((n) => n.src).join(', ')
+  );
+  check(
+    'gtm.js（GTM コンテナ / Google タグ）は読み込まない',
+    !appended.some((node) => /googletagmanager\.com\/gtm\.js/.test(node.src)),
     appended.map((n) => n.src).join(', ')
   );
   check('cafeAnalytics.enabled() が true', Boolean(window.cafeAnalytics && window.cafeAnalytics.enabled()));
+  check("cafeAnalytics.mode() が 'gtag'（GA4 直送）", window.cafeAnalytics.mode() === 'gtag', window.cafeAnalytics.mode());
   check(
-    isGoogleTag ? 'Google タグは gtag(\'js\') だけを積む（gtm.js イベントは積まない）' : 'GTM コンテナは gtm.start と gtm.js を積む',
-    isGoogleTag
-      ? window.dataLayer.some((item) => item && item[0] === 'js') && !window.dataLayer.some((item) => item && item.event === 'gtm.js')
-      : window.dataLayer.some((item) => item && item['gtm.start'] && item.event === 'gtm.js'),
-    JSON.stringify(window.dataLayer)
+    "gtag('js') と gtag('config', 測定ID) を 1 回ずつ積む",
+    window.dataLayer.filter((item) => item && item[0] === 'js').length === 1 &&
+      window.dataLayer.filter((item) => item && item[0] === 'config' && item[1] === gaId).length === 1,
+    JSON.stringify(window.dataLayer.map((item) => (item && item[0]) || (item && Object.keys(item)[0])))
   );
 
   const before = window.dataLayer.length;
@@ -97,11 +109,7 @@ const isGoogleTag = /^GT-/.test(tagId);
   });
   check('track() が true を返し 1 件積む', ok === true && window.dataLayer.length === before + 1);
   const sent = lastSent(window);
-  check(
-    isGoogleTag ? 'Google タグは gtag(\'event\', 名前, パラメータ) で送る' : 'GTM は dataLayer に { event: 名前, … } を積む',
-    sent.mode === (isGoogleTag ? 'gtag' : 'datalayer'),
-    sent.mode
-  );
+  check("track() は gtag('event', 名前, パラメータ) で送る", sent.mode === 'gtag', sent.mode);
   check('イベント名が入る', sent.name === 'cafe_seat_enter', JSON.stringify(sent));
   check(
     'スカラー値だけが入る',
@@ -138,11 +146,28 @@ const isGoogleTag = /^GT-/.test(tagId);
   );
 }
 
-/* --- 1b. GTM コンテナ（GTM-…）に戻したときは dataLayer に積む（差し替え前の形） --- */
+/* --- 1b. GTM に戻すとき（GTM_ID を入れたとき）は dataLayer に積む --- */
 {
-  const gtmSource = withTagId(analyticsSource, 'GTM-WCH4XPDW');
-  check('TAG_ID を GTM コンテナに書き換えられる（テストの前提）', gtmSource.includes("const TAG_ID = 'GTM-WCH4XPDW';"));
-  const { window } = runAnalytics(gtmSource, 'kikimimi.lifewarelab.com');
+  const gtmSource = withConst(analyticsSource, 'GTM_ID', 'GTM-WCH4XPDW');
+  check('GTM_ID を GTM コンテナに書き換えられる（テストの前提）', gtmSource.includes("const GTM_ID = 'GTM-WCH4XPDW';"));
+  const { window, appended } = runAnalytics(gtmSource, 'kikimimi.lifewarelab.com');
+  check(
+    'GTM_ID を入れると gtm.js だけを読み込む',
+    appended.length === 1 && appended[0].src === 'https://www.googletagmanager.com/gtm.js?id=GTM-WCH4XPDW',
+    appended.map((n) => n.src).join(', ')
+  );
+  check(
+    'GTM_ID を入れると gtag.js は読み込まない（二重計測しない）',
+    !appended.some((node) => /googletagmanager\.com\/gtag\/js/.test(node.src)),
+    appended.map((n) => n.src).join(', ')
+  );
+  check("cafeAnalytics.mode() が 'gtm'", window.cafeAnalytics.mode() === 'gtm', window.cafeAnalytics.mode());
+  check(
+    'GTM コンテナは gtm.start と gtm.js を積み、gtag(config) は積まない',
+    window.dataLayer.some((item) => item && item['gtm.start'] && item.event === 'gtm.js') &&
+      !window.dataLayer.some((item) => item && item[0] === 'config'),
+    JSON.stringify(window.dataLayer.map((item) => (item && item[0]) || (item && Object.keys(item)[0])))
+  );
   window.cafeAnalytics.track('cafe_background_toggle', { enabled: false, seated: true });
   const payload = window.dataLayer[window.dataLayer.length - 1] || {};
   check('GTM コンテナは dataLayer に { event: … } を積む', payload.event === 'cafe_background_toggle', JSON.stringify(payload));
@@ -159,31 +184,27 @@ const isGoogleTag = /^GT-/.test(tagId);
   check('localhost は dataLayer にイベントを積まない', window.dataLayer.length === 0);
 }
 
-/* --- 3. プレースホルダ ID では無効 / GA4 直貼りは使える --- */
+/* --- 3. プレースホルダ / 空の ID では無効 --- */
 {
-  const disabledSource = withTagId(analyticsSource, 'GT-XXXXXXXX');
-  check('TAG_ID をプレースホルダに書き換えられる（テストの前提）', disabledSource.includes("const TAG_ID = 'GT-XXXXXXXX';"));
-  const disabled = runAnalytics(disabledSource, 'kikimimi.lifewarelab.com');
-  check('Google タグ / GA ともプレースホルダなら読み込まない', disabled.appended.length === 0);
-  check('プレースホルダでは enabled() が false', disabled.window.cafeAnalytics.enabled() === false);
+  const offSource = withConst(analyticsSource, 'GA_MEASUREMENT_ID', 'G-XXXXXXXXXX');
+  check('GA_MEASUREMENT_ID をプレースホルダに書き換えられる（テストの前提）', offSource.includes("const GA_MEASUREMENT_ID = 'G-XXXXXXXXXX';"));
+  const off = runAnalytics(offSource, 'kikimimi.lifewarelab.com');
+  check(
+    'GA4 の測定 ID がプレースホルダなら何も読み込まない',
+    off.appended.length === 0,
+    off.appended.map((n) => n.src).join(', ')
+  );
+  check('プレースホルダでは enabled() が false', off.window.cafeAnalytics.enabled() === false);
+  check("プレースホルダでは mode() が 'off'", off.window.cafeAnalytics.mode() === 'off');
+  check('プレースホルダでは track() が false', off.window.cafeAnalytics.track('cafe_seat_enter', { slot_label: 'x' }) === false);
 
-  const gaSource = disabledSource.replace(
-    "const GA_MEASUREMENT_ID = 'G-XXXXXXXXXX';",
-    "const GA_MEASUREMENT_ID = 'G-ABC123XYZ9';"
-  );
-  const ga = runAnalytics(gaSource, 'kikimimi.lifewarelab.com');
+  // GTM_ID もプレースホルダなら GTM は使わない（GA4 直送はそのまま生きる）
+  const gtmPlaceholder = runAnalytics(withConst(analyticsSource, 'GTM_ID', 'GTM-XXXXXXX'), 'kikimimi.lifewarelab.com');
   check(
-    'GA4 直貼りは gtag.js を読み込む',
-    ga.appended.length === 1 && /gtag\/js\?id=G-ABC123XYZ9/.test(ga.appended[0].src),
-    ga.appended.map((n) => n.src).join(', ')
+    'GTM_ID がプレースホルダなら GTM は読み込まず GA4 直送のまま',
+    gtmPlaceholder.appended.length === 1 && /gtag\/js\?id=G-PXDTPLG932/.test(gtmPlaceholder.appended[0].src),
+    gtmPlaceholder.appended.map((n) => n.src).join(', ')
   );
-  check(
-    'GA4 直貼りは config を呼ぶ',
-    ga.window.dataLayer.some((item) => item && item[0] === 'config' && item[1] === 'G-ABC123XYZ9')
-  );
-  ga.window.cafeAnalytics.track('cafe_seat_enter', { slot_label: 'x' });
-  const gaSent = lastSent(ga.window);
-  check('GA4 直貼りも gtag(\'event\') で送る', gaSent.mode === 'gtag' && gaSent.name === 'cafe_seat_enter', JSON.stringify(gaSent));
 }
 
 /* --- 4. app.js のファネルイベント --- */
@@ -219,7 +240,7 @@ const isGoogleTag = /^GT-/.test(tagId);
   );
   check('計測はデバッグ中に送らない', /function trackEvent\(name, params\) \{\s*if \(debug\) return;/.test(appSource));
   check('分析用のスロット情報に本文を入れない', !/function analyticsSlotParams\(payload\)[\s\S]{0,700}sceneNote/.test(appSource));
-  check('trackEvent は GTM 共通パラメータを補う', appSource.includes('api.track(name, analyticsEventDefaults(params))'));
+  check('trackEvent は GA4 の共通パラメータを補う', appSource.includes('api.track(name, analyticsEventDefaults(params))'));
   check(
     '分析用のスロット情報に slot_label / cast_count を入れる',
     /function analyticsSlotParams\(payload\)[\s\S]{0,500}slot_label:\s*slot[\s\S]{0,200}cast_count:\s*cast\.length/.test(appSource)
@@ -293,10 +314,10 @@ const isGoogleTag = /^GT-/.test(tagId);
 
   if (pieces.every(Boolean)) {
     // 本物の analytics.js と、本物の toggleBackgroundPlay() を繋いで 1 回押す
-    // （Google タグ = gtag('event') と、GTM コンテナ = dataLayer の両方で確かめる）
+    // （GA4 直送 = gtag('event') と、GTM に戻した場合 = dataLayer の両方で確かめる）
     const scenarios = [
-      { label: 'Google タグ', source: analyticsSource },
-      { label: 'GTM コンテナ', source: withTagId(analyticsSource, 'GTM-WCH4XPDW') },
+      { label: 'GA4 直送', source: analyticsSource },
+      { label: 'GTM コンテナ', source: withConst(analyticsSource, 'GTM_ID', 'GTM-WCH4XPDW') },
     ];
     for (const scenario of scenarios) {
       const { window } = runAnalytics(scenario.source, 'kikimimi.lifewarelab.com');

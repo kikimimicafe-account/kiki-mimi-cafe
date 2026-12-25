@@ -1,50 +1,45 @@
 /* =========================================================
- * KIKI-MIMI — アクセス解析（Google タグ / GA4）
+ * KIKI-MIMI — アクセス解析（Google Analytics 4 / gtag.js）
  * ---------------------------------------------------------
  * 読み込み先を決めるのは **このファイルの定数だけ**（HTML 側は 1 行読み込むだけ）。
  *
- *   TAG_ID            … 使う ID（どちらか一方だけ書く）
- *                         'GT-XXXXXXXX'  … Google タグ
- *                         'GTM-XXXXXXX'  … Google タグマネージャのコンテナ
- *   GA_MEASUREMENT_ID … GA4 の測定ID（G-XXXXXXXXXX）。上の 2 つを使わないときだけ使う
+ *   GA_MEASUREMENT_ID … 使う GA4 の測定 ID（'G-PXDTPLG932'）。gtag.js で直接送る（本線）
+ *   GTM_ID            … 使わない（'' のまま）。GTM コンテナに戻すときだけ 'GTM-XXXXXXX'
  *
- * - **Google タグ（GT-…）は `gtag('event', 名前, パラメータ)` で送る。**
- *   2026-12-25 に GTM コンテナ（GTM-WCH4XPDW）から Google タグ（GT-57Z6CD58）へ差し替えた。
- *   理由: GTM コンテナ側にカスタム イベントのトリガーと GA4 イベントタグを作らないと
- *   `cafe_*` が 1 件も届かなかった（Live 版に受け口が無かった）。
- *   Google タグは宛先（GA4 の測定 ID）へ直接届くので、タグ側の受け口の設定が要らない。
- *   実測: GT-57Z6CD58 は `dataLayer.push({ event: … })` には反応せず、
- *   `gtag('event', …)` だけが collect（`en=cafe_…`）に出る。
- * - **GTM コンテナ（GTM-…）に戻すと自動で切り替わる**: dataLayer に `{ event: … }` を積む方式
- *   （GTM の「カスタム イベント」トリガーが拾う形）になる。
- * - プレースホルダのまま／空なら、その経路は読み込まない（no-op）。
+ * - 2026-12-25: GTM コンテナ（GTM-WCH4XPDW）の編集権限が無く、Google タグ（GT-57Z6CD58）の
+ *   宛先には別の GA4 も 2 つ入っていたため、**タグを挟まず GA4（G-PXDTPLG932）へ直接送る**
+ *   形に一本化した。読み込みは `https://www.googletagmanager.com/gtag/js?id=G-PXDTPLG932`。
+ *   `gtag('config', 測定ID)` が page_view を 1 回だけ送り（拡張計測は GA4 側の設定で有効）、
+ *   カスタムイベントは `gtag('event', 名前, パラメータ)` で送る。
+ *   GTM も Google タグも読み込まないので、二重計測も他の測定 ID への流出も起きない。
+ *   GTM-MXKVPZ5V は別サービスなので使わない（統合しない）。
+ * - **GTM に戻すときは `GTM_ID` を入れる**: コンテナだけを読み込み、gtag.js の直送は止まる
+ *   （二重計測しない）。このとき `track()` は dataLayer に `{ event: … }` を積む形になるので、
+ *   GTM 側に「カスタム イベント」トリガーと GA4 イベントタグが要る。
+ * - プレースホルダのまま／空なら、計測タグは読み込まない（no-op）。
  * - ローカル開発（localhost / 127.0.0.1）では計測しない。
  * - クローズドテスト（*.pages.dev）も計測したい場合は
  *   GA_ALLOWED_HOSTS を空のままにする。除外したい場合は本番ホストだけを
  *   列挙する（例: ['kikimimi.lifewarelab.com']）。
  *
- * 注意: Google タグ GT-57Z6CD58 の宛先には GA4 が 3 つ入っている
- *   （G-PXDTPLG932 と、もう 2 つ）。宛先は Google タグの管理画面で絞る。
- *   会話本文・sceneNote・話者名は送らない。
+ * 注意: 会話本文・sceneNote・話者名は送らない。
  * ========================================================= */
 (function () {
   'use strict';
 
-  // ▼ 使う ID（'GT-…' = Google タグ / 'GTM-…' = タグマネージャのコンテナ）
-  //   プレースホルダのままなら計測タグは読み込まない。
-  const TAG_ID = 'GT-57Z6CD58';
-  const TAG_PLACEHOLDER = 'GT-XXXXXXXX';
-
-  // ▼ GA4 の測定IDを直貼りする場合だけ入れる（例: 'G-ABC123XYZ9'）
-  //   Google タグ / GTM で GA4 を配信するならプレースホルダのままでよい。
-  const GA_MEASUREMENT_ID = 'G-XXXXXXXXXX';
+  // ▼ 使う GA4 の測定 ID（この 1 つだけを使う）
+  const GA_MEASUREMENT_ID = 'G-PXDTPLG932';
   const GA_PLACEHOLDER = 'G-XXXXXXXXXX';
+
+  // ▼ GTM コンテナに戻すときだけ入れる（例: 'GTM-XXXXXXX'）
+  //   入れると GTM コンテナだけを読み込み、GA4 への直送は止まる（二重計測しない）。
+  const GTM_ID = '';
+  const GTM_PLACEHOLDER = 'GTM-XXXXXXX';
 
   // 計測するホストの許可リスト（空配列 = localhost 以外すべて）
   const GA_ALLOWED_HOSTS = [];
 
-  const TAG_PATTERN = /^(GT|GTM)-[A-Z0-9]{4,}$/;
-  const GTM_ID_PATTERN = /^GTM-/;
+  const GTM_ID_PATTERN = /^GTM-[A-Z0-9]{4,}$/;
   const MEASUREMENT_ID_PATTERN = /^G-[A-Z0-9]{4,}$/;
   const LOCAL_HOSTS = ['localhost', '127.0.0.1', '[::1]', '::1'];
 
@@ -55,10 +50,10 @@
     return true;
   }
 
-  function tagEnabled() {
-    if (!TAG_ID || TAG_ID === TAG_PLACEHOLDER || TAG_ID === 'GTM-XXXXXXX') return false;
-    if (!TAG_PATTERN.test(TAG_ID)) {
-      console.warn('[kiki-mimi] Google タグ / GTM の ID の形式が想定と違います:', TAG_ID);
+  function gtmEnabled() {
+    if (!GTM_ID || GTM_ID === GTM_PLACEHOLDER) return false;
+    if (!GTM_ID_PATTERN.test(GTM_ID)) {
+      console.warn('[kiki-mimi] GTM コンテナの ID の形式が想定と違います:', GTM_ID);
       return false;
     }
     return hostAllowed();
@@ -92,16 +87,14 @@
     document.head.appendChild(script);
   }
 
-  function loadTag(id) {
+  function loadGtm(id) {
     initDataLayer();
-    if (GTM_ID_PATTERN.test(id)) {
-      // GTM コンテナの定型（gtm.start を積んでからコンテナを読む）
-      window.dataLayer.push({ 'gtm.start': new Date().getTime(), event: 'gtm.js' });
-    }
-    // Google タグ（GT-…）は gtag('js', new Date()) だけでよい（initDataLayer で積んである）
+    // GTM コンテナの定型（gtm.start を積んでからコンテナを読む）
+    window.dataLayer.push({ 'gtm.start': new Date().getTime(), event: 'gtm.js' });
     inject('https://www.googletagmanager.com/gtm.js?id=' + encodeURIComponent(id));
   }
 
+  // GA4 へ直接送る（本線。読み込むのは gtag.js だけ）
   function loadGtag(id) {
     initDataLayer();
     window.gtag('config', id);
@@ -111,9 +104,9 @@
   /**
    * GA4 へ送るカスタムイベントを送る。
    *
-   * - Google タグ（GT-…）/ GA4 直貼り … `gtag('event', 名前, パラメータ)`
-   *   （Google タグの宛先 = GA4 の測定 ID へ直接届く。コンテナ側の受け口は不要）
-   * - GTM コンテナ（GTM-…）… dataLayer に `{ event: 名前, … }` を積む
+   * - GA4 直送（既定）… `gtag('event', 名前, パラメータ)`
+   *   （`gtag('config', 測定ID)` で読み込んだ GA4 へ直接届く。タグ側の受け口は不要）
+   * - GTM コンテナ（`GTM_ID` を入れたとき）… dataLayer に `{ event: 名前, … }` を積む
    *   （GTM の「カスタム イベント」トリガーが拾う形）
    * - ローカル・計測無効（ID がプレースホルダ）のときは何もしない。
    * - 値は文字列・数値・真偽値だけにする（undefined / NaN / オブジェクトは送らない）。
@@ -125,7 +118,7 @@
    */
   function track(name, params) {
     if (typeof name !== 'string' || !name.trim()) return false;
-    if (!tagEnabled() && !gaEnabled()) return false;
+    if (!gtmEnabled() && !gaEnabled()) return false;
     try {
       const values = {};
       if (params && typeof params === 'object') {
@@ -143,7 +136,7 @@
         });
       }
       const eventName = name.trim();
-      if (tagEnabled() && GTM_ID_PATTERN.test(TAG_ID)) {
+      if (gtmEnabled()) {
         window.dataLayer = window.dataLayer || [];
         window.dataLayer.push(Object.assign({ event: eventName }, values));
       } else {
@@ -156,15 +149,20 @@
     }
   }
 
-  // Google タグ / GTM コンテナがあればそれだけ（二重計測を防ぐ）。無ければ GA4 の直貼り。
-  if (tagEnabled()) loadTag(TAG_ID);
+  // GTM コンテナを使う設定ならそれだけ（二重計測を防ぐ）。既定は GA4 へ直送。
+  if (gtmEnabled()) loadGtm(GTM_ID);
   else if (gaEnabled()) loadGtag(GA_MEASUREMENT_ID);
 
   // app.js などの画面側から使う計測 API（計測できなくても再生を止めない）
   window.cafeAnalytics = {
     track: track,
     enabled: function enabled() {
-      return tagEnabled() || gaEnabled();
+      return gtmEnabled() || gaEnabled();
+    },
+    // 'gtag'（GA4 直送）/ 'gtm'（GTM コンテナ）/ 'off'（計測しない）
+    mode: function mode() {
+      if (gtmEnabled()) return 'gtm';
+      return gaEnabled() ? 'gtag' : 'off';
     },
   };
 })();
