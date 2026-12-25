@@ -106,6 +106,9 @@ jobs:
       - name: GA4 計測（dataLayer キュー・ファネルイベント）のセルフテスト
         run: node scripts/check_analytics.mjs
 
+      - name: GTM コンテナ解析（Live 版を読む検査の自己テスト）
+        run: node scripts/check_gtm.mjs --self-test
+
       - name: UI 時計（JST 固定）のセルフテスト
         run: node scripts/check_clock.mjs
 

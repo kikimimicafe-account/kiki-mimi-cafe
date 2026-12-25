@@ -200,6 +200,80 @@ function runAnalytics(source, hostname) {
   check('privacy.html に本文を送らない旨の記載', privacy.includes('会話の本文・場面の要約・話者名は送信しません'));
 }
 
+/* --- 6. スイッチの押下から dataLayer まで（「画面オフでも続ける」） --- */
+{
+  /** app.js から関数を 1 つ抜き出す（文字列・コメントの中の括弧は数えない） */
+  function extractFunction(source, name) {
+    const start = source.indexOf(`function ${name}(`);
+    if (start < 0) return null;
+    const open = source.indexOf('{', start);
+    if (open < 0) return null;
+    let depth = 0;
+    for (let i = open; i < source.length; i += 1) {
+      const ch = source[i];
+      const next = source[i + 1];
+      if (ch === '/' && next === '/') {
+        const lineEnd = source.indexOf('\n', i);
+        if (lineEnd < 0) return null;
+        i = lineEnd;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        const commentEnd = source.indexOf('*/', i + 2);
+        if (commentEnd < 0) return null;
+        i = commentEnd + 1;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        i += 1;
+        while (i < source.length && source[i] !== ch) {
+          if (source[i] === '\\') i += 1;
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) return source.slice(start, i + 1);
+      }
+    }
+    return null;
+  }
+
+  const names = ['analyticsSlotTime', 'analyticsListenSeconds', 'analyticsEventDefaults', 'trackEvent', 'toggleBackgroundPlay'];
+  const pieces = names.map((name) => extractFunction(appSource, name));
+  check('app.js から送信経路の関数を抜き出せる', pieces.every(Boolean), names.filter((name, index) => !pieces[index]).join(', '));
+
+  if (pieces.every(Boolean)) {
+    // 本物の analytics.js と、本物の toggleBackgroundPlay() を繋いで 1 回押す
+    const { window } = runAnalytics(analyticsSource, 'kikimimi.lifewarelab.com');
+    const state = { backgroundPlay: true, bgSlotNextAt: 0, seated: true, analyticsSeatedAt: Date.now() - 42000 };
+    const press = new Function(
+      'window',
+      'state',
+      'syncAllControls',
+      'savePrefs',
+      'debugLog',
+      'currentPayloadInit',
+      `
+      let debug = null;
+      let currentPayload = currentPayloadInit;
+      ${pieces.join('\n')}
+      toggleBackgroundPlay();
+      `
+    );
+    press(window, state, () => {}, () => {}, () => {}, { slot: '2026-12-25T11:00' });
+    const payload = window.dataLayer[window.dataLayer.length - 1] || {};
+    check('スイッチを押すと dataLayer に cafe_background_toggle が積まれる', payload.event === 'cafe_background_toggle', JSON.stringify(payload));
+    check('dataLayer の先頭キーは event（GTM のカスタム イベントが拾う形）', Object.keys(payload)[0] === 'event', Object.keys(payload).join(','));
+    check('切り替えた後の値（enabled）が入る', payload.enabled === false && state.backgroundPlay === false, JSON.stringify(payload));
+    check('席に着いているか（seated）が入る', payload.seated === true, JSON.stringify(payload));
+    check('枠の情報（slot_label / slot_time）が付く', payload.slot_label === '2026-12-25T11:00' && payload.slot_time === '11:00', JSON.stringify(payload));
+    check('再生秒数（play_seconds）が付く', payload.play_seconds === 42, JSON.stringify(payload));
+  }
+}
+
 if (failed) {
   console.error(`\n${failed} 件の NG`);
   process.exit(1);

@@ -1534,6 +1534,7 @@ npm run check:usage          # Gemini の日次使用量（加算・90% で別�
 npm run check:security       # 本番 /admin が 404・no-store・レート制限（ハンドラごと）
 npm run check:seo            # robots.txt・noindex・sitemap.xml・llms.txt・canonical / JSON-LD
 npm run check:analytics      # GA4 の dataLayer キュー・ローカル無効化・ファネルイベント
+npm run check:gtm            # 公開中の GTM（Live）が cafe_* を拾う設定か（トリガーと GA4 イベントタグ）— 外部通信あり
 npm run check:admin          # 運用コンソールの画面・JS の結線（過去の台本の一覧・書き出し、キューの操作を含む）・ローカル配信の配線
 npm run check:admin:local    # admin.bat のローカル配信と中継（127.0.0.1・トークン注入）
 npm run check:admin:api      # /internal/admin の通し試験
@@ -2844,7 +2845,12 @@ const GA_MEASUREMENT_ID = 'G-XXXXXXXXXX';   // ← GA4 を直貼りする場合�
 - **確認方法:** 本番を開いて DevTools の Network に `gtm.js?id=GTM-WCH4XPDW` が出るか、GTM のプレビュー／GA4 のリアルタイムで見る。`analytics.js` / `app.js` を変えたら `npm run assets:stamp`（`?v=` の更新。CI の `check:assets` が検査）と `npm run pages:build`（5 ページの再生成）を実行する
 - **ページを増やすとき:** `<head>` に `<script src="./js/analytics.js" defer></script>` を 1 行足す（`scripts/gen_pages.py` の `page_head()` は対応済み）
 - **表記:** `privacy.html` の「5. 外部サービスの利用」「6. Cookie・アクセス解析・広告について」に GTM・GA4・Cookie・オプトアウトを記載済み（生成元は `scripts/gen_pages.py`）。解析ツールを変えたらこの記載も更新すること
-- **カスタムイベント（ファネル計測）:** `public/js/app.js` が `window.cafeAnalytics.track(name, params)` を呼び、`analytics.js` が dataLayer に積む。GTM 管理画面で GA4 設定タグの「カスタム イベント」トリガー（イベント名 = `cafe_...`）を登録すると GA4 に届く。送るのは操作・再生状態・時間だけで、会話本文・`sceneNote`・話者名は送らない（`?debug=1` とローカルは計測しない）
+- **カスタムイベント（ファネル計測）:** `public/js/app.js` が `window.cafeAnalytics.track(name, params)` を呼び、`analytics.js` が dataLayer に積む。GA4 に届くかどうかは **GTM 側の受け口**で決まる（コードは dataLayer に積むところまで）。
+  1. 変数: 組み込みの「イベント」変数（`{{Event}}`）を使う
+  2. トリガー: 「カスタム イベント」→ イベント名 = 対象の `cafe_*`（まとめるなら「正規表現に一致」で `^cafe_`）
+  3. タグ: 「Google アナリティクス: GA4 イベント」→ 測定 ID = `G-PXDTPLG932`、イベント名 = 対象の `cafe_*`（または `{{Event}}`）
+  変更したら **必ず「公開」**する（プレビューだけでは Live 版の `gtm.js` は差し替わらない）。送るのは操作・再生状態・時間だけで、会話本文・`sceneNote`・話者名は送らない（`?debug=1` とローカルは計測しない）
+- **「collect に `en=scroll` しか出ない」とき（2026-12-25 に踏んだ）:** `window.dataLayer` に `cafe_*` が積まれ、GTM も読み込まれ、`gtm.js` に GA4 の測定 ID も入っているのに、GA4 の collect が `en=scroll`（拡張計測）だけなら、**Live コンテナに受け口が無い**。自動で入る GA4 設定タグ（`__gct` / `__dest_ga` / `__ccd_em_*`）は `page_view` と拡張計測しか送らないので、`cafe_*` は上の 2・3 を足さないと 1 件も出ない（Live 版に `cafe_` の文字列が 0 件だった）。`npm run check:gtm` が Live 版の `gtm.js` を読んで、`app.js` の `cafe_*` ごとに「拾うトリガー条件」「GA4 へ送るタグ」の有無を出す（`--only cafe_background_toggle` で 1 件だけ、`--file` で保存済みの JS を検査、ネットワークが無ければ `[skip]`）。コード側は `npm run check:analytics` が「スイッチ押下 → dataLayer」まで実行して確かめる
 - **GTM のデータ層変数（`slot_label` / `play_seconds`）:** `app.js` の `trackEvent()` が `cafe_*` イベントへ GTM のデータ層変数用の共通パラメータを自動で補い、`analytics.js` が同じ `dataLayer.push()` に載せる。GTM 側ではデータ層変数 `DLV - slot_label` / `DLV - play_seconds`（必要なら `DLV - slot_time` / `DLV - cast_count`）を作り、GA4 イベントタグの「イベント パラメータ」に同じキー名で紐付ける。`slot_label` は枠 ID（`2026-12-20T14:16`）、`slot_time` は時刻だけ（`14:16`）、`play_seconds` は再生秒数（`listened_sec` と同じ）、`cast_count` は人数（`cast_size` と同じ）。`slot_label` は枠ごとに値が増えるため、分析の軸には `slot_time` を使うとカーディナリティを抑えやすい（`slot_label` / `play_seconds` はそれぞれスコープ「イベント」のカスタム ディメンション／カスタム指標向き）
 - **イベント共通の追加パラメータ:** `slot_label`（= `slot_id`）・`slot_time`（`HH:MM`）・`cast_count`（= `cast_size`）は枠 ID が分かるイベント（入店中は全イベント）に付き、`play_seconds`（= `listened_sec`）は席に着いている間のイベントに付く。下表は既存の主なパラメータだけを挙げる
 
@@ -2868,7 +2874,7 @@ const GA_MEASUREMENT_ID = 'G-XXXXXXXXXX';   // ← GA4 を直貼りする場合�
   | `cafe_pwa_install_click` | `method`, `platform` | 同案内からインストールを始めたとき |
   | `cafe_pwa_installed` | `platform` | インストール完了イベントを受けたとき |
 
-  セルフテストは `npm run check:analytics`（`analytics.js` の dataLayer キュー・ローカル無効化と、`app.js` のイベント名・HTML 読み込みを検査）。
+  セルフテストは `npm run check:analytics`（`analytics.js` の dataLayer キュー・ローカル無効化と、`app.js` のイベント名・HTML 読み込み・スイッチ押下から dataLayer までを実行して検査。CI でも実行）。GTM 側の受け口は `npm run check:gtm`（Live 版の `gtm.js` を読む。ネットワークが要るので CI ではなく手で回す）と `npm run check:gtm -- --self-test`（解析ロジックを合成コンテナで検査。CI でも実行）。
 - コンテナID・測定IDは計測タグとして HTML に載る公開情報です（秘匿扱い不要）。`G-` ID を知っていれば誰でもイベントを送れる点だけ留意
 - **現在の設定（確認済み）:** コンテナ `GTM-WCH4XPDW` には GA4 測定ID `G-PXDTPLG932` のタグが公開済み。したがってコード側の `GA_MEASUREMENT_ID` は**プレースホルダのまま**にする（設定すると GTM のタグと二重計測になる）
 - **本番の確認方法（外から見る）:**
